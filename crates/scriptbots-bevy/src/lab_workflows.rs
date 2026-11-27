@@ -2795,7 +2795,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
         let (started, observed) = mpsc::channel();
-        let (release, released) = mpsc::channel();
+        let (release, released) = mpsc::channel::<bool>();
         let released = Mutex::new(released);
         // Explicit service double around real host publications: this exercises the
         // shipped ECS input/projection path, not replay science or hardware pixels.
