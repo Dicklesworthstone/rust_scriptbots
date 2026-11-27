@@ -9,6 +9,8 @@ pub mod creature_meshes;
 mod food_forage;
 mod frame_pacing;
 mod lab_workflows;
+pub mod native_view;
+mod observatory;
 mod particle_render;
 pub mod particles;
 mod selection_marker;
@@ -777,6 +779,14 @@ fn renderer_plugins(
 }
 
 pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
+    run_renderer_with_view_control(ctx, None)
+}
+
+/// Run the native renderer with an optional application-owned presentation control handle.
+pub fn run_renderer_with_view_control(
+    ctx: BevyRendererContext,
+    view_control: Option<native_view::NativeViewControl>,
+) -> Result<()> {
     info!("Launching Bevy renderer from host snapshots");
 
     let BevyRendererContext {
@@ -861,6 +871,7 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     };
 
     let mut app = App::new();
+    observatory::install(&mut app, host_snapshots.clone());
     install_host_lifecycle_monitor(
         &mut app,
         host_snapshots,
@@ -1010,6 +1021,7 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
             poll_bevy_lifecycle_failures,
             close_on_esc
                 .run_if(lab_workflows::world_controls_allowed)
+                .run_if(observatory::world_input_allowed)
                 .after(lab_workflows::update),
         )
             .chain(),
@@ -1018,6 +1030,9 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
         Update,
         lab_workflows::refresh_panel.after(lab_workflows::update),
     );
+    if let Some(view_control) = view_control {
+        native_view::install(&mut app, view_control);
+    }
 
     #[cfg(feature = "audio")]
     app.init_resource::<SoundscapePreferences>()
@@ -9043,6 +9058,20 @@ fn setup_scene(
                 });
 
                 rail.spawn((toolbar_row,)).with_children(|row| {
+                    row.spawn((
+                        Button,
+                        toolbar_button.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        BorderColor::all(button_border_color),
+                        observatory::OpenButton,
+                    ))
+                    .with_child((
+                        Text::new("Observatory"),
+                        secondary_font.clone(),
+                        TextColor(secondary_text_color),
+                        toolbar_probe::ToolbarLabel,
+                    ));
                     row.spawn((
                         Button,
                         toolbar_button.clone(),
@@ -22106,6 +22135,7 @@ fn handle_selection_input(
         Option<Res<CommandSubmitter>>,
         Option<Res<lab_workflows::LabPresentation>>,
     ),
+    observatory: Option<Res<observatory::PanelState>>,
     (ui_interactions, hud_capture): (
         Query<&Interaction, With<Node>>,
         Option<Res<HudPointerCapture>>,
@@ -22119,7 +22149,8 @@ fn handle_selection_input(
         window_received_selection_click(mouse_buttons.read().copied(), target_window);
     // Drain captured clicks even while the Lab is open; closing the modal
     // must not replay an old button press as a world selection.
-    if !lab_workflows::world_controls_allowed(lab) {
+    if !lab_workflows::world_controls_allowed(lab) || !observatory::world_input_allowed(observatory)
+    {
         return;
     }
     let Some(submitter) = submitter else {
@@ -23243,7 +23274,10 @@ fn control_camera(
     mut pointer_drag: Local<Option<CameraDrag>>,
     motion: Option<Res<AgentMotionSettings>>,
     feedback: Option<Res<NativeCommandFeedback>>,
-    lab: Option<Res<lab_workflows::LabPresentation>>,
+    (lab, observatory): (
+        Option<Res<lab_workflows::LabPresentation>>,
+        Option<Res<observatory::PanelState>>,
+    ),
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse_motion: MessageReader<MouseMotion>,
@@ -23256,7 +23290,9 @@ fn control_camera(
     panels: Query<(&ComputedNode, &Visibility), With<HudScenePanel>>,
     mut camera_query: Query<(&mut Transform, Option<&Projection>), With<PrimaryCamera>>,
 ) {
-    if !lab_workflows::camera_controls_allowed(lab) {
+    if !lab_workflows::camera_controls_allowed(lab)
+        || !observatory::world_input_allowed(observatory)
+    {
         *pointer_drag = None;
         mouse_motion.clear();
         mouse_wheel.clear();

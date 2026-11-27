@@ -2871,14 +2871,37 @@ digest evidence within its window.
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.
 - Override bind address: `SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR=127.0.0.1:9090`.
 - Implemented with `fastmcp-rust`; the server shares the same `ControlHandle` as REST.
+- Open **Observatory** from the native World toolbar or press `O`. It follows the entire
+  live population and shows synchronized trends, a spatial density map, diet and
+  generation distributions, and recent population and mortality changes.
+  **Back to field** or `Escape` returns to the running scene. Changing the displayed
+  window does not change the underlying simulation.
 - Tools exposed:
   - Configuration: `list_knobs` → array of knob entries; `get_config` → full config snapshot;
     `apply_updates` → accepts `{ updates: [{ path, value }, ...] }`; `apply_patch` → accepts `{ patch: { ... } }`
   - Scenarios: `list_presets` → available scenario presets; `apply_preset` → accepts `{ name }`; `intervene` → scheduled intervention
   - Playback: `pause`, `resume`, `step` (accepts `{ count, idempotency_key }`), `set_speed`, `shutdown`.
     The first four expose optional `idempotency_key` in tool discovery; a keyed step requires `count: 1`.
+    Use `create_step_batch`, `advance_step_batch`, and `get_step_batch` for retained multi-step operations.
   - Observation: `get_status` → current simulation status; `get_command_status` → two-axis status by command ID;
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
+  - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
+    to 480. Counts include every living creature in the named publication. The trend
+    reports its sample counts and missing ticks. Recent signals compare the last 32
+    consecutive samples, flagging a population change of at least three creatures and
+    25%, or at least three deaths in the most recent eight ticks at more than twice
+    the rate in the previous 24 ticks.
+  - Creatures: `list_creatures` provides `uid`, `agent_id`, `session_id`, and `epoch`.
+    `inspect_creature` uses the stable UID and its source identity to inspect state,
+    brain activity, or a genome page. `update_selection` uses raw agent IDs. Read
+    `get_selection` after the returned command applies. `creature_action` submits
+    spawn, crossover, or mutation-rate adjustments through the owner command bus.
+  - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
+    or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
+    It also controls the Observatory range and the settings and diagnostics panels.
+    For example, call with `{ "page": "observatory", "history_window": 120 }` and
+    poll `get_native_view` until `state.applied_request` reaches the returned `request_id`.
+    Headless sessions return `available: false` from `get_native_view`.
   - Maps: `map_generate` → procedural sandbox map generation; `map_apply` → apply map artifact to running simulation
   - Experiments: `experiment_create` runs a real matched-seed batch (MLP/DWRAON/Assembly arms × seeds,
     plus FtBrain when built with `brain-ft`) on a

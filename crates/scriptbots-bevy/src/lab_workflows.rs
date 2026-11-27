@@ -443,7 +443,11 @@ impl LabPresentation {
         true
     }
 
-    fn return_live(&mut self, state: &mut SnapshotState, motion: &mut AgentMotionSettings) {
+    pub(super) fn return_live(
+        &mut self,
+        state: &mut SnapshotState,
+        motion: &mut AgentMotionSettings,
+    ) {
         self.review = None;
         if let Some(live) = self.live.take() {
             motion.enabled = !live.reduced_motion;
@@ -454,7 +458,7 @@ impl LabPresentation {
         }
     }
 
-    fn change_panel(&mut self, panel: LabPanel) {
+    pub(super) fn change_panel(&mut self, panel: LabPanel) {
         if self.panel != panel {
             self.panel = panel;
             self.replay_editing = false;
@@ -462,6 +466,14 @@ impl LabPresentation {
             self.focus = None;
             self.focus_changed = true;
         }
+    }
+
+    pub(super) fn panel(&self) -> LabPanel {
+        self.panel
+    }
+
+    pub(super) fn release_keyboard_capture(&mut self) {
+        self.keyboard_captured = false;
     }
 
     fn select_narrative(&mut self, session_id: HostSessionId, ordinal: u64) {

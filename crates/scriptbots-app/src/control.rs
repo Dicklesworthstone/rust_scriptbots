@@ -5373,6 +5373,8 @@ pub struct ControlHandle {
     database_path: Option<std::path::PathBuf>,
     checkpoint_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
     data_services: std::sync::Arc<DataServices>,
+    #[cfg(feature = "bevy_render")]
+    native_view: Arc<Mutex<Option<scriptbots_bevy::native_view::NativeViewControl>>>,
 }
 
 fn allocate_control_command_namespace() -> u64 {
@@ -5400,7 +5402,30 @@ impl ControlHandle {
             database_path: None,
             checkpoint_writer: None,
             data_services: std::sync::Arc::new(DataServices::default()),
+            #[cfg(feature = "bevy_render")]
+            native_view: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attach or detach the in-process native presentation endpoint.
+    #[cfg(feature = "bevy_render")]
+    pub fn attach_native_view(
+        &self,
+        view: Option<scriptbots_bevy::native_view::NativeViewControl>,
+    ) -> Result<(), ControlError> {
+        *self.native_view.lock().map_err(|_| ControlError::Lock)? = view;
+        Ok(())
+    }
+
+    #[cfg(feature = "bevy_render")]
+    pub(crate) fn native_view(
+        &self,
+    ) -> Result<Option<scriptbots_bevy::native_view::NativeViewControl>, ControlError> {
+        Ok(self
+            .native_view
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .clone())
     }
 
     /// Immutable owner identity, available without requesting or advancing a snapshot.
@@ -5557,6 +5582,14 @@ impl ControlHandle {
                 "/api/v1/artifacts/{artifact_id}/download".into(),
             ],
             mcp_tools: vec![
+                "get_observatory".into(),
+                "list_creatures".into(),
+                "inspect_creature".into(),
+                "get_selection".into(),
+                "update_selection".into(),
+                "creature_action".into(),
+                "get_native_view".into(),
+                "set_native_view".into(),
                 "list_presets".into(),
                 "apply_preset".into(),
                 "list_knobs".into(),
@@ -5566,6 +5599,9 @@ impl ControlHandle {
                 "pause".into(),
                 "resume".into(),
                 "step".into(),
+                "create_step_batch".into(),
+                "advance_step_batch".into(),
+                "get_step_batch".into(),
                 "set_speed".into(),
                 "get_status".into(),
                 "shutdown".into(),
@@ -9394,7 +9430,7 @@ impl ControlHandle {
     ///
     /// Keyed retries always reach the authoritative host ledger: the same
     /// envelope reuses its identity, while a changed payload is a typed conflict.
-    fn submit_control_command_with_key(
+    pub(crate) fn submit_control_command_with_key(
         &self,
         cmd: ControlCommand,
         idempotency_key: Option<&str>,

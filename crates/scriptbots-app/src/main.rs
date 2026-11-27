@@ -5435,14 +5435,22 @@ impl Renderer for BevyRenderer {
             .control_runtime
             .control_handle()
             .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
+        let native_view = scriptbots_bevy::native_view::NativeViewControl::default();
+        lab_control.attach_native_view(Some(native_view.clone()))?;
         let bevy_ctx = BevyRendererContext {
             host: ctx.host,
             command_submit: Arc::clone(&ctx.command_submit),
             control_health: Some(control_health),
-            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(lab_control)),
+            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(
+                lab_control.clone(),
+            )),
             logging: scriptbots_bevy::LoggingOwnership::Host,
         };
-        scriptbots_bevy::run_renderer(bevy_ctx)
+        let result = scriptbots_bevy::run_renderer_with_view_control(bevy_ctx, Some(native_view));
+        let detach_result = lab_control.attach_native_view(None);
+        result?;
+        detach_result?;
+        Ok(())
     }
 }
 
