@@ -18131,7 +18131,7 @@ pub(crate) mod tests {
                     changed.digests.run_id = run_id.to_string();
                     let mut manifest: Value =
                         serde_json::from_str(&changed.manifest.manifest_json).unwrap();
-                    manifest["run_id"] = json!(run_id);
+                    manifest["run_id"] = serde_json::json!(run_id);
                     changed.manifest.manifest_json = serde_json::to_string(&manifest).unwrap();
                 }
                 "study" => changed.manifest.experiment_id = Some("another-study".to_owned()),

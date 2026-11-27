@@ -802,8 +802,11 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     let first_worker_failure = Arc::new(Mutex::new(None));
     let running = Arc::new(AtomicBool::new(true));
     let worker_flag = Arc::clone(&running);
+    let diagnostics_enabled = diagnostics_enabled();
+    let trace_frames =
+        diagnostics_enabled && env::var("SB_DIAGNOSTICS_FRAME_TRACE").as_deref() == Ok("1");
     let (submitter_resource, command_feedback) =
-        CommandSubmitter::observed(command_submit, host.clone());
+        CommandSubmitter::observed(command_submit, host.clone(), trace_frames);
     let controls_resource = SimulationControl::new();
     let controls_for_thread = controls_resource.clone();
     let snapshot_failures = failure_tx.clone();
@@ -859,9 +862,6 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
         failure_tx.clone(),
         Arc::clone(&running),
     );
-    let diagnostics_enabled = diagnostics_enabled();
-    let trace_frames =
-        diagnostics_enabled && env::var("SB_DIAGNOSTICS_FRAME_TRACE").as_deref() == Ok("1");
     let serial_render =
         trace_frames && env::var("SB_DIAGNOSTICS_SERIAL_RENDER").as_deref() == Ok("1");
     // bd-2z0.14.3.3: probe the adapter and resolve the effective quality tier
@@ -2579,12 +2579,27 @@ impl CommandSubmitter {
 
     /// Observe every native input path, including handlers that invoke `submit`
     /// directly. The returned identity is preserved exactly for existing callers.
-    fn observed(submit: CommandSubmitFn, host: ChannelHostPort) -> (Self, NativeCommandFeedback) {
+    fn observed(
+        submit: CommandSubmitFn,
+        host: ChannelHostPort,
+        trace_frames: bool,
+    ) -> (Self, NativeCommandFeedback) {
         let requests = Arc::new(Mutex::new(VecDeque::with_capacity(NATIVE_RECENT_COMMANDS)));
         let writer = Arc::clone(&requests);
         let submitter = Self::new(Arc::new(move |command| {
             let label = native_command_label(&command);
+            let started = trace_frames.then(Instant::now);
             let receipt = submit(command);
+            if let Some(elapsed) = started.map(|start| start.elapsed())
+                && elapsed >= Duration::from_millis(32)
+            {
+                info!(
+                    command = label,
+                    elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+                    command_id = receipt.as_deref(),
+                    "Native command submission delayed"
+                );
+            }
             let submission = match receipt.as_deref() {
                 Some(encoded) => {
                     let deserializer =
@@ -3054,7 +3069,7 @@ mod native_command_feedback_tests {
                 1 => Some("not-an-id".to_owned()),
                 n => Some(CommandId::new(u128::from(n)).to_string()),
             });
-        let (submitter, feedback) = CommandSubmitter::observed(raw, port);
+        let (submitter, feedback) = CommandSubmitter::observed(raw, port, false);
         assert_eq!(feedback.text().as_deref(), Some("Commands: no requests"));
         assert_eq!(submitter.submit_command(ControlCommand::Pause), None);
         assert_eq!(
@@ -3121,7 +3136,7 @@ mod native_command_feedback_tests {
                 .expect("real host admission");
             Some(receipt.command_id().to_string())
         });
-        let (submitter, feedback) = CommandSubmitter::observed(raw, port.clone());
+        let (submitter, feedback) = CommandSubmitter::observed(raw, port.clone(), false);
         let controls = SimulationControl::new();
         controls.update(|state| state.paused = true);
         let snapshot = WorldSnapshot::from_snapshot(&port.snapshot_hub().latest()).unwrap();
@@ -8869,19 +8884,25 @@ fn setup_scene(
                         });
                 });
                 rail.spawn((toolbar_row.clone(),)).with_children(|row| {
-                    playback = row
-                        .spawn((
-                            Text::new("Paused · 1.0×"),
-                            panel_text_layout,
-                            ui_font(11.0),
-                            TextColor(FIELD_MUTED),
-                            Node {
-                                width: Val::Px(126.0),
-                                margin: UiRect::right(Val::Px(6.0)),
-                                ..default()
-                            },
-                        ))
-                        .id();
+                    row.spawn(Node {
+                        width: Val::Px(126.0),
+                        // Reserve three lines for the normal auto-pause notice.
+                        min_height: Val::Px(40.0),
+                        flex_direction: FlexDirection::Column,
+                        justify_content: JustifyContent::Center,
+                        margin: UiRect::right(Val::Px(6.0)),
+                        ..default()
+                    })
+                    .with_children(|status| {
+                        playback = status
+                            .spawn((
+                                Text::new("Paused · 1.0×"),
+                                panel_text_layout,
+                                ui_font(11.0),
+                                TextColor(FIELD_MUTED),
+                            ))
+                            .id();
+                    });
                     for (action, label) in playback_buttons {
                         let mut node = toolbar_button.clone();
                         if matches!(action, PlaybackAction::Play | PlaybackAction::Pause) {
@@ -14529,6 +14550,11 @@ mod adaptive_governor_tests {
             .unwrap();
         let style = world.get::<Node>(dock[0]).unwrap();
         assert_eq!(style.flex_direction, FlexDirection::ColumnReverse);
+        let status = world.resource::<HudElements>().playback;
+        let status_row = world.get::<ChildOf>(status).unwrap().parent();
+        let status_layout = world.get::<Node>(status_row).unwrap();
+        assert_eq!(status_layout.min_height, Val::Px(40.0));
+        assert_eq!(status_layout.justify_content, JustifyContent::Center);
         let playback: Vec<_> = world
             .query::<(&PlaybackButton, &Node)>()
             .iter(world)

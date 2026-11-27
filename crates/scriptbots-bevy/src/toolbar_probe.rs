@@ -23,6 +23,7 @@ struct Probe {
     sender: mpsc::SyncSender<(u32, Image)>,
     remaining: u8,
     wait_for_click: bool,
+    capture_at_tick: Option<u64>,
 }
 
 pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> {
@@ -47,11 +48,15 @@ pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> 
                 }
             }
         })?;
-    info!(path = %directory.display(), "Frame capture ready: F10 captures 12 frames, F11 captures from the next click");
+    let capture_at_tick = std::env::var("SB_DIAGNOSTICS_CAPTURE_TICK")
+        .ok()
+        .and_then(|tick| tick.parse().ok());
+    info!(path = %directory.display(), capture_at_tick, "Frame capture ready: F10 captures 12 frames, F11 captures from the next click");
     app.insert_resource(Probe {
         sender,
         remaining: 0,
         wait_for_click: false,
+        capture_at_tick,
     })
     .add_systems(Last, capture.after(update_frame_count));
     Ok(())
@@ -76,6 +81,7 @@ fn capture(
         With<ToolbarLabel>,
     >,
 ) {
+    let tick = snapshots.latest.as_ref().map(|snapshot| snapshot.tick);
     if probe.remaining == 0 {
         if keys.just_pressed(KeyCode::F11) {
             probe.wait_for_click = true;
@@ -88,13 +94,20 @@ fn capture(
             probe.wait_for_click = false;
             probe.remaining = BURST_FRAMES;
         }
+        if probe
+            .capture_at_tick
+            .zip(tick)
+            .is_some_and(|(target, current)| current >= target)
+        {
+            probe.capture_at_tick = None;
+            probe.remaining = BURST_FRAMES;
+        }
         if probe.remaining == 0 {
             return;
         }
     }
     probe.remaining -= 1;
     let frame = frame.0;
-    let tick = snapshots.latest.as_ref().map(|snapshot| snapshot.tick);
     for (text, layout, node, transform, visibility, clip) in &labels {
         if visibility.get() && !node.is_empty() {
             let origin = transform.translation - node.size() * 0.5;

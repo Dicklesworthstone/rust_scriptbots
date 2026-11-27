@@ -37,26 +37,30 @@ struct RenderTiming {
     began: Instant,
     drawable_start: Instant,
     drawable: Duration,
-    graph_start: Instant,
+    cameras_began: OnceLock<Instant>,
     cameras_done: OnceLock<Instant>,
     render_system_end: Instant,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, RenderLabel)]
-struct CameraTimingEnd;
+enum CameraTiming {
+    Begin,
+    End,
+}
 
-impl Node for CameraTimingEnd {
+impl Node for CameraTiming {
     fn run<'w>(
         &self,
         _graph: &mut RenderGraphContext,
         _render: &mut RenderContext<'w>,
         world: &'w World,
     ) -> Result<(), NodeRunError> {
-        // CameraDriverLabel's subgraphs finish before its successors run.
-        let _ = world
-            .resource::<RenderTiming>()
-            .cameras_done
-            .set(Instant::now());
+        let timing = world.resource::<RenderTiming>();
+        let mark = match self {
+            Self::Begin => &timing.cameras_began,
+            Self::End => &timing.cameras_done,
+        };
+        let _ = mark.set(Instant::now());
         Ok(())
     }
 }
@@ -68,8 +72,12 @@ pub(super) fn install(app: &mut App) {
     };
     {
         let mut graph = render.world_mut().resource_mut::<RenderGraph>();
-        graph.add_node(CameraTimingEnd, CameraTimingEnd);
-        graph.add_node_edge(CameraDriverLabel, CameraTimingEnd);
+        // Both markers are inside the graph. A system ordered only before
+        // render_system can run before Bevy processes its pipeline queue.
+        graph.add_node(CameraTiming::Begin, CameraTiming::Begin);
+        graph.add_node(CameraTiming::End, CameraTiming::End);
+        graph.add_node_edge(CameraTiming::Begin, CameraDriverLabel);
+        graph.add_node_edge(CameraDriverLabel, CameraTiming::End);
     }
     // Keep Bevy's extraction and rendering systems in their original order.
     // Both modes tag those systems with the same frame identity.
@@ -102,7 +110,7 @@ pub(super) fn install(app: &mut App) {
                 began: extracted,
                 drawable_start: extracted,
                 drawable: Duration::ZERO,
-                graph_start: extracted,
+                cameras_began: OnceLock::new(),
                 cameras_done: OnceLock::new(),
                 render_system_end: extracted,
             });
@@ -118,9 +126,6 @@ pub(super) fn install(app: &mut App) {
             mark_drawable_end
                 .after(prepare_windows)
                 .in_set(RenderSystems::ManageViews),
-            mark_graph_start
-                .before(render_system)
-                .in_set(RenderSystems::Render),
             mark_graph_end
                 .after(render_system)
                 .in_set(RenderSystems::Render),
@@ -183,10 +188,6 @@ fn mark_drawable_end(mut timing: ResMut<RenderTiming>) {
     timing.drawable = timing.drawable_start.elapsed();
 }
 
-fn mark_graph_start(mut timing: ResMut<RenderTiming>) {
-    timing.graph_start = Instant::now();
-}
-
 fn mark_graph_end(mut timing: ResMut<RenderTiming>) {
     timing.render_system_end = Instant::now();
 }
@@ -219,6 +220,7 @@ fn report_render_frame(
         }
     }
     if slow {
+        let cameras_began = timing.cameras_began.get().copied();
         let cameras_done = timing.cameras_done.get().copied();
         info!(
             frame = timing.frame.sequence,
@@ -227,13 +229,13 @@ fn report_render_frame(
             queued_ms = millis(scheduled),
             render_ms = millis(rendering),
             drawable_ms = millis(timing.drawable),
-            before_graph_ms = millis(timing.graph_start.duration_since(timing.began)),
-            camera_graph_ms =
-                cameras_done.map(|end| millis(end.duration_since(timing.graph_start))),
+            before_camera_ms = cameras_began.map(|start| millis(start.duration_since(timing.began))),
+            camera_graph_ms = cameras_began
+                .zip(cameras_done)
+                .map(|(start, end)| millis(end.duration_since(start))),
             // Includes remaining graph work, submission, presentation scheduling and readback.
             after_camera_ms =
                 cameras_done.map(|end| millis(timing.render_system_end.duration_since(end))),
-            graph_present_ms = millis(timing.render_system_end.duration_since(timing.graph_start)),
             post_graph_ms = millis(finished.duration_since(timing.render_system_end)),
             new_pipelines = ?newly_ready,
             waiting_pipelines = pipelines.waiting_pipelines().count(),

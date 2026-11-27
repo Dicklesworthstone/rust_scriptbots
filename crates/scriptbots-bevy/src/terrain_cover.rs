@@ -4,10 +4,13 @@ use super::*;
 
 const CHUNK_SIDE: u32 = 16;
 const SCATTER_PER_CELL: u32 = 6;
-const LANDSCAPE_RINGS: [f32; 27] = [
-    0.0, 16.0, 38.0, 68.0, 108.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0, 1150.0,
-    1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0, 5230.0, 5950.0,
-    6760.0,
+// Keep the graded bank and near meadow, then sample mountain slopes closely
+// enough that the perimeter strips do not show as long radial faces.
+const LANDSCAPE_RINGS: [f32; 41] = [
+    0.0, 16.0, 38.0, 68.0, 108.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0, 1110.0,
+    1250.0, 1390.0, 1530.0, 1670.0, 1810.0, 1950.0, 2090.0, 2230.0, 2370.0, 2510.0, 2650.0, 2800.0,
+    2960.0, 3130.0, 3310.0, 3500.0, 3700.0, 3910.0, 4130.0, 4360.0, 4600.0, 4860.0, 5140.0, 5440.0,
+    5780.0, 6190.0, 6760.0,
 ];
 
 pub(super) fn install(app: &mut App) {
@@ -295,14 +298,22 @@ fn patch(seed: u64, point: Vec2) -> f32 {
 }
 
 fn hillside_height(seed: u64, point: Vec2) -> f32 {
-    let broad = patch(seed ^ 0xac7b, point / 1830.0);
-    let hills = patch(seed ^ 0x5466, point / 560.0);
-    let ridge = 1.0 - (patch(seed ^ 0xbf23, point / 300.0) * 2.0 - 1.0).abs();
-    let ravine = (1.0 - (patch(seed ^ 0x5d41, point / 720.0) - 0.5).abs() * 9.0)
+    let warp = Vec2::new(
+        patch(seed ^ 0x51a6, point / 1740.0),
+        patch(seed ^ 0x8be7, point / 2050.0),
+    ) - Vec2::splat(0.5);
+    let warped = point + warp * 610.0;
+    let broad = patch(seed ^ 0xac7b, warped / 2120.0);
+    // Longer folds cut across the perimeter spokes. Their amplitude follows
+    // the mountain mass so foothills retain broad grassy slopes.
+    let fold = Vec2::new(warped.x + warped.y * 0.43, warped.y + warped.x * 0.31);
+    let hills = patch(seed ^ 0x5466, fold / Vec2::new(1300.0, 770.0));
+    let ridge = 1.0 - (patch(seed ^ 0xbf23, fold / Vec2::new(990.0, 515.0)) * 2.0 - 1.0).abs();
+    let ravine = (1.0 - (patch(seed ^ 0x5d41, fold / Vec2::new(1220.0, 790.0)) - 0.5).abs() * 6.0)
         .max(0.0)
         .powi(2);
-    46.0 + broad.powi(3) * 780.0 + hills * 195.0 + ridge.powi(3) * 82.0
-        - ravine * (34.0 + hills * 40.0)
+    36.0 + broad.powi(3) * 860.0 + hills * 145.0 + ridge.powi(2) * broad * 105.0
+        - ravine * (18.0 + broad * 64.0)
 }
 
 pub(super) fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
@@ -511,14 +522,11 @@ fn surrounding_landscape(
             sum / weight_sum
         })
         .collect();
-    let mut positions = Vec::with_capacity(boundary.len() * LANDSCAPE_RINGS.len());
-    let mut colors = Vec::with_capacity(positions.capacity());
-    let mut uvs = Vec::with_capacity(positions.capacity());
-    let mut blend_weights = Vec::with_capacity(positions.capacity());
+    let mut positions = Vec::with_capacity(count * LANDSCAPE_RINGS.len());
     for distance in LANDSCAPE_RINGS {
         let local_relief = 1.0 - smoothstep(0.0, 465.0, distance);
         let reflection = smoothstep(24.0, 175.0, distance);
-        for (&(edge_point, edge_height, edge_color, edge_material, edge_normal), &averaged) in
+        for (&(edge_point, edge_height, _, _, edge_normal), &averaged) in
             boundary.iter().zip(&averaged_edge)
         {
             let offset = edge_point * (Vec2::splat(distance) / center);
@@ -543,18 +551,59 @@ fn surrounding_landscape(
             }
             let hillside = hillside_height(input.seed, p);
             let height = base_height + (hillside - base_height) * blend;
-            let span = 46.0;
-            let rise = Vec2::new(
-                hillside_height(input.seed, p + Vec2::X * span)
-                    - hillside_height(input.seed, p - Vec2::X * span),
-                hillside_height(input.seed, p + Vec2::Y * span)
-                    - hillside_height(input.seed, p - Vec2::Y * span),
-            ) / (2.0 * span);
+            positions.push([point.x - world_center.x, height, world_center.y - point.y]);
+        }
+    }
+    let width = count as u32;
+    let mut indices = Vec::with_capacity((LANDSCAPE_RINGS.len() - 1) * count * 6);
+    for layer in 0..LANDSCAPE_RINGS.len() as u32 - 1 {
+        for i in 0..width {
+            let inner = layer * width + i;
+            let next = layer * width + (i + 1) % width;
+            indices.extend([
+                inner,
+                inner + width,
+                next,
+                next,
+                inner + width,
+                next + width,
+            ]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.compute_smooth_normals();
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+    else {
+        return None;
+    };
+    for (normal, &(_, _, _, _, edge_normal)) in normals.iter_mut().zip(&boundary) {
+        *normal = edge_normal;
+    }
+    let mut colors = Vec::with_capacity(positions.len());
+    let mut uvs = Vec::with_capacity(positions.len());
+    let mut blend_weights = Vec::with_capacity(positions.len());
+    for ((ring, normals), distance) in positions
+        .chunks_exact(count)
+        .zip(normals.chunks_exact(count))
+        .zip(LANDSCAPE_RINGS)
+    {
+        for ((&[x, height, z], &[nx, ny, nz]), &(_, _, edge_color, edge_material, _)) in
+            ring.iter().zip(normals).zip(&boundary)
+        {
+            let point = Vec2::new(x + world_center.x, world_center.y - z);
+            let p = point + Vec2::splat(8000.0);
+            // Place scree where the rendered surface is actually steep.
+            let rise = Vec2::new(nx, nz).length() / ny.max(0.05);
             let moisture = 0.70 * patch(input.seed ^ 0x4e75, p / 545.0)
                 + 0.30 * patch(input.seed ^ 0x2dab, p / 150.0);
-            let exposed =
-                (0.85 * rise.length() + 0.54 * (height / 640.0) + 0.32 * (1.0 - moisture) - 0.28)
-                    .clamp(0.0, 1.0);
+            let exposed = (0.85 * rise + 0.54 * (height / 640.0) + 0.32 * (1.0 - moisture) - 0.28)
+                .clamp(0.0, 1.0);
             let scree = exposed * exposed * (3.0 - 2.0 * exposed);
             let meadow = Vec3::new(0.50, 0.48, 0.30).lerp(Vec3::new(0.26, 0.39, 0.24), moisture);
             let rock = Vec3::new(0.40, 0.43, 0.43).lerp(
@@ -573,7 +622,6 @@ fn surrounding_landscape(
             // As the shallows become dry land, shift their material share
             // into the same mix of grass and rock as the local bank.
             weights.y += edge_material.x * (edge_weight - water_weight) * (1.0 - scree);
-            positions.push([point.x - world_center.x, height, world_center.y - point.y]);
             let color_weight = edge_weight + (water_weight - edge_weight) * edge_material.x;
             colors.push(linear.lerp(edge_color, color_weight).to_array());
             blend_weights.push(weights.to_array());
@@ -584,51 +632,22 @@ fn surrounding_landscape(
             ]);
         }
     }
-    let width = boundary.len() as u32;
-    let mut indices = Vec::with_capacity((LANDSCAPE_RINGS.len() - 1) * boundary.len() * 6);
-    for layer in 0..LANDSCAPE_RINGS.len() as u32 - 1 {
-        for i in 0..width {
-            let inner = layer * width + i;
-            let next = layer * width + (i + 1) % width;
-            indices.extend([
-                inner,
-                inner + width,
-                next,
-                next,
-                inner + width,
-                next + width,
-            ]);
+    let decoration = match mesh.indices() {
+        Some(Indices::U32(indices)) if grass => {
+            let cover_layers = LANDSCAPE_RINGS.partition_point(|&distance| distance <= 970.0) - 1;
+            landscape_groundcover(
+                input,
+                extent,
+                &positions,
+                &blend_weights,
+                &indices[..cover_layers * count * 6],
+            )
         }
-    }
-    let decoration = if grass {
-        let cover_layers = LANDSCAPE_RINGS.partition_point(|&distance| distance <= 970.0) - 1;
-        landscape_groundcover(
-            input,
-            extent,
-            &positions,
-            &blend_weights,
-            &indices[..cover_layers * boundary.len() * 6],
-        )
-    } else {
-        None
+        _ => None,
     };
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, blend_weights);
-    mesh.insert_indices(Indices::U32(indices));
-    mesh.compute_smooth_normals();
-    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
-        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-    {
-        for (normal, &(_, _, _, _, edge_normal)) in normals.iter_mut().zip(&boundary) {
-            *normal = edge_normal;
-        }
-    }
     let surface = LandscapeSurface {
         positions,
         edge,
