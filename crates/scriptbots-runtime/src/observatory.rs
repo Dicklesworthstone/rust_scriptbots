@@ -105,6 +105,12 @@ pub struct SpatialDietReference {
     pub observed_bits: f64,
     /// Median mutual information among shuffled labels.
     pub shuffled_median_bits: f64,
+    /// Nearest-rank 10th percentile of the shuffled reference scores.
+    pub shuffled_p10_bits: f64,
+    /// Nearest-rank 90th percentile of the shuffled reference scores.
+    pub shuffled_p90_bits: f64,
+    /// Largest possible information on the three-diet scale.
+    pub scale_max_bits: f64,
     /// Number of shuffles that matched or exceeded the observed score.
     pub as_high_or_higher: usize,
     /// Denominator for the descriptive shuffled reference.
@@ -506,6 +512,9 @@ fn spatial_reference(
         sample,
         observed_bits,
         shuffled_median_bits: shuffled[SHUFFLES / 2],
+        shuffled_p10_bits: shuffled[SHUFFLES.div_ceil(10) - 1],
+        shuffled_p90_bits: shuffled[(9 * SHUFFLES).div_ceil(10) - 1],
+        scale_max_bits: (diet_counts.len() as f64).log2(),
         as_high_or_higher: shuffled
             .iter()
             .filter(|&&bits| bits + 1e-12 >= observed_bits)
@@ -754,6 +763,9 @@ mod tests {
         let result = spatial_reference(60, sorted.clone()).unwrap();
         assert!((result.observed_bits - 1.0).abs() < 1e-12);
         assert!(result.shuffled_median_bits < 0.1);
+        assert!(result.shuffled_p10_bits <= result.shuffled_median_bits);
+        assert!(result.shuffled_median_bits <= result.shuffled_p90_bits);
+        assert!(result.shuffled_p90_bits <= result.scale_max_bits);
         assert_eq!(result.as_high_or_higher, 0);
         assert_eq!(result.shuffles, SHUFFLES);
         assert_eq!(

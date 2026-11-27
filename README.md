@@ -2898,6 +2898,7 @@ digest evidence within its window.
     with four creature-equivalents of weight. Empty districts are left blank.
     Spatial diet association compares district mutual information to 127 shuffled
     label assignments over at most 512 creatures selected by stable UID priority.
+    The plot shows the observed score over the 10th–90th shuffled percentiles.
     Reported shuffle frequencies describe one cut under fixed counts and positions.
     The time comparison uses adjoining runs of 16–48 contiguous ticks per side
     plus the preceding population boundary. It measures the share of observed

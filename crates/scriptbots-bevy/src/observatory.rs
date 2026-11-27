@@ -135,6 +135,8 @@ enum Series {
     Generation,
     Reserve(usize),
     Shift(usize, bool),
+    SpatialRange,
+    SpatialObserved,
 }
 
 #[derive(Component)]
@@ -371,11 +373,7 @@ fn setup(mut commands: Commands) {
                 for (label_text, readout, color) in [
                     ("Living creatures", Readout::Population, MINT),
                     ("Low energy reserves", Readout::LowReserve, AMBER),
-                    (
-                        "Diet separation above shuffled median",
-                        Readout::SpatialHeadline,
-                        BLUE,
-                    ),
+                    ("Spatial diet separation", Readout::SpatialHeadline, BLUE),
                 ] {
                     cards.spawn(card()).with_children(|card| {
                         card.spawn(label(label_text, 12.0, MUTED));
@@ -611,10 +609,62 @@ fn analysis_page(panel: &mut ChildSpawnerCommands) {
                             }
                         });
                     right.spawn(label("Do diets gather in different places?", 15.0, TEXT));
+                    spatial_comparison(right);
                     right.spawn((label("", 12.0, MUTED), Readout::SpatialReference));
                 });
             });
         });
+}
+
+fn spatial_comparison(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn((
+            Node {
+                height: Val::Px(12.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(TRACK),
+            BorderRadius::all(Val::Px(3.0)),
+        ))
+        .with_children(|track| {
+            track.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(2.0),
+                    bottom: Val::Px(2.0),
+                    width: Val::Px(0.0),
+                    ..default()
+                },
+                BackgroundColor(BLUE),
+                BorderRadius::all(Val::Px(3.0)),
+                Bar {
+                    series: Series::SpatialRange,
+                    index: 0,
+                },
+            ));
+            track.spawn((
+                Node {
+                    display: Display::None,
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(0.0),
+                    bottom: Val::Px(0.0),
+                    width: Val::Px(3.0),
+                    ..default()
+                },
+                BackgroundColor(AMBER),
+                BorderRadius::all(Val::Px(1.0)),
+                Bar {
+                    series: Series::SpatialObserved,
+                    index: 0,
+                },
+            ));
+        });
+    parent.spawn(label(
+        "Blue middle 80% of shuffles · amber observed score",
+        11.0,
+        MUTED,
+    ));
 }
 
 fn histogram(parent: &mut ChildSpawnerCommands, diet: usize, tint: Color) {
@@ -1011,6 +1061,27 @@ fn refresh(
         }
     }
     for (&Bar { series, index }, mut node) in &mut bars {
+        if matches!(series, Series::SpatialRange | Series::SpatialObserved) {
+            let reference = view.analysis.spatial_diet.as_ref();
+            node.display = if reference.is_some() {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if let Some(reference) = reference {
+                let position =
+                    |bits: f64| (100.0 * (bits / reference.scale_max_bits).clamp(0.0, 1.0)) as f32;
+                if matches!(series, Series::SpatialRange) {
+                    let low = position(reference.shuffled_p10_bits);
+                    let high = position(reference.shuffled_p90_bits);
+                    node.left = Val::Percent(low);
+                    node.width = Val::Percent((high - low).max(0.0));
+                } else {
+                    node.left = Val::Percent(position(reference.observed_bits).min(99.0));
+                }
+            }
+            continue;
+        }
         if let Series::Reserve(diet) = series {
             let distribution = &view.analysis.diet_reserves[diet];
             node.height = Val::Percent(
@@ -1055,7 +1126,9 @@ fn refresh(
                     Series::Diet
                     | Series::Generation
                     | Series::Reserve(_)
-                    | Series::Shift(_, _) => 0.0,
+                    | Series::Shift(_, _)
+                    | Series::SpatialRange
+                    | Series::SpatialObserved => 0.0,
                 }
         }));
     }
@@ -1144,7 +1217,7 @@ fn readout_text(
     energy: f32,
     density: usize,
 ) -> String {
-    let number = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
+    let estimate = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format!("≈{v:.2}"));
     match readout {
         Readout::Boundary => format!("Live world  ·  tick {}", view.tick),
         Readout::Population => view.population.to_string(),
@@ -1159,7 +1232,14 @@ fn readout_text(
         }
         Readout::SpatialHeadline => view.analysis.spatial_diet.as_ref().map_or_else(
             || "—".into(),
-            |space| format!("{:+.2} bits", space.observed_bits - space.shuffled_median_bits),
+            |space| {
+                let difference = space.observed_bits - space.shuffled_median_bits;
+                if difference.abs() < 0.005 {
+                    "Near shuffled median".into()
+                } else {
+                    format!("{difference:+.2} bits vs median")
+                }
+            },
         ),
         Readout::ShiftWindow => view.analysis.shift.as_ref().map_or_else(
             || format!("Needs two contiguous windows of at least {} ticks each.", telemetry::MIN_SHIFT_TICKS),
@@ -1170,18 +1250,18 @@ fn readout_text(
         ),
         Readout::ShiftRow(index) => shift_metric(view, index).map_or_else(String::new, |metric| {
             let share = metric.recent_superiority;
-            let whose = if share < 0.5 { "earlier" } else { "recent" };
+            let movement = if share < 0.5 { "lower" } else { "higher" };
             let score = if (share - 0.5).abs() < 0.005 {
                 "balanced".to_owned()
             } else {
-                format!("{:.0}% favor {whose}", 100.0 * share.max(1.0 - share))
+                format!("{:.1}% ranks {movement}", 100.0 * share.max(1.0 - share))
             };
             format!("{}   {:.2} → {:.2}   ·   {score}", shift_label(metric.metric), metric.earlier_median, metric.recent_median)
         }),
         Readout::ReserveRow(diet) => {
             let reserve = &view.analysis.diet_reserves[diet];
             format!("{}   ·   n={}   ·   P10 {}   ·   median {}   ·   {} low",
-                DIET_NAMES[diet], reserve.count, number(reserve.p10), number(reserve.median), reserve.low,
+                DIET_NAMES[diet], reserve.count, estimate(reserve.p10), estimate(reserve.median), reserve.low,
             )
         }
         Readout::ReserveDistance => widest_reserve_gap(view).map_or_else(
@@ -1219,7 +1299,7 @@ fn readout_text(
         Readout::ReserveEvidence => widest_reserve_gap(view).map_or_else(
             || "W₁ = Σ |CDF₁ − CDF₂| × bin width. Two measured diets are needed.".into(),
             |gap| format!(
-                "W₁ = Σ |CDF₁ − CDF₂| × {:.3} = {:.3} energy units for {} and {}.\nThis is the average distance to align the two binned distributions. Bin-center rounding changes W₁ by at most {:.3} and each displayed quantile by at most {:.3}. Full census of finite reserves from 0–2. Low means ≤ {:.2}.",
+                "W₁ = Σ |CDF₁ − CDF₂| × {:.3} = {:.3} energy units for {} and {}.\nThis is the average distance to align the two binned distributions. Bin-center rounding changes W₁ by at most {:.3} and each quantile estimate by at most {:.4}, before display rounding. Full census of finite reserves from 0–2. Low means ≤ {:.2}.",
                 telemetry::ENERGY_BIN_WIDTH, gap.distance, DIET_NAMES[gap.diets[0]], DIET_NAMES[gap.diets[1]],
                 view.analysis.distance_error_bound, view.analysis.quantile_error_bound, view.analysis.low_reserve_threshold,
             ),
