@@ -285,6 +285,15 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn grass_stand(seed: u64, root: Vec2, cell: f32) -> f32 {
+    // Use the same world-space lattice for both meshes. The offset covers
+    // the negative coordinates of the outer meadow.
+    let point = (root + Vec2::splat(1100.0)) / cell;
+    let broad = patch(seed ^ 0xc610, point / 6.2);
+    let fine = patch(seed ^ 0xa918, point / 1.8);
+    smoothstep(0.30, 0.75, broad.mul_add(0.72, fine * 0.28))
+}
+
 struct LandscapeSurface {
     positions: Vec<[f32; 3]>,
     edge: UVec2,
@@ -575,15 +584,13 @@ fn landscape_groundcover(
                 .map(|(&vertex, weight)| biomes[vertex as usize][channel] * weight)
                 .sum::<f32>()
         });
-        let patch_point = (root + Vec2::splat(1100.0)) / cell;
-        let grove = 0.68 * patch(input.seed, patch_point / 5.5)
-            + 0.32 * patch(input.seed ^ 0xa918, patch_point / 1.8);
-        let density = (area / (cell * cell)) * (0.18 + 1.82 * grove * grove);
+        let stand = grass_stand(input.seed, root, cell);
+        let density = (area / (cell * cell)) * stand.mul_add(3.05, 0.14);
         let probability = density * vegetation * (1.0 - wet) * falloff;
         if draw(0x8f) >= probability {
             continue;
         }
-        let size = cell.min(65.0) * (0.13 + 0.20 * draw(0x48));
+        let size = cell.min(65.0) * (0.105 + 0.155 * draw(0x48)) * (0.75 + 0.55 * stand);
         let surface = |point: Vec2, offset: f32| {
             let delta = point - root;
             Vec3::new(
@@ -629,14 +636,13 @@ fn build_chunk(input: &CoverInput, origin: UVec2, end: UVec2) -> Option<Mesh> {
                     x as f32 + ((index % 3) as f32 + draw(0x31)) / 3.0,
                     y as f32 + ((index / 3) as f32 + draw(0x52)) / 2.0,
                 );
-                let grove = 0.68 * patch(input.seed, point / 5.5)
-                    + 0.32 * patch(input.seed ^ 0xa918, point / 1.8);
-                let coverage = density * (0.16 + 1.42 * grove * grove);
+                let root = point * cell;
+                let stand = grass_stand(input.seed, root, cell);
+                let coverage = density * stand.mul_add(1.52, 0.05);
                 if draw(0x8f) >= coverage {
                     continue;
                 }
-                let root = point * cell;
-                let size = cell.min(65.0) * (0.105 + 0.155 * draw(0x48)) * (0.7 + 0.6 * grove);
+                let size = cell.min(65.0) * (0.105 + 0.155 * draw(0x48)) * (0.75 + 0.55 * stand);
                 // Rock biomes grow sparse tufts. Their outcrops are part of
                 // the terrain mesh, so wheels can track the actual surface.
                 if tile.kind == TerrainKind::Rock
@@ -698,17 +704,16 @@ impl Geometry {
         draw: impl Fn(u64) -> f32,
     ) {
         let heading = std::f32::consts::TAU * draw(0x20);
-        let broad = moisture.mul_add(0.62, 0.38 * draw(0x96));
-        let spread = broad.mul_add(1.80, 0.60);
+        let broad = smoothstep(0.44, 0.91, moisture.mul_add(0.74, 0.26 * draw(0x96)));
         let blade_count = 3 + (3.0 * draw(0x66)) as u64;
-        let dry = Vec3::new(0.54, 0.45, 0.29);
-        let fresh = Vec3::new(0.30, 0.41, 0.25);
+        let dry = Vec3::new(0.59, 0.50, 0.30);
+        let fresh = Vec3::new(0.30, 0.43, 0.24);
         let base = dry.lerp(fresh, moisture);
         for blade in 0..blade_count {
-            let azimuth = heading + blade as f32 * spread + 0.6 * draw(0x400 + blade);
-            let reach = size * (0.38 + 0.64 * draw(0x100 + blade)) * (0.72 + 0.42 * broad);
+            let azimuth = heading + blade as f32 * 2.4 + 0.75 * draw(0x400 + blade);
+            let reach = size * (0.26 + 0.76 * draw(0x100 + blade)) * (0.68 + 0.55 * broad);
             let rise = size * (0.48 + 0.72 * draw(0x200 + blade));
-            let half_width = size * (0.035 + 0.075 * broad) * (0.72 + 0.48 * draw(0x500 + blade));
+            let half_width = size * (0.019 + 0.051 * broad) * (0.72 + 0.48 * draw(0x500 + blade));
             let color = base * (0.77 + 0.36 * draw(0x300 + blade));
             self.leaf(
                 &surface,
@@ -737,19 +742,23 @@ impl Geometry {
         for (reach, height, width, shade) in [
             (0.0, 0.0, 0.45, 0.70),
             (0.18, 0.54, 1.0, 0.91),
-            (0.54, 0.88, 0.60, 1.0),
+            (0.57, 0.93, 0.52, 1.0),
         ] {
             let point = root + forward * (reach * shape.x);
             for side in [-1.0, 1.0] {
                 let edge = surface(point + across * (side * width * half_width), -0.10);
-                let position = edge.with_y(edge.y.max(ground.y) + height * shape.y);
+                let position = if height == 0.0 {
+                    edge
+                } else {
+                    edge.with_y(edge.y.max(ground.y + height * shape.y))
+                };
                 let normal = Vec3::new(-forward.x, 1.4 + height, forward.y).normalize();
                 self.vertex(position, normal, color * shade);
             }
         }
         let tip = surface(root + forward * shape.x, 0.0);
         self.vertex(
-            tip.with_y(tip.y.max(ground.y) + shape.y * 0.97),
+            tip.with_y(tip.y.max(ground.y + shape.y * 0.92)),
             Vec3::Y,
             color,
         );
@@ -938,6 +947,31 @@ mod tests {
         assert!(a.count_vertices() > 300);
         input.terrain.water_depth.fill(1.0);
         assert!(build_chunk(&input, UVec2::ZERO, dims).is_none());
+    }
+
+    #[test]
+    fn grass_leaf_root_edges_stay_grounded_on_slopes() {
+        let input = hillside();
+        let mesh = build_chunk(&input, UVec2::ZERO, input.terrain.dims).expect("grass on hillside");
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing grass vertices");
+        };
+        let half = input.size * 0.5;
+        let mut slope = false;
+        for leaf in positions.chunks_exact(7) {
+            for &[x, y, z] in &leaf[..2] {
+                let world = Vec2::new(x + half.x, half.y - z);
+                let ground = sample_height_world(&input.terrain, world, TERRAIN_HEIGHT_SCALE);
+                assert!(
+                    (y + 0.10 - ground).abs() < 0.001,
+                    "floating leaf at {world:?}"
+                );
+            }
+            slope |= (leaf[0][1] - leaf[1][1]).abs() > 0.001;
+        }
+        assert!(slope, "fixture must exercise a root on a slope");
     }
 
     #[test]

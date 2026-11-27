@@ -90,12 +90,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let relief = gradient * cell * 0.025 * natural_palette
         * (1.0 - smoothstep(4.0, 12.0, distance_cells));
     pbr_input.N = normalize(n - relief / max(1.0, length(relief) / 0.4));
-    // Water and land can share a chunk; use the interpolated biome weights to
-    // give water a smoother surface instead of applying a chunk-wide value.
-    pbr_input.material.perceptual_roughness = clamp(
-        pbr_input.material.perceptual_roughness * mix(1.0, 0.4, weights.x / total),
-        0.12, 1.0);
     let base = mix(pbr_input.material.base_color.rgb, far_color.rgb, fade);
+    // Interior chunks and the exterior hills share these surface properties.
+    // Using a chunk average for the natural palette draws its mesh partition
+    // into the reflected and ambient light even where the vertex colors meet.
+    let shares = vec3<f32>(weights.x, weights.y, rock_weight) / total;
+    let previous_roughness = clamp(pbr_input.material.perceptual_roughness
+        * mix(1.0, 0.4, shares.x), 0.12, 1.0);
+    let roughness = dot(shares, vec3<f32>(0.29, 0.78, 0.64))
+        * mix(0.92, 1.08, height_hint);
+    let reflectance = dot(shares, vec3<f32>(0.21, 0.07, 0.10));
+    let indirect_fill = dot(shares, vec3<f32>(0.19, 0.25, 0.19));
+    pbr_input.material.perceptual_roughness = mix(previous_roughness, roughness, natural_palette);
+    pbr_input.material.metallic *= 1.0 - natural_palette;
+    pbr_input.material.reflectance = mix(pbr_input.material.reflectance,
+        vec3<f32>(reflectance), natural_palette);
+    pbr_input.material.emissive = vec4<f32>(
+        mix(pbr_input.material.emissive.rgb, base * indirect_fill, natural_palette),
+        pbr_input.material.emissive.a);
     let peak = max(max(base.r, base.g), base.b);
     let max_gain = max(1.0, 1.0 / max(peak, 0.00001));
     let gain = min(1.0 + dry_light_strength * rock_weight / total, max_gain);
