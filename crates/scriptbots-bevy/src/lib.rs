@@ -22671,39 +22671,41 @@ fn handle_quality_tier_button(
     mut query: Query<&Interaction, (Changed<Interaction>, With<QualityTierButton>)>,
 ) {
     for interaction in &mut query {
-        if *interaction == Interaction::Pressed {
-            if effective
-                .gpu
-                .as_ref()
-                .is_some_and(|gpu| gpu.class == GpuClass::Software)
-            {
-                continue;
-            }
-            // Taking the tier by hand is an explicit choice, so the governor
-            // stands down permanently. Without this the next completed window
-            // would silently overwrite what the operator just picked.
-            adaptive.relinquish_to_operator();
+        if *interaction == Interaction::Pressed && !quality_is_locked(&effective) {
             let next = next_quality_tier(effective.tier);
-            effective.tier = next;
-            effective.features = tier_features(next);
-            info!(
-                tier = ?next,
-                shadows = effective.features.shadows,
-                ssao = effective.features.ssao,
-                bloom = effective_bloom(&effective).is_some(),
-                tier_bloom = effective.features.bloom,
-                "Bevy quality tier changed at runtime"
-            );
+            set_manual_quality(&mut effective, &mut adaptive, next);
         }
     }
 }
 
-fn quality_tier_label(effective: &EffectiveRenderSettings) -> String {
-    if effective
+fn quality_is_locked(effective: &EffectiveRenderSettings) -> bool {
+    effective
         .gpu
         .as_ref()
         .is_some_and(|gpu| gpu.class == GpuClass::Software)
-    {
+}
+
+fn set_manual_quality(
+    effective: &mut EffectiveRenderSettings,
+    adaptive: &mut AdaptiveQualityGovernor,
+    tier: RenderQuality,
+) {
+    // Taking the tier by hand prevents the governor from overwriting it.
+    adaptive.relinquish_to_operator();
+    effective.tier = tier;
+    effective.features = tier_features(tier);
+    info!(
+        ?tier,
+        shadows = effective.features.shadows,
+        ssao = effective.features.ssao,
+        bloom = effective_bloom(effective).is_some(),
+        tier_bloom = effective.features.bloom,
+        "Bevy quality tier changed at runtime"
+    );
+}
+
+fn quality_tier_label(effective: &EffectiveRenderSettings) -> String {
+    if quality_is_locked(effective) {
         format!("Quality: {:?} CPU", effective.tier)
     } else {
         format!("Quality: {:?}", effective.tier)

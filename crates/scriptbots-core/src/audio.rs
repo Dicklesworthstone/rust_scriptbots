@@ -1498,7 +1498,7 @@ impl kira::sound::Sound for KiraSoundStream {
         clippy::cast_sign_loss,
         reason = "a checked device sample period is rounded to an integral sample rate"
     )]
-    fn process(&mut self, out: &mut [kira::Frame], dt: f64, _info: &kira::Info<'_>) {
+    fn process(&mut self, out: &mut [kira::Frame], dt: f64, _info: &kira::info::Info<'_>) {
         out.fill(kira::Frame::ZERO);
         if self.control.stopped.load(Ordering::Acquire) {
             return;

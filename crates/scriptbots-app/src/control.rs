@@ -5373,6 +5373,7 @@ pub struct ControlHandle {
     database_path: Option<std::path::PathBuf>,
     checkpoint_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
     data_services: std::sync::Arc<DataServices>,
+    lab_export_directory: Arc<Result<String, String>>,
     #[cfg(feature = "bevy_render")]
     native_view: Arc<Mutex<Option<scriptbots_bevy::native_view::NativeViewControl>>>,
 }
@@ -5402,9 +5403,17 @@ impl ControlHandle {
             database_path: None,
             checkpoint_writer: None,
             data_services: std::sync::Arc::new(DataServices::default()),
+            lab_export_directory: Arc::new(crate::renderer::configured_lab_export_directory()),
             #[cfg(feature = "bevy_render")]
             native_view: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn lab_export_directory(&self) -> Result<&str, ControlError> {
+        self.lab_export_directory
+            .as_ref()
+            .as_deref()
+            .map_err(|error| ControlError::BadRequest(error.clone()))
     }
 
     /// Attach or detach the in-process native presentation endpoint.
@@ -5582,6 +5591,10 @@ impl ControlHandle {
                 "/api/v1/artifacts/{artifact_id}/download".into(),
             ],
             mcp_tools: vec![
+                "replay_capabilities".into(),
+                "replay_review".into(),
+                "artifact_export_destination".into(),
+                "artifact_export".into(),
                 "get_observatory".into(),
                 "list_creatures".into(),
                 "inspect_creature".into(),

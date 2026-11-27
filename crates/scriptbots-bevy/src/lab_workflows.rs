@@ -111,7 +111,7 @@ enum ReviewSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ReviewFrame {
+pub(super) struct ReviewFrame {
     source: ReviewSource,
     tick: u64,
 }
@@ -352,7 +352,7 @@ impl LabPresentation {
         )
     }
 
-    fn show_replay_review(
+    pub(super) fn show_replay_review(
         &mut self,
         review: LabReplayReview,
         state: &mut SnapshotState,
@@ -500,6 +500,17 @@ impl LabPresentation {
 
     pub(super) fn reviewing(&self) -> bool {
         self.review.is_some()
+    }
+
+    pub(super) fn review_frame(&self) -> Option<&ReviewFrame> {
+        self.review.as_ref()
+    }
+
+    pub(super) fn replay_summary(&self) -> Option<&LabReplaySummary> {
+        match self.review_frame().map(|review| &review.source) {
+            Some(ReviewSource::Replay(summary)) => Some(summary),
+            _ => None,
+        }
     }
 
     fn checkpoint_source_is_live(&self) -> bool {

@@ -431,7 +431,17 @@ pub(super) fn interact(
         open = requested;
     } else if open && keys.just_pressed(KeyCode::Escape) {
         open = false;
-    } else if keys.just_pressed(KeyCode::KeyO)
+    } else if (keys.just_pressed(KeyCode::KeyO)
+        && !keys.any_pressed([
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+        ]))
         || opens.iter().any(|item| *item == Interaction::Pressed)
     {
         open = !open;

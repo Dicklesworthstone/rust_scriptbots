@@ -5876,7 +5876,40 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     let mut builder = builder.middleware(StepArgumentsMiddleware);
 
     let identity = json!({"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"});
+    let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
     for (name, description, schema, kind) in [
+        (
+            "replay_capabilities",
+            "Read the live owner session, current completed tick and maximum source-to-current replay interval. Use checkpoint_list to find the exact saved checkpoint and replay_review to reconstruct it.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ReplayCapabilities,
+        ),
+        (
+            "replay_review",
+            "Reconstruct an exact tick from an explicitly named checkpoint and verify the selected source. If present=true, queue the reconstructed world for the native Bevy view and poll get_native_view using presentation_request_id. Use set_native_view with page=world to return live. No replay advances or replaces the live owner.",
+            json!({"type":"object","properties": {
+                "checkpoint_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity, "target_tick":identity, "present":{"type":"boolean","default":false}
+            },"required":["checkpoint_id","session_id","target_tick"],"additionalProperties":false}),
+            ControlToolKind::ReplayReview,
+        ),
+        (
+            "artifact_export_destination",
+            "Read the application-configured local export directory and owner session. Discover an artifact and its exact checksums with artifact_get or artifact_list before calling artifact_export.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ArtifactExportDestination,
+        ),
+        (
+            "artifact_export",
+            "Export a retained artifact into a unique capsule beneath the application-configured directory. Echo the discovered directory, session and both catalog checksums. Returns verified file and manifest paths. The request_id is exclusive and a repeat never overwrites a capsule.",
+            json!({"type":"object","properties": {
+                "artifact_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity,"checksum_blake3":digest,"checksum_sha256":digest,
+                "export_directory":{"type":"string","minLength":1,"maxLength":4096},
+                "request_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}
+            },"required":["artifact_id","session_id","checksum_blake3","checksum_sha256","export_directory","request_id"],"additionalProperties":false}),
+            ControlToolKind::ArtifactExport,
+        ),
         (
             "get_observatory",
             "Read the live ecosystem at one immutable publication: all-creature population, health, energy, diet and generation cohorts, spatial density, bounded trends and recent threshold crossings. Never advances the simulation.",
@@ -5885,13 +5918,13 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_native_view",
-            "Read the observed Bevy page, camera, Observatory range and last applied view request. Returns available=false in server-only mode or before a native view starts. Native viewing state never changes scientific state.",
+            "Read the observed Bevy page, camera, Observatory range, display, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
             json!({"type":"object","additionalProperties":false}),
             ControlToolKind::GetNativeView,
         ),
         (
             "set_native_view",
-            "Navigate the Bevy window or set its camera and overlays. Use absolute radians, distance and world focus. There is one pending request slot; call get_native_view and compare applied_request with the returned request_id before issuing another change. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after admission.",
+            "Navigate the Bevy window or set its camera, overlays, display or audio. There is one pending request slot; poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
@@ -5900,7 +5933,20 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                 "distance":{"type":"number","minimum":40,"maximum":6000},
                 "focus":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
                 "follow":{"enum":["off","selected","oldest"]},"frame":{"enum":["world","selection"]},
-                "diagnostics":{"type":"boolean"},"settings":{"type":"boolean"}
+                "diagnostics":{"type":"boolean"},"settings":{"type":"boolean"},
+                "display":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "quality":{"enum":["potato","low","medium","high","ultra"]},
+                    "palette":{"enum":["natural","deuteranopia","protanopia","tritanopia","high_contrast"]},
+                    "tonemap":{"enum":["aces","agx","tony"]},
+                    "exposure":{"type":"number","minimum":-5,"maximum":5},
+                    "auto_exposure":{"type":"boolean"},"dashboard":{"type":"boolean"}
+                }},
+                "sound":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "enabled":{"type":"boolean"},"master":{"type":"integer","minimum":0,"maximum":10},
+                    "drone":{"type":"integer","minimum":0,"maximum":2},"births":{"type":"integer","minimum":0,"maximum":2},
+                    "deaths":{"type":"integer","minimum":0,"maximum":2},"combat":{"type":"integer","minimum":0,"maximum":2},
+                    "mute_on_background":{"type":"boolean"}
+                }}
             },"minProperties":1,"additionalProperties":false}),
             ControlToolKind::SetNativeView,
         ),
@@ -7001,6 +7047,10 @@ struct McpStepBatchPage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlToolKind {
+    ReplayCapabilities,
+    ReplayReview,
+    ArtifactExportDestination,
+    ArtifactExport,
     GetObservatory,
     GetNativeView,
     SetNativeView,
@@ -7054,6 +7104,10 @@ enum ControlToolKind {
 impl ControlToolKind {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "replay_capabilities" => Self::ReplayCapabilities,
+            "replay_review" => Self::ReplayReview,
+            "artifact_export_destination" => Self::ArtifactExportDestination,
+            "artifact_export" => Self::ArtifactExport,
             "get_observatory" => Self::GetObservatory,
             "get_native_view" => Self::GetNativeView,
             "set_native_view" => Self::SetNativeView,
@@ -7126,6 +7180,8 @@ impl ControlToolKind {
             | Self::GetSchema
             | Self::GetNativeView
             | Self::SetNativeView
+            | Self::ReplayCapabilities
+            | Self::ArtifactExportDestination
             | Self::GetSelection
             | Self::UpdateSelection
             | Self::CreatureAction
@@ -7133,6 +7189,8 @@ impl ControlToolKind {
             | Self::CheckpointBranchCancel => ControlWorkLane::Command,
             Self::ListPresets
             | Self::GetObservatory
+            | Self::ReplayReview
+            | Self::ArtifactExport
             | Self::ListCreatures
             | Self::InspectCreature
             | Self::ListKnobs
@@ -7201,6 +7259,10 @@ impl ToolHandler for ControlTool {
             self.kind,
             ControlToolKind::Step
                 | ControlToolKind::GetObservatory
+                | ControlToolKind::ReplayCapabilities
+                | ControlToolKind::ReplayReview
+                | ControlToolKind::ArtifactExportDestination
+                | ControlToolKind::ArtifactExport
                 | ControlToolKind::GetNativeView
                 | ControlToolKind::SetNativeView
                 | ControlToolKind::ListCreatures
@@ -7227,6 +7289,10 @@ impl ToolHandler for ControlTool {
         }
         let arguments = arguments.as_object().cloned().unwrap_or_default();
         match self.kind {
+            ControlToolKind::ReplayCapabilities
+            | ControlToolKind::ReplayReview
+            | ControlToolKind::ArtifactExportDestination
+            | ControlToolKind::ArtifactExport => self.lab_view_tool(Value::Object(arguments)),
             ControlToolKind::GetObservatory
             | ControlToolKind::GetNativeView
             | ControlToolKind::SetNativeView
@@ -7796,6 +7862,27 @@ impl ToolHandler for ControlTool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReplayReviewArgs {
+    checkpoint_id: String,
+    session_id: String,
+    target_tick: String,
+    #[serde(default)]
+    present: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactExportArgs {
+    artifact_id: String,
+    session_id: String,
+    checksum_blake3: String,
+    checksum_sha256: String,
+    export_directory: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ObservatoryArgs {
     window: Option<usize>,
 }
@@ -7888,13 +7975,169 @@ fn validate_creature_key(key: Option<&str>) -> McpResult<()> {
 }
 
 impl ControlTool {
+    fn lab_view_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
+        let handle = self.handle.clone();
+        match self.kind {
+            ControlToolKind::ReplayCapabilities => {
+                require_empty_tool_args(&arguments)?;
+                let live = handle.read_snapshot().map_err(map_control_error)?;
+                make_tool_result(json!({
+                    "session_id": live.session_id.get().to_string(),
+                    "observed_tick": live.world.tick.to_string(),
+                    "max_verification_ticks": crate::control::MAX_EVENT_REVIEW_TICKS.to_string(),
+                }))
+            }
+            ControlToolKind::ReplayReview => {
+                let args: ReplayReviewArgs = typed_tool_args(arguments)?;
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let target = decimal_identity(&args.target_tick)?.get();
+                #[cfg(feature = "bevy_render")]
+                let display = if args.present {
+                    let view = handle
+                        .native_view()
+                        .map_err(map_control_error)?
+                        .ok_or_else(|| {
+                            McpError::new(
+                                McpErrorCode::ToolExecutionError,
+                                "start the Bevy window to present a replay",
+                            )
+                        })?;
+                    let navigation = view.replay_navigation().ok_or_else(|| {
+                        McpError::new(McpErrorCode::ToolExecutionError, "the native view is starting; retry after get_native_view reports available")
+                    })?;
+                    Some((view, navigation))
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "bevy_render"))]
+                if args.present {
+                    return Err(McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "this build has no Bevy window for replay presentation",
+                    ));
+                }
+                let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+                    McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "a checkpoint is being reconstructed; retry when it completes",
+                    )
+                })?;
+                let (checkpoint, review) = run_control_mcp_sync(move || {
+                    let _permit = permit;
+                    handle.replay_canvas_from_checkpoint_bounded(
+                        session,
+                        &args.checkpoint_id,
+                        target,
+                    )
+                })?;
+                if review.snapshot.session_id != session
+                    || review.snapshot.world.tick != target
+                    || review.checkpoint_id != checkpoint.checkpoint_id
+                    || review.base_tick != checkpoint.tick
+                {
+                    return Err(map_control_error(ControlError::Conflict(
+                        "reconstructed replay identity differs from the request".into(),
+                    )));
+                }
+                use scriptbots_runtime::lab_workflows::LabReplayVerification;
+                let verification = match &review.verification {
+                    LabReplayVerification::SavedCut => json!({"kind":"saved_cut"}),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        captured_current_digest,
+                    } => json!({
+                        "kind":"captured_interval", "verified_through_tick":verified_through_tick.to_string(),
+                        "captured_current_digest":captured_current_digest,
+                    }),
+                };
+                #[cfg(feature = "bevy_render")]
+                let request_id = display
+                    .map(|(view, navigation)| {
+                        use scriptbots_runtime::lab_workflows::{
+                            LabReplayReview, LabReplaySummary,
+                        };
+                        view.submit_replay(
+                            LabReplayReview {
+                                summary: LabReplaySummary {
+                                    session_id: session,
+                                    checkpoint: crate::renderer::project_lab_checkpoint(
+                                        checkpoint.clone(),
+                                    ),
+                                    target_tick: target,
+                                    verification: review.verification,
+                                },
+                                snapshot: review.snapshot,
+                            },
+                            navigation,
+                        )
+                        .map_err(|reason| McpError::new(McpErrorCode::ToolExecutionError, reason))
+                    })
+                    .transpose()?;
+                #[cfg(not(feature = "bevy_render"))]
+                let request_id: Option<u64> = None;
+                make_tool_result(json!({
+                    "session_id":session.get().to_string(), "checkpoint":checkpoint,
+                    "target_tick":target.to_string(), "verification":verification,
+                    "presentation_request_id":request_id,
+                }))
+            }
+            ControlToolKind::ArtifactExportDestination => {
+                require_empty_tool_args(&arguments)?;
+                make_tool_result(json!({
+                    "session_id":handle.session_id().get().to_string(),
+                    "export_directory":handle.lab_export_directory().map_err(map_control_error)?,
+                }))
+            }
+            ControlToolKind::ArtifactExport => {
+                let args: ArtifactExportArgs = typed_tool_args(arguments)?;
+                if args.request_id.len() > 128
+                    || !scriptbots_runtime::lab_workflows::artifact_export_request_identity_is_valid(
+                        &args.request_id,
+                    )
+                {
+                    return Err(invalid_tool_args(
+                        "request_id must contain 1–128 ASCII letters, digits, hyphens or underscores",
+                    ));
+                }
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let receipt = run_control_mcp_sync(move || {
+                    let directory = handle.lab_export_directory()?;
+                    if session != handle.session_id() || args.export_directory != directory {
+                        return Err(ControlError::Conflict("owner or configured export directory changed; refresh artifact_export_destination".into()));
+                    }
+                    let observed = handle.get_artifact(&args.artifact_id)?;
+                    if observed.checksum_blake3 != args.checksum_blake3
+                        || observed.checksum_sha256 != args.checksum_sha256
+                    {
+                        return Err(ControlError::Conflict(
+                            "artifact checksums changed; refresh artifact_get".into(),
+                        ));
+                    }
+                    let artifact = crate::renderer::project_lab_artifact(observed);
+                    handle.export_lab_artifact(&args.request_id, session, &artifact, directory)
+                })?;
+                make_tool_result(json!({
+                    "request_id":receipt.request_id, "session_id":receipt.session_id.get().to_string(),
+                    "artifact":receipt.artifact, "export_directory":receipt.export_directory,
+                    "output_path":receipt.output_path, "manifest_path":receipt.manifest_path,
+                }))
+            }
+            _ => Err(McpError::new(
+                McpErrorCode::InternalError,
+                "incorrect Lab tool dispatch",
+            )),
+        }
+    }
+
     fn observatory_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
         let handle = self.handle.clone();
         match self.kind {
             ControlToolKind::GetNativeView => {
-                if arguments.as_object().is_some_and(|args| !args.is_empty()) {
-                    return Err(invalid_tool_args("get_native_view accepts no arguments"));
-                }
+                require_empty_tool_args(&arguments)?;
                 #[cfg(feature = "bevy_render")]
                 if let Some(view) = handle.native_view().map_err(map_control_error)?
                     && let Some(state) = view.latest()
@@ -8019,9 +8262,7 @@ impl ControlTool {
                 }
             }
             ControlToolKind::GetSelection => {
-                if arguments.as_object().is_some_and(|args| !args.is_empty()) {
-                    return Err(invalid_tool_args("get_selection accepts no arguments"));
-                }
+                require_empty_tool_args(&arguments)?;
                 let selected = handle.current_selection().map_err(map_control_error)?;
                 make_tool_result(json!({
                     "revision":selected.revision.to_string(), "selected_count":selected.selected_count,
@@ -8092,6 +8333,15 @@ impl ControlTool {
             )),
         }
     }
+}
+
+fn require_empty_tool_args(arguments: &Value) -> McpResult<()> {
+    if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(invalid_tool_args(
+            "this tool accepts an empty argument object",
+        ));
+    }
+    Ok(())
 }
 
 fn make_tool_result<T>(value: T) -> McpResult<Vec<Content>>
@@ -14334,6 +14584,10 @@ mod tests {
         let registered: BTreeSet<String> =
             server.tools().into_iter().map(|tool| tool.name).collect();
         let expected: BTreeSet<String> = [
+            "replay_capabilities",
+            "replay_review",
+            "artifact_export_destination",
+            "artifact_export",
             "get_observatory",
             "get_native_view",
             "set_native_view",

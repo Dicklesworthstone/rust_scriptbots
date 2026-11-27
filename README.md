@@ -2900,8 +2900,15 @@ digest evidence within its window.
   - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
     or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
     It also controls the Observatory range and the settings and diagnostics panels.
+    Use `display` to set the manual quality tier, accessibility palette, tone curve,
+    exposure compensation, auto exposure or World dashboard visibility. The observed
+    `display.quality_locked` flag identifies a software renderer with a fixed tier.
+    In builds with the `audio` feature, use `sound` to enable sound, set the master
+    (0–10), adjust drone, births, deaths and combat (0–2 each), or change background
+    muting. Read `state.sound` for the applied preferences and output-device status.
     For example, call with `{ "page": "observatory", "history_window": 120 }` and
-    poll `get_native_view` until `state.applied_request` reaches the returned `request_id`.
+    poll `get_native_view` for the same `request_id` in `state.applied_request` or
+    `state.rejected_request.request_id`.
     Headless sessions return `available: false` from `get_native_view`.
   - Maps: `map_generate` → procedural sandbox map generation; `map_apply` → apply map artifact to running simulation
   - Experiments: `experiment_create` runs a real matched-seed batch (MLP/DWRAON/Assembly arms × seeds,
@@ -2923,7 +2930,19 @@ digest evidence within its window.
     also works with the REST download route. Other runs need not be completed or
     healthy, and discovery does not resume or advance any experiment.
   - Checkpoints and artifacts: `checkpoint_create` (captured from the world owner and recorded in the run database
-    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`
+    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`.
+    Call `replay_capabilities` for the live session and verification bound. Call
+    `replay_review` with that session ID, a checkpoint ID from `checkpoint_list`
+    and the exact target tick as a decimal string. Use `present: true` to show the
+    result in the native window and poll for `presentation_request_id` through
+    `get_native_view`. Call `set_native_view` with `page: "world"` to return live.
+    The live owner stays intact throughout review. To export an artifact, combine
+    the session and pinned directory from `artifact_export_destination` with the
+    ID and both checksums from `artifact_get`. Supply a unique `request_id` to
+    `artifact_export`. It returns verified file and manifest paths in that request's
+    capsule beneath `SCRIPTBOTS_EXPORT_DIR` (the `exports` directory
+    under the startup working directory by default). A repeated request cannot
+    overwrite the original capsule.
 Notes: Only HTTP transport is supported here; stdio/SSE are not used.
 
 REST, WebSocket controls and MCP tools share process-wide admission limits:

@@ -4196,15 +4196,22 @@ pub mod renderer {
     pub fn lab_workflow_submit(
         control: crate::control::ControlHandle,
     ) -> scriptbots_runtime::lab_workflows::LabWorkflowSubmit {
-        let export_directory = std::env::current_dir()
+        let export_directory = control
+            .lab_export_directory()
+            .map(str::to_owned)
+            .map_err(|error| error.to_string());
+        lab_workflow_submit_with_export_directory(control, export_directory)
+    }
+
+    pub(crate) fn configured_lab_export_directory() -> Result<String, String> {
+        std::env::current_dir()
             .map_err(|error| format!("Cannot resolve the native export directory: {error}"))
             .and_then(|directory| {
                 resolve_lab_export_directory(
                     &directory,
                     std::env::var_os("SCRIPTBOTS_EXPORT_DIR").as_deref(),
                 )
-            });
-        lab_workflow_submit_with_export_directory(control, export_directory)
+            })
     }
 
     fn resolve_lab_export_directory(
@@ -4241,7 +4248,7 @@ pub mod renderer {
         Ok(directory.to_owned())
     }
 
-    fn project_lab_artifact(
+    pub(crate) fn project_lab_artifact(
         artifact: crate::control::ArtifactMetadataDto,
     ) -> scriptbots_runtime::lab_workflows::LabArtifact {
         scriptbots_runtime::lab_workflows::LabArtifact {
@@ -4502,7 +4509,7 @@ pub mod renderer {
             .map(scriptbots_runtime::lab_workflows::LabWorkflowResponse::Experiment)
     }
 
-    fn project_lab_checkpoint(
+    pub(crate) fn project_lab_checkpoint(
         checkpoint: crate::control::CheckpointMetadataDto,
     ) -> scriptbots_runtime::lab_workflows::LabCheckpoint {
         scriptbots_runtime::lab_workflows::LabCheckpoint {
