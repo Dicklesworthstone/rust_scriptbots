@@ -3547,9 +3547,9 @@ pub(crate) const TERRAIN_HEIGHT_SCALE: f32 = 108.0;
 // Keep a stable range around the close creature view so shadows do not pop
 // as the camera eases, without spending the shadow map on the entire world.
 const CREATURE_SHADOW_DISTANCE: f32 = 1200.0;
-// Keep the near-wheel shadow close to the actual contact patch. The normal
-// bias scales with cascade texel size, so keep it below one texel.
-const CREATURE_SHADOW_NORMAL_BIAS: f32 = 0.7;
+// Keep enough bias to avoid bands of self-shadowing on shallow slopes.
+// Reducing it below one texel produced stripes in the native Low view.
+const CREATURE_SHADOW_NORMAL_BIAS: f32 = 1.2;
 // The horizontal capsule extends 0.88 agent radii below its center. Keep the
 // body above a flat surface, with a small clearance for presentation motion.
 const AGENT_GROUND_OFFSET_FACTOR: f32 = 0.90;
