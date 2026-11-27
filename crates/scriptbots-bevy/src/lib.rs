@@ -12,6 +12,7 @@ mod particle_render;
 pub mod particles;
 mod selection_marker;
 mod terrain_cover;
+mod water_surface;
 
 use anyhow::{Context, Result, anyhow};
 use appearance::{AppearanceMaterial, AppearancePart, AppearancePlugin, AppearanceTable};
@@ -5535,6 +5536,7 @@ struct TerrainHeightSnapshot {
     moisture: Vec<f32>,
     accent: Vec<f32>,
     water_depth: Vec<f32>,
+    has_hydrology: bool,
     fertility: Vec<f32>,
     temperature: Vec<f32>,
     kinds: Arc<[TerrainKind]>,
@@ -5551,6 +5553,7 @@ impl PartialEq for TerrainHeightSnapshot {
             && self.moisture == other.moisture
             && self.accent == other.accent
             && self.water_depth == other.water_depth
+            && self.has_hydrology == other.has_hydrology
             && self.fertility == other.fertility
             && self.temperature == other.temperature
             && self.kinds == other.kinds
@@ -5593,6 +5596,7 @@ impl TerrainHeightSnapshot {
             moisture,
             accent,
             water_depth: water_depth.map_or_else(|| vec![0.0; total], |depth| depth.to_vec()),
+            has_hydrology: water_depth.is_some(),
             fertility,
             temperature,
             kinds: kinds.into(),
@@ -5724,6 +5728,7 @@ impl Plugin for TerrainMaterialPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "terrain_blend.wgsl");
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
+        water_surface::install(app);
     }
 }
 
@@ -6474,6 +6479,7 @@ impl WorldSnapshot {
                 .collect(),
             kinds: terrain.tiles.iter().map(|tile| tile.kind).collect(),
             water_depth: water.map_or_else(|| vec![0.0; total], <[f32]>::to_vec),
+            has_hydrology: water.is_some(),
             daylight: visual::daylight_factor(snapshot.world.tick, cycle_ticks, start_phase),
             smooth_grid: None,
         };

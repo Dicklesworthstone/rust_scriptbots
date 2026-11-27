@@ -44,7 +44,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let last_mip = i32(textureNumLevels(water_texture)) - 1;
     let water_mean_rgb = textureLoad(water_texture, vec2<i32>(0, 0), last_mip).rgb;
     let water_mean = dot(water_mean_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let water_modulation = vec3<f32>(clamp(1.0 + (water_luminance - water_mean) * 25.0, 0.3, 1.8));
+    // This is the submerged bed. The separate water surface supplies the reflection.
+    let water_modulation = vec3<f32>(clamp(1.0 + (water_luminance - water_mean) * 5.0, 0.7, 1.3));
     let natural_palette = clamp(dry_light_strength / 1.2, 0.0, 1.0);
     let water_detail = mix(water_photo, water_modulation, natural_palette);
     let grass_photo = textureSample(grass_texture, grass_sampler, in.uv).rgb;
@@ -101,9 +102,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let base = mix(tint, vec3<f32>(luminance), 0.17 * land * natural_palette);
     let previous_roughness = clamp(pbr_input.material.perceptual_roughness
         * mix(1.0, 0.4, shares.x), 0.12, 1.0);
-    let roughness = dot(shares, vec3<f32>(0.36, 0.78, 0.64))
+    let roughness = dot(shares, vec3<f32>(0.62, 0.78, 0.64))
         * mix(0.92, 1.08, height_hint);
-    let reflectance = dot(shares, vec3<f32>(0.13, 0.07, 0.10));
+    let reflectance = dot(shares, vec3<f32>(0.055, 0.07, 0.10));
     let indirect_fill = dot(shares, vec3<f32>(0.19, 0.25, 0.19));
     pbr_input.material.perceptual_roughness = mix(previous_roughness, roughness, natural_palette);
     pbr_input.material.metallic *= 1.0 - natural_palette;

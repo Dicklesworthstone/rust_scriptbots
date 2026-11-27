@@ -61,6 +61,15 @@ impl Cover {
         }
     }
 
+    pub(super) fn for_each_landscape_triangle(&self, visit: impl FnMut([Vec3; 3])) {
+        if let Some(landscape) = &self.landscape {
+            let reach = Vec2::splat(LANDSCAPE_RINGS[LANDSCAPE_RINGS.len() - 1]);
+            landscape
+                .surface
+                .for_each_triangle(-reach, landscape.surface.extent + reach, visit);
+        }
+    }
+
     fn remove_assets(
         &mut self,
         meshes: &mut Assets<Mesh>,
@@ -296,7 +305,7 @@ fn hillside_height(seed: u64, point: Vec2) -> f32 {
         - ravine * (34.0 + hills * 40.0)
 }
 
-fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
+pub(super) fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
     let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

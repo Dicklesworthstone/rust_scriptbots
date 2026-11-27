@@ -1922,6 +1922,7 @@ fn reset_capture_scene(world: &mut World) {
     *world.resource_mut::<SnapshotState>() = SnapshotState::default();
     *world.resource_mut::<AgentRegistry>() = AgentRegistry::default();
     crate::terrain_cover::reset(world);
+    crate::water_surface::reset(world);
     if let Some(mut appearance) = world.get_resource_mut::<crate::AppearanceTable>() {
         appearance.reset();
     }
