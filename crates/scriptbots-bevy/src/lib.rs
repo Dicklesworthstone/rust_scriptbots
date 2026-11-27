@@ -5047,7 +5047,7 @@ fn handle_follow_menu(
                 .as_ref()
                 .is_none_or(|state| state.selection_center.is_none())
         {
-            "Follow: Awaiting selection".to_owned()
+            "Follow: Waiting".to_owned()
         } else {
             format!("Follow: {}", rig.follow_mode.label())
         };
@@ -8885,7 +8885,8 @@ fn setup_scene(
                     for (action, label) in playback_buttons {
                         let mut node = toolbar_button.clone();
                         if matches!(action, PlaybackAction::Play | PlaybackAction::Pause) {
-                            node.min_width = Val::Px(62.0);
+                            node.width = Val::Px(62.0);
+                            node.flex_shrink = 0.0;
                         }
                         if matches!(action, PlaybackAction::Play) {
                             node.display = Display::None;
@@ -8950,7 +8951,12 @@ fn setup_scene(
                     });
                     row.spawn((
                         Button,
-                        toolbar_button.clone(),
+                        Node {
+                            // Keep the camera controls in place as follow mode changes.
+                            width: Val::Px(126.0),
+                            flex_shrink: 0.0,
+                            ..toolbar_button.clone()
+                        },
                         BackgroundColor(follow_idle_color()),
                         BorderRadius::all(Val::Px(6.0)),
                         BorderColor::all(button_border_color),
@@ -14523,7 +14529,17 @@ mod adaptive_governor_tests {
             .unwrap();
         let style = world.get::<Node>(dock[0]).unwrap();
         assert_eq!(style.flex_direction, FlexDirection::ColumnReverse);
-        assert_eq!(world.query::<&PlaybackButton>().iter(world).count(), 5);
+        let playback: Vec<_> = world
+            .query::<(&PlaybackButton, &Node)>()
+            .iter(world)
+            .collect();
+        assert_eq!(playback.len(), 5);
+        for (button, node) in playback {
+            if matches!(button.action, PlaybackAction::Play | PlaybackAction::Pause) {
+                assert_eq!(node.width, Val::Px(62.0));
+                assert_eq!(node.flex_shrink, 0.0);
+            }
+        }
         assert_eq!(world.query::<&CameraFrameButton>().iter(world).count(), 1);
         assert_eq!(world.query::<&FollowButton>().iter(world).count(), 3);
         assert_eq!(
@@ -14959,6 +14975,9 @@ mod adaptive_governor_tests {
             .unwrap();
         let camera_row = world.get::<ChildOf>(camera).unwrap().parent();
         let tools_row = world.get::<ChildOf>(lab).unwrap().parent();
+        let style = world.get::<Node>(toggle).unwrap();
+        assert_eq!(style.width, Val::Px(126.0));
+        assert_eq!(style.flex_shrink, 0.0);
         assert_eq!(world.get::<ChildOf>(toggle).unwrap().parent(), camera_row);
         assert_eq!(world.get::<ChildOf>(settings).unwrap().parent(), tools_row);
         assert_eq!(
@@ -14991,10 +15010,7 @@ mod adaptive_governor_tests {
         assert!(!app.world().resource::<HudFollowMenu>().0);
         app.world_mut().resource_mut::<CameraRig>().follow_mode = FollowMode::Selected;
         app.update();
-        assert_eq!(
-            app.world().get::<Text>(label).unwrap().0,
-            "Follow: Awaiting selection"
-        );
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Follow: Waiting");
         app.world_mut()
             .resource_mut::<SnapshotState>()
             .selection_center = Some(Vec2::ONE);
