@@ -749,12 +749,8 @@ fn renderer_plugins(
     // when sound is off, so it remains disabled in both feature variants.
     let mut plugins = DefaultPlugins
         .set(bevy::pbr::PbrPlugin {
+            // World uses forward rendering, including its depth/normal prepass.
             add_default_deferred_lighting_plugin: false,
-            // Metal compiles the indirect/culling pipelines synchronously.
-            // The World uses forward rendering and ordinary frustum culling.
-            use_gpu_instance_buffer_builder: !cfg!(target_os = "macos")
-                || (diagnostics_enabled()
-                    && env::var("SB_DIAGNOSTICS_GPU_MESH_PREPROCESS").as_deref() == Ok("1")),
             ..default()
         })
         .set(WindowPlugin {
@@ -36479,12 +36475,12 @@ mod tests {
             );
             let dimensions = (max - min) / bounded_radius;
             assert!(
-                (dimensions - Vec3::new(2.35, 1.76, 1.76)).length() < 0.001,
+                (dimensions - Vec3::new(2.35, 1.5576, 1.76)).length() < 0.001,
                 "actual body vertex bounds at radius {radius}: {dimensions:?}"
             );
             assert!(
-                (min + max).length() < bounded_radius * 0.001,
-                "body remains centered"
+                ((min + max) / bounded_radius - Vec3::Y * 0.2024).length() < 0.001,
+                "fore-aft and lateral centers stay fixed, with clearance under the new shell"
             );
             assert_eq!(app.world().resource::<SnapshotState>().last_applied_tick, 0);
         }
