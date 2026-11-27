@@ -5912,7 +5912,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_observatory",
-            "Read the live ecosystem at one immutable publication: all-creature population, health, energy, diet and generation cohorts, spatial density, bounded trends and recent threshold crossings. Never advances the simulation.",
+            "Read the live ecosystem from one publication. The analysis includes reserve histograms and tail counts by diet, binned Wasserstein distances, pooled district stress, a shuffled reference for spatial diet association, and rank comparisons of adjacent tick windows. Includes sample sizes and rounding bounds. Never advances the simulation.",
             json!({"type":"object", "properties":{"window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW,"default":480}},"additionalProperties":false}),
             ControlToolKind::GetObservatory,
         ),
@@ -5928,6 +5928,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
+                "observatory_mode":{"enum":["analysis","history","evidence"]},
                 "preset":{"enum":["overhead","isometric","low"]},
                 "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
                 "distance":{"type":"number","minimum":40,"maximum":6000},

@@ -7,6 +7,8 @@ use scriptbots_core::{AccessibilityPalette, RenderQuality, RenderTonemapMode};
 use scriptbots_runtime::lab_workflows::{LabPanel, LabReplayReview};
 use serde::{Deserialize, Serialize};
 
+pub use super::observatory::PanelMode as ObservatoryMode;
+
 use super::{CameraRig, CameraView, FitCommand, FollowMode};
 
 /// Navigable pages in the native application.
@@ -67,6 +69,8 @@ pub struct NativeViewUpdate {
     pub page: Option<NativePage>,
     /// Observatory history window, 1–2048 completed samples.
     pub history_window: Option<usize>,
+    /// Observatory tab to show when its page is open.
+    pub observatory_mode: Option<ObservatoryMode>,
     /// Named camera pitch.
     pub preset: Option<ViewPreset>,
     /// Camera yaw in radians.
@@ -216,6 +220,8 @@ pub struct NativeViewState {
     pub tick: Option<u64>,
     /// Current Observatory history window.
     pub history_window: usize,
+    /// Current Observatory tab.
+    pub observatory_mode: ObservatoryMode,
     /// Current camera yaw in radians.
     pub yaw: f32,
     /// Current camera pitch in radians.
@@ -393,6 +399,7 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
     }
     if update.page.is_none()
         && update.history_window.is_none()
+        && update.observatory_mode.is_none()
         && update.preset.is_none()
         && update.yaw.is_none()
         && update.pitch.is_none()
@@ -540,6 +547,9 @@ fn apply(
             .map(|page| matches!(page, NativePage::Observatory)),
         update.history_window,
     );
+    if let Some(mode) = update.observatory_mode {
+        dashboard.select_mode(mode);
+    }
     let follow = update.follow.map(|follow| match follow {
         ViewFollow::Off => FollowMode::Off,
         ViewFollow::Selected => FollowMode::Selected,
@@ -685,6 +695,7 @@ fn publish(
         reviewing_checkpoint: lab.reviewing(),
         tick: world.latest.as_ref().map(|world| world.tick),
         history_window: dashboard.window(),
+        observatory_mode: dashboard.mode(),
         yaw: rig.yaw,
         pitch: rig.pitch,
         distance: rig.distance_smoothed,

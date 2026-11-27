@@ -1,8 +1,11 @@
 //! Native whole-world monitoring over immutable owner publications.
 
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use bevy::winit::RawWinitWindowEvent;
 use scriptbots_runtime::{SnapshotHub, SnapshotRevision, observatory as telemetry};
+use serde::{Deserialize, Serialize};
 use winit::{
     event::WindowEvent,
     keyboard::{KeyCode as WindowKeyCode, ModifiersState, PhysicalKey},
@@ -35,6 +38,7 @@ pub(super) struct PanelState {
     sampled: Option<SnapshotRevision>,
     refresh_after: f64,
     requested_open: Option<bool>,
+    mode: PanelMode,
 }
 
 impl PanelState {
@@ -44,6 +48,14 @@ impl PanelState {
 
     pub(super) fn window(&self) -> usize {
         self.window
+    }
+
+    pub(super) fn mode(&self) -> PanelMode {
+        self.mode
+    }
+
+    pub(super) fn select_mode(&mut self, mode: PanelMode) {
+        self.mode = mode;
     }
 
     pub(super) fn request(&mut self, open: Option<bool>, window: Option<usize>) {
@@ -62,19 +74,48 @@ pub(super) struct Panel;
 pub(super) enum PanelAction {
     Back,
     Window(usize),
+    Mode(PanelMode),
 }
+
+/// Available views in the Observatory.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelMode {
+    /// Current distribution and spatial analysis.
+    Analysis,
+    /// Retained time series and whole-field density.
+    History,
+    /// Calculations and assumptions for the published analysis.
+    Evidence,
+}
+
+#[derive(Component)]
+struct Page(PanelMode);
+
+#[derive(Component)]
+struct AnalysisColumns;
 
 #[derive(Component, Clone, Copy)]
 enum Readout {
     Boundary,
     Population,
-    Health,
-    Energy,
     Window,
     Density,
     Diet,
     Generations,
     Pulses,
+    LowReserve,
+    SpatialHeadline,
+    ShiftWindow,
+    ShiftRow(usize),
+    ReserveRow(usize),
+    ReserveDistance,
+    District(usize),
+    DistrictScale,
+    SpatialReference,
+    ShiftEvidence,
+    ReserveEvidence,
+    DistrictEvidence,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -92,10 +133,15 @@ enum Series {
     Energy,
     Diet,
     Generation,
+    Reserve(usize),
+    Shift(usize, bool),
 }
 
 #[derive(Component)]
 pub(super) struct DensityCell(usize);
+
+#[derive(Component)]
+pub(super) struct DistrictCell(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OShortcut {
@@ -183,6 +229,7 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
         sampled: None,
         refresh_after: 0.0,
         requested_open: None,
+        mode: PanelMode::Analysis,
     })
     .init_resource::<OShortcutInput>()
     .add_systems(
@@ -198,6 +245,7 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
                 .before(super::handle_selection_input)
                 .before(super::close_on_esc),
             refresh.after(interact),
+            layout_pages.after(interact),
             reserve_dock_space.after(super::layout_hud_panels),
         ),
     );
@@ -303,6 +351,13 @@ fn setup(mut commands: Commands) {
                         flex_grow: 1.0,
                         ..default()
                     });
+                    for (name, mode) in [
+                        ("Analysis", PanelMode::Analysis),
+                        ("History", PanelMode::History),
+                        ("Evidence", PanelMode::Evidence),
+                    ] {
+                        button(header, name, PanelAction::Mode(mode));
+                    }
                     for (name, window) in [
                         ("120 ticks", 120),
                         ("480 ticks", 480),
@@ -315,8 +370,12 @@ fn setup(mut commands: Commands) {
             panel.spawn(row(12.0)).with_children(|cards| {
                 for (label_text, readout, color) in [
                     ("Living creatures", Readout::Population, MINT),
-                    ("Mean health", Readout::Health, MINT),
-                    ("Mean energy", Readout::Energy, BLUE),
+                    ("Low energy reserves", Readout::LowReserve, AMBER),
+                    (
+                        "Diet separation above shuffled median",
+                        Readout::SpatialHeadline,
+                        BLUE,
+                    ),
                 ] {
                     cards.spawn(card()).with_children(|card| {
                         card.spawn(label(label_text, 12.0, MUTED));
@@ -324,13 +383,19 @@ fn setup(mut commands: Commands) {
                     });
                 }
             });
+            analysis_page(panel);
+            evidence_page(panel);
             panel
-                .spawn(Node {
-                    flex_grow: 1.0,
-                    min_height: Val::Px(0.0),
-                    column_gap: Val::Px(12.0),
-                    ..default()
-                })
+                .spawn((
+                    Page(PanelMode::History),
+                    Node {
+                        display: Display::None,
+                        flex_grow: 1.0,
+                        min_height: Val::Px(0.0),
+                        column_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                ))
                 .with_children(|dashboard| {
                     dashboard.spawn(card()).with_children(|trends| {
                         trends.spawn(label("Ecosystem over time", 17.0, TEXT));
@@ -403,6 +468,277 @@ fn setup(mut commands: Commands) {
                     });
                 });
         });
+}
+
+fn analysis_page(panel: &mut ChildSpawnerCommands) {
+    panel
+        .spawn((
+            Page(PanelMode::Analysis),
+            ScrollPosition::default(),
+            Node {
+                flex_grow: 1.0,
+                min_height: Val::Px(0.0),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+        ))
+        .with_children(|page| {
+            page.spawn((
+                AnalysisColumns,
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Percent(100.0),
+                    column_gap: Val::Px(10.0),
+                    row_gap: Val::Px(10.0),
+                    ..default()
+                },
+            ))
+            .with_children(|columns| {
+                columns.spawn(card()).with_children(|left| {
+                    left.spawn(label("What changed recently?", 17.0, TEXT));
+                    left.spawn((label("", 11.0, MUTED), Readout::ShiftWindow));
+                    for index in 0..5 {
+                        left.spawn(Node {
+                            min_height: Val::Px(22.0),
+                            ..row(9.0)
+                        })
+                        .with_children(|metric| {
+                            metric.spawn((
+                                Node {
+                                    flex_grow: 1.0,
+                                    ..default()
+                                },
+                                label("", 12.0, TEXT),
+                                Readout::ShiftRow(index),
+                            ));
+                            metric
+                                .spawn(Node {
+                                    width: Val::Percent(26.0),
+                                    height: Val::Px(8.0),
+                                    column_gap: Val::Px(2.0),
+                                    ..default()
+                                })
+                                .with_children(|meter| {
+                                    for (right, tint) in [(false, AMBER), (true, MINT)] {
+                                        meter
+                                            .spawn((
+                                                Node {
+                                                    flex_basis: Val::Px(0.0),
+                                                    flex_grow: 1.0,
+                                                    justify_content: if right {
+                                                        JustifyContent::Start
+                                                    } else {
+                                                        JustifyContent::End
+                                                    },
+                                                    ..default()
+                                                },
+                                                BackgroundColor(TRACK),
+                                            ))
+                                            .with_child((
+                                                Node {
+                                                    width: Val::Px(0.0),
+                                                    height: Val::Percent(100.0),
+                                                    ..default()
+                                                },
+                                                BackgroundColor(tint),
+                                                Bar {
+                                                    series: Series::Shift(index, right),
+                                                    index,
+                                                },
+                                            ));
+                                    }
+                                });
+                        });
+                    }
+                    left.spawn((
+                        Node {
+                            margin: UiRect::top(Val::Px(8.0)),
+                            ..default()
+                        },
+                        label("Energy reserves by diet", 17.0, TEXT),
+                    ));
+                    left.spawn(label("Shared histogram scale · reserves 0–2", 11.0, MUTED));
+                    for (diet, tint) in [AMBER, BLUE, MINT].into_iter().enumerate() {
+                        left.spawn((label("", 12.0, tint), Readout::ReserveRow(diet)));
+                        histogram(left, diet, tint);
+                    }
+                    left.spawn((label("", 11.0, MUTED), Readout::ReserveDistance));
+                });
+                columns.spawn(card()).with_children(|right| {
+                    right.spawn(label("Where are reserves running low?", 17.0, TEXT));
+                    right.spawn(label(
+                        "Low / measured in each district · click to visit",
+                        11.0,
+                        MUTED,
+                    ));
+                    right.spawn((label("", 11.0, MUTED), Readout::DistrictScale));
+                    right
+                        .spawn(Node {
+                            min_height: Val::Px(180.0),
+                            flex_grow: 1.0,
+                            ..column()
+                        })
+                        .with_children(|grid| {
+                            for y in 0..telemetry::DISTRICT_ROWS {
+                                grid.spawn(Node {
+                                    column_gap: Val::Px(4.0),
+                                    flex_grow: 1.0,
+                                    ..default()
+                                })
+                                .with_children(|row| {
+                                    for x in 0..telemetry::DISTRICT_COLUMNS {
+                                        let index = y * telemetry::DISTRICT_COLUMNS + x;
+                                        row.spawn((
+                                            Button,
+                                            Node {
+                                                flex_basis: Val::Px(0.0),
+                                                flex_grow: 1.0,
+                                                justify_content: JustifyContent::Center,
+                                                align_items: AlignItems::Center,
+                                                min_height: Val::Px(44.0),
+                                                ..default()
+                                            },
+                                            BackgroundColor(TRACK),
+                                            BorderRadius::all(Val::Px(5.0)),
+                                            DistrictCell(index),
+                                        ))
+                                        .with_child((
+                                            label("", 16.0, TEXT),
+                                            Readout::District(index),
+                                        ));
+                                    }
+                                });
+                            }
+                        });
+                    right.spawn(label("Do diets gather in different places?", 15.0, TEXT));
+                    right.spawn((label("", 12.0, MUTED), Readout::SpatialReference));
+                });
+            });
+        });
+}
+
+fn histogram(parent: &mut ChildSpawnerCommands, diet: usize, tint: Color) {
+    parent
+        .spawn((
+            Node {
+                height: Val::Px(25.0),
+                flex_shrink: 0.0,
+                align_items: AlignItems::End,
+                column_gap: Val::Px(2.0),
+                ..default()
+            },
+            BackgroundColor(TRACK),
+        ))
+        .with_children(|columns| {
+            for index in 0..telemetry::ENERGY_BINS {
+                columns.spawn((
+                    Node {
+                        flex_basis: Val::Px(0.0),
+                        flex_grow: 1.0,
+                        height: Val::Px(0.0),
+                        ..default()
+                    },
+                    BackgroundColor(tint),
+                    Bar {
+                        series: Series::Reserve(diet),
+                        index,
+                    },
+                ));
+            }
+        });
+}
+
+fn evidence_page(panel: &mut ChildSpawnerCommands) {
+    panel
+        .spawn((
+            Page(PanelMode::Evidence),
+            ScrollPosition::default(),
+            Node {
+                display: Display::None,
+                flex_grow: 1.0,
+                min_height: Val::Px(0.0),
+                overflow: Overflow::scroll_y(),
+                ..column()
+            },
+        ))
+        .with_children(|page| {
+            for (heading, readout) in [
+                (
+                    "How much did the recent window move?",
+                    Readout::ShiftEvidence,
+                ),
+                (
+                    "How different are the diets’ reserves?",
+                    Readout::ReserveEvidence,
+                ),
+                (
+                    "Do traits and low reserves cluster?",
+                    Readout::DistrictEvidence,
+                ),
+            ] {
+                let (mut node, color, radius) = card();
+                node.flex_basis = Val::Auto;
+                node.flex_shrink = 0.0;
+                page.spawn((node, color, radius)).with_children(|card| {
+                    card.spawn(label(heading, 16.0, TEXT));
+                    card.spawn((label("", 13.0, MUTED), readout));
+                });
+            }
+        });
+}
+
+fn layout_pages(
+    state: Res<PanelState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    scale: Option<Res<UiScale>>,
+    mut columns: Query<&mut Node, (With<AnalysisColumns>, Without<Page>)>,
+    mut pages: Query<(&Page, &mut Node, Option<&mut ScrollPosition>, &ComputedNode)>,
+    mut events: MessageReader<MouseWheel>,
+) {
+    let window = windows.single().ok();
+    let scale = scale.map_or(1.0, |scale| scale.0).max(0.1);
+    let direction = if window.is_some_and(|window| window.width() / scale < 920.0) {
+        FlexDirection::Column
+    } else {
+        FlexDirection::Row
+    };
+    for mut node in &mut columns {
+        if node.flex_direction != direction {
+            node.flex_direction = direction;
+        }
+    }
+    let scroll_delta: f32 = events
+        .read()
+        .filter(|event| event.y.is_finite())
+        .map(|event| {
+            -event.y
+                * if event.unit == MouseScrollUnit::Line {
+                    40.0
+                } else {
+                    1.0 / scale
+                }
+        })
+        .sum();
+    for (page, mut node, scroll, geometry) in &mut pages {
+        let display = if page.0 == state.mode {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+        if state.open
+            && display == Display::Flex
+            && scroll_delta.is_finite()
+            && scroll_delta != 0.0
+            && let Some(mut scroll) = scroll
+        {
+            let max_scroll = (geometry.content_size.y - geometry.size.y).max(0.0)
+                * geometry.inverse_scale_factor;
+            scroll.0.y = (scroll.0.y + scroll_delta).clamp(0.0, max_scroll);
+        }
+    }
 }
 
 fn label(text: &str, size: f32, color: Color) -> (Text, TextFont, TextColor, ObservatoryText) {
@@ -536,6 +872,7 @@ pub(super) fn interact(
     lab: Option<Res<super::lab_workflows::LabPresentation>>,
     mut state: ResMut<PanelState>,
     cells: Query<(&DensityCell, &Interaction), Changed<Interaction>>,
+    districts: Query<(&DistrictCell, &Interaction), Changed<Interaction>>,
     mut rig: ResMut<super::CameraRig>,
 ) {
     state.closed_this_frame = false;
@@ -561,9 +898,11 @@ pub(super) fn interact(
                     state.sampled = None;
                 }
                 PanelAction::Window(_) => {}
+                PanelAction::Mode(mode) => state.mode = mode,
             }
         }
-        let selected = matches!(action, PanelAction::Window(window) if window == state.window);
+        let selected = matches!(action, PanelAction::Window(window) if window == state.window)
+            || matches!(action, PanelAction::Mode(mode) if mode == state.mode);
         let color = if selected || interaction != Interaction::None {
             Color::srgb(0.17, 0.31, 0.33)
         } else {
@@ -573,18 +912,31 @@ pub(super) fn interact(
             background.0 = color;
         }
     }
-    if open
-        && let Some((cell, _)) = cells
+    let target = match state.mode {
+        PanelMode::Analysis => districts
             .iter()
             .find(|(_, interaction)| **interaction == Interaction::Pressed)
-    {
+            .map(|(cell, _)| {
+                (
+                    cell.0,
+                    telemetry::DISTRICT_COLUMNS,
+                    telemetry::DISTRICT_ROWS,
+                )
+            }),
+        PanelMode::History => cells
+            .iter()
+            .find(|(_, interaction)| **interaction == Interaction::Pressed)
+            .map(|(cell, _)| (cell.0, telemetry::MAP_COLUMNS, telemetry::MAP_ROWS)),
+        PanelMode::Evidence => None,
+    };
+    if open && let Some((index, columns, rows)) = target {
         let snapshot = state.hub.latest();
         let world = &snapshot.world.world;
-        let column = cell.0 % telemetry::MAP_COLUMNS;
-        let row = cell.0 / telemetry::MAP_COLUMNS;
+        let column = index % columns;
+        let row = index / columns;
         let focus = Vec2::new(
-            (column as f32 + 0.5) * world.width as f32 / telemetry::MAP_COLUMNS as f32,
-            (row as f32 + 0.5) * world.height as f32 / telemetry::MAP_ROWS as f32,
+            (column as f32 + 0.5) * world.width as f32 / columns as f32,
+            (row as f32 + 0.5) * world.height as f32 / rows as f32,
         );
         rig.focus_at(focus);
         rig.distance = rig.distance.min(900.0);
@@ -603,7 +955,8 @@ fn refresh(
     mut state: ResMut<PanelState>,
     mut readouts: Query<(&Readout, &mut Text)>,
     mut bars: Query<(&Bar, &mut Node)>,
-    mut cells: Query<(&DensityCell, &mut BackgroundColor)>,
+    mut cells: Query<(&DensityCell, &mut BackgroundColor), Without<DistrictCell>>,
+    mut districts: Query<(&DistrictCell, &mut BackgroundColor)>,
 ) {
     if !state.open || (state.sampled.is_some() && time.elapsed_secs_f64() < state.refresh_after) {
         return;
@@ -632,6 +985,18 @@ fn refresh(
         .filter_map(|point| point.mean_energy)
         .fold(2.0_f32, f32::max);
     let max_density = view.density.iter().copied().max().unwrap_or(0);
+    let reserve_scale = view
+        .analysis
+        .diet_reserves
+        .iter()
+        .map(|distribution| {
+            fraction(
+                distribution.bins.iter().copied().max().unwrap_or(0),
+                distribution.count,
+            )
+        })
+        .fold(0.0_f32, f32::max)
+        .max(f32::EPSILON);
     for (&readout, mut text) in &mut readouts {
         let current = readout_text(
             readout,
@@ -646,6 +1011,20 @@ fn refresh(
         }
     }
     for (&Bar { series, index }, mut node) in &mut bars {
+        if let Series::Reserve(diet) = series {
+            let distribution = &view.analysis.diet_reserves[diet];
+            node.height = Val::Percent(
+                100.0 * fraction(distribution.bins[index], distribution.count) / reserve_scale,
+            );
+            continue;
+        }
+        if let Series::Shift(metric, right) = series {
+            let movement =
+                shift_metric(&view, metric).map_or(0.0, |row| 2.0 * row.recent_superiority - 1.0);
+            let width = if right { movement } else { -movement };
+            node.width = Val::Percent(100.0 * width.max(0.0) as f32);
+            continue;
+        }
         if let Series::Diet | Series::Generation = series {
             let count = if matches!(series, Series::Diet) {
                 view.diets[index]
@@ -673,7 +1052,10 @@ fn refresh(
                     }
                     Series::Health => point.mean_health.unwrap_or(0.0).clamp(0.0, 2.0) / 2.0,
                     Series::Energy => point.mean_energy.unwrap_or(0.0).max(0.0) / max_energy,
-                    Series::Diet | Series::Generation => 0.0,
+                    Series::Diet
+                    | Series::Generation
+                    | Series::Reserve(_)
+                    | Series::Shift(_, _) => 0.0,
                 }
         }));
     }
@@ -685,10 +1067,73 @@ fn refresh(
             0.170 + intensity * 0.44,
         );
     }
+    for (cell, mut background) in &mut districts {
+        let district = &view.analysis.districts[cell.0];
+        let color = district
+            .estimated_low_share
+            .zip(view.analysis.positioned_low_share)
+            .map_or(TRACK, |(score, reference)| {
+                let delta = (score - reference) as f32;
+                let strength = (2.0 * delta.abs().sqrt()).min(1.0);
+                if delta > 0.0 {
+                    Color::srgb(
+                        0.105 + strength * 0.42,
+                        0.154 + strength * 0.18,
+                        0.171 - strength * 0.05,
+                    )
+                } else {
+                    Color::srgb(
+                        0.105 - strength * 0.049,
+                        0.154 + strength * 0.24,
+                        0.171 + strength * 0.16,
+                    )
+                }
+            });
+        if background.0 != color {
+            background.0 = color;
+        }
+    }
 }
 
 fn fraction(count: usize, maximum: usize) -> f32 {
     count as f32 / maximum.max(1) as f32
+}
+
+const DIET_NAMES: [&str; 3] = ["Meat-oriented", "Mixed", "Plant-oriented"];
+const SHIFT_ROWS: [&str; 5] = [
+    "energy",
+    "health",
+    "birth_rate",
+    "death_rate",
+    "spike_hit_rate",
+];
+
+fn shift_metric(view: &telemetry::Observatory, index: usize) -> Option<&telemetry::ShiftMetric> {
+    let name = *SHIFT_ROWS.get(index)?;
+    view.analysis
+        .shift
+        .as_ref()?
+        .metrics
+        .iter()
+        .find(|metric| metric.metric == name)
+}
+
+fn shift_label(metric: &str) -> &'static str {
+    match metric {
+        "energy" => "Energy",
+        "health" => "Health",
+        "birth_rate" => "Births / 100",
+        "death_rate" => "Deaths / 100",
+        "spike_hit_rate" => "Spike hits / 100",
+        _ => "Metric",
+    }
+}
+
+fn widest_reserve_gap(view: &telemetry::Observatory) -> Option<&telemetry::ReserveDistance> {
+    view.analysis
+        .reserve_distances
+        .iter()
+        .max_by(|left, right| left.distance.total_cmp(&right.distance))
 }
 
 fn readout_text(
@@ -699,12 +1144,97 @@ fn readout_text(
     energy: f32,
     density: usize,
 ) -> String {
-    let mean = |value: Option<f32>| value.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
+    let number = |value: Option<f64>| value.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
     match readout {
         Readout::Boundary => format!("Live world  ·  tick {}", view.tick),
         Readout::Population => view.population.to_string(),
-        Readout::Health => mean(view.mean_health),
-        Readout::Energy => mean(view.mean_energy),
+        Readout::LowReserve => {
+            let reserve = &view.analysis.reserves;
+            if reserve.count == 0 {
+                "—".into()
+            } else {
+                format!("{} / {}  ·  {:.0}%", reserve.low, reserve.count,
+                    100.0 * fraction(reserve.low, reserve.count))
+            }
+        }
+        Readout::SpatialHeadline => view.analysis.spatial_diet.as_ref().map_or_else(
+            || "—".into(),
+            |space| format!("{:+.2} bits", space.observed_bits - space.shuffled_median_bits),
+        ),
+        Readout::ShiftWindow => view.analysis.shift.as_ref().map_or_else(
+            || format!("Needs two contiguous windows of at least {} ticks each.", telemetry::MIN_SHIFT_TICKS),
+            |shift| format!(
+                "Ticks {}–{} vs {}–{}  ·  {} per side  ·  medians, then rank direction",
+                shift.first_tick, shift.split_tick, shift.split_tick + 1, shift.last_tick, shift.ticks_per_window,
+            ),
+        ),
+        Readout::ShiftRow(index) => shift_metric(view, index).map_or_else(String::new, |metric| {
+            let share = metric.recent_superiority;
+            let whose = if share < 0.5 { "earlier" } else { "recent" };
+            let score = if (share - 0.5).abs() < 0.005 {
+                "balanced".to_owned()
+            } else {
+                format!("{:.0}% favor {whose}", 100.0 * share.max(1.0 - share))
+            };
+            format!("{}   {:.2} → {:.2}   ·   {score}", shift_label(metric.metric), metric.earlier_median, metric.recent_median)
+        }),
+        Readout::ReserveRow(diet) => {
+            let reserve = &view.analysis.diet_reserves[diet];
+            format!("{}   ·   n={}   ·   P10 {}   ·   median {}   ·   {} low",
+                DIET_NAMES[diet], reserve.count, number(reserve.p10), number(reserve.median), reserve.low,
+            )
+        }
+        Readout::ReserveDistance => widest_reserve_gap(view).map_or_else(
+            || "Two measured diets are needed for a comparison.".into(),
+            |gap| format!("Widest reserve gap  ·  {} / {}  ·  {:.2} energy units",
+                DIET_NAMES[gap.diets[0]], DIET_NAMES[gap.diets[1]], gap.distance),
+        ),
+        Readout::District(index) => {
+            let district = &view.analysis.districts[index];
+            if district.count == 0 {
+                "—".into()
+            } else {
+                format!("{}/{}", district.low, district.count)
+            }
+        }
+        Readout::DistrictScale => view.analysis.positioned_low_share.map_or_else(
+            || "No positioned reserve measurements yet.".into(),
+            |share| format!("World {:.0}% at or below {:.2}  ·  Amber above world share  ·  Teal below",
+                share * 100.0, view.analysis.low_reserve_threshold),
+        ),
+        Readout::SpatialReference => view.analysis.spatial_diet.as_ref().map_or_else(
+            || format!("Reference needs {} measured creatures, multiple diets, and multiple districts.", telemetry::MIN_SPATIAL_SAMPLE),
+            |space| format!("Observed {:.2} bits vs {:.2} shuffled median. {} of {} shuffles were as separated. n={} of {}.",
+                space.observed_bits, space.shuffled_median_bits, space.as_high_or_higher,
+                space.shuffles, space.sample, space.eligible),
+        ),
+        Readout::ShiftEvidence => view.analysis.shift.as_ref().and_then(|shift| {
+            let metric = shift.metrics.first()?;
+            let pairs = shift.ticks_per_window.pow(2);
+            Some(format!(
+                "{}  ·  A = (wins + ½ ties) / {pairs} = {:.3}.\nThe two windows contain {} ticks each. A = 0.5 when ranks balance. Birth, death, and spike counts use the population at the preceding boundary per 100. These are observed ranks from dependent ticks. Missing ticks suspend the comparison.",
+                shift_label(metric.metric), metric.recent_superiority, shift.ticks_per_window,
+            ))
+        }).unwrap_or_else(|| format!("A = (wins + ½ ties) / pairs. At least {} contiguous ticks per side are needed, plus the preceding boundary.", telemetry::MIN_SHIFT_TICKS)),
+        Readout::ReserveEvidence => widest_reserve_gap(view).map_or_else(
+            || "W₁ = Σ |CDF₁ − CDF₂| × bin width. Two measured diets are needed.".into(),
+            |gap| format!(
+                "W₁ = Σ |CDF₁ − CDF₂| × {:.3} = {:.3} energy units for {} and {}.\nThis is the average distance to align the two binned distributions. Bin-center rounding changes W₁ by at most {:.3} and each displayed quantile by at most {:.3}. Full census of finite reserves from 0–2. Low means ≤ {:.2}.",
+                telemetry::ENERGY_BIN_WIDTH, gap.distance, DIET_NAMES[gap.diets[0]], DIET_NAMES[gap.diets[1]],
+                view.analysis.distance_error_bound, view.analysis.quantile_error_bound, view.analysis.low_reserve_threshold,
+            ),
+        ),
+        Readout::DistrictEvidence => {
+            let reference = view.analysis.positioned_low_share.map_or_else(|| "unavailable".into(), |p| format!("{p:.3}"));
+            let spatial = view.analysis.spatial_diet.as_ref().map_or_else(
+                || "A shuffled reference is unavailable for this cut.".to_owned(),
+                |space| format!("I(diet; district) = Σ p(d,x) log₂[p(d,x)/(p(d)p(x))] = {:.3} bits. Shuffled median {:.3}. {} of {} references meet or exceed the observation.", space.observed_bits, space.shuffled_median_bits, space.as_high_or_higher, space.shuffles),
+            );
+            format!(
+                "Local estimate = (low + {:.0} × {reference}) / (measured + {:.0}). Pooling keeps sparse districts near the world share.\n{spatial}\nShuffling preserves diet totals and positions in the bounded UID sample. It describes association at this cut. Geometry, placement and prior history can all contribute.",
+                view.analysis.pooling_weight, view.analysis.pooling_weight,
+            )
+        }
         Readout::Window => match (view.trend.first(), view.trend.last()) {
             (Some(first), Some(last)) => format!(
                 "Ticks {}–{}  ·  {} samples, {} missing ticks\nCompleted peak {}  ·  Turnover 0–{:.2}/tick  ·  Health 0–2  ·  Energy 0–{:.2}",

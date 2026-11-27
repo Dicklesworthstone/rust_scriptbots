@@ -2871,10 +2871,11 @@ digest evidence within its window.
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.
 - Override bind address: `SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR=127.0.0.1:9090`.
 - Implemented with `fastmcp-rust`; the server shares the same `ControlHandle` as REST.
-- Open **Observatory** from the native World toolbar or press `O`. It follows the entire
-  live population and shows synchronized trends, a spatial density map, diet and
-  generation distributions, and recent population and mortality changes.
-  Click a density cell to inspect that part of the field.
+- Open **Observatory** from the native World toolbar or press `O`. **Analysis**
+  shows recent shifts, energy-reserve distributions by diet, and districts with
+  unusually low reserves. Click a district to visit it. **History** shows
+  the existing timelines and density map. **Evidence** shows the inputs,
+  calculations, and limits behind the analysis.
   **Back to field** or `Escape` returns to the running scene. Changing the displayed
   window does not change the underlying simulation.
 - Tools exposed:
@@ -2887,8 +2888,23 @@ digest evidence within its window.
   - Observation: `get_status` → current simulation status; `get_command_status` → two-axis status by command ID;
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
   - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
-    to 480. Counts include every living creature in the named publication. The trend
-    reports its sample counts and missing ticks. Recent signals compare the last 32
+    to 480. The same `analysis` object feeds the native view. Counts include every
+    living creature in the named publication. Energy analysis uses finite reserves
+    from 0 to 2 and defines low reserve as at most 0.25. The report includes the
+    number measured, cohort histograms, estimated nearest-rank quantiles, and
+    Wasserstein-1 distances. With 16 equal bins, rounding changes a quantile by
+    at most 0.0625 energy units and a distance by at most 0.125.
+    The district map pools each local share toward the positioned world's rate
+    with four creature-equivalents of weight. Empty districts are left blank.
+    Spatial diet association compares district mutual information to 127 shuffled
+    label assignments over at most 512 creatures selected by stable UID priority.
+    Reported shuffle frequencies describe one cut under fixed counts and positions.
+    The time comparison uses adjoining runs of 16–48 contiguous ticks per side
+    plus the preceding population boundary. It measures the share of observed
+    cross-window pairs in which recent values rank higher, splitting ties equally.
+    Both comparisons are descriptive. Repeated or dependent observations carry
+    no sequential significance or causal guarantee.
+    The trend reports its sample counts and missing ticks. Recent signals compare the last 32
     consecutive samples, flagging a population change of at least three creatures and
     25%, or at least three deaths in the most recent eight ticks at more than twice
     the rate in the previous 24 ticks.
@@ -2900,6 +2916,7 @@ digest evidence within its window.
   - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
     or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
     It also controls the Observatory range and the settings and diagnostics panels.
+    Use `observatory_mode` to select `analysis`, `history`, or `evidence`.
     Use `display` to set the manual quality tier, accessibility palette, tone curve,
     exposure compensation, auto exposure or World dashboard visibility. The observed
     `display.quality_locked` flag identifies a software renderer with a fixed tier.
