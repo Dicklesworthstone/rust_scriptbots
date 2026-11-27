@@ -4,7 +4,7 @@ use super::*;
 use terrain_cover::smoothstep;
 
 // TerrainLayer::generate classifies elevations below this level as water.
-const GENERATED_WATERLINE: f32 = 0.32;
+pub(super) const GENERATED_WATERLINE: f32 = 0.32;
 const MIN_CLEARANCE: f32 = 0.08;
 
 pub(super) fn install(app: &mut App) {

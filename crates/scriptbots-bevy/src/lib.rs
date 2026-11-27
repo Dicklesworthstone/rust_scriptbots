@@ -12,6 +12,7 @@ mod particle_render;
 pub mod particles;
 mod selection_marker;
 mod terrain_cover;
+mod terrain_landforms;
 mod water_surface;
 
 use anyhow::{Context, Result, anyhow};
@@ -1441,6 +1442,7 @@ struct AgentMotionKey(AgentUid);
 #[derive(Default, Resource)]
 pub(crate) struct SnapshotState {
     latest: Option<WorldSnapshot>,
+    landforms: terrain_landforms::Landforms,
     last_applied_revision: u64,
     last_applied_tick: u64,
     last_applied_palette: Option<ColorPaletteMode>,
@@ -1461,6 +1463,9 @@ pub(crate) struct SnapshotState {
 
 impl SnapshotState {
     fn install_snapshot(&mut self, mut snapshot: WorldSnapshot) {
+        if let Some(seed) = snapshot.world_seed {
+            self.landforms.apply(&mut snapshot.terrain_height, seed);
+        }
         prepare_smooth_height_grid(
             &mut snapshot.terrain_height,
             self.latest
@@ -5798,7 +5803,7 @@ pub(crate) struct WorldSnapshot {
     reduced_motion: bool,
     paused: bool,
     world_size: Vec2,
-    /// Requested seed, when one was supplied by the world configuration.
+    /// Resolved source seed for deterministic scene presentation.
     world_seed: Option<u64>,
     agent_radius: f32,
     /// The scientific radius, before the renderer's minimum display size.
@@ -6554,7 +6559,7 @@ impl WorldSnapshot {
             reduced_motion: config.render.reduced_motion.unwrap_or(false),
             paused: snapshot.playback.paused,
             world_size: Vec2::new(width, height),
-            world_seed: config.rng_seed,
+            world_seed: Some(snapshot.visual_seed),
             agent_radius: config.bot_radius.max(1.0),
             physical_agent_radius: config.bot_radius,
             terrain_color: TerrainColorMap {
@@ -6761,7 +6766,7 @@ impl WorldSnapshot {
             reduced_motion: config.render.reduced_motion.unwrap_or(false),
             paused: false,
             world_size: Vec2::new(width, height),
-            world_seed: config.rng_seed,
+            world_seed: Some(world.agent_substream_protocol_v1().root_seed()),
             agent_radius: config.bot_radius.max(1.0),
             physical_agent_radius: config.bot_radius,
             terrain_color: TerrainColorMap {

@@ -14990,6 +14990,23 @@ pub struct TerrainLayer {
 }
 
 impl TerrainLayer {
+    /// Generate the stock field from a world environment stream.
+    ///
+    /// Advances the environment stream once. A consumer comparing a terrain
+    /// with the original field can use a fresh stream from the same world root.
+    ///
+    /// # Errors
+    /// Returns an error when the requested grid dimensions are invalid.
+    pub fn generate_from_environment(
+        width: u32,
+        height: u32,
+        cell_size: u32,
+        environment: &mut SmallRngStream,
+    ) -> Result<Self, WorldStateError> {
+        let mut terrain_rng = SmallRngStream::seed_from_u64(environment.next_u64());
+        Self::generate(width, height, cell_size, &mut terrain_rng)
+    }
+
     /// Generate a deterministic terrain layer using the supplied RNG.
     // bd-tqpj: bilinear math; fixed-width casts pinned for determinism.
     #[allow(
@@ -23463,10 +23480,12 @@ impl WorldState {
         configure_parallelism();
         let (food_w, food_h) = config.food_dimensions()?;
         let mut rng = DomainStreams::from_root_seed(config.resolved_rng_seed());
-        let mut terrain_rng =
-            SmallRngStream::seed_from_u64(rng.stream(RngDomain::Environment).next_u64());
-        let terrain =
-            TerrainLayer::generate(food_w, food_h, config.food_cell_size, &mut terrain_rng)?;
+        let terrain = TerrainLayer::generate_from_environment(
+            food_w,
+            food_h,
+            config.food_cell_size,
+            rng.stream(RngDomain::Environment),
+        )?;
         let food = FoodGrid::new(food_w, food_h, config.initial_food)?;
         let food_profiles = FoodCellProfile::compute(&config, &terrain);
         let index = UniformGridIndex::new(
