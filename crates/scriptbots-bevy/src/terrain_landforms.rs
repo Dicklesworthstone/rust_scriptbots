@@ -93,6 +93,7 @@ fn make_relief(terrain: &TerrainHeightSnapshot, seed: u64) -> Relief {
     let mut kinds = Vec::with_capacity(elevation.capacity());
     // Use the shorter span so a small scene still has a readable landform.
     let span = terrain.dims.min_element() as f32;
+    let upland_scale = (span * terrain.cell_size as f32 / 1800.0).min(1.0);
     for y in 0..terrain.dims.y {
         for x in 0..terrain.dims.x {
             let tile = terrain.sample_tile(x, y);
@@ -122,7 +123,14 @@ fn make_relief(terrain: &TerrainHeightSnapshot, seed: u64) -> Relief {
             } else {
                 let edge = WATERLINE + 0.002 + (tile.elevation - WATERLINE) * 0.025;
                 let height = graded.max(edge);
-                let height = height - (height - 0.76).max(0.0) * 0.57;
+                let ground = height - (height - 0.76).max(0.0) * 0.57;
+                // At full arena scale the legacy relief is shallow enough
+                // to read as flat. Lift the interior ridges above the marsh,
+                // tapering the lift out before the shoreline.
+                let inland = terrain_cover::smoothstep(0.065, 0.42, broad - WATERLINE);
+                let ridge = terrain_cover::smoothstep(-0.42, 0.66, rise) * 0.86
+                    + terrain_cover::smoothstep(-0.08, 0.62, fold) * 0.39;
+                let height = ground + ridge * inland * upland_scale;
                 let kind = match tile.kind {
                     _ if height < 0.345 => TerrainKind::Sand,
                     // Break the solid dark interior into exposed seams and
@@ -193,6 +201,7 @@ mod tests {
         let terrain = &state.latest.as_ref().unwrap().terrain_height;
         let original = &source.terrain_height;
         assert!(interior_curvature(terrain) < interior_curvature(original) * 0.50);
+        assert!(terrain.elevation.iter().any(|&height| height > 1.15));
         assert!(original.elevation.iter().any(|&height| height < WATERLINE));
         for ((&raw, &graded), kind) in original
             .elevation

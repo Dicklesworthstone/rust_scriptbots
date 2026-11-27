@@ -34389,6 +34389,7 @@ mod tests {
 
         let state = SnapshotState {
             latest: Some(snapshot.clone()),
+            landforms: Default::default(),
             last_applied_revision: snapshot.revision,
             last_applied_tick: snapshot.tick,
             last_applied_palette: Some(ColorPaletteMode::Natural),
@@ -36030,6 +36031,7 @@ mod tests {
 
         app.insert_resource(SnapshotState {
             latest: Some(snapshot.clone()),
+            landforms: Default::default(),
             last_applied_revision: snapshot.revision,
             last_applied_tick: snapshot.tick,
             last_applied_palette: Some(ColorPaletteMode::Natural),
