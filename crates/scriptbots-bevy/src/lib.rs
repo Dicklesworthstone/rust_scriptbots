@@ -1771,26 +1771,49 @@ fn displayed_follow_target(
     }
 }
 
-/// Project a pointer ray onto the height of the displayed creature, then map
-/// the render coordinates back into the simulation's world coordinates.
-fn pick_point_at_height(
-    origin: Vec3,
-    direction: Vec3,
-    height: f32,
-    world_size: Vec2,
-) -> Option<Vec2> {
-    if direction.y.abs() <= f32::EPSILON {
-        return None;
+fn pick_creature<T>(
+    ray: Ray3d,
+    agent_radius: f32,
+    creatures: impl Iterator<Item = (T, Vec3)>,
+) -> Option<T> {
+    // The chassis, eyes and wheels are grouped around the displayed root.
+    // Give small bodies a forgiving pointer target, but prioritize direct
+    // hits over padding and resolve overlapping bodies from front to back.
+    let body_radius = agent_radius.clamp(0.2, 1024.0) * 1.25;
+    let padded_radius = (agent_radius * 3.0).max(24.0);
+    creatures
+        .filter_map(|(creature, center)| {
+            let offset = center - ray.origin;
+            let depth = offset.dot(*ray.direction);
+            if depth <= 0.0 {
+                return None;
+            }
+            let miss_sq = (offset - *ray.direction * depth).length_squared();
+            if !miss_sq.is_finite() || miss_sq > padded_radius * padded_radius {
+                return None;
+            }
+            let chord_sq = body_radius * body_radius - miss_sq;
+            let score = if chord_sq >= 0.0 {
+                (false, (depth - chord_sq.sqrt()).max(0.0), depth)
+            } else {
+                (true, miss_sq, depth)
+            };
+            Some((creature, score))
+        })
+        .min_by(|(_, a), (_, b)| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        })
+        .map(|(creature, _)| creature)
+}
+
+fn selection_ray_reaches_base(ray: Ray3d) -> bool {
+    if ray.direction.y.abs() <= f32::EPSILON {
+        return false;
     }
-    let distance = (height - origin.y) / direction.y;
-    if !distance.is_finite() || distance <= 0.0 {
-        return None;
-    }
-    let impact = origin + direction * distance;
-    Some(Vec2::new(
-        impact.x + world_size.x * 0.5,
-        world_size.y * 0.5 - impact.z,
-    ))
+    let distance = -ray.origin.y / ray.direction.y;
+    distance.is_finite() && distance > 0.0
 }
 
 #[derive(Component)]
@@ -22011,43 +22034,22 @@ fn handle_selection_input(
     if world_size.x <= 0.0 || world_size.y <= 0.0 {
         return;
     }
-    // Preserve the existing no-op for rays that do not reach the world plane.
-    if pick_point_at_height(ray.origin, *ray.direction, 0.0, world_size).is_none() {
-        return;
-    }
-
-    let selection_radius = (snapshot.agent_radius * 3.0).max(24.0);
-    let radius_sq = selection_radius * selection_radius;
-
-    let mut best: Option<&AgentVisual> = None;
-    let mut best_dist = f32::MAX;
-
-    for agent in &snapshot.agents {
+    let candidates = snapshot.agents.iter().map(|agent| {
         let display = registry
             .as_ref()
             .and_then(|registry| registry.records.get(&agent.uid))
             .and_then(|record| display_poses.get(record.root).ok());
-        let position = displayed_agent_position(agent.position, display, world_size);
-        let height = display.map_or_else(
-            || agent_translation(snapshot, agent).y,
-            |pose| pose.translation.y,
+        let center = display.map_or_else(
+            || agent_translation(snapshot, agent),
+            |pose| pose.translation,
         );
-        let Some(world_point) =
-            pick_point_at_height(ray.origin, *ray.direction, height, world_size)
-        else {
-            continue;
-        };
-        // Argument order swapped versus the removed private copy: that computed
-        // target - origin, core computes a - b. Both feed dist_sq below, so the
-        // sign is unused, but the swap keeps the value identical rather than
-        // relying on that (bd-ikts.4).
-        let dx = toroidal_delta(position.x, world_point.x, world_size.x);
-        let dy = toroidal_delta(position.y, world_point.y, world_size.y);
-        let dist_sq = dx.mul_add(dx, dy * dy);
-        if dist_sq <= radius_sq && dist_sq < best_dist {
-            best_dist = dist_sq;
-            best = Some(agent);
-        }
+        (agent, center)
+    });
+    let best = pick_creature(ray, snapshot.agent_radius, candidates);
+    // Preserve the empty-sky no-op while allowing clicks on bodies above the
+    // horizon. Only the instantiated body position is eligible near a seam.
+    if best.is_none() && !selection_ray_reaches_base(ray) {
+        return;
     }
 
     let extend = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -35326,19 +35328,37 @@ mod tests {
     }
 
     #[test]
-    fn picking_projects_onto_the_displayed_creature_height() {
-        let origin = Vec3::new(0.0, 200.0, 0.0);
-        let direction = Vec3::new(1.0, -1.0, 0.0).normalize();
-        let world_size = Vec2::new(6000.0, 3000.0);
-        let elevated = pick_point_at_height(origin, direction, 100.0, world_size).unwrap();
-        let ground = pick_point_at_height(origin, direction, 0.0, world_size).unwrap();
-        assert!(elevated.distance(Vec2::new(3100.0, 1500.0)) < 0.001);
-        assert!(
-            ground.distance(elevated) > 24.0,
-            "ground-plane picking would miss this creature"
+    fn picking_reaches_elevated_bodies_on_level_and_upward_rays() {
+        let eye = Vec3::new(0.0, 80.0, 0.0);
+        for rise in [0.0, 40.0] {
+            let target = Vec3::new(1000.0, 80.0 + rise, 0.0);
+            let ray = Ray3d::new(eye, Dir3::new(target - eye).unwrap());
+            assert!(!selection_ray_reaches_base(ray));
+            assert_eq!(
+                pick_creature(ray, 10.0, [(1, target - Vec3::Y * 8.0)].into_iter()),
+                Some(1),
+            );
+            assert_eq!(
+                pick_creature(ray, 10.0, [(1, target - Vec3::Y * 60.0)].into_iter()),
+                None,
+            );
+        }
+        assert!(selection_ray_reaches_base(Ray3d::new(eye, Dir3::NEG_Y)));
+    }
+
+    #[test]
+    fn picking_prefers_direct_bodies_then_frontmost_overlap() {
+        let ray = Ray3d::new(Vec3::ZERO, Dir3::X);
+        let padding = (1, Vec3::new(30.0, 20.0, 0.0));
+        let near = (2, Vec3::new(100.0, 8.0, 0.0));
+        let far = (3, Vec3::new(140.0, 0.0, 0.0));
+        let behind = (4, Vec3::new(-40.0, 0.0, 0.0));
+        assert_eq!(
+            pick_creature(ray, 10.0, [behind, padding, far, near].into_iter()),
+            Some(2),
         );
-        assert!(pick_point_at_height(origin, Vec3::X, 100.0, world_size).is_none());
-        assert!(pick_point_at_height(origin, Vec3::Y, 100.0, world_size).is_none());
+        assert_eq!(pick_creature(ray, 10.0, [padding].into_iter()), Some(1));
+        assert_eq!(pick_creature(ray, 10.0, [behind].into_iter()), None);
     }
 
     #[test]
