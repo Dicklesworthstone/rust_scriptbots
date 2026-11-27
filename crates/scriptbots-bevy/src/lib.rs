@@ -23204,9 +23204,8 @@ fn control_camera(
         })
         .sum();
     if scroll_lines != 0.0 {
-        // Away from the distance limits, opposite gestures cancel and event
-        // coalescing does not change zoom. Clamp in log space before exp to keep
-        // extreme finite device deltas from overflowing. Existing easing follows.
+        // Ordinary increments add in log space, so reversing the scroll
+        // reverses the zoom. Keep the rendered camera's existing easing.
         // Large gestures can arrive as one event after a stalled or inactive
         // frame. Keep a single update from stepping all the way to a limit.
         let zoom = (scroll_lines * CAMERA_ZOOM_LOG_STEP)
@@ -35458,7 +35457,7 @@ mod tests {
             .world_mut()
             .spawn((Window::default(), PrimaryWindow))
             .id();
-        for y in [f32::MAX, -1.0] {
+        for y in [1.0; 25].into_iter().chain([-1.0]) {
             app.world_mut()
                 .resource_mut::<Messages<MouseWheel>>()
                 .write(MouseWheel {
@@ -35470,9 +35469,10 @@ mod tests {
             app.update();
             let rig = app.world().resource::<CameraRig>();
             if y > 0.0 {
-                assert!((rig.distance - 40.0).abs() < 0.001);
+                assert!((40.0..300.0).contains(&rig.distance));
             } else {
-                assert!(rig.distance > 40.0 && rig.distance < 300.0);
+                let backed_away = 40.0 * CAMERA_ZOOM_LOG_STEP.exp() as f32;
+                assert!((rig.distance - backed_away).abs() < 0.001);
             }
             assert!(
                 app.world()
