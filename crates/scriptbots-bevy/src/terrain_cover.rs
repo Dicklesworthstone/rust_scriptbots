@@ -512,21 +512,26 @@ fn surrounding_landscape(
     let averaged_edge: Vec<_> = (0..count)
         .map(|i| {
             let mut sum = 0.0;
+            let mut color = Vec4::ZERO;
+            let mut material = Vec2::ZERO;
             let mut weight_sum = 0.0;
             for offset in -radius..=radius {
                 let neighbor = (i as isize + offset).rem_euclid(count as isize) as usize;
                 let weight = (radius + 1 - offset.abs()) as f32;
-                sum += boundary[neighbor].1 * weight;
+                let (_, height, tint, biome, _) = boundary[neighbor];
+                sum += height * weight;
+                color += tint * weight;
+                material += biome * weight;
                 weight_sum += weight;
             }
-            sum / weight_sum
+            (sum / weight_sum, color / weight_sum, material / weight_sum)
         })
         .collect();
     let mut positions = Vec::with_capacity(count * LANDSCAPE_RINGS.len());
     for distance in LANDSCAPE_RINGS {
-        let local_relief = 1.0 - smoothstep(0.0, 465.0, distance);
+        let local_relief = 1.0 - smoothstep(16.0, 210.0, distance);
         let reflection = smoothstep(24.0, 175.0, distance);
-        for (&(edge_point, edge_height, _, _, edge_normal), &averaged) in
+        for (&(edge_point, edge_height, _, _, edge_normal), &(averaged, _, _)) in
             boundary.iter().zip(&averaged_edge)
         {
             let offset = edge_point * (Vec2::splat(distance) / center);
@@ -593,9 +598,14 @@ fn surrounding_landscape(
         .zip(normals.chunks_exact(count))
         .zip(LANDSCAPE_RINGS)
     {
-        for ((&[x, height, z], &[nx, ny, nz]), &(_, _, edge_color, edge_material, _)) in
-            ring.iter().zip(normals).zip(&boundary)
+        let edge_blend = smoothstep(0.0, 105.0, distance);
+        for (
+            ((&[x, height, z], &[nx, ny, nz]), &(_, _, edge_color, edge_material, _)),
+            &(_, broad_color, broad_material),
+        ) in ring.iter().zip(normals).zip(&boundary).zip(&averaged_edge)
         {
+            let edge_color = edge_color.lerp(broad_color, edge_blend);
+            let edge_material = edge_material.lerp(broad_material, edge_blend);
             let point = Vec2::new(x + world_center.x, world_center.y - z);
             let p = point + Vec2::splat(8000.0);
             // Place scree where the rendered surface is actually steep.

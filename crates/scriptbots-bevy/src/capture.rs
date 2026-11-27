@@ -2064,7 +2064,7 @@ fn setup_capture_resources(
 ) {
     commands.insert_resource(AgentMeshes {
         base_radius: 1.0,
-        body: meshes.add(Mesh::from(crate::AGENT_BODY_CAPSULE)),
+        body: meshes.add(crate::creature_body_mesh()),
         stripe: meshes.add(crate::creature_stripe_mesh()),
         mouth: meshes.add(crate::creature_mouth_mesh()),
         wheel: meshes.add(crate::creature_wheel_mesh()),

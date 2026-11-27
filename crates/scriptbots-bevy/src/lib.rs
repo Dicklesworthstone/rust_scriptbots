@@ -748,6 +748,15 @@ fn renderer_plugins(
     // Bevy's unrelated audio plugin would open a second device eagerly, even
     // when sound is off, so it remains disabled in both feature variants.
     let mut plugins = DefaultPlugins
+        .set(bevy::pbr::PbrPlugin {
+            add_default_deferred_lighting_plugin: false,
+            // Metal compiles the indirect/culling pipelines synchronously.
+            // The World uses forward rendering and ordinary frustum culling.
+            use_gpu_instance_buffer_builder: !cfg!(target_os = "macos")
+                || (diagnostics_enabled()
+                    && env::var("SB_DIAGNOSTICS_GPU_MESH_PREPROCESS").as_deref() == Ok("1")),
+            ..default()
+        })
         .set(WindowPlugin {
             primary_window: Some(Window {
                 title: "ScriptBots".to_owned(),
@@ -1946,6 +1955,32 @@ pub(crate) struct AgentMeshes {
 }
 
 pub(crate) const AGENT_BODY_CAPSULE: Capsule3d = Capsule3d::new(0.5, 1.6);
+
+/// A tapered field-probe shell with a dark undercarriage and an inset seam.
+/// Shared by live rendering, capture, and terrain support.
+pub(crate) fn creature_body_mesh() -> Mesh {
+    let mut mesh = Mesh::from(AGENT_BODY_CAPSULE);
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return mesh;
+    };
+    let mut colors = Vec::with_capacity(positions.len());
+    for [up, axial, lateral] in positions {
+        let belly = terrain_cover::smoothstep(-0.26, -0.09, *up);
+        let rear = terrain_cover::smoothstep(0.1, 1.23, *axial);
+        // Keep the roof and front cap's original profiles for their overlays.
+        *lateral *= 1.0 - rear * 0.24;
+        *up += (-*up).max(0.0) * 0.23;
+        let joint = terrain_cover::smoothstep(0.42, 0.62, *axial);
+        let shell = 0.88 + 0.12 * terrain_cover::smoothstep(0.02, 0.46, *up);
+        let value = (0.16 + belly * (shell - 0.16)) * (1.0 - joint * 0.28);
+        colors.push([value, value, value, 1.0]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.compute_smooth_normals();
+    mesh
+}
 
 /// Four two-tone arcs leave the surface visible around the wheels.
 pub(crate) fn selection_ring_mesh() -> Mesh {
@@ -4010,6 +4045,9 @@ struct CreatureMutationReading(CreatureMutationMetric);
 
 #[derive(Component)]
 struct CreatureOwnerStatus;
+
+#[derive(Component)]
+struct CreatureIdentityAccent;
 
 #[derive(Component, Clone, Copy)]
 enum CreatureLifeReading {
@@ -7141,7 +7179,7 @@ fn setup_scene(
         TierDrivenSunLight,
     ));
 
-    let body_mesh = meshes.add(Mesh::from(AGENT_BODY_CAPSULE));
+    let body_mesh = meshes.add(creature_body_mesh());
     let stripe_mesh = meshes.add(creature_stripe_mesh());
     let mouth_mesh = meshes.add(creature_mouth_mesh());
     let wheel_mesh = meshes.add(creature_wheel_mesh());
@@ -7457,17 +7495,31 @@ fn setup_scene(
             .with_children(|card| {
                 card.spawn(Node {
                     align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
                     column_gap: Val::Px(8.0),
                     ..default()
                 })
                 .with_children(|heading| {
+                    heading.spawn((
+                        Node {
+                            width: Val::Px(4.0),
+                            height: Val::Px(24.0),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(FIELD_MUTED),
+                        BorderRadius::all(Val::Px(2.0)),
+                        CreatureIdentityAccent,
+                    ));
                     card_identity = heading
                         .spawn((
                             Text::default(),
                             panel_text_layout,
-                            ui_font(27.0),
+                            ui_font(24.0),
                             TextColor(FIELD_INK),
+                            Node {
+                                flex_grow: 1.0,
+                                ..default()
+                            },
                         ))
                         .id();
                     heading
@@ -7495,6 +7547,88 @@ fn setup_scene(
                         TextColor(FIELD_MUTED),
                     ))
                     .id();
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: Val::Px(6.0),
+                    row_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (label, slot, vital) in [
+                        (
+                            "HEALTH / 2",
+                            &mut card_health,
+                            Some(CreatureVitalBar::Health),
+                        ),
+                        (
+                            "ENERGY / 2",
+                            &mut card_energy,
+                            Some(CreatureVitalBar::Energy),
+                        ),
+                        ("AGE CYCLES", &mut card_age, None),
+                        ("GEN", &mut card_generation, None),
+                    ] {
+                        row.spawn((
+                            Node {
+                                min_width: Val::Px(72.0),
+                                flex_grow: 1.0,
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: Val::Px(2.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.13, 0.16, 0.18)),
+                            BorderRadius::all(Val::Px(5.0)),
+                        ))
+                        .with_children(|tile| {
+                            tile.spawn((
+                                Text::new(label),
+                                panel_text_layout,
+                                ui_font(10.0),
+                                TextColor(FIELD_MUTED),
+                            ));
+                            *slot = tile
+                                .spawn((
+                                    Text::default(),
+                                    panel_text_layout,
+                                    ui_font(17.0),
+                                    TextColor(FIELD_INK),
+                                ))
+                                .id();
+                            if let Some(vital) = vital {
+                                tile.spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        height: Val::Px(4.0),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.24, 0.29, 0.31)),
+                                    BorderRadius::all(Val::Px(2.0)),
+                                ))
+                                .with_children(|track| {
+                                    track.spawn((
+                                        Node {
+                                            width: Val::Percent(0.0),
+                                            height: Val::Percent(100.0),
+                                            ..default()
+                                        },
+                                        BackgroundColor(match vital {
+                                            CreatureVitalBar::Health => {
+                                                Color::srgb(0.40, 0.82, 0.57)
+                                            }
+                                            CreatureVitalBar::Energy => {
+                                                Color::srgb(0.97, 0.73, 0.34)
+                                            }
+                                        }),
+                                        BorderRadius::all(Val::Px(2.0)),
+                                        vital,
+                                    ));
+                                });
+                            }
+                        });
+                    }
+                });
                 card.spawn((
                     Text::new("OWNER SAMPLE  ·  WAITING"),
                     panel_text_layout,
@@ -7582,88 +7716,6 @@ fn setup_scene(
                 card.spawn(Node {
                     flex_direction: FlexDirection::Row,
                     flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(6.0),
-                    row_gap: Val::Px(6.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    for (label, slot, vital) in [
-                        (
-                            "HEALTH / 2",
-                            &mut card_health,
-                            Some(CreatureVitalBar::Health),
-                        ),
-                        (
-                            "ENERGY / 2",
-                            &mut card_energy,
-                            Some(CreatureVitalBar::Energy),
-                        ),
-                        ("AGE CYCLES", &mut card_age, None),
-                        ("GEN", &mut card_generation, None),
-                    ] {
-                        row.spawn((
-                            Node {
-                                min_width: Val::Px(72.0),
-                                flex_grow: 1.0,
-                                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
-                                flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(2.0),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgb(0.13, 0.16, 0.18)),
-                            BorderRadius::all(Val::Px(5.0)),
-                        ))
-                        .with_children(|tile| {
-                            tile.spawn((
-                                Text::new(label),
-                                panel_text_layout,
-                                ui_font(10.0),
-                                TextColor(FIELD_MUTED),
-                            ));
-                            *slot = tile
-                                .spawn((
-                                    Text::default(),
-                                    panel_text_layout,
-                                    ui_font(17.0),
-                                    TextColor(FIELD_INK),
-                                ))
-                                .id();
-                            if let Some(vital) = vital {
-                                tile.spawn((
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        height: Val::Px(4.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.24, 0.29, 0.31)),
-                                    BorderRadius::all(Val::Px(2.0)),
-                                ))
-                                .with_children(|track| {
-                                    track.spawn((
-                                        Node {
-                                            width: Val::Percent(0.0),
-                                            height: Val::Percent(100.0),
-                                            ..default()
-                                        },
-                                        BackgroundColor(match vital {
-                                            CreatureVitalBar::Health => {
-                                                Color::srgb(0.40, 0.82, 0.57)
-                                            }
-                                            CreatureVitalBar::Energy => {
-                                                Color::srgb(0.97, 0.73, 0.34)
-                                            }
-                                        }),
-                                        BorderRadius::all(Val::Px(2.0)),
-                                        vital,
-                                    ));
-                                });
-                            }
-                        });
-                    }
-                });
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
                     column_gap: Val::Px(10.0),
                     row_gap: Val::Px(4.0),
                     align_items: AlignItems::Center,
@@ -7679,7 +7731,7 @@ fn setup_scene(
                     })
                     .with_children(|map| {
                         map.spawn((
-                            Text::new("POSITION X→ Y↑ · GOLD: HEADING"),
+                            Text::new("Position and heading"),
                             panel_text_layout,
                             ui_font(10.0),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
@@ -7763,7 +7815,7 @@ fn setup_scene(
                     })
                     .with_children(|meters| {
                         meters.spawn((
-                            Text::new("SPIKE / RADIUS · OTHERS 0–1 · * CLAMPED"),
+                            Text::new("Actions"),
                             panel_text_layout,
                             ui_font(9.0),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
@@ -7869,237 +7921,6 @@ fn setup_scene(
                                         drive,
                                     ));
                                 });
-                        });
-                    }
-                });
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(10.0),
-                    row_gap: Val::Px(4.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    for preference in [CreaturePreference::Diet, CreaturePreference::Temperature] {
-                        row.spawn(Node {
-                            min_width: Val::Px(0.0),
-                            flex_grow: 1.0,
-                            flex_basis: Val::Px(140.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
-                            ..default()
-                        })
-                        .with_children(|scale| {
-                            scale.spawn((
-                                Text::default(),
-                                panel_text_layout,
-                                ui_font(11.0),
-                                TextColor(Color::srgb(0.80, 0.89, 0.83)),
-                                CreaturePreferenceLabel(preference),
-                            ));
-                            scale
-                                .spawn((
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        height: Val::Px(5.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
-                                    BorderRadius::all(Val::Px(3.0)),
-                                ))
-                                .with_children(|track| {
-                                    // Labels name the endpoints; colors make the
-                                    // selected position easier to read at a glance.
-                                    let colors = match preference {
-                                        CreaturePreference::Diet => [
-                                            Color::srgb(0.65, 0.35, 0.30),
-                                            Color::srgb(0.64, 0.53, 0.33),
-                                            Color::srgb(0.48, 0.64, 0.35),
-                                            Color::srgb(0.30, 0.68, 0.43),
-                                        ],
-                                        CreaturePreference::Temperature => [
-                                            Color::srgb(0.30, 0.55, 0.72),
-                                            Color::srgb(0.41, 0.66, 0.66),
-                                            Color::srgb(0.76, 0.68, 0.40),
-                                            Color::srgb(0.82, 0.43, 0.29),
-                                        ],
-                                    };
-                                    for color in colors {
-                                        track.spawn((
-                                            Node {
-                                                flex_grow: 1.0,
-                                                flex_basis: Val::Px(0.0),
-                                                height: Val::Percent(100.0),
-                                                ..default()
-                                            },
-                                            BackgroundColor(color),
-                                        ));
-                                    }
-                                    track.spawn((
-                                        Node {
-                                            position_type: PositionType::Absolute,
-                                            display: Display::None,
-                                            width: Val::Px(5.0),
-                                            height: Val::Px(9.0),
-                                            top: Val::Px(-2.0),
-                                            margin: UiRect::left(Val::Px(-2.5)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(Color::srgb(0.83, 0.90, 0.76)),
-                                        BorderRadius::all(Val::Px(2.0)),
-                                        preference,
-                                    ));
-                                });
-                        });
-                    }
-                });
-                card.spawn((
-                    Text::new("TRAITS  ·  1× CENTER  ·  NONLINEAR"),
-                    panel_text_layout,
-                    ui_font(11.0),
-                    TextColor(Color::srgb(0.65, 0.80, 0.71)),
-                ));
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(5.0),
-                    row_gap: Val::Px(4.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    for (index, name) in ["SMELL", "SOUND", "HEARING", "EYE", "BLOOD"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        row.spawn(Node {
-                            min_width: Val::Px(55.0),
-                            flex_grow: 1.0,
-                            flex_basis: Val::Px(0.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
-                            ..default()
-                        })
-                        .with_children(|cell| {
-                            cell.spawn((
-                                Text::new(name),
-                                panel_text_layout,
-                                ui_font(11.0),
-                                TextColor(Color::srgb(0.65, 0.80, 0.71)),
-                            ));
-                            cell.spawn((
-                                Text::new("--"),
-                                panel_text_layout,
-                                ui_font(12.0),
-                                TextColor(Color::srgb(0.95, 0.98, 0.93)),
-                                CreatureTraitReading(index),
-                            ));
-                            cell.spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    height: Val::Px(4.0),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
-                                BorderRadius::all(Val::Px(2.0)),
-                            ))
-                            .with_children(|track| {
-                                track.spawn((
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        left: Val::Percent(50.0),
-                                        width: Val::Px(1.0),
-                                        height: Val::Percent(100.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.67, 0.76, 0.70)),
-                                ));
-                                track.spawn((
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        display: Display::None,
-                                        width: Val::Px(5.0),
-                                        height: Val::Px(8.0),
-                                        top: Val::Px(-2.0),
-                                        margin: UiRect::left(Val::Px(-2.5)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.97, 0.73, 0.34)),
-                                    BorderRadius::all(Val::Px(2.0)),
-                                    CreatureTraitMarker(index),
-                                ));
-                            });
-                        });
-                    }
-                });
-                card.spawn((
-                    Text::new("INHERITED MUTATION  ·  DEFAULT AT CENTER  ·  NONLINEAR"),
-                    panel_text_layout,
-                    ui_font(11.0),
-                    TextColor(Color::srgb(0.65, 0.80, 0.71)),
-                ));
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(10.0),
-                    row_gap: Val::Px(4.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    for (name, metric) in [
-                        ("GATE", CreatureMutationMetric::Gate),
-                        ("SCALE", CreatureMutationMetric::Scale),
-                    ] {
-                        row.spawn(Node {
-                            min_width: Val::Px(0.0),
-                            flex_grow: 1.0,
-                            flex_basis: Val::Px(140.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
-                            ..default()
-                        })
-                        .with_children(|cell| {
-                            cell.spawn((
-                                Text::new(format!("{name}  --")),
-                                panel_text_layout,
-                                ui_font(11.0),
-                                TextColor(Color::srgb(0.80, 0.89, 0.83)),
-                                CreatureMutationReading(metric),
-                            ));
-                            cell.spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    height: Val::Px(4.0),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
-                                BorderRadius::all(Val::Px(2.0)),
-                            ))
-                            .with_children(|track| {
-                                track.spawn((
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        left: Val::Percent(50.0),
-                                        width: Val::Px(1.0),
-                                        height: Val::Percent(100.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.67, 0.76, 0.70)),
-                                ));
-                                track.spawn((
-                                    Node {
-                                        position_type: PositionType::Absolute,
-                                        display: Display::None,
-                                        width: Val::Px(5.0),
-                                        height: Val::Px(8.0),
-                                        top: Val::Px(-2.0),
-                                        margin: UiRect::left(Val::Px(-2.5)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.97, 0.73, 0.34)),
-                                    BorderRadius::all(Val::Px(2.0)),
-                                    metric,
-                                ));
-                            });
                         });
                     }
                 });
@@ -8348,19 +8169,19 @@ fn setup_scene(
                         .id();
                 });
                 card.spawn((
-                    Text::new("OUTLINE: GRAY = UNAVAILABLE  ·  AMBER = OUTSIDE 0–1"),
+                    Text::new("Gray = unavailable · Amber = outside 0–1"),
                     panel_text_layout,
                     ui_font(9.0),
                     TextColor(Color::srgb(0.65, 0.80, 0.71)),
                 ));
                 for (title, source, labels) in [
                     (
-                        "OTHER SENSORS  ·  BARS CLAMPED TO 0–1",
+                        "Other sensors",
                         CreatureSignalSource::Sensor,
                         creature_sensor_labels(),
                     ),
                     (
-                        "BRAIN OUTPUTS  ·  BARS CLAMPED TO 0–1",
+                        "Brain outputs",
                         CreatureSignalSource::Output,
                         OutputChannel::ALL
                             .iter()
@@ -8528,6 +8349,237 @@ fn setup_scene(
                         });
                     });
                 }
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: Val::Px(10.0),
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for preference in [CreaturePreference::Diet, CreaturePreference::Temperature] {
+                        row.spawn(Node {
+                            min_width: Val::Px(0.0),
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(140.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(3.0),
+                            ..default()
+                        })
+                        .with_children(|scale| {
+                            scale.spawn((
+                                Text::default(),
+                                panel_text_layout,
+                                ui_font(11.0),
+                                TextColor(Color::srgb(0.80, 0.89, 0.83)),
+                                CreaturePreferenceLabel(preference),
+                            ));
+                            scale
+                                .spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        height: Val::Px(5.0),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
+                                    BorderRadius::all(Val::Px(3.0)),
+                                ))
+                                .with_children(|track| {
+                                    // Labels name the endpoints; colors make the
+                                    // selected position easier to read at a glance.
+                                    let colors = match preference {
+                                        CreaturePreference::Diet => [
+                                            Color::srgb(0.65, 0.35, 0.30),
+                                            Color::srgb(0.64, 0.53, 0.33),
+                                            Color::srgb(0.48, 0.64, 0.35),
+                                            Color::srgb(0.30, 0.68, 0.43),
+                                        ],
+                                        CreaturePreference::Temperature => [
+                                            Color::srgb(0.30, 0.55, 0.72),
+                                            Color::srgb(0.41, 0.66, 0.66),
+                                            Color::srgb(0.76, 0.68, 0.40),
+                                            Color::srgb(0.82, 0.43, 0.29),
+                                        ],
+                                    };
+                                    for color in colors {
+                                        track.spawn((
+                                            Node {
+                                                flex_grow: 1.0,
+                                                flex_basis: Val::Px(0.0),
+                                                height: Val::Percent(100.0),
+                                                ..default()
+                                            },
+                                            BackgroundColor(color),
+                                        ));
+                                    }
+                                    track.spawn((
+                                        Node {
+                                            position_type: PositionType::Absolute,
+                                            display: Display::None,
+                                            width: Val::Px(5.0),
+                                            height: Val::Px(9.0),
+                                            top: Val::Px(-2.0),
+                                            margin: UiRect::left(Val::Px(-2.5)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(Color::srgb(0.83, 0.90, 0.76)),
+                                        BorderRadius::all(Val::Px(2.0)),
+                                        preference,
+                                    ));
+                                });
+                        });
+                    }
+                });
+                card.spawn((
+                    Text::new("TRAITS  ·  1× CENTER  ·  NONLINEAR"),
+                    panel_text_layout,
+                    ui_font(11.0),
+                    TextColor(Color::srgb(0.65, 0.80, 0.71)),
+                ));
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: Val::Px(5.0),
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (index, name) in ["SMELL", "SOUND", "HEARING", "EYE", "BLOOD"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        row.spawn(Node {
+                            min_width: Val::Px(55.0),
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(0.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(3.0),
+                            ..default()
+                        })
+                        .with_children(|cell| {
+                            cell.spawn((
+                                Text::new(name),
+                                panel_text_layout,
+                                ui_font(11.0),
+                                TextColor(Color::srgb(0.65, 0.80, 0.71)),
+                            ));
+                            cell.spawn((
+                                Text::new("--"),
+                                panel_text_layout,
+                                ui_font(12.0),
+                                TextColor(Color::srgb(0.95, 0.98, 0.93)),
+                                CreatureTraitReading(index),
+                            ));
+                            cell.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    height: Val::Px(4.0),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
+                                BorderRadius::all(Val::Px(2.0)),
+                            ))
+                            .with_children(|track| {
+                                track.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: Val::Percent(50.0),
+                                        width: Val::Px(1.0),
+                                        height: Val::Percent(100.0),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.67, 0.76, 0.70)),
+                                ));
+                                track.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        display: Display::None,
+                                        width: Val::Px(5.0),
+                                        height: Val::Px(8.0),
+                                        top: Val::Px(-2.0),
+                                        margin: UiRect::left(Val::Px(-2.5)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.97, 0.73, 0.34)),
+                                    BorderRadius::all(Val::Px(2.0)),
+                                    CreatureTraitMarker(index),
+                                ));
+                            });
+                        });
+                    }
+                });
+                card.spawn((
+                    Text::new("INHERITED MUTATION  ·  DEFAULT AT CENTER  ·  NONLINEAR"),
+                    panel_text_layout,
+                    ui_font(11.0),
+                    TextColor(Color::srgb(0.65, 0.80, 0.71)),
+                ));
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: Val::Px(10.0),
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (name, metric) in [
+                        ("GATE", CreatureMutationMetric::Gate),
+                        ("SCALE", CreatureMutationMetric::Scale),
+                    ] {
+                        row.spawn(Node {
+                            min_width: Val::Px(0.0),
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(140.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(3.0),
+                            ..default()
+                        })
+                        .with_children(|cell| {
+                            cell.spawn((
+                                Text::new(format!("{name}  --")),
+                                panel_text_layout,
+                                ui_font(11.0),
+                                TextColor(Color::srgb(0.80, 0.89, 0.83)),
+                                CreatureMutationReading(metric),
+                            ));
+                            cell.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    height: Val::Px(4.0),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.22, 0.34, 0.29)),
+                                BorderRadius::all(Val::Px(2.0)),
+                            ))
+                            .with_children(|track| {
+                                track.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: Val::Percent(50.0),
+                                        width: Val::Px(1.0),
+                                        height: Val::Percent(100.0),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.67, 0.76, 0.70)),
+                                ));
+                                track.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        display: Display::None,
+                                        width: Val::Px(5.0),
+                                        height: Val::Px(8.0),
+                                        top: Val::Px(-2.0),
+                                        margin: UiRect::left(Val::Px(-2.5)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgb(0.97, 0.73, 0.34)),
+                                    BorderRadius::all(Val::Px(2.0)),
+                                    metric,
+                                ));
+                            });
+                        });
+                    }
+                });
                 card.spawn((
                     Button,
                     Node {
@@ -10687,6 +10739,8 @@ struct CreatureCardData<'w, 's> {
     mutation_markers: Query<'w, 's, (Entity, &'static CreatureMutationMetric)>,
     mutation_readings: Query<'w, 's, (Entity, &'static CreatureMutationReading)>,
     owner_statuses: Query<'w, 's, Entity, With<CreatureOwnerStatus>>,
+    identity_accents: Query<'w, 's, Entity, With<CreatureIdentityAccent>>,
+    accessibility: Option<Res<'w, AccessibilityState>>,
     life_readings: Query<'w, 's, (Entity, &'static CreatureLifeReading)>,
     food_delta_indicators: Query<'w, 's, Entity, With<CreatureFoodDeltaIndicator>>,
     parent_indicators: Query<'w, 's, (Entity, &'static CreatureParentIndicator)>,
@@ -10732,6 +10786,8 @@ fn update_creature_card(
         mutation_markers,
         mutation_readings,
         owner_statuses,
+        identity_accents,
+        accessibility,
         life_readings,
         food_delta_indicators,
         parent_indicators,
@@ -10777,6 +10833,19 @@ fn update_creature_card(
     let (Some(frame), Some(agent)) = (state.latest.as_ref(), selected) else {
         return;
     };
+    if !identity_accents.is_empty() {
+        let palette = accessibility
+            .as_deref()
+            .map_or(ColorPaletteMode::Natural, AccessibilityState::palette);
+        let (color, _) = agent_colors(agent, palette);
+        for entity in &identity_accents {
+            if let Ok(mut accent) = backgrounds.get_mut(entity)
+                && accent.0 != color
+            {
+                accent.0 = color;
+            }
+        }
+    }
     let map_position = (agent.position.is_finite()
         && frame.world_size.is_finite()
         && frame.world_size.x > 0.0
@@ -31128,7 +31197,7 @@ mod terrain_tests {
             0.1, 0.2, 0.1, 0.2, 0.3, 0.6, 0.2, 0.4, 0.1, 0.4, 0.8, 0.3, 0.2, 0.1, 0.4, 0.2,
         ]
         .into();
-        let body = Mesh::from(AGENT_BODY_CAPSULE);
+        let body = creature_body_mesh();
         let wheel = creature_wheel_mesh();
         let vertices = |mesh: &Mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
             VertexAttributeValues::Float32x3(values) => values.clone(),
@@ -31770,9 +31839,9 @@ fn apply_agent_visuals(
     update_agent_part_colors(materials, &record.mouth, mouth_color, mouth_emissive)?;
 
     let nose_transform = Transform {
-        translation: Vec3::new(body_length * 0.63, scale_factor * 0.24, 0.0),
+        translation: Vec3::new(body_length * 0.49, scale_factor * 0.24, 0.0),
         rotation: Quat::IDENTITY,
-        scale: Vec3::splat((scale_factor * 0.34).max(0.05)),
+        scale: Vec3::splat((scale_factor * 0.30).max(0.05)),
     };
     update_part_transform(commands, &record.nose, nose_transform);
     let nose_rgb = Vec3::from_array(visuals.nose_color);
@@ -31840,20 +31909,21 @@ fn apply_agent_visuals(
 
     let hearing = clamp01(agent.trait_modifiers.hearing);
     let ear_scale = Vec3::new(
-        (scale_factor * (0.3 + hearing * 0.35)).max(0.04),
-        (scale_factor * (0.48 + hearing * 0.4)).max(0.05),
-        (scale_factor * (0.32 + hearing * 0.2)).max(0.04),
+        (scale_factor * (0.22 + hearing * 0.26)).max(0.04),
+        (scale_factor * (0.38 + hearing * 0.46)).max(0.05),
+        (scale_factor * (0.19 + hearing * 0.17)).max(0.04),
     );
     let ear_height = body_radius * (0.58 + hearing * 0.1);
-    let ear_offset = body_radius * 0.92;
+    let ear_offset = body_radius * 0.78;
+    let ear_rotation = Quat::from_rotation_z(0.38);
     let ear_left_transform = Transform {
         translation: Vec3::new(-scale_factor * 0.12, ear_height, ear_offset),
-        rotation: Quat::IDENTITY,
+        rotation: ear_rotation,
         scale: ear_scale,
     };
     let ear_right_transform = Transform {
         translation: Vec3::new(-scale_factor * 0.12, ear_height, -ear_offset),
-        rotation: Quat::IDENTITY,
+        rotation: ear_rotation,
         scale: ear_scale,
     };
     update_part_transform(commands, &record.ear_left, ear_left_transform);
@@ -32186,7 +32256,7 @@ fn ground_mesh_samples() -> &'static GroundMeshSamples {
         let mut wheel_transform = wheel_rest_transform(1.0, 1.0);
         wheel_transform.translation = Vec3::ZERO;
         GroundMeshSamples {
-            body: support_mesh(Mesh::from(AGENT_BODY_CAPSULE), body_transform),
+            body: support_mesh(creature_body_mesh(), body_transform),
             wheel: support_mesh(creature_wheel_mesh(), wheel_transform),
             spike: support_mesh(
                 Mesh::from(Cone {
@@ -36360,7 +36430,7 @@ mod tests {
         app.insert_resource(TerrainChunkRegistry::default());
         let mut meshes = Assets::<Mesh>::default();
         let quad = meshes.add(Mesh::from(Rectangle::new(1.0, 1.0)));
-        let body = meshes.add(Mesh::from(AGENT_BODY_CAPSULE));
+        let body = meshes.add(creature_body_mesh());
         app.insert_resource(AgentMeshes {
             base_radius: 1.0,
             body: body.clone(),
