@@ -4289,6 +4289,7 @@ async fn post_step_batch(
     path = "/api/control/step-batches/{batch_id}/advance",
     tag = "control",
     params(("batch_id" = String, Path, description = "Exact retained batch identity")),
+    request_body(content = Option<String>, content_type = "text/plain", description = "Leave empty. Only whitespace is accepted."),
     responses(
         (status = 200, description = "Bounded progress and the last attempted constituent; resume only this identity", body = StepBatchDto),
         (status = 400, body = ErrorResponse),

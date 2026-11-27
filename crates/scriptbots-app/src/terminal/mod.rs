@@ -2664,6 +2664,7 @@ impl LiveTerminalModel<'_> {
                                             base_tick: snapshot.world.tick,
                                             snapshot,
                                             checkpoint_id: id.clone(),
+                                            verification: LabReplayVerification::SavedCut,
                                         }),
                                     CanvasReviewTarget::Narrative { event, .. } => {
                                         handle.event_canvas(event.tick.0)
