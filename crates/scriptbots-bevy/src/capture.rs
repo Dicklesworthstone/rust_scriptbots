@@ -31,7 +31,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::camera::prelude::*;
 use bevy::ecs::system::RunSystemOnce;
-use bevy::math::primitives::{Cone, Rectangle, Sphere, Torus};
+use bevy::math::primitives::{Cone, Rectangle, Sphere};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{

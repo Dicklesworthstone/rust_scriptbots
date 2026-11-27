@@ -30,7 +30,7 @@ use bevy::light::{
     CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
     EnvironmentMapLight, LightProbe,
 };
-use bevy::math::primitives::{Capsule3d, Cone, Rectangle, Sphere, Torus};
+use bevy::math::primitives::{Capsule3d, Cone, Rectangle, Sphere};
 use bevy::mesh::MeshTag;
 use bevy::pbr::prelude::*;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, ScreenSpaceAmbientOcclusion};
@@ -32102,7 +32102,7 @@ fn ground_mesh_samples() -> &'static GroundMeshSamples {
                     .map(Vec3::from_array)
                     .map(|point| transform.transform_point(point))
                     .collect(),
-                _ => panic!("built-in creature mesh must have 3D positions"), // ubs:ignore[rust.ownership.panic-macro] — private helper receives only built-in Capsule3d, Torus and Cone meshes with Float32x3 positions.
+                _ => panic!("creature mesh must have 3D positions"), // ubs:ignore[rust.ownership.panic-macro] — private helper receives only capsule, tire and cone meshes with Float32x3 positions.
             };
             let indices: Vec<usize> = match mesh
                 .indices()
