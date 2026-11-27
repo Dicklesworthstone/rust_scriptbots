@@ -1645,6 +1645,7 @@ type SmoothAgentQuery<'w, 's> = Query<
 fn smooth_agent_poses(
     state: Res<SnapshotState>,
     settings: Option<Res<AgentMotionSettings>>,
+    cover: Option<Res<terrain_cover::Cover>>,
     mut agents: SmoothAgentQuery<'_, '_>,
 ) {
     let paused = state
@@ -1672,18 +1673,16 @@ fn smooth_agent_poses(
                     spike_extension: pose.spike_length.max(0.0),
                     ..*footprint
                 };
-                display.rotation = terrain_agent_rotation(
+                let surface = ContactSurface::near_creature(
                     &snapshot.terrain_height,
+                    cover.as_deref(),
                     pose.position,
-                    pose.heading,
-                    footprint.radius,
-                );
-                display.translation.y = terrain_footprint_height(
-                    &snapshot.terrain_height,
-                    pose.position,
-                    display.rotation,
                     footprint,
                 );
+                display.rotation =
+                    terrain_agent_rotation(surface, pose.position, pose.heading, footprint.radius);
+                display.translation.y =
+                    terrain_footprint_height(surface, pose.position, display.rotation, footprint);
             }
         }
         display.previous_target = *target;
@@ -10368,6 +10367,7 @@ pub(crate) fn sync_world(
     mut appearance: Option<ResMut<AppearanceTable>>,
     mut appearance_materials: Option<ResMut<Assets<AppearanceMaterial>>>,
     mut appearance_buffers: Option<ResMut<Assets<ShaderStorageBuffer>>>,
+    cover: Option<Res<terrain_cover::Cover>>,
 ) {
     let Some(snapshot) = state.latest.as_ref() else {
         return;
@@ -10519,6 +10519,7 @@ pub(crate) fn sync_world(
     };
     if let Err(error) = sync_agents(
         snapshot,
+        cover.as_deref(),
         &mut commands,
         &mut registry,
         agent_meshes.as_ref(),
@@ -27452,7 +27453,7 @@ mod terrain_tests {
                 agent.position = Vec2::new(x, y);
                 for heading in [0.0, 0.8, -1.7, 2.4] {
                     agent.heading = heading;
-                    let (root, rotation) = agent_surface_pose(&snapshot, &agent);
+                    let (root, rotation) = agent_surface_pose(&snapshot, &agent, None);
                     for breathing in [1.0 - BODY_IDLE_AMPLITUDE, 1.0 + BODY_IDLE_AMPLITUDE] {
                         for triangle in indices.as_chunks::<3>().0 {
                             let [a, b, c] = triangle.map(|i| {
@@ -28000,7 +28001,7 @@ mod terrain_tests {
                 agent.position = Vec2::new(x, y);
                 for heading in [0.0, 0.8, -1.7, 2.4] {
                     agent.heading = heading;
-                    let (root, rotation) = agent_surface_pose(&snapshot, &agent);
+                    let (root, rotation) = agent_surface_pose(&snapshot, &agent, None);
                     for part in &parts {
                         for tri in indices.as_chunks::<3>().0 {
                             let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
@@ -30333,7 +30334,7 @@ mod terrain_tests {
         agent.spike_length = 0.0;
         for heading in [0.0, 0.8, -1.7, std::f32::consts::PI] {
             agent.heading = heading;
-            let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+            let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
             assert!((rotation * Vec3::Y).distance(expected_up) < 1e-4);
             let forward = rotation * Vec3::X;
             let horizontal = Vec2::new(forward.x, -forward.z).normalize();
@@ -30376,7 +30377,7 @@ mod terrain_tests {
         let mut agent = sample_agent_visual();
         agent.position = Vec2::splat(150.0);
         agent.spike_length = 0.0;
-        let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+        let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
         let target = AgentPoseTarget {
             translation,
             rotation,
@@ -30476,7 +30477,7 @@ mod terrain_tests {
         let expected = {
             let state = app.world().resource::<SnapshotState>();
             let snapshot = state.latest.as_ref().unwrap();
-            agent_surface_pose(snapshot, &snapshot.agents[0])
+            agent_surface_pose(snapshot, &snapshot.agents[0], None)
         };
         app.update();
         let record = &app.world().resource::<AgentRegistry>().records[&AgentUid(1)];
@@ -30577,7 +30578,7 @@ mod terrain_tests {
                     for heading in [0.0, 0.8, -1.7, 2.4] {
                         agent.position = position;
                         agent.heading = heading;
-                        let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+                        let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
                         *app.world_mut().get_mut::<Transform>(root).unwrap() =
                             Transform::from_translation(translation).with_rotation(rotation);
                         app.update();
@@ -30608,7 +30609,10 @@ mod terrain_tests {
                                 *joint,
                                 rotation,
                                 position,
-                                &snapshot.terrain_height,
+                                ContactSurface {
+                                    field: &snapshot.terrain_height,
+                                    exterior: None,
+                                },
                                 |offset| {
                                     let at = position + Vec2::new(offset.x, -offset.z);
                                     let height = sample_height_world(
@@ -30948,7 +30952,7 @@ mod terrain_tests {
             for heading in [0.0, 0.8, -1.7] {
                 agent.position = position;
                 agent.heading = heading;
-                let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+                let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
                 *app.world_mut().get_mut::<Transform>(root).unwrap() =
                     Transform::from_translation(translation).with_rotation(rotation);
                 app.update();
@@ -31043,7 +31047,7 @@ mod terrain_tests {
                     for heading in [0.0_f32, 0.8, -1.7, 2.4] {
                         agent.position = Vec2::new(x, y);
                         agent.heading = heading;
-                        let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+                        let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
                         *app.world_mut().get_mut::<Transform>(root).unwrap() =
                             Transform::from_translation(translation).with_rotation(rotation);
                         app.update();
@@ -31056,7 +31060,10 @@ mod terrain_tests {
                                     .with_scale(Vec3::splat(snapshot.agent_radius)),
                                 rotation,
                                 agent.position,
-                                &snapshot.terrain_height,
+                                ContactSurface {
+                                    field: &snapshot.terrain_height,
+                                    exterior: None,
+                                },
                                 |offset| {
                                     let at = agent.position + Vec2::new(offset.x, -offset.z);
                                     let ground = sample_height_world(
@@ -31134,7 +31141,7 @@ mod terrain_tests {
             agent.position = position;
             for heading in [0.0, 0.8, -1.7, 2.4] {
                 agent.heading = heading;
-                let (root, rotation) = agent_surface_pose(&snapshot, &agent);
+                let (root, rotation) = agent_surface_pose(&snapshot, &agent, None);
                 let parts = std::iter::once((&body_vertices, body_transform)).chain(
                     [-1.0, 1.0].map(|side| {
                         (
@@ -31232,7 +31239,7 @@ mod terrain_tests {
         previous.tick = 1;
         previous.agents[0].spike_length = 9.0;
         explicit_test_motion(&previous, &mut snapshot, 0.5);
-        let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
+        let (translation, rotation) = agent_surface_pose(&snapshot, &agent, None);
         let target = AgentPoseTarget {
             translation,
             rotation,
@@ -31331,15 +31338,25 @@ fn compute_tile_slope(terrain: &TerrainHeightSnapshot, x: u32, z: u32) -> f32 {
         * 0.25
 }
 
+struct AgentScene<'a> {
+    snapshot: &'a WorldSnapshot,
+    palette: ColorPaletteMode,
+    cover: Option<&'a terrain_cover::Cover>,
+}
+
 fn spawn_agent_entity(
     agent: &AgentVisual,
-    snapshot: &WorldSnapshot,
+    scene: &AgentScene<'_>,
     commands: &mut Commands,
     meshes: &AgentMeshes,
     materials: &mut AgentMaterialAccess<'_>,
-    palette: ColorPaletteMode,
 ) -> Result<AgentRecord> {
-    let (translation, rotation) = agent_surface_pose(snapshot, agent);
+    let AgentScene {
+        snapshot,
+        palette,
+        cover,
+    } = *scene;
+    let (translation, rotation) = agent_surface_pose(snapshot, agent, cover);
     let footprint = agent_ground_footprint(snapshot, agent);
     let root_transform = Transform::from_translation(translation).with_rotation(rotation);
     let target = AgentPoseTarget {
@@ -31611,39 +31628,27 @@ fn spawn_agent_entity(
         eyes,
     };
 
-    apply_agent_visuals(
-        &record, agent, snapshot, commands, materials, meshes, palette,
-    )?;
+    apply_agent_visuals(&record, agent, scene, commands, materials, meshes)?;
     Ok(record)
-}
-
-fn update_agent_entity(
-    record: &AgentRecord,
-    agent: &AgentVisual,
-    snapshot: &WorldSnapshot,
-    commands: &mut Commands,
-    materials: &mut AgentMaterialAccess<'_>,
-    meshes: &AgentMeshes,
-    palette: ColorPaletteMode,
-) -> Result<()> {
-    apply_agent_visuals(
-        record, agent, snapshot, commands, materials, meshes, palette,
-    )
 }
 
 fn apply_agent_visuals(
     record: &AgentRecord,
     agent: &AgentVisual,
-    snapshot: &WorldSnapshot,
+    scene: &AgentScene<'_>,
     commands: &mut Commands,
     materials: &mut AgentMaterialAccess<'_>,
     meshes: &AgentMeshes,
-    palette: ColorPaletteMode,
 ) -> Result<()> {
     use std::f32::consts::FRAC_PI_2;
 
+    let AgentScene {
+        snapshot,
+        palette,
+        cover,
+    } = *scene;
     let visuals = canonical_agent_visual_params(agent);
-    let (translation, rotation) = agent_surface_pose(snapshot, agent);
+    let (translation, rotation) = agent_surface_pose(snapshot, agent, cover);
     let footprint = agent_ground_footprint(snapshot, agent);
     let root_transform = Transform::from_translation(translation).with_rotation(rotation);
     let target = AgentPoseTarget {
@@ -31992,6 +31997,7 @@ fn apply_agent_visuals(
 
 fn sync_agents(
     snapshot: &WorldSnapshot,
+    cover: Option<&terrain_cover::Cover>,
     commands: &mut Commands,
     registry: &mut AgentRegistry,
     meshes: &AgentMeshes,
@@ -32016,13 +32022,16 @@ fn sync_agents(
 
     // Retire before allocating replacements so a population turnover can reuse
     // its slots without temporarily doubling the resident appearance storage.
+    let scene = AgentScene {
+        snapshot,
+        palette,
+        cover,
+    };
     for agent in &snapshot.agents {
         if let Some(record) = registry.records.get_mut(&agent.uid) {
-            update_agent_entity(
-                record, agent, snapshot, commands, materials, meshes, palette,
-            )?;
+            apply_agent_visuals(record, agent, &scene, commands, materials, meshes)?;
         } else {
-            let record = spawn_agent_entity(agent, snapshot, commands, meshes, materials, palette)?;
+            let record = spawn_agent_entity(agent, &scene, commands, meshes, materials)?;
             registry.records.insert(agent.uid, record);
         }
     }
@@ -32056,17 +32065,17 @@ fn spike_visual_transform(radius: f32, extension: f32) -> Transform {
 /// Orient the model's up axis to a locally averaged surface normal, while
 /// retaining the simulation heading when projected onto the horizontal plane.
 fn terrain_agent_rotation(
-    terrain: &TerrainHeightSnapshot,
+    surface: ContactSurface<'_>,
     position: Vec2,
     heading: f32,
     radius: f32,
 ) -> Quat {
     let distance = (radius * 0.5).max(1.0);
-    let dx = (sample_height_world(terrain, position + Vec2::X * distance, TERRAIN_HEIGHT_SCALE)
-        - sample_height_world(terrain, position - Vec2::X * distance, TERRAIN_HEIGHT_SCALE))
+    let dx = (surface.height(position + Vec2::X * distance)
+        - surface.height(position - Vec2::X * distance))
         / (2.0 * distance);
-    let dy = (sample_height_world(terrain, position + Vec2::Y * distance, TERRAIN_HEIGHT_SCALE)
-        - sample_height_world(terrain, position - Vec2::Y * distance, TERRAIN_HEIGHT_SCALE))
+    let dy = (surface.height(position + Vec2::Y * distance)
+        - surface.height(position - Vec2::Y * distance))
         / (2.0 * distance);
     let (sin, cos) = heading.sin_cos();
     let forward = Vec3::new(cos, dx * cos + dy * sin, -sin).normalize_or_zero();
@@ -32077,6 +32086,43 @@ fn terrain_agent_rotation(
         return Quat::from_rotation_y(heading);
     }
     Quat::from_mat3(&Mat3::from_cols(forward, up, right))
+}
+
+#[derive(Clone, Copy)]
+struct ContactSurface<'a> {
+    field: &'a TerrainHeightSnapshot,
+    exterior: Option<&'a terrain_cover::Cover>,
+}
+
+impl<'a> ContactSurface<'a> {
+    fn near_creature(
+        field: &'a TerrainHeightSnapshot,
+        exterior: Option<&'a terrain_cover::Cover>,
+        position: Vec2,
+        footprint: AgentGroundFootprint,
+    ) -> Self {
+        let reach = footprint.radius * 3.0 + footprint.spike_extension;
+        let extent = field.dims.as_vec2() * field.cell_size.max(1) as f32;
+        let near_edge = position.min_element() < reach || (extent - position).min_element() < reach;
+        Self {
+            field,
+            exterior: exterior.filter(|_| near_edge),
+        }
+    }
+
+    fn height(self, position: Vec2) -> f32 {
+        self.exterior
+            .and_then(|exterior| exterior.outside_height(position))
+            .unwrap_or_else(|| sample_height_world(self.field, position, TERRAIN_HEIGHT_SCALE))
+    }
+
+    fn height_cached(self, position: Vec2, cache: &mut HashMap<UVec2, f32>) -> f32 {
+        self.exterior
+            .and_then(|exterior| exterior.outside_height(position))
+            .unwrap_or_else(|| {
+                sample_height_world_cached(self.field, position, TERRAIN_HEIGHT_SCALE, cache)
+            })
+    }
 }
 
 struct GroundSupportMesh {
@@ -32171,9 +32217,10 @@ fn include_ground_mesh(
     transform: Transform,
     rotation: Quat,
     position: Vec2,
-    terrain: &TerrainHeightSnapshot,
+    surface: ContactSurface<'_>,
     mut include: impl FnMut(Vec3),
 ) {
+    let terrain = surface.field;
     let cell = terrain.cell_size.max(1) as f32 / TERRAIN_SUBDIVISIONS as f32;
     let offsets: Vec<Vec3> = mesh
         .vertices
@@ -32186,6 +32233,9 @@ fn include_ground_mesh(
         .collect();
     for &point in &offsets {
         include(point);
+    }
+    if let Some(exterior) = surface.exterior {
+        include_exterior_contacts(exterior, position, &offsets, &mesh.faces, &mut include);
     }
     // A triangle is convex. If all projected mesh vertices lie in one
     // terrain triangle, every mesh face does too, and vertex support is exact
@@ -32246,6 +32296,68 @@ fn include_ground_mesh(
     }
 }
 
+/// The exterior uses radial strips. Their diagonals and spoke edges do not
+/// coincide with the regular field grid. Clip mesh faces against those actual
+/// triangles to include the remaining extrema of both planar surfaces.
+fn include_exterior_contacts(
+    exterior: &terrain_cover::Cover,
+    position: Vec2,
+    offsets: &[Vec3],
+    faces: &[[usize; 3]],
+    mut include: impl FnMut(Vec3),
+) {
+    let project = |offset: Vec3| Vec2::new(offset.x, offset.z);
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for &offset in offsets {
+        let point = Vec2::new(offset.x, -offset.z) + position;
+        min = min.min(point);
+        max = max.max(point);
+    }
+    let mut clipped = Vec::new();
+    let mut scratch = Vec::new();
+    exterior.for_each_exterior_triangle(min, max, |ground| {
+        let [a, b, c] = ground.map(|point| Vec2::new(point.x - position.x, position.y - point.z));
+        let lower = a.min(b).min(c);
+        let upper = a.max(b).max(c);
+        let winding = (b - a).perp_dot(c - a).signum();
+        let sides = [(a, b - a), (b, c - b), (c, a - c)];
+        for &[p, q, r] in faces {
+            let [p, q, r] = [offsets[p], offsets[q], offsets[r]];
+            let [x, y, z] = [p, q, r].map(project);
+            if (x.max(y).max(z).cmplt(lower) | x.min(y).min(z).cmpgt(upper)).any() {
+                continue;
+            }
+            clipped.clear();
+            clipped.extend([p, q, r]);
+            for (start, edge) in sides {
+                scratch.clear();
+                let Some(&last) = clipped.last() else { break };
+                let distance = |point| winding * edge.perp_dot(project(point) - start);
+                let mut previous = last;
+                let mut previous_distance = distance(previous);
+                for &point in &clipped {
+                    let current = distance(point);
+                    if (current >= 0.0) != (previous_distance >= 0.0) {
+                        scratch.push(
+                            previous.lerp(point, previous_distance / (previous_distance - current)),
+                        );
+                    }
+                    if current >= 0.0 {
+                        scratch.push(point);
+                    }
+                    previous = point;
+                    previous_distance = current;
+                }
+                std::mem::swap(&mut clipped, &mut scratch);
+            }
+            for &offset in &clipped {
+                include(offset);
+            }
+        }
+    });
+}
+
 fn wheel_rest_transform(radius: f32, side: f32) -> Transform {
     // Turn the mesh's local Y axle across the chassis.
     Transform {
@@ -32291,23 +32403,33 @@ impl TerrainSupportSurface {
 /// until the body, wheel or supporting terrain changes.
 fn conform_agent_wheels(
     state: Res<SnapshotState>,
+    cover: Option<Res<terrain_cover::Cover>>,
     roots: Query<(Ref<Transform>, Ref<AgentGroundFootprint>), With<AgentDisplayPose>>,
     mut wheels: Query<(Ref<WheelGroundContact>, &mut Transform), Without<AgentDisplayPose>>,
     mut previous_surface: Local<Option<TerrainSupportSurface>>,
+    mut previous_exterior: Local<Option<AssetId<Mesh>>>,
 ) {
     let Some(snapshot) = &state.latest else {
         *previous_surface = None;
+        *previous_exterior = None;
         return;
     };
     let terrain = &snapshot.terrain_height;
     let origin = snapshot.world_size * 0.5;
     let surface_changed = TerrainSupportSurface::refresh(&mut previous_surface, snapshot);
+    let exterior = cover.as_deref();
+    let landscape_mesh = exterior.and_then(terrain_cover::Cover::landscape_mesh_id);
+    let exterior_changed = *previous_exterior != landscape_mesh;
+    *previous_exterior = landscape_mesh;
     let mut heights = HashMap::new();
     for (contact, mut wheel) in &mut wheels {
         let Ok((root, footprint)) = roots.get(contact.root) else {
             continue;
         };
+        let position = Vec2::new(root.translation.x + origin.x, origin.y - root.translation.z);
+        let surface = ContactSurface::near_creature(terrain, exterior, position, *footprint);
         if !surface_changed
+            && !(exterior_changed && surface.exterior.is_some())
             && !root.is_changed()
             && !footprint.is_changed()
             && !contact.is_changed()
@@ -32316,7 +32438,6 @@ fn conform_agent_wheels(
             continue;
         }
         let radius = footprint.radius;
-        let position = Vec2::new(root.translation.x + origin.x, origin.y - root.translation.z);
         let mut target = wheel_rest_transform(radius, contact.side);
         let mut support = f32::NEG_INFINITY;
         include_ground_mesh(
@@ -32324,17 +32445,10 @@ fn conform_agent_wheels(
             Transform::from_translation(target.translation).with_scale(Vec3::splat(radius)),
             root.rotation,
             position,
-            terrain,
+            surface,
             |offset| {
                 let point = position + Vec2::new(offset.x, -offset.z);
-                support = support.max(
-                    sample_height_world_cached(
-                        &snapshot.terrain_height,
-                        point,
-                        TERRAIN_HEIGHT_SCALE,
-                        &mut heights,
-                    ) - offset.y,
-                );
+                support = support.max(surface.height_cached(point, &mut heights) - offset.y);
             },
         );
         if support.is_finite() {
@@ -32387,7 +32501,7 @@ fn conform_wheel_joints(
 /// rendered heightfield. The finite support set is deliberately bounded; it
 /// is not a proof against every peak between samples.
 fn terrain_footprint_height(
-    terrain: &TerrainHeightSnapshot,
+    surface: ContactSurface<'_>,
     position: Vec2,
     rotation: Quat,
     footprint: AgentGroundFootprint,
@@ -32397,9 +32511,7 @@ fn terrain_footprint_height(
     let mut heights = HashMap::new();
     let mut include = |offset: Vec3| {
         let sample = position + Vec2::new(offset.x, -offset.z);
-        let height =
-            sample_height_world_cached(terrain, sample, TERRAIN_HEIGHT_SCALE, &mut heights)
-                - offset.y;
+        let height = surface.height_cached(sample, &mut heights) - offset.y;
         required = required.max(height);
     };
     // Sample the lower capsule surface, including the rounded ends. Its
@@ -32437,7 +32549,7 @@ fn terrain_footprint_height(
         Transform::from_scale(Vec3::splat(radius)),
         rotation,
         position,
-        terrain,
+        surface,
         &mut include,
     );
     for side in [-1.0, 1.0] {
@@ -32447,7 +32559,7 @@ fn terrain_footprint_height(
             Transform::from_translation(center).with_scale(Vec3::splat(radius)),
             rotation,
             position,
-            terrain,
+            surface,
             &mut include,
         );
     }
@@ -32463,34 +32575,30 @@ fn terrain_footprint_height(
         spike_transform,
         rotation,
         position,
-        terrain,
+        surface,
         &mut include,
     );
     required
 }
 
-fn agent_surface_pose(snapshot: &WorldSnapshot, agent: &AgentVisual) -> (Vec3, Quat) {
+fn agent_surface_pose(
+    snapshot: &WorldSnapshot,
+    agent: &AgentVisual,
+    cover: Option<&terrain_cover::Cover>,
+) -> (Vec3, Quat) {
     let half = snapshot.world_size * 0.5;
     let footprint = agent_ground_footprint(snapshot, agent);
-    let rotation = terrain_agent_rotation(
-        &snapshot.terrain_height,
-        agent.position,
-        agent.heading,
-        footprint.radius,
-    );
-    let ground_height = terrain_footprint_height(
-        &snapshot.terrain_height,
-        agent.position,
-        rotation,
-        footprint,
-    );
+    let surface =
+        ContactSurface::near_creature(&snapshot.terrain_height, cover, agent.position, footprint);
+    let rotation = terrain_agent_rotation(surface, agent.position, agent.heading, footprint.radius);
+    let ground_height = terrain_footprint_height(surface, agent.position, rotation, footprint);
     let x = agent.position.x - half.x;
     let z = half.y - agent.position.y;
     (Vec3::new(x, ground_height, z), rotation)
 }
 
 fn agent_translation(snapshot: &WorldSnapshot, agent: &AgentVisual) -> Vec3 {
-    agent_surface_pose(snapshot, agent).0
+    agent_surface_pose(snapshot, agent, None).0
 }
 #[cfg(test)]
 fn terrain_kind_color(kind: TerrainKind) -> [f32; 3] {
@@ -36331,7 +36439,10 @@ mod tests {
             let root = app.world().resource::<AgentRegistry>().records[&agent.uid].root;
             let transform = app.world().entity(root).get::<Transform>().unwrap();
             assert_eq!(transform.translation, agent_translation(snapshot, agent));
-            assert_eq!(transform.rotation, agent_surface_pose(snapshot, agent).1);
+            assert_eq!(
+                transform.rotation,
+                agent_surface_pose(snapshot, agent, None).1
+            );
         }
 
         // Multiple presentation repaints on unchanged snapshot tick do not advance tick

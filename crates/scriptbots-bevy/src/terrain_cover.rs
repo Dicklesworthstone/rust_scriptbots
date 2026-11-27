@@ -13,7 +13,8 @@ const LANDSCAPE_RINGS: [f32; 27] = [
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Cover>().add_systems(
         Update,
-        sync.after(sync_world)
+        sync.after(lab_workflows::update)
+            .before(sync_world)
             .before(sync_far_terrain_color)
             .before(apply_tier_to_terrain_detail),
     );
@@ -43,6 +44,21 @@ impl Cover {
 
     pub(super) fn outside_height(&self, world_position: Vec2) -> Option<f32> {
         self.landscape.as_ref()?.surface.height(world_position)
+    }
+
+    pub(super) fn landscape_mesh_id(&self) -> Option<AssetId<Mesh>> {
+        self.landscape.as_ref().map(|landscape| landscape.mesh.id())
+    }
+
+    pub(super) fn for_each_exterior_triangle(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        visit: impl FnMut([Vec3; 3]),
+    ) {
+        if let Some(landscape) = &self.landscape {
+            landscape.surface.for_each_triangle(min, max, visit);
+        }
     }
 
     fn remove_assets(
@@ -302,6 +318,69 @@ struct LandscapeSurface {
 }
 
 impl LandscapeSurface {
+    /// Visit triangles in the concentric strips that can overlap a footprint.
+    /// Columns are derived from the same radial projection as the height query.
+    fn for_each_triangle(&self, min: Vec2, max: Vec2, mut visit: impl FnMut([Vec3; 3])) {
+        let half = self.extent * 0.5;
+        let min = min - half;
+        let max = max - half;
+        let width = 2 * self.edge.element_sum() as usize;
+        let x = self.edge.x as usize;
+        let y = self.edge.y as usize;
+        for (axis, positive, first_column, reversed) in [
+            (1, false, 0, false),
+            (0, true, x, false),
+            (1, true, x + y, true),
+            (0, false, 2 * x + y, true),
+        ] {
+            let (near, far) = if positive {
+                (min[axis] - half[axis], max[axis] - half[axis])
+            } else {
+                (-max[axis] - half[axis], -min[axis] - half[axis])
+            };
+            if far <= 0.0 {
+                continue;
+            }
+            let tangent = 1 - axis;
+            let count = self.edge[tangent] as f32;
+            let project = |value: f32, distance: f32| {
+                let projected = (value / (half[tangent] + distance)).clamp(-1.0, 1.0);
+                (1.0 + if reversed { -projected } else { projected }) * 0.5 * count
+            };
+            for (layer, pair) in LANDSCAPE_RINGS.windows(2).enumerate() {
+                let inner = pair[0].max(near);
+                let outer = pair[1].min(far);
+                if inner > outer {
+                    continue;
+                }
+                let columns = [
+                    project(min[tangent], inner),
+                    project(min[tangent], outer),
+                    project(max[tangent], inner),
+                    project(max[tangent], outer),
+                ];
+                let start = columns.iter().copied().fold(count, f32::min).floor() as usize;
+                let end = columns.iter().copied().fold(0.0, f32::max).ceil() as usize;
+                for column in first_column + start..first_column + end {
+                    let next = (column + 1) % width;
+                    let inner = layer * width;
+                    let [a, b, c, d] = [
+                        inner + column,
+                        inner + column + width,
+                        inner + next,
+                        inner + next + width,
+                    ]
+                    .map(|index| {
+                        let [x, y, z] = self.positions[index];
+                        Vec3::new(x + self.world_center.x, y, self.world_center.y - z)
+                    });
+                    visit([a, b, c]);
+                    visit([c, b, d]);
+                }
+            }
+        }
+    }
+
     fn height(&self, world_position: Vec2) -> Option<f32> {
         let half = self.extent * 0.5;
         let relative = world_position - half;
@@ -929,9 +1008,180 @@ mod tests {
                 "{world:?}: {height} != {}",
                 point.y
             );
+            let expected = [a, b, c]
+                .map(|p| Vec3::new(p.x + input.size.x * 0.5, p.y, input.size.y * 0.5 - p.z));
+            let mut found = false;
+            surface.for_each_triangle(world - Vec2::ONE, world + Vec2::ONE, |candidate| {
+                found |= candidate == expected;
+            });
+            assert!(
+                found,
+                "footprint lookup omitted a rendered triangle at {world:?}"
+            );
         }
         assert_eq!(surface.height(input.size * 0.5), None);
         assert_eq!(surface.height(Vec2::splat(-10000.0)), None);
+    }
+
+    #[test]
+    fn displayed_wheels_meet_rendered_ground_across_the_perimeter() {
+        let input = hillside();
+        let mut snapshot = super::terrain_tests::sample_world_snapshot();
+        snapshot.world_size = input.size;
+        snapshot.world_seed = Some(input.seed);
+        snapshot.terrain_height = input.terrain;
+        snapshot.agent_radius = 10.0;
+        let mut agent = super::terrain_tests::sample_agent_visual();
+        agent.spike_length = 8.0;
+        let footprint = agent_ground_footprint(&snapshot, &agent);
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<TerrainMaterial>>()
+            .init_resource::<AccessibilityState>()
+            .insert_resource(SnapshotState {
+                latest: Some(snapshot.clone()),
+                ..default()
+            });
+        install(&mut app);
+        app.add_systems(Update, conform_agent_wheels.after(sync));
+        let target = AgentPoseTarget {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            tick: snapshot.tick,
+        };
+        let root = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                AgentDisplayPose {
+                    translation: target.translation,
+                    rotation: target.rotation,
+                    previous_target: target,
+                },
+                footprint,
+            ))
+            .id();
+        let wheels = [-1.0, 1.0].map(|side| {
+            app.world_mut()
+                .spawn((Transform::default(), WheelGroundContact { root, side }))
+                .id()
+        });
+        app.update();
+
+        // Pin a lip on one half of the vista and a drop on the other. Edit
+        // both copies of the actual mesh positions while preserving the seam.
+        app.world_mut()
+            .resource_scope(|world, mut cover: Mut<Cover>| {
+                let landscape = cover.landscape.as_mut().unwrap();
+                let columns = 2 * landscape.surface.edge.element_sum() as usize;
+                for (strip, points) in landscape
+                    .surface
+                    .positions
+                    .chunks_exact_mut(columns)
+                    .enumerate()
+                {
+                    let offset = LANDSCAPE_RINGS[strip].min(30.0) * 0.30;
+                    for point in points {
+                        point[1] += offset.copysign(point[0]);
+                    }
+                }
+                world
+                    .resource_mut::<Assets<Mesh>>()
+                    .get_mut(&landscape.mesh)
+                    .unwrap()
+                    .insert_attribute(
+                        Mesh::ATTRIBUTE_POSITION,
+                        landscape.surface.positions.clone(),
+                    );
+            });
+
+        let size = snapshot.world_size;
+        let mut exterior_supported = [false; 8];
+        let mut exterior_rises_above_clamp = false;
+        let mut exterior_drops_below_clamp = false;
+        for (index, position) in [
+            Vec2::new(1.0, 87.0),
+            Vec2::new(size.x - 1.0, 87.0),
+            Vec2::new(143.0, 1.0),
+            Vec2::new(143.0, size.y - 1.0),
+            Vec2::ONE,
+            Vec2::new(size.x - 1.0, 1.0),
+            size - Vec2::ONE,
+            Vec2::new(1.0, size.y - 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for heading in [0.0, 0.9, 1.7, 3.1] {
+                agent.position = position;
+                agent.heading = heading;
+                let cover = app.world().resource::<Cover>();
+                let (translation, rotation) = agent_surface_pose(&snapshot, &agent, Some(cover));
+                assert_eq!(translation.x, position.x - size.x * 0.5);
+                assert_eq!(translation.z, size.y * 0.5 - position.y);
+                let forward = rotation * Vec3::X;
+                assert!(
+                    Vec2::new(forward.x, -forward.z)
+                        .normalize()
+                        .distance(Vec2::new(heading.cos(), heading.sin()))
+                        < 1e-5
+                );
+                let root_transform =
+                    Transform::from_translation(translation).with_rotation(rotation);
+                *app.world_mut().get_mut::<Transform>(root).unwrap() = root_transform;
+                app.update();
+
+                let cover = app.world().resource::<Cover>();
+                for wheel in wheels {
+                    let wheel = app.world().get::<Transform>(wheel).unwrap();
+                    let tire = &ground_mesh_samples().wheel;
+                    let points: Vec<_> = tire
+                        .vertices
+                        .iter()
+                        .map(|&point| {
+                            root_transform
+                                .transform_point(wheel.translation + point * footprint.radius)
+                        })
+                        .collect();
+                    let mut minimum = f32::INFINITY;
+                    let mut exterior_minimum = f32::INFINITY;
+                    for &[a, b, c] in &tire.faces {
+                        for u in 0..=4 {
+                            for v in 0..=4 - u {
+                                let point = points[a]
+                                    + (points[b] - points[a]) * (u as f32 / 4.0)
+                                    + (points[c] - points[a]) * (v as f32 / 4.0);
+                                let at = Vec2::new(point.x + size.x * 0.5, size.y * 0.5 - point.z);
+                                let field = sample_height_world(
+                                    &snapshot.terrain_height,
+                                    at,
+                                    TERRAIN_HEIGHT_SCALE,
+                                );
+                                let exterior = cover.outside_height(at);
+                                let clearance = point.y - exterior.unwrap_or(field);
+                                minimum = minimum.min(clearance);
+                                if let Some(height) = exterior {
+                                    exterior_minimum = exterior_minimum.min(clearance);
+                                    exterior_rises_above_clamp |= height > field + 0.05;
+                                    exterior_drops_below_clamp |= height < field - 0.05;
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        (-0.005..=0.10).contains(&minimum),
+                        "tire clearance {minimum} at {position:?}, heading {heading}"
+                    );
+                    exterior_supported[index] |= exterior_minimum <= 0.10;
+                }
+            }
+        }
+        assert!(exterior_supported.into_iter().all(|supported| supported));
+        assert!(
+            exterior_rises_above_clamp && exterior_drops_below_clamp,
+            "fixture must include both climbing and descending exterior terrain"
+        );
     }
 
     #[test]
