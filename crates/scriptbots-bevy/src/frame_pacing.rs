@@ -1,6 +1,6 @@
 //! Opt-in CPU-side frame timing for the native renderer.
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use super::*;
 use bevy::render::{
@@ -8,6 +8,7 @@ use bevy::render::{
     graph::CameraDriverLabel,
     pipelined_rendering::RenderExtractApp,
     render_graph::{Node, NodeRunError, RenderGraph, RenderGraphContext, RenderLabel},
+    render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
     renderer::{RenderContext, render_system},
     view::prepare_windows,
 };
@@ -190,11 +191,34 @@ fn mark_graph_end(mut timing: ResMut<RenderTiming>) {
     timing.render_system_end = Instant::now();
 }
 
-fn report_render_frame(timing: Res<RenderTiming>) {
+fn report_render_frame(
+    timing: Res<RenderTiming>,
+    pipelines: Res<PipelineCache>,
+    mut ready: Local<Vec<bool>>,
+) {
     let scheduled = timing.began.duration_since(timing.extracted);
     let finished = Instant::now();
     let rendering = finished.duration_since(timing.began);
-    if scheduled + rendering >= SLOW_FRAME {
+    let slow = scheduled + rendering >= SLOW_FRAME;
+    let mut newly_ready = BTreeMap::new();
+    for (index, pipeline) in pipelines.pipelines().enumerate() {
+        let is_ready = matches!(pipeline.state, CachedPipelineState::Ok(_));
+        if slow && is_ready && !ready.get(index).copied().unwrap_or(false) {
+            let label = match &pipeline.descriptor {
+                PipelineDescriptor::RenderPipelineDescriptor(desc) => desc.label.as_deref(),
+                PipelineDescriptor::ComputePipelineDescriptor(desc) => desc.label.as_deref(),
+            };
+            *newly_ready
+                .entry(label.unwrap_or("(unlabeled)"))
+                .or_insert(0) += 1;
+        }
+        if index == ready.len() {
+            ready.push(is_ready);
+        } else {
+            ready[index] = is_ready;
+        }
+    }
+    if slow {
         let cameras_done = timing.cameras_done.get().copied();
         info!(
             frame = timing.frame.sequence,
@@ -211,6 +235,8 @@ fn report_render_frame(timing: Res<RenderTiming>) {
                 cameras_done.map(|end| millis(timing.render_system_end.duration_since(end))),
             graph_present_ms = millis(timing.render_system_end.duration_since(timing.graph_start)),
             post_graph_ms = millis(finished.duration_since(timing.render_system_end)),
+            new_pipelines = ?newly_ready,
+            waiting_pipelines = pipelines.waiting_pipelines().count(),
             "Frame render stages"
         );
     }
