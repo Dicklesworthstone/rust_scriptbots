@@ -4,6 +4,11 @@ use super::*;
 
 const CHUNK_SIDE: u32 = 16;
 const SCATTER_PER_CELL: u32 = 6;
+const LANDSCAPE_RINGS: [f32; 27] = [
+    0.0, 16.0, 38.0, 68.0, 108.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0, 1150.0,
+    1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0, 5230.0, 5950.0,
+    6760.0,
+];
 
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Cover>().add_systems(
@@ -20,13 +25,24 @@ pub(super) struct Cover {
     revision: Option<u64>,
     chunks: Vec<(Entity, Handle<Mesh>)>,
     material: Option<Handle<StandardMaterial>>,
-    landscape: Option<(Entity, Handle<Mesh>, Handle<TerrainMaterial>)>,
+    landscape: Option<Landscape>,
     landscape_cover: Option<(Entity, Handle<Mesh>)>,
+}
+
+struct Landscape {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    material: Handle<TerrainMaterial>,
+    surface: LandscapeSurface,
 }
 
 impl Cover {
     pub(super) fn landscape_material(&self) -> Option<&Handle<TerrainMaterial>> {
-        self.landscape.as_ref().map(|(_, _, material)| material)
+        self.landscape.as_ref().map(|landscape| &landscape.material)
+    }
+
+    pub(super) fn outside_height(&self, world_position: Vec2) -> Option<f32> {
+        self.landscape.as_ref()?.surface.height(world_position)
     }
 
     fn remove_assets(
@@ -67,11 +83,11 @@ pub(super) fn reset(world: &mut World) {
                 &mut meshes,
                 &mut world.resource_mut::<Assets<StandardMaterial>>(),
             );
-            if let Some((_, mesh, material)) = cover.landscape {
-                meshes.remove(&mesh);
+            if let Some(landscape) = cover.landscape {
+                meshes.remove(&landscape.mesh);
                 world
                     .resource_mut::<Assets<TerrainMaterial>>()
-                    .remove(&material);
+                    .remove(&landscape.material);
             }
         });
         world.init_resource::<Cover>();
@@ -159,10 +175,10 @@ fn sync(
     }
     // Flood-driven ground-cover changes should never resubmit the whole vista.
     if !same_landscape {
-        if let Some((entity, mesh, material)) = cover.landscape.take() {
-            commands.entity(entity).despawn();
-            meshes.remove(&mesh);
-            landscape_materials.remove(&material);
+        if let Some(landscape) = cover.landscape.take() {
+            commands.entity(landscape.entity).despawn();
+            meshes.remove(&landscape.mesh);
+            landscape_materials.remove(&landscape.material);
         }
         if let Some((entity, mesh)) = cover.landscape_cover.take() {
             commands.entity(entity).despawn();
@@ -176,7 +192,7 @@ fn sync(
             }
             skip
         });
-        if let Some((mesh, decoration)) = surrounding_landscape(&input, !skip) {
+        if let Some((mesh, decoration, surface)) = surrounding_landscape(&input, !skip) {
             let material = landscape_materials.add(TerrainMaterial {
                 base: StandardMaterial {
                     perceptual_roughness: 0.73,
@@ -194,7 +210,12 @@ fn sync(
                     bevy::light::NotShadowCaster,
                 ))
                 .id();
-            cover.landscape = Some((entity, mesh, material));
+            cover.landscape = Some(Landscape {
+                entity,
+                mesh,
+                material,
+                surface,
+            });
             if let Some(decoration) = decoration {
                 let mesh = meshes.add(decoration);
                 let entity = commands
@@ -264,9 +285,78 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+struct LandscapeSurface {
+    positions: Vec<[f32; 3]>,
+    edge: UVec2,
+    extent: Vec2,
+    world_center: Vec2,
+}
+
+impl LandscapeSurface {
+    fn height(&self, world_position: Vec2) -> Option<f32> {
+        let half = self.extent * 0.5;
+        let relative = world_position - half;
+        let excess = relative.abs() - half;
+        let distance = excess.max_element();
+        if !distance.is_finite()
+            || distance < 0.0
+            || distance > LANDSCAPE_RINGS[LANDSCAPE_RINGS.len() - 1]
+        {
+            return None;
+        }
+        // The four trapezoidal fans share the same perimeter order as the mesh:
+        // top, right, bottom, left. Project onto the inner rectangle to find
+        // the column between the same two spokes, even at a corner.
+        let grid = ((relative / (half + distance) + 1.0) * 0.5).clamp(Vec2::ZERO, Vec2::ONE)
+            * self.edge.as_vec2();
+        let (x, y) = (self.edge.x as f32, self.edge.y as f32);
+        let column = if excess.x >= excess.y {
+            if relative.x >= 0.0 {
+                x + grid.y
+            } else {
+                2.0 * (x + y) - grid.y
+            }
+        } else if relative.y >= 0.0 {
+            2.0 * x + y - grid.x
+        } else {
+            grid.x
+        };
+        let width = 2 * self.edge.element_sum() as usize;
+        let layer = (LANDSCAPE_RINGS.partition_point(|&ring| ring <= distance) - 1)
+            .min(LANDSCAPE_RINGS.len() - 2);
+        let index = column.floor() as usize % width;
+        let inner = layer * width + index;
+        let next = layer * width + (index + 1) % width;
+        let point = Vec2::new(
+            world_position.x - self.world_center.x,
+            self.world_center.y - world_position.y,
+        );
+        let [a, b, c, d] =
+            [inner, inner + width, next, next + width].map(|i| Vec3::from_array(self.positions[i]));
+        let interpolate = |a: Vec3, b: Vec3, c: Vec3| {
+            let u = Vec2::new(b.x - a.x, b.z - a.z);
+            let v = Vec2::new(c.x - a.x, c.z - a.z);
+            let offset = point - Vec2::new(a.x, a.z);
+            let area = u.perp_dot(v);
+            let s = offset.perp_dot(v) / area;
+            let t = u.perp_dot(offset) / area;
+            (a.y + (b.y - a.y) * s + (c.y - a.y) * t, s + t)
+        };
+        let (height, weights) = interpolate(a, b, c);
+        Some(if weights <= 1.0 {
+            height
+        } else {
+            interpolate(d, c, b).0
+        })
+    }
+}
+
 /// Concentric terrain strips. The inner perimeter has one vertex for each
 /// simulation-edge vertex, so this can meet the heightfield without overlap.
-fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Option<Mesh>)> {
+fn surrounding_landscape(
+    input: &CoverInput,
+    grass: bool,
+) -> Option<(Mesh, Option<Mesh>, LandscapeSurface)> {
     let terrain = &input.terrain;
     if terrain.dims.min_element() < 2 || terrain.cell_size == 0 {
         return None;
@@ -324,16 +414,11 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
             sum / weight_sum
         })
         .collect();
-    let layer_steps = [
-        0.0, 16.0, 38.0, 68.0, 108.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0,
-        1150.0, 1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0,
-        5230.0, 5950.0, 6760.0,
-    ];
-    let mut positions = Vec::with_capacity(boundary.len() * layer_steps.len());
+    let mut positions = Vec::with_capacity(boundary.len() * LANDSCAPE_RINGS.len());
     let mut colors = Vec::with_capacity(positions.capacity());
     let mut uvs = Vec::with_capacity(positions.capacity());
     let mut blend_weights = Vec::with_capacity(positions.capacity());
-    for distance in layer_steps {
+    for distance in LANDSCAPE_RINGS {
         let local_relief = 1.0 - smoothstep(0.0, 465.0, distance);
         let reflection = smoothstep(24.0, 175.0, distance);
         for (&(edge_point, edge_height, edge_color, edge_material, edge_normal), &averaged) in
@@ -403,8 +488,8 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
         }
     }
     let width = boundary.len() as u32;
-    let mut indices = Vec::with_capacity((layer_steps.len() - 1) * boundary.len() * 6);
-    for layer in 0..layer_steps.len() as u32 - 1 {
+    let mut indices = Vec::with_capacity((LANDSCAPE_RINGS.len() - 1) * boundary.len() * 6);
+    for layer in 0..LANDSCAPE_RINGS.len() as u32 - 1 {
         for i in 0..width {
             let inner = layer * width + i;
             let next = layer * width + (i + 1) % width;
@@ -419,7 +504,7 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
         }
     }
     let decoration = if grass {
-        let cover_layers = layer_steps.partition_point(|&distance| distance <= 970.0) - 1;
+        let cover_layers = LANDSCAPE_RINGS.partition_point(|&distance| distance <= 970.0) - 1;
         landscape_groundcover(
             input,
             extent,
@@ -434,7 +519,7 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
     );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, blend_weights);
@@ -447,7 +532,13 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
             *normal = edge_normal;
         }
     }
-    Some((mesh, decoration))
+    let surface = LandscapeSurface {
+        positions,
+        edge,
+        extent,
+        world_center,
+    };
+    Some((mesh, decoration, surface))
 }
 
 fn landscape_groundcover(
@@ -714,8 +805,8 @@ mod tests {
     #[test]
     fn landscape_perimeter_matches_the_rendered_heightfield_and_faces_up() {
         let input = hillside();
-        let (mesh, decoration) = surrounding_landscape(&input, true).unwrap();
-        let (without_grass, skipped) = surrounding_landscape(&input, false).unwrap();
+        let (mesh, decoration, _) = surrounding_landscape(&input, true).unwrap();
+        let (without_grass, skipped, _) = surrounding_landscape(&input, false).unwrap();
         assert!(skipped.is_none());
         for attribute in [
             Mesh::ATTRIBUTE_POSITION,
@@ -807,6 +898,34 @@ mod tests {
     }
 
     #[test]
+    fn camera_sampler_matches_exterior_triangles_on_all_sides() {
+        let input = hillside();
+        let (mesh, _, surface) = surrounding_landscape(&input, false).unwrap();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing landscape positions");
+        };
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("missing landscape triangles");
+        };
+        for triangle in indices.chunks_exact(3) {
+            let [a, b, c] =
+                std::array::from_fn(|i| Vec3::from_array(positions[triangle[i] as usize]));
+            let point = a * 0.19 + b * 0.32 + c * 0.49;
+            let world = Vec2::new(point.x + input.size.x * 0.5, input.size.y * 0.5 - point.z);
+            let height = surface.height(world).expect("point on a rendered triangle");
+            assert!(
+                (height - point.y).abs() < 0.01,
+                "{world:?}: {height} != {}",
+                point.y
+            );
+        }
+        assert_eq!(surface.height(input.size * 0.5), None);
+        assert_eq!(surface.height(Vec2::splat(-10000.0)), None);
+    }
+
+    #[test]
     fn cover_scatter_is_seeded_and_skips_submerged_cells() {
         let mut input = hillside();
         let dims = input.terrain.dims;
@@ -841,7 +960,7 @@ mod tests {
         app.update();
         let cover = app.world().resource::<Cover>();
         assert!(!cover.chunks.is_empty());
-        let landscape = cover.landscape.as_ref().unwrap().0;
+        let landscape = cover.landscape.as_ref().unwrap().entity;
         let decoration = cover.landscape_cover.as_ref().unwrap().clone();
         let material = cover.landscape_material().unwrap().clone();
         let mut state = app.world_mut().resource_mut::<SnapshotState>();
@@ -851,7 +970,7 @@ mod tests {
         app.update();
         let cover = app.world().resource::<Cover>();
         assert!(cover.chunks.is_empty());
-        assert_eq!(cover.landscape.as_ref().unwrap().0, landscape);
+        assert_eq!(cover.landscape.as_ref().unwrap().entity, landscape);
         assert_eq!(cover.landscape_cover.as_ref(), Some(&decoration));
         assert_eq!(cover.landscape_material(), Some(&material));
     }

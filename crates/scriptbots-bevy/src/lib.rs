@@ -23017,10 +23017,11 @@ fn settle_clicked_follow(
 fn control_camera(
     time: Res<Time>,
     mut rig: ResMut<CameraRig>,
-    (state, registry, display_poses): (
+    (state, registry, display_poses, cover): (
         Res<SnapshotState>,
         Option<Res<AgentRegistry>>,
         Query<&AgentDisplayPose>,
+        Option<Res<terrain_cover::Cover>>,
     ),
     mut observed_selection: Local<bool>,
     motion: Option<Res<AgentMotionSettings>>,
@@ -23454,16 +23455,66 @@ fn control_camera(
             camera_position.x + world_size.x * 0.5,
             world_size.y * 0.5 - camera_position.z,
         );
-        if camera_world.cmpge(Vec2::ZERO).all() && camera_world.cmple(world_size).all() {
-            let ground =
-                sample_height_world(&snapshot.terrain_height, camera_world, TERRAIN_HEIGHT_SCALE);
-            camera_position.y = camera_position
-                .y
-                .max(ground + snapshot.agent_radius.max(20.0));
+        let follow = follow_target.filter(|_| !follow_waiting && focus_override.is_none());
+        let ground = |position: Vec2| {
+            if position.cmpge(Vec2::ZERO).all() && position.cmple(world_size).all() {
+                Some(sample_height_world(
+                    &snapshot.terrain_height,
+                    position,
+                    TERRAIN_HEIGHT_SCALE,
+                ))
+            } else if follow.is_some() {
+                cover
+                    .as_ref()
+                    .and_then(|cover| cover.outside_height(position))
+            } else {
+                None
+            }
+        };
+        let clearance = snapshot.agent_radius.max(20.0);
+        if let Some(height) = ground(camera_world) {
+            camera_position.y = camera_position.y.max(height + clearance);
+        }
+        if let Some(target) = follow
+            && let Some(height) = ground(target)
+        {
+            let target_height = height + snapshot.agent_radius * AGENT_GROUND_OFFSET_FACTOR;
+            let step = snapshot.terrain_height.cell_size as f32 / (2 * TERRAIN_SUBDIVISIONS) as f32;
+            camera_position.y = camera_position.y.max(camera_sightline_floor(
+                target,
+                target_height,
+                camera_world,
+                clearance,
+                step,
+                ground,
+            ));
         }
     }
     transform.translation = camera_position;
     transform.look_at(center, Vec3::Y);
+}
+
+fn camera_sightline_floor(
+    target: Vec2,
+    target_height: f32,
+    eye: Vec2,
+    clearance: f32,
+    step: f32,
+    ground: impl Fn(Vec2) -> Option<f32>,
+) -> f32 {
+    let intervals = (target.distance(eye) / step.clamp(1.0, 8.0))
+        .ceil()
+        .clamp(1.0, 384.0) as u32;
+    let mut floor = f32::NEG_INFINITY;
+    for i in 1..intervals {
+        let t = i as f32 / intervals as f32;
+        if let Some(height) = ground(target.lerp(eye, t)) {
+            // Solve for eye height at this point along the ray. The clearance
+            // grows toward the eye so it does not raise the focus off the creature.
+            floor = floor.max(target_height + (height - target_height) / t + clearance);
+        }
+    }
+    floor
 }
 
 fn valid_food_layer(
@@ -35138,6 +35189,23 @@ mod tests {
     fn close_shallow_camera_clears_elevated_terrain_and_targets_its_surface() {
         assert_shallow_camera_clears_terrain(CAMERA_MIN_DISTANCE);
         assert_shallow_camera_clears_terrain(CAMERA_MANUAL_MIN_DISTANCE);
+    }
+
+    #[test]
+    fn followed_camera_clears_an_intervening_ridge_above_both_endpoints() {
+        let target = Vec2::ZERO;
+        let eye = Vec2::X * 400.0;
+        let ground = |position: Vec2| Some((100.0 - (position.x - 200.0).abs()).max(0.0));
+        let target_height = 11.0;
+        let clearance = 20.0;
+        let floor = camera_sightline_floor(target, target_height, eye, clearance, 5.0, ground);
+        assert_eq!(floor, 209.0);
+        // Check the entire sightline at a finer spacing than the camera samples.
+        for i in 0..=400 {
+            let t = i as f32 / 400.0;
+            let height = target_height + (floor - target_height) * t;
+            assert!(height >= ground(target.lerp(eye, t)).unwrap() + clearance * t);
+        }
     }
 
     #[test]
