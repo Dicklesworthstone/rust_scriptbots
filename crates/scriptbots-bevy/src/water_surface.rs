@@ -108,8 +108,10 @@ fn sync(
             let material = surface.material.get_or_insert_with(|| {
                 materials.add(StandardMaterial {
                     base_color: Color::WHITE,
-                    perceptual_roughness: 0.25,
-                    reflectance: 0.42,
+                    // Broad reflections keep shallow pools legible as the
+                    // selected camera moves through the sun's reflection.
+                    perceptual_roughness: 0.46,
+                    reflectance: 0.19,
                     alpha_mode: AlphaMode::Blend,
                     // Food decals also use world-space vertices and an identity
                     // transform. Sort the water over those decals consistently.
