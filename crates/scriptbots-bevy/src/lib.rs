@@ -14250,7 +14250,8 @@ mod adaptive_governor_tests {
             summary_row
         );
         let summary_group = world.get::<ChildOf>(summary_row).unwrap().parent();
-        let playback_group = world.get::<ChildOf>(hud.playback).unwrap().parent();
+        let playback_status = world.get::<ChildOf>(hud.playback).unwrap().parent();
+        let playback_group = world.get::<ChildOf>(playback_status).unwrap().parent();
         assert_ne!(summary_group, playback_group);
         assert_eq!(
             world.get::<ChildOf>(summary_group).unwrap().parent(),
