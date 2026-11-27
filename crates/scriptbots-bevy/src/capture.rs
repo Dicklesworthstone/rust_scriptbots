@@ -2066,7 +2066,7 @@ fn setup_capture_resources(
         body: meshes.add(Mesh::from(crate::AGENT_BODY_CAPSULE)),
         stripe: meshes.add(crate::creature_stripe_mesh()),
         mouth: meshes.add(crate::creature_mouth_mesh()),
-        wheel: meshes.add(Mesh::from(Torus::new(0.3, 0.6))),
+        wheel: meshes.add(crate::creature_wheel_mesh()),
         joint: meshes.add(crate::creature_joint_mesh()),
         spike: meshes.add(Mesh::from(Cone {
             radius: 0.45,

@@ -1968,6 +1968,62 @@ pub(crate) fn creature_joint_mesh() -> Mesh {
         .expect("one-subdivision sphere is valid")
 }
 
+/// A flat tread and beveled shoulders form a wider contact patch than a
+/// torus. The recessed sidewall leaves the suspension hub visible.
+pub(crate) fn creature_wheel_mesh() -> Mesh {
+    const SEGMENTS: usize = 24;
+    // Radius, axle distance, and linear reflectance of the cross section.
+    const PROFILE: [(f32, f32, f32); 12] = [
+        (0.19, -0.09, 0.56),
+        (0.23, -0.19, 0.84),
+        (0.34, -0.20, 1.00),
+        (0.38, -0.24, 0.72),
+        (0.52, -0.24, 0.83),
+        (0.60, -0.14, 0.66),
+        (0.60, 0.14, 0.66),
+        (0.52, 0.24, 0.83),
+        (0.38, 0.24, 0.72),
+        (0.34, 0.20, 1.00),
+        (0.23, 0.19, 0.84),
+        (0.19, 0.09, 0.56),
+    ];
+    let vertices = PROFILE.len() * SEGMENTS;
+    let mut positions = Vec::with_capacity(vertices);
+    let mut normals = Vec::with_capacity(vertices);
+    let mut colors = Vec::with_capacity(vertices);
+    let mut indices = Vec::with_capacity(vertices * 6);
+    for (row, &(radius, axle, reflectance)) in PROFILE.iter().enumerate() {
+        let previous = PROFILE[(row + PROFILE.len() - 1) % PROFILE.len()];
+        let next_row = (row + 1) % PROFILE.len();
+        let next = PROFILE[next_row];
+        let incoming = Vec2::new(axle - previous.1, previous.0 - radius).normalize();
+        let outgoing = Vec2::new(next.1 - axle, radius - next.0).normalize();
+        let normal = (incoming + outgoing).normalize();
+        for segment in 0..SEGMENTS {
+            let angle = std::f32::consts::TAU * segment as f32 / SEGMENTS as f32;
+            let (sin, cos) = angle.sin_cos();
+            positions.push([radius * cos, axle, radius * sin]);
+            normals.push([normal.x * cos, normal.y, normal.x * sin]);
+            colors.push([reflectance, reflectance, reflectance, 1.0]);
+            let next_segment = (segment + 1) % SEGMENTS;
+            let a = (row * SEGMENTS + segment) as u32;
+            let b = (next_row * SEGMENTS + segment) as u32;
+            let c = (row * SEGMENTS + next_segment) as u32;
+            let d = (next_row * SEGMENTS + next_segment) as u32;
+            indices.extend_from_slice(&[a, b, c, c, b, d]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
 /// A narrow band just above the upper capsule surface, in agent-radius units.
 /// Its profile matches the rendered capsule's scaled cylindrical and cap radii.
 pub(crate) fn creature_stripe_mesh() -> Mesh {
@@ -3491,9 +3547,9 @@ pub(crate) const TERRAIN_HEIGHT_SCALE: f32 = 108.0;
 // Keep a stable range around the close creature view so shadows do not pop
 // as the camera eases, without spending the shadow map on the entire world.
 const CREATURE_SHADOW_DISTANCE: f32 = 1200.0;
-// The light's default bias displaces contact shadows by nearly two texels.
-// Retain some offset for shallow terrain slopes while tightening contact.
-const CREATURE_SHADOW_NORMAL_BIAS: f32 = 1.2;
+// Keep the near-wheel shadow close to the actual contact patch. The normal
+// bias scales with cascade texel size, so keep it below one texel.
+const CREATURE_SHADOW_NORMAL_BIAS: f32 = 0.7;
 // The horizontal capsule extends 0.88 agent radii below its center. Keep the
 // body above a flat surface, with a small clearance for presentation motion.
 const AGENT_GROUND_OFFSET_FACTOR: f32 = 0.90;
@@ -7016,7 +7072,7 @@ fn setup_scene(
     let body_mesh = meshes.add(Mesh::from(AGENT_BODY_CAPSULE));
     let stripe_mesh = meshes.add(creature_stripe_mesh());
     let mouth_mesh = meshes.add(creature_mouth_mesh());
-    let wheel_mesh = meshes.add(Mesh::from(Torus::new(0.3, 0.6)));
+    let wheel_mesh = meshes.add(creature_wheel_mesh());
     let joint_mesh = meshes.add(creature_joint_mesh());
     let spike_mesh = meshes.add(Mesh::from(Cone {
         radius: 0.45,
@@ -9869,7 +9925,7 @@ struct GroundcoverStudyChunk;
 struct GroundcoverStudyRecord {
     entity: Entity,
     mesh: Handle<Mesh>,
-    signature: [u8; 32],
+    input_hash: [u8; 32],
 }
 
 #[derive(Resource)]
@@ -9924,7 +9980,7 @@ fn groundcover_study_cover(terrain: &TerrainHeightSnapshot, position: Vec2) -> f
     low * (1.0 - fraction.y) + high * fraction.y
 }
 
-fn groundcover_study_signature(
+fn groundcover_study_input_hash(
     frame: &WorldSnapshot,
     bounds: TerrainChunkBounds,
     palette: ColorPaletteMode,
@@ -10171,12 +10227,12 @@ fn sync_groundcover_study(
                     origin,
                     size: (terrain.dims - origin).min(UVec2::splat(GROUNDCOVER_STUDY_CHUNK_SIDE)),
                 };
-                let signature = groundcover_study_signature(frame, bounds, palette);
-                if study.empty.get(&key) == Some(&signature) {
+                let input_hash = groundcover_study_input_hash(frame, bounds, palette);
+                if study.empty.get(&key) == Some(&input_hash) {
                     continue;
                 }
                 let unchanged = study.chunks.get(&key).is_some_and(|record| {
-                    record.signature == signature && meshes.get(&record.mesh).is_some()
+                    record.input_hash == input_hash && meshes.get(&record.mesh).is_some()
                 });
                 if unchanged {
                     if material_missing {
@@ -10206,7 +10262,7 @@ fn sync_groundcover_study(
                             if let Some(aabb) = aabb {
                                 commands.entity(record.entity).insert(aabb);
                             }
-                            record.signature = signature;
+                            record.input_hash = input_hash;
                         } else {
                             let mesh = meshes.add(mesh);
                             let visibility = if study.visible {
@@ -10231,7 +10287,7 @@ fn sync_groundcover_study(
                                 GroundcoverStudyRecord {
                                     entity,
                                     mesh,
-                                    signature,
+                                    input_hash,
                                 },
                             );
                         }
@@ -10241,7 +10297,7 @@ fn sync_groundcover_study(
                             commands.entity(old.entity).despawn();
                             meshes.remove(&old.mesh);
                         }
-                        study.empty.insert(key, signature);
+                        study.empty.insert(key, input_hash);
                     }
                 }
             }
@@ -30695,6 +30751,61 @@ mod terrain_tests {
     }
 
     #[test]
+    fn wheel_tread_has_width_at_contact_and_outward_faces() {
+        let mesh = creature_wheel_mesh();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing wheel positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(normals)) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("missing wheel normals");
+        };
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("missing wheel triangle indices");
+        };
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let [a, b, c] = [a as usize, b as usize, c as usize];
+            let origin = Vec3::from_array(positions[a]);
+            let ab = Vec3::from_array(positions[b]) - origin;
+            let ac = Vec3::from_array(positions[c]) - origin;
+            let normal = Vec3::from_array(normals[a])
+                + Vec3::from_array(normals[b])
+                + Vec3::from_array(normals[c]);
+            assert!(
+                ab.cross(ac).dot(normal) > 0.0,
+                "inward or degenerate tire face"
+            );
+        }
+
+        let wheel = wheel_rest_transform(10.0, 1.0);
+        let points: Vec<Vec3> = positions
+            .iter()
+            .map(|&point| wheel.transform_point(Vec3::from_array(point)))
+            .collect();
+        let bottom = points
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::INFINITY, f32::min);
+        let (min_z, max_z) = points
+            .iter()
+            .filter(|point| (point.y - bottom).abs() < 1e-4)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), point| {
+                (min.min(point.z), max.max(point.z))
+            });
+        assert!(
+            max_z - min_z >= 1.10,
+            "the tread needs a flat bearing surface"
+        );
+        assert!(
+            (bottom + 9.10).abs() < 1e-4,
+            "unchanged nominal ride height"
+        );
+    }
+
+    #[test]
     fn wheel_suspension_closes_ground_gap_without_accumulating_or_penetrating() {
         let mut snapshot = sample_world_snapshot();
         snapshot.agent_radius = 10.0;
@@ -30815,7 +30926,7 @@ mod terrain_tests {
                 ))
                 .id()
         });
-        let rendered_mesh = Mesh::from(Torus::new(0.3, 0.6));
+        let rendered_mesh = creature_wheel_mesh();
         let VertexAttributeValues::Float32x3(vertices) = rendered_mesh
             .attribute(Mesh::ATTRIBUTE_POSITION)
             .expect("wheel positions")
@@ -30999,7 +31110,7 @@ mod terrain_tests {
         ]
         .into();
         let body = Mesh::from(AGENT_BODY_CAPSULE);
-        let wheel = Mesh::from(Torus::new(0.3, 0.6));
+        let wheel = creature_wheel_mesh();
         let vertices = |mesh: &Mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
             VertexAttributeValues::Float32x3(values) => values.clone(),
             _ => panic!("expected 3D mesh vertices"),
@@ -32024,7 +32135,7 @@ fn ground_mesh_samples() -> &'static GroundMeshSamples {
         wheel_transform.translation = Vec3::ZERO;
         GroundMeshSamples {
             body: support_mesh(Mesh::from(AGENT_BODY_CAPSULE), body_transform),
-            wheel: support_mesh(Mesh::from(Torus::new(0.3, 0.6)), wheel_transform),
+            wheel: support_mesh(creature_wheel_mesh(), wheel_transform),
             spike: support_mesh(
                 Mesh::from(Cone {
                     radius: 0.45,
@@ -32136,7 +32247,7 @@ fn include_ground_mesh(
 }
 
 fn wheel_rest_transform(radius: f32, side: f32) -> Transform {
-    // The torus lies in local XZ before the quarter-turn.
+    // Turn the mesh's local Y axle across the chassis.
     Transform {
         translation: Vec3::new(0.0, -0.46, side * 0.9856) * radius,
         rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
