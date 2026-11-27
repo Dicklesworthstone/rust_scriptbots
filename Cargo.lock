@@ -11227,6 +11227,7 @@ dependencies = [
  "slotmap",
  "tracing",
  "wgpu 26.0.1",
+ "winit",
 ]
 
 [[package]]

@@ -1,7 +1,12 @@
 //! Native whole-world monitoring over immutable owner publications.
 
 use bevy::prelude::*;
+use bevy::winit::RawWinitWindowEvent;
 use scriptbots_runtime::{SnapshotHub, SnapshotRevision, observatory as telemetry};
+use winit::{
+    event::WindowEvent,
+    keyboard::{KeyCode as WindowKeyCode, ModifiersState, PhysicalKey},
+};
 
 const BACKDROP: Color = Color::srgb(0.035, 0.057, 0.070);
 const SURFACE: Color = Color::srgb(0.062, 0.096, 0.110);
@@ -92,6 +97,83 @@ enum Series {
 #[derive(Component)]
 pub(super) struct DensityCell(usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OShortcut {
+    Observatory,
+    FollowOldest,
+    Ignore,
+}
+
+#[derive(Default, Resource)]
+pub(super) struct OShortcutInput {
+    modifiers: ModifiersState,
+    pressed: Option<OShortcut>,
+}
+
+fn route_o_shortcut(modifiers: ModifiersState) -> OShortcut {
+    if modifiers.control_key() {
+        OShortcut::FollowOldest
+    } else if modifiers.is_empty() {
+        OShortcut::Observatory
+    } else {
+        OShortcut::Ignore
+    }
+}
+
+fn read_o_shortcut(
+    mut events: MessageReader<RawWinitWindowEvent>,
+    mut input: ResMut<OShortcutInput>,
+) {
+    input.pressed = None;
+    for event in events.read() {
+        match &event.event {
+            WindowEvent::ModifiersChanged(modifiers) => input.modifiers = modifiers.state(),
+            WindowEvent::Focused(false) => {
+                input.modifiers = ModifiersState::empty();
+                input.pressed = None;
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.physical_key == PhysicalKey::Code(WindowKeyCode::KeyO)
+                && event.state.is_pressed()
+                && !event.repeat =>
+            {
+                // Use the flags at key-down. macOS can report modifiers
+                // without a separate physical modifier-key press.
+                input.pressed = Some(route_o_shortcut(input.modifiers));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn o_shortcut(
+    keys: &ButtonInput<KeyCode>,
+    raw: Option<&OShortcutInput>,
+) -> Option<OShortcut> {
+    if let Some(raw) = raw {
+        return raw.pressed;
+    }
+    keys.just_pressed(KeyCode::KeyO).then(|| {
+        if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
+            OShortcut::FollowOldest
+        } else if keys.any_pressed([
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+        ]) {
+            OShortcut::Ignore
+        } else {
+            OShortcut::Observatory
+        }
+    })
+}
+
 pub(super) fn install(app: &mut App, hub: SnapshotHub) {
     app.insert_resource(PanelState {
         hub,
@@ -102,6 +184,7 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
         refresh_after: 0.0,
         requested_open: None,
     })
+    .init_resource::<OShortcutInput>()
     .add_systems(
         Startup,
         (setup, apply_font).chain().after(super::setup_scene),
@@ -109,6 +192,7 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
     .add_systems(
         Update,
         (
+            read_o_shortcut.before(interact),
             interact
                 .after(super::lab_workflows::update)
                 .before(super::handle_selection_input)
@@ -141,6 +225,37 @@ fn reserve_dock_space(
     let bottom = Val::Px(24.0 + logical_height);
     if panel.bottom != bottom {
         panel.bottom = bottom;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_observatory_and_follow_as_distinct_shortcuts() {
+        assert_eq!(
+            route_o_shortcut(ModifiersState::empty()),
+            OShortcut::Observatory
+        );
+        assert_eq!(
+            route_o_shortcut(ModifiersState::CONTROL),
+            OShortcut::FollowOldest
+        );
+        assert_eq!(route_o_shortcut(ModifiersState::SUPER), OShortcut::Ignore);
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyO);
+        let input = OShortcutInput {
+            modifiers: ModifiersState::empty(),
+            pressed: Some(OShortcut::FollowOldest),
+        };
+        // The physical key state may have no held modifier by the time Update runs.
+        assert_eq!(
+            o_shortcut(&keys, Some(&input)),
+            Some(OShortcut::FollowOldest)
+        );
+        assert_eq!(o_shortcut(&keys, None), Some(OShortcut::Observatory));
     }
 }
 
@@ -414,6 +529,7 @@ fn distribution(
 
 pub(super) fn interact(
     keys: Res<ButtonInput<KeyCode>>,
+    shortcut: Option<Res<OShortcutInput>>,
     opens: Query<&Interaction, (Changed<Interaction>, With<OpenButton>)>,
     mut actions: Query<(&Interaction, &PanelAction, &mut BackgroundColor)>,
     mut panel: Single<&mut Node, With<Panel>>,
@@ -431,17 +547,7 @@ pub(super) fn interact(
         open = requested;
     } else if open && keys.just_pressed(KeyCode::Escape) {
         open = false;
-    } else if (keys.just_pressed(KeyCode::KeyO)
-        && !keys.any_pressed([
-            KeyCode::ControlLeft,
-            KeyCode::ControlRight,
-            KeyCode::AltLeft,
-            KeyCode::AltRight,
-            KeyCode::SuperLeft,
-            KeyCode::SuperRight,
-            KeyCode::ShiftLeft,
-            KeyCode::ShiftRight,
-        ]))
+    } else if o_shortcut(&keys, shortcut.as_deref()) == Some(OShortcut::Observatory)
         || opens.iter().any(|item| *item == Interaction::Pressed)
     {
         open = !open;

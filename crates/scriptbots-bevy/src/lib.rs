@@ -15194,7 +15194,7 @@ mod adaptive_governor_tests {
             .query_filtered::<Entity, With<HudDisplaySettingsPanel>>()
             .iter(world)
             .collect();
-        assert_eq!(panels.len(), 2);
+        assert_eq!(panels.len(), 2 + usize::from(cfg!(feature = "audio")));
         let button = world
             .query_filtered::<Entity, With<HudDisplaySettingsButton>>()
             .single(world)
@@ -23309,9 +23309,10 @@ fn control_camera(
     mut pointer_drag: Local<Option<CameraDrag>>,
     motion: Option<Res<AgentMotionSettings>>,
     feedback: Option<Res<NativeCommandFeedback>>,
-    (lab, observatory): (
+    (lab, observatory, o_shortcut): (
         Option<Res<lab_workflows::LabPresentation>>,
         Option<Res<observatory::PanelState>>,
+        Option<Res<observatory::OShortcutInput>>,
     ),
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -23413,7 +23414,9 @@ fn control_camera(
         rig.toggle_follow_mode(FollowMode::Selected);
     }
 
-    if ctrl_held && keys.just_pressed(KeyCode::KeyO) {
+    if observatory::o_shortcut(&keys, o_shortcut.as_deref())
+        == Some(observatory::OShortcut::FollowOldest)
+    {
         rig.toggle_follow_mode(FollowMode::Oldest);
     }
 
