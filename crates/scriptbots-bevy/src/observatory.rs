@@ -90,7 +90,7 @@ enum Series {
 }
 
 #[derive(Component)]
-struct DensityCell(usize);
+pub(super) struct DensityCell(usize);
 
 pub(super) fn install(app: &mut App, hub: SnapshotHub) {
     app.insert_resource(PanelState {
