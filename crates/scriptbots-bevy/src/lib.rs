@@ -14,6 +14,7 @@ pub mod particles;
 mod selection_marker;
 mod terrain_cover;
 mod terrain_landforms;
+mod toolbar_probe;
 mod water_surface;
 
 use anyhow::{Context, Result, anyhow};
@@ -1034,6 +1035,11 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     }
     if trace_frames {
         frame_pacing::install(&mut app);
+        if let Some(directory) = env::var_os("SB_DIAGNOSTICS_TOOLBAR_CAPTURE")
+            && let Err(error) = toolbar_probe::install(&mut app, directory.into())
+        {
+            warn!(%error, "Could not enable native frame capture");
+        }
     }
 
     // Compare the existing clear-color sky with Bevy's scattering in the
@@ -8872,6 +8878,7 @@ fn setup_scene(
                                 Text::new(label),
                                 secondary_font.clone(),
                                 TextColor(secondary_text_color),
+                                toolbar_probe::ToolbarLabel,
                             ));
                         });
                     }
@@ -8897,6 +8904,7 @@ fn setup_scene(
                                 Text::new(label),
                                 secondary_font.clone(),
                                 TextColor(secondary_text_color),
+                                toolbar_probe::ToolbarLabel,
                             ));
                         });
                     }
@@ -8912,6 +8920,7 @@ fn setup_scene(
                             Text::new("Frame"),
                             secondary_font.clone(),
                             TextColor(FIELD_INK),
+                            toolbar_probe::ToolbarLabel,
                         ));
                     });
                     row.spawn((
@@ -8928,6 +8937,7 @@ fn setup_scene(
                             secondary_font.clone(),
                             TextColor(secondary_text_color),
                             HudFollowMenuLabel,
+                            toolbar_probe::ToolbarLabel,
                         ));
                     });
                 });
@@ -8946,6 +8956,7 @@ fn setup_scene(
                             Text::new("Lab"),
                             secondary_font.clone(),
                             TextColor(secondary_text_color),
+                            toolbar_probe::ToolbarLabel,
                         ));
                     });
                     for (label, diagnostic) in [("Settings", false), ("Diagnostics", true)] {
@@ -8966,6 +8977,7 @@ fn setup_scene(
                                 Text::new(label),
                                 secondary_font.clone(),
                                 TextColor(secondary_text_color),
+                                toolbar_probe::ToolbarLabel,
                             ));
                         });
                     }
@@ -27102,6 +27114,7 @@ mod terrain_tests {
             .unwrap();
         assert_eq!(selected.alpha_mode, AlphaMode::Opaque);
         assert!(!selected.unlit && !selected.double_sided);
+        assert_eq!(selected.emissive, LinearRgba::BLACK);
         assert_eq!(selected.base_color.to_srgba().alpha, 1.0);
         {
             let mut snapshots = app.world_mut().resource_mut::<SnapshotState>();
@@ -31744,37 +31757,28 @@ fn apply_agent_visuals(
 
     // The visible ring is positioned after pose smoothing by
     // `conform_selection_ring`, which uses the displayed terrain contact.
-    let (ring_alpha, ring_emissive_scale) = match agent.selection {
-        SelectionState::None => (0.0, 0.0),
-        SelectionState::Hovered => (
+    let ring_alpha = match agent.selection {
+        SelectionState::None => 0.0,
+        SelectionState::Hovered => {
             if palette == ColorPaletteMode::HighContrast {
                 0.8
             } else {
                 0.35
-            },
-            0.65,
-        ),
-        SelectionState::Selected => (
+            }
+        }
+        SelectionState::Selected => {
             if palette == ColorPaletteMode::HighContrast {
                 1.0
             } else {
                 0.65
-            },
-            0.95,
-        ),
+            }
+        }
     };
     let ring_rgb = Vec3::from_array(visuals.selection_rim_color);
     let ring_color =
         srgb_from_vec_with_palette(ring_rgb * (0.64 + 0.36 * ring_alpha), ring_alpha, palette);
-    let ring_emissive = palette_emissive_from_vec(
-        Vec3::new(
-            ring_rgb.x * ring_emissive_scale,
-            ring_rgb.y * ring_emissive_scale,
-            ring_rgb.z * ring_emissive_scale,
-        ),
-        palette,
-    );
-    update_agent_part_colors(materials, &record.selection, ring_color, ring_emissive)?;
+    // Emissive bypasses the mesh's vertex colors and washes out the dark rims.
+    update_agent_part_colors(materials, &record.selection, ring_color, Color::BLACK)?;
     set_part_visibility(commands, &record.selection, ring_alpha > 0.02);
 
     let indicator_intensity = clamp01(agent.indicator.intensity);
