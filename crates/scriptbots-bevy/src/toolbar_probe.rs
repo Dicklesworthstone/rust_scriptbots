@@ -47,7 +47,7 @@ pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> 
                 }
             }
         })?;
-    info!(path = %directory.display(), "Frame capture ready: F10 captures 12 frames, Shift+F10 captures from the next click");
+    info!(path = %directory.display(), "Frame capture ready: F10 captures 12 frames, F11 captures from the next click");
     app.insert_resource(Probe {
         sender,
         remaining: 0,
@@ -77,13 +77,12 @@ fn capture(
     >,
 ) {
     if probe.remaining == 0 {
-        if keys.just_pressed(KeyCode::F10) {
-            probe.wait_for_click = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-            if probe.wait_for_click {
-                info!("Frame capture armed for the next click");
-            } else {
-                probe.remaining = BURST_FRAMES;
-            }
+        if keys.just_pressed(KeyCode::F11) {
+            probe.wait_for_click = true;
+            info!("Frame capture armed for the next click");
+        } else if keys.just_pressed(KeyCode::F10) {
+            probe.wait_for_click = false;
+            probe.remaining = BURST_FRAMES;
         }
         if probe.wait_for_click && mouse.just_pressed(MouseButton::Left) {
             probe.wait_for_click = false;

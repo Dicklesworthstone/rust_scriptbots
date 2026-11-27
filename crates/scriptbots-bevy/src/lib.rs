@@ -3484,6 +3484,8 @@ const CAMERA_PAN_RESPONSE: f32 = 18.0;
 // one wheel notch. Normalize before scaling so pixel devices do not jump fivefold.
 const CAMERA_SCROLL_PIXELS_PER_LINE: f64 = 40.0;
 const CAMERA_ZOOM_LOG_STEP: f64 = 0.1;
+const CAMERA_MAX_ZOOM_LOG_DELTA: f64 = 0.24;
+const CAMERA_ORBIT_PER_MOUSE_UNIT: f32 = 0.005;
 const FIT_WORLD_FACTOR: f32 = 0.38;
 const FIT_SELECTION_FACTOR: f32 = 0.55;
 // Bring a world-scale view close enough to make the selected creature legible,
@@ -3644,6 +3646,21 @@ struct PendingClickedFollow {
     epoch: u64,
     applied: Option<scriptbots_runtime::AppliedCommand>,
     deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum CameraDrag {
+    Orbit,
+    Pan(MouseButton),
+}
+
+impl CameraDrag {
+    const fn button(self) -> MouseButton {
+        match self {
+            Self::Orbit => MouseButton::Right,
+            Self::Pan(button) => button,
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -7371,6 +7388,14 @@ fn setup_scene(
                 PopulationTrendPanel,
             ))
             .with_children(|trend| {
+                trend.spawn((
+                    Text::new(
+                        "Right-drag to orbit · Scroll to zoom\nMiddle-drag or Shift+right-drag to pan",
+                    ),
+                    panel_text_layout,
+                    ui_font(11.0),
+                    TextColor(FIELD_MUTED),
+                ));
                 trend.spawn((
                     Text::new("Population history · collecting samples"),
                     panel_text_layout,
@@ -23107,6 +23132,7 @@ fn control_camera(
         Option<Res<terrain_cover::Cover>>,
     ),
     mut observed_selection: Local<bool>,
+    mut pointer_drag: Local<Option<CameraDrag>>,
     motion: Option<Res<AgentMotionSettings>>,
     feedback: Option<Res<NativeCommandFeedback>>,
     lab: Option<Res<lab_workflows::LabPresentation>>,
@@ -23123,11 +23149,13 @@ fn control_camera(
     mut camera_query: Query<(&mut Transform, Option<&Projection>), With<PrimaryCamera>>,
 ) {
     if !lab_workflows::camera_controls_allowed(lab) {
+        *pointer_drag = None;
         mouse_motion.clear();
         mouse_wheel.clear();
         return;
     }
     let Ok((mut transform, projection)) = camera_query.single_mut() else {
+        *pointer_drag = None;
         mouse_motion.clear();
         mouse_wheel.clear();
         return;
@@ -23179,7 +23207,11 @@ fn control_camera(
         // Away from the distance limits, opposite gestures cancel and event
         // coalescing does not change zoom. Clamp in log space before exp to keep
         // extreme finite device deltas from overflowing. Existing easing follows.
-        rig.distance = (f64::from(rig.distance).ln() - scroll_lines * CAMERA_ZOOM_LOG_STEP)
+        // Large gestures can arrive as one event after a stalled or inactive
+        // frame. Keep a single update from stepping all the way to a limit.
+        let zoom = (scroll_lines * CAMERA_ZOOM_LOG_STEP)
+            .clamp(-CAMERA_MAX_ZOOM_LOG_DELTA, CAMERA_MAX_ZOOM_LOG_DELTA);
+        rig.distance = (f64::from(rig.distance).ln() - zoom)
             .clamp(
                 f64::from(min_distance).ln(),
                 f64::from(CAMERA_MAX_DISTANCE).ln(),
@@ -23220,10 +23252,51 @@ fn control_camera(
         rig.pitch -= time.delta_secs() * 0.8;
     }
 
-    if buttons.pressed(MouseButton::Right) && !pointer_over_hud {
-        for ev in mouse_motion.read() {
-            rig.yaw -= ev.delta.x * 0.005;
-            rig.pitch = (rig.pitch - ev.delta.y * 0.005).clamp(CAMERA_OVERHEAD_PITCH, -0.05);
+    let accepts_pointer = window.is_some_and(|(_, window)| window.focused);
+    if !accepts_pointer || pointer_drag.is_some_and(|drag| !buttons.pressed(drag.button())) {
+        *pointer_drag = None;
+    }
+    if accepts_pointer && pointer_drag.is_none() && !pointer_over_hud {
+        *pointer_drag = if buttons.just_pressed(MouseButton::Middle) {
+            Some(CameraDrag::Pan(MouseButton::Middle))
+        } else if buttons.just_pressed(MouseButton::Right) {
+            Some(if shift_held {
+                CameraDrag::Pan(MouseButton::Right)
+            } else {
+                CameraDrag::Orbit
+            })
+        } else {
+            None
+        };
+    }
+    let mut pointer_pan = Vec2::ZERO;
+    if let Some(drag) = *pointer_drag {
+        let delta: Vec2 = mouse_motion
+            .read()
+            .map(|event| event.delta)
+            .filter(|delta| delta.is_finite())
+            .sum();
+        if delta.is_finite() {
+            match drag {
+                CameraDrag::Orbit => {
+                    rig.yaw -= delta.x * CAMERA_ORBIT_PER_MOUSE_UNIT;
+                    rig.pitch -= delta.y * CAMERA_ORBIT_PER_MOUSE_UNIT;
+                }
+                CameraDrag::Pan(_) => {
+                    let height = window.map_or(1.0, |(_, window)| window.height().max(1.0));
+                    if let Some(Projection::Perspective(projection)) = projection {
+                        let units =
+                            2.0 * rig.distance_smoothed * (projection.fov * 0.5).tan() / height;
+                        let (sin, cos) = rig.yaw.sin_cos();
+                        let right = Vec2::new(sin, cos);
+                        let toward_camera = Vec2::new(cos, -sin);
+                        // Drag the field with the cursor, limiting the ground
+                        // projection as the camera approaches the horizon.
+                        let rise = rig.pitch.sin().abs().max(0.25);
+                        pointer_pan = -(right * delta.x + toward_camera * delta.y / rise) * units;
+                    }
+                }
+            }
         }
     } else {
         mouse_motion.clear();
@@ -23248,10 +23321,10 @@ fn control_camera(
         rig.pan_velocity = Vec2::ZERO;
     }
     let mut target_velocity = Vec2::ZERO;
-    if pan_input.length_squared() > 0.0 {
+    if pointer_pan != Vec2::ZERO || pan_input.length_squared() > 0.0 {
         rig.pending_clicked_follow = None;
         rig.clicked_follow_notice = None;
-        pan_input = pan_input.normalize();
+        pan_input = pan_input.normalize_or_zero();
         let forward = Vec2::new(rig.yaw.cos(), rig.yaw.sin());
         let right = Vec2::new(-forward.y, forward.x);
         target_velocity = (right * pan_input.x + forward * pan_input.y) * CAMERA_PAN_SPEED;
@@ -23260,6 +23333,10 @@ fn control_camera(
         }
     }
     if rig.follow_mode == FollowMode::Off {
+        if pointer_pan != Vec2::ZERO {
+            rig.pan_velocity = Vec2::ZERO;
+            rig.pan += pointer_pan;
+        }
         let dt = time.delta_secs();
         let displacement = if motion.as_ref().is_some_and(|settings| !settings.enabled) {
             rig.pan_velocity = target_velocity;
@@ -23464,6 +23541,9 @@ fn control_camera(
         && ((world_size.x > 0.0 && focus_delta.x.abs() > world_size.x * 0.5)
             || (world_size.y > 0.0 && focus_delta.y.abs() > world_size.y * 0.5));
     if follow_discontinuity {
+        rig.focus_smoothed = target_focus;
+    }
+    if pointer_pan != Vec2::ZERO {
         rig.focus_smoothed = target_focus;
     }
     if rig.recenter_now || motion.as_ref().is_some_and(|settings| !settings.enabled) {
@@ -35755,7 +35835,11 @@ mod tests {
             (f32::MAX, CAMERA_MIN_DISTANCE),
             (-f32::MAX, CAMERA_MAX_DISTANCE),
         ] {
-            let result = camera_zoom_after_scroll(&[(MouseScrollUnit::Line, y)], false, 1.0);
+            let event = (MouseScrollUnit::Line, y);
+            let one = camera_zoom_after_scroll(&[event], false, 1.0);
+            let ratio = (f64::from(one.0) / 2200.0).ln().abs();
+            assert!((ratio - CAMERA_MAX_ZOOM_LOG_DELTA).abs() < 1e-6);
+            let result = camera_zoom_after_scroll(&[event; 20], true, 1.0);
             assert!((result.0 - expected).abs() < 0.001);
             assert!(result.1.is_finite());
         }
@@ -35771,6 +35855,100 @@ mod tests {
         );
         assert!((ignored.0 - 2200.0).abs() < 0.001);
         assert!(ignored.1.is_finite());
+    }
+
+    #[test]
+    fn camera_drag_orbits_or_grabs_the_field_and_respects_the_press_location() {
+        for (button, shift, pan) in [
+            (MouseButton::Right, false, false),
+            (MouseButton::Right, true, true),
+            (MouseButton::Middle, false, true),
+        ] {
+            let mut app = App::new();
+            let center = Vec2::splat(500.0);
+            app.insert_resource(Time::<()>::default())
+                .insert_resource(CameraRig {
+                    yaw: 0.0,
+                    pitch: -0.9,
+                    distance: 500.0,
+                    distance_smoothed: 500.0,
+                    focus_smoothed: center,
+                    recenter_now: false,
+                    follow_mode: FollowMode::Selected,
+                    ..Default::default()
+                })
+                .insert_resource(SnapshotState {
+                    world_size: Vec2::splat(1000.0),
+                    selection_center: Some(center),
+                    ..Default::default()
+                })
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .add_message::<MouseMotion>()
+                .add_message::<MouseWheel>()
+                .add_systems(Update, control_camera);
+            app.world_mut().spawn((PrimaryWindow, Window::default()));
+            app.world_mut().spawn((
+                PrimaryCamera,
+                Transform::default(),
+                Projection::Perspective(PerspectiveProjection::default()),
+            ));
+            let hud = app
+                .world_mut()
+                .spawn((Node::default(), Interaction::Hovered))
+                .id();
+            if shift {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::ShiftLeft);
+            }
+            let motion = |app: &mut App| {
+                app.world_mut().write_message(MouseMotion {
+                    delta: Vec2::new(28.0, 18.0),
+                });
+                app.update();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .clear();
+            };
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(button);
+            motion(&mut app);
+            *app.world_mut().get_mut::<Interaction>(hud).unwrap() = Interaction::None;
+            motion(&mut app);
+            let rig = app.world().resource::<CameraRig>();
+            assert_eq!(rig.yaw, 0.0);
+            assert_eq!(
+                rig.focus_smoothed, center,
+                "HUD-started drag stays captured"
+            );
+
+            let mut input = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            input.release(button);
+            input.press(button);
+            motion(&mut app);
+            let rig = app.world().resource::<CameraRig>();
+            if pan {
+                assert_eq!(rig.yaw, 0.0);
+                assert_eq!(rig.follow_mode, FollowMode::Off);
+                assert!(rig.focus_smoothed.cmplt(center).all());
+            } else {
+                assert!(rig.yaw < 0.0 && rig.pitch < -0.9);
+                assert_eq!(rig.follow_mode, FollowMode::Selected);
+                assert_eq!(rig.focus_smoothed, center);
+            }
+
+            let (yaw, focus) = (rig.yaw, rig.focus_smoothed);
+            *app.world_mut().get_mut::<Interaction>(hud).unwrap() = Interaction::Hovered;
+            motion(&mut app);
+            let rig = app.world().resource::<CameraRig>();
+            assert_ne!(
+                (rig.yaw, rig.focus_smoothed),
+                (yaw, focus),
+                "world drag crosses HUD"
+            );
+        }
     }
 
     #[test]
