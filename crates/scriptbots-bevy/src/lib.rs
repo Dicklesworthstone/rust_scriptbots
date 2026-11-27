@@ -6,6 +6,7 @@
 mod appearance;
 pub mod capture;
 pub mod creature_meshes;
+mod frame_pacing;
 mod lab_workflows;
 mod particle_render;
 pub mod particles;
@@ -734,7 +735,10 @@ fn drive_adaptive_quality(
     );
 }
 
-fn renderer_plugins(logging: LoggingOwnership) -> bevy::app::PluginGroupBuilder {
+fn renderer_plugins(
+    logging: LoggingOwnership,
+    serial_render: bool,
+) -> bevy::app::PluginGroupBuilder {
     // The optional soundscape opens Kira only on an explicit user request.
     // Bevy's unrelated audio plugin would open a second device eagerly, even
     // when sound is off, so it remains disabled in both feature variants.
@@ -748,6 +752,9 @@ fn renderer_plugins(logging: LoggingOwnership) -> bevy::app::PluginGroupBuilder 
             ..Default::default()
         })
         .disable::<bevy::audio::AudioPlugin>();
+    if serial_render {
+        plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
+    }
     // An external asset root is used only for the opt-in vegetation study.
     // The normal renderer keeps Bevy's regular asset root.
     if let Ok(root) = env::var("SCRIPTBOTS_GROUNDCOVER_ASSET_DIR") {
@@ -848,6 +855,10 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
         Arc::clone(&running),
     );
     let diagnostics_enabled = diagnostics_enabled();
+    let trace_frames =
+        diagnostics_enabled && env::var("SB_DIAGNOSTICS_FRAME_TRACE").as_deref() == Ok("1");
+    let serial_render =
+        trace_frames && env::var("SB_DIAGNOSTICS_SERIAL_RENDER").as_deref() == Ok("1");
     // bd-2z0.14.3.3: probe the adapter and resolve the effective quality tier
     // BEFORE the render app exists so the capability report is honest even
     // when plugin init later fails.
@@ -897,7 +908,7 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     ))
     .insert_resource(WorldAntialiasing::from(&initial_render_settings))
     .insert_resource(effective_render_settings)
-    .add_plugins(renderer_plugins(logging))
+    .add_plugins(renderer_plugins(logging, serial_render))
     .add_plugins(TerrainMaterialPlugin)
     .add_plugins(AppearancePlugin)
     .add_plugins(particle_render::ParticleRenderPlugin)
@@ -1016,6 +1027,9 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
         app.insert_resource(DiagnosticsTicker::new(DIAGNOSTIC_REPORT_INTERVAL))
             .add_plugins(FrameTimeDiagnosticsPlugin::default())
             .add_systems(Update, report_frame_metrics);
+    }
+    if trace_frames {
+        frame_pacing::install(&mut app);
     }
 
     // Compare the existing clear-color sky with Bevy's scattering in the
@@ -11700,7 +11714,7 @@ mod renderer_plugins_tests {
             } else {
                 LoggingOwnership::Renderer
             };
-            let plugins = renderer_plugins(logging);
+            let plugins = renderer_plugins(logging, false);
             let initializes_logging = plugins.enabled::<bevy::log::LogPlugin>();
             // Exercise the selected real LogPlugin without making this process
             // isolation test depend on an available window or GPU adapter.
@@ -11769,7 +11783,7 @@ mod renderer_plugins_tests {
     #[test]
     fn renderer_keeps_graphics_without_opening_unused_audio() {
         for logging in [LoggingOwnership::Host, LoggingOwnership::Renderer] {
-            let plugins = renderer_plugins(logging);
+            let plugins = renderer_plugins(logging, false);
             assert!(plugins.enabled::<WindowPlugin>());
             assert!(plugins.enabled::<bevy::render::RenderPlugin>());
             assert!(!plugins.enabled::<bevy::audio::AudioPlugin>());
