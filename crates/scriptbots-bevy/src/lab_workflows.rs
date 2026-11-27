@@ -119,9 +119,32 @@ pub(super) struct ReviewFrame {
 impl ReviewFrame {
     fn heading(&self) -> &'static str {
         match &self.source {
-            ReviewSource::Checkpoint(_) => "SCRIPTBOTS  /  SAVED CHECKPOINT",
-            ReviewSource::Replay(_) => "SCRIPTBOTS  /  REPLAY REVIEW",
-            ReviewSource::NarrativeEvent { .. } => "SCRIPTBOTS  /  EVENT REVIEW",
+            ReviewSource::Checkpoint(_) => "Checkpoint",
+            ReviewSource::Replay(_) => "Replay",
+            ReviewSource::NarrativeEvent { .. } => "Event review",
+        }
+    }
+
+    fn return_label(&self) -> String {
+        match &self.source {
+            ReviewSource::Replay(summary) => {
+                let verification = match &summary.verification {
+                    LabReplayVerification::SavedCut => "Saved cut verified".to_owned(),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        ..
+                    } => format!("Verified through tick {verified_through_tick}"),
+                };
+                format!(
+                    "Replay tick {} · {verification} · Return to live (Esc)",
+                    self.tick
+                )
+            }
+            _ => format!(
+                "{} at tick {} · Return to live (Esc)",
+                self.heading(),
+                self.tick
+            ),
         }
     }
 
@@ -540,31 +563,32 @@ pub(super) fn camera_controls_allowed(presentation: Option<Res<LabPresentation>>
     presentation.is_none_or(|presentation| presentation.camera_controls_allowed())
 }
 
-pub(super) fn setup_panel(commands: &mut Commands, font: Handle<Font>) {
-    // Keep the historical source visible with the modal closed. This banner is
-    // a return button, so a mouse-only user cannot get stuck in saved review.
-    commands.spawn((
-        Button,
-        Node {
-            display: Display::None,
-            position_type: PositionType::Absolute,
-            left: Val::Percent(3.0),
-            right: Val::Percent(3.0),
-            bottom: Val::Px(8.0),
-            padding: UiRect::all(Val::Px(8.0)),
-            ..default()
-        },
-        GlobalZIndex(80),
-        BackgroundColor(Color::srgba(0.22, 0.16, 0.04, 0.96)),
-        Text::new("Saved checkpoint - return to live"),
-        TextFont {
-            font: font.clone(),
-            font_size: 13.0,
-            ..default()
-        },
-        TextColor(Color::srgb(1.0, 0.88, 0.57)),
-        LabReviewBanner,
-    ));
+pub(super) fn setup_panel(commands: &mut Commands, font: Handle<Font>, toolbar: Entity) {
+    // The return control participates in the dock layout above the command rail.
+    // Full source identifiers remain available in the Lab and the replay receipt.
+    let banner = commands
+        .spawn((
+            Button,
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                ..default()
+            },
+            BorderRadius::all(Val::Px(6.0)),
+            BackgroundColor(Color::srgb(0.20, 0.15, 0.05)),
+            Text::new("Return to live (Esc)"),
+            TextLayout::new_with_linebreak(bevy::text::LineBreak::WordOrCharacter),
+            TextFont {
+                font: font.clone(),
+                font_size: 12.0,
+                ..default()
+            },
+            TextColor(Color::srgb(1.0, 0.88, 0.57)),
+            LabReviewBanner,
+        ))
+        .id();
+    commands.entity(toolbar).add_child(banner);
     let root = commands
         .spawn((
             Node {
@@ -2618,7 +2642,7 @@ pub(super) fn refresh_panel(
     }
     for entity in &banners {
         if let Ok(mut node) = nodes.get_mut(entity) {
-            let display = if presentation.review.is_some() {
+            let display = if !open && presentation.review.is_some() {
                 Display::Flex
             } else {
                 Display::None
@@ -2628,13 +2652,7 @@ pub(super) fn refresh_panel(
             }
         }
         if let (Some(review), Ok(mut text)) = (&presentation.review, texts.get_mut(entity)) {
-            set_hud_text_if_changed(
-                &mut text,
-                format!(
-                    "{} | Live world continues separately. Click here or press Escape to return live.",
-                    review.description(),
-                ),
-            );
+            set_hud_text_if_changed(&mut text, review.return_label());
         }
     }
     let desired = if open {
@@ -3927,7 +3945,7 @@ mod tests {
         presentation.narrative.select(1);
         assert!(presentation.show_event_review(selected_event_review(), &mut state, &mut motion));
         let review = presentation.review.as_ref().unwrap();
-        assert_eq!(review.heading(), "SCRIPTBOTS  /  EVENT REVIEW");
+        assert_eq!(review.heading(), "Event review");
         assert!(review.description().contains("EVENT #1 | TICK 0"));
         assert!(
             review
@@ -5957,7 +5975,8 @@ mod tests {
             .init_resource::<ButtonInput<KeyCode>>()
             .add_message::<MouseWheel>()
             .add_systems(Startup, |mut commands: Commands| {
-                setup_panel(&mut commands, Handle::default());
+                let toolbar = commands.spawn(Node::default()).id();
+                setup_panel(&mut commands, Handle::default(), toolbar);
             })
             .add_systems(Update, refresh_panel);
         app.world_mut().resource_mut::<LabPresentation>().panel = LabPanel::Experiments;
@@ -5970,5 +5989,22 @@ mod tests {
             app.world_mut().query::<&LabRow>().iter(app.world()).count(),
             MAX_PANEL_ROWS
         );
+
+        let mut presentation = app.world_mut().resource_mut::<LabPresentation>();
+        presentation.panel = LabPanel::Inactive;
+        presentation.review = Some(ReviewFrame {
+            source: ReviewSource::Checkpoint("cut-7".into()),
+            tick: 7,
+        });
+        app.update();
+        let world = app.world_mut();
+        let (node, text, parent) = world
+            .query_filtered::<(&Node, &Text, &ChildOf), With<LabReviewBanner>>()
+            .single(world)
+            .expect("one return button inside the toolbar");
+        assert_eq!(node.display, Display::Flex);
+        assert_eq!(node.position_type, PositionType::Relative);
+        assert!(world.get::<Node>(parent.parent()).is_some());
+        assert_eq!(text.0, "Checkpoint at tick 7 · Return to live (Esc)");
     }
 }

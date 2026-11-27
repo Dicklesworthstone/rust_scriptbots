@@ -9257,7 +9257,7 @@ fn setup_scene(
 
         let mut display_row = button_row_node.clone();
         display_row.display = Display::None;
-        display_row.justify_content = JustifyContent::End;
+        display_row.justify_content = JustifyContent::Start;
         display_row.align_items = AlignItems::Center;
         let tonemap_modes = [
             TonemappingMode::Aces,
@@ -9293,7 +9293,7 @@ fn setup_scene(
             });
 
         parent
-            .spawn((display_row, HudDisplaySettingsPanel))
+            .spawn((display_row.clone(), HudDisplaySettingsPanel))
             .with_children(|row| {
                 row.spawn((
                     Text::new("Exposure and quality"),
@@ -9364,53 +9364,55 @@ fn setup_scene(
                         TextColor(secondary_text_color),
                     ));
                 });
+            });
 
-                #[cfg(feature = "audio")]
-                {
-                    let preferences = SoundscapePreferences::default();
-                    for action in [
-                        SoundscapeAction::Toggle,
-                        SoundscapeAction::Quieter,
-                        SoundscapeAction::Louder,
-                        SoundscapeAction::Drone,
-                        SoundscapeAction::Births,
-                        SoundscapeAction::Deaths,
-                        SoundscapeAction::Combat,
-                        SoundscapeAction::Background,
-                    ] {
-                        row.spawn((
-                            Button,
-                            button_node.clone(),
-                            BackgroundColor(follow_idle_color()),
-                            BorderRadius::all(Val::Px(6.0)),
-                            BorderColor::all(button_border_color),
-                            action,
-                        ))
-                        .with_children(|btn| {
-                            btn.spawn((
-                                Text::new(action.label(&preferences, false)),
-                                secondary_font.clone(),
-                                TextColor(secondary_text_color),
-                                SoundscapeButtonLabel(action),
-                            ));
-                        });
-                    }
+        #[cfg(feature = "audio")]
+        parent
+            .spawn((display_row, HudDisplaySettingsPanel))
+            .with_children(|row| {
+                row.spawn((
+                    Text::new("Sound mixer"),
+                    secondary_font.clone(),
+                    TextColor(FIELD_MUTED),
+                ));
+                let preferences = SoundscapePreferences::default();
+                for action in [
+                    SoundscapeAction::Toggle,
+                    SoundscapeAction::Quieter,
+                    SoundscapeAction::Louder,
+                    SoundscapeAction::Drone,
+                    SoundscapeAction::Births,
+                    SoundscapeAction::Deaths,
+                    SoundscapeAction::Combat,
+                    SoundscapeAction::Background,
+                ] {
                     row.spawn((
-                        Text::new("Sound is off."),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                        Node {
-                            width: Val::Percent(100.0),
-                            ..default()
-                        },
-                        SoundscapeStatusLabel,
-                    ));
-                    row.spawn((
-                        Text::new("Layer buttons cycle 100%, 50%, and off."),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ));
+                        Button,
+                        button_node.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        BorderColor::all(button_border_color),
+                        action,
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            Text::new(action.label(&preferences, false)),
+                            secondary_font.clone(),
+                            TextColor(secondary_text_color),
+                            SoundscapeButtonLabel(action),
+                        ));
+                    });
                 }
+                row.spawn((
+                    Text::new("Sound is off."),
+                    secondary_font.clone(),
+                    TextColor(secondary_text_color),
+                    Node {
+                        width: Val::Percent(100.0),
+                        ..default()
+                    },
+                    SoundscapeStatusLabel,
+                ));
             });
     });
 
@@ -9447,7 +9449,11 @@ fn setup_scene(
         page_title: card_page_title,
         page_body: card_page_body,
     });
-    lab_workflows::setup_panel(&mut commands, interface_font.unwrap_or_default());
+    lab_workflows::setup_panel(
+        &mut commands,
+        interface_font.unwrap_or_default(),
+        controls_content,
+    );
 }
 
 fn run_snapshot_publisher(
