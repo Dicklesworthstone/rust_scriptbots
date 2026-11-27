@@ -1,9 +1,15 @@
 //! Opt-in CPU-side frame timing for the native renderer.
 
+use std::sync::OnceLock;
+
 use super::*;
 use bevy::render::{
-    Render, RenderApp, RenderSystems, pipelined_rendering::RenderExtractApp,
-    renderer::render_system, view::prepare_windows,
+    Render, RenderApp, RenderSystems,
+    graph::CameraDriverLabel,
+    pipelined_rendering::RenderExtractApp,
+    render_graph::{Node, NodeRunError, RenderGraph, RenderGraphContext, RenderLabel},
+    renderer::{RenderContext, render_system},
+    view::prepare_windows,
 };
 
 const SLOW_FRAME: Duration = Duration::from_millis(60);
@@ -28,9 +34,30 @@ struct RenderTiming {
     frame: Frame,
     extracted: Instant,
     began: Instant,
-    span_start: Instant,
+    drawable_start: Instant,
     drawable: Duration,
-    graph_and_present: Duration,
+    graph_start: Instant,
+    cameras_done: OnceLock<Instant>,
+    render_system_end: Instant,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq, RenderLabel)]
+struct CameraTimingEnd;
+
+impl Node for CameraTimingEnd {
+    fn run<'w>(
+        &self,
+        _graph: &mut RenderGraphContext,
+        _render: &mut RenderContext<'w>,
+        world: &'w World,
+    ) -> Result<(), NodeRunError> {
+        // CameraDriverLabel's subgraphs finish before its successors run.
+        let _ = world
+            .resource::<RenderTiming>()
+            .cameras_done
+            .set(Instant::now());
+        Ok(())
+    }
 }
 
 pub(super) fn install(app: &mut App) {
@@ -38,6 +65,11 @@ pub(super) fn install(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
+    {
+        let mut graph = render.world_mut().resource_mut::<RenderGraph>();
+        graph.add_node(CameraTimingEnd, CameraTimingEnd);
+        graph.add_node_edge(CameraDriverLabel, CameraTimingEnd);
+    }
     // Keep Bevy's extraction and rendering systems in their original order.
     // Both modes tag those systems with the same frame identity.
     if let Some(mut extract) = render.take_extract() {
@@ -67,9 +99,11 @@ pub(super) fn install(app: &mut App) {
                 frame,
                 extracted,
                 began: extracted,
-                span_start: extracted,
+                drawable_start: extracted,
                 drawable: Duration::ZERO,
-                graph_and_present: Duration::ZERO,
+                graph_start: extracted,
+                cameras_done: OnceLock::new(),
+                render_system_end: extracted,
             });
         });
     }
@@ -77,15 +111,13 @@ pub(super) fn install(app: &mut App) {
         Render,
         (
             mark_render_start.before(RenderSystems::ExtractCommands),
-            mark_span_start
+            mark_drawable_start
                 .before(prepare_windows)
                 .in_set(RenderSystems::ManageViews),
             mark_drawable_end
                 .after(prepare_windows)
                 .in_set(RenderSystems::ManageViews),
-            // This bracket includes the render graph, GPU submission,
-            // scheduling presentation, and Bevy's immediate readback work.
-            mark_span_start
+            mark_graph_start
                 .before(render_system)
                 .in_set(RenderSystems::Render),
             mark_graph_end
@@ -142,22 +174,28 @@ fn mark_render_start(mut timing: ResMut<RenderTiming>) {
     timing.began = Instant::now();
 }
 
-fn mark_span_start(mut timing: ResMut<RenderTiming>) {
-    timing.span_start = Instant::now();
+fn mark_drawable_start(mut timing: ResMut<RenderTiming>) {
+    timing.drawable_start = Instant::now();
 }
 
 fn mark_drawable_end(mut timing: ResMut<RenderTiming>) {
-    timing.drawable = timing.span_start.elapsed();
+    timing.drawable = timing.drawable_start.elapsed();
+}
+
+fn mark_graph_start(mut timing: ResMut<RenderTiming>) {
+    timing.graph_start = Instant::now();
 }
 
 fn mark_graph_end(mut timing: ResMut<RenderTiming>) {
-    timing.graph_and_present = timing.span_start.elapsed();
+    timing.render_system_end = Instant::now();
 }
 
 fn report_render_frame(timing: Res<RenderTiming>) {
     let scheduled = timing.began.duration_since(timing.extracted);
-    let rendering = timing.began.elapsed();
+    let finished = Instant::now();
+    let rendering = finished.duration_since(timing.began);
     if scheduled + rendering >= SLOW_FRAME {
+        let cameras_done = timing.cameras_done.get().copied();
         info!(
             frame = timing.frame.sequence,
             tick = timing.frame.tick,
@@ -165,7 +203,14 @@ fn report_render_frame(timing: Res<RenderTiming>) {
             queued_ms = millis(scheduled),
             render_ms = millis(rendering),
             drawable_ms = millis(timing.drawable),
-            graph_present_ms = millis(timing.graph_and_present),
+            before_graph_ms = millis(timing.graph_start.duration_since(timing.began)),
+            camera_graph_ms =
+                cameras_done.map(|end| millis(end.duration_since(timing.graph_start))),
+            // Includes remaining graph work, submission, presentation scheduling and readback.
+            after_camera_ms =
+                cameras_done.map(|end| millis(timing.render_system_end.duration_since(end))),
+            graph_present_ms = millis(timing.render_system_end.duration_since(timing.graph_start)),
+            post_graph_ms = millis(finished.duration_since(timing.render_system_end)),
             "Frame render stages"
         );
     }
