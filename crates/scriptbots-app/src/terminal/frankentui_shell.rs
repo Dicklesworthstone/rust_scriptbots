@@ -664,9 +664,13 @@ impl FrankenTuiModel {
                 self.guide_notice = None;
             }
             KeyCode::Up => self.guide_scroll.set(current.saturating_sub(1)),
-            KeyCode::Down => self.guide_scroll.set(current.saturating_add(1).min(maximum)),
+            KeyCode::Down => self
+                .guide_scroll
+                .set(current.saturating_add(1).min(maximum)),
             KeyCode::PageUp => self.guide_scroll.set(current.saturating_sub(page)),
-            KeyCode::PageDown => self.guide_scroll.set(current.saturating_add(page).min(maximum)),
+            KeyCode::PageDown => self
+                .guide_scroll
+                .set(current.saturating_add(page).min(maximum)),
             KeyCode::Home => self.guide_scroll.set(0),
             KeyCode::End => self.guide_scroll.set(maximum),
             _ => {}
@@ -676,10 +680,13 @@ impl FrankenTuiModel {
 
     pub(super) fn guide_view_is_current(&self) -> bool {
         self.guide_view_identity.get()
-            == self
-                .guide
-                .source()
-                .map(|source| (source.session_id, self.guide.generation(), self.guide.step()))
+            == self.guide.source().map(|source| {
+                (
+                    source.session_id,
+                    self.guide.generation(),
+                    self.guide.step(),
+                )
+            })
     }
 
     fn guide_lines(&self) -> Vec<String> {
@@ -731,7 +738,10 @@ impl FrankenTuiModel {
         if let Some(draft) = &self.guide_growth_draft {
             lines.push(String::new());
             lines.push(format!("Food growth proposal: {draft}_"));
-            lines.push("Enter submits this value; Esc cancels editing; Backspace removes a character.".into());
+            lines.push(
+                "Enter submits this value; Esc cancels editing; Backspace removes a character."
+                    .into(),
+            );
         }
         if let Some(notice) = &self.guide_notice {
             lines.push(notice.chars().take(1024).collect());
@@ -744,12 +754,20 @@ impl FrankenTuiModel {
             lines.push(format!("Population: {} living agents", source.population));
             lines.push(format!(
                 "Seed: {}",
-                source.seed.map_or_else(|| "unavailable".into(), |seed| seed.to_string())
+                source
+                    .seed
+                    .map_or_else(|| "unavailable".into(), |seed| seed.to_string())
             ));
             lines.push(format!("Paused: {}", source.paused));
             lines.push(format!("Food growth rate: {}", source.food_growth_rate));
-            lines.push(format!("Control revision: {}", source.revisions.control.get()));
-            lines.push(format!("Scientific revision: {}", source.revisions.scientific.get()));
+            lines.push(format!(
+                "Control revision: {}",
+                source.revisions.control.get()
+            ));
+            lines.push(format!(
+                "Scientific revision: {}",
+                source.revisions.scientific.get()
+            ));
         } else {
             lines.push("Live source unavailable; waiting for an owner publication.".into());
         }
@@ -760,21 +778,29 @@ impl FrankenTuiModel {
             lines.push(String::new());
             lines.push(format!("Guide checkpoint: {}", checkpoint.checkpoint_id));
             lines.push(format!("Saved tick: {}", checkpoint.tick));
-            lines.push(format!("Saved scientific digest: {}", checkpoint.world_digest));
+            lines.push(format!(
+                "Saved scientific digest: {}",
+                checkpoint.world_digest
+            ));
             lines.push(format!("Artifact size: {} bytes", checkpoint.byte_size));
         }
         lines.push(String::new());
         lines.push("Enter: next when ready | Esc: hide | F1: reopen | R: restart".into());
-        lines.push("Up/Down, PageUp/PageDown, Home/End scroll all evidence on small screens.".into());
+        lines.push(
+            "Up/Down, PageUp/PageDown, Home/End scroll all evidence on small screens.".into(),
+        );
         lines
     }
 
     fn render_guide(&self, frame: &mut Frame) {
-        self.guide_view_identity.set(
-            self.guide
-                .source()
-                .map(|source| (source.session_id, self.guide.generation(), self.guide.step())),
-        );
+        self.guide_view_identity
+            .set(self.guide.source().map(|source| {
+                (
+                    source.session_id,
+                    self.guide.generation(),
+                    self.guide.step(),
+                )
+            }));
         let width = usize::from(frame.width().saturating_sub(2).max(1));
         let mut lines = Vec::new();
         for line in self.guide_lines() {
@@ -4146,8 +4172,7 @@ mod tests {
         assert!(!exp_frame.contains("Significant advantage"));
 
         let mut observed_experiments = harness.model().science.experiments.data().unwrap().clone();
-        observed_experiments.comparison_summary =
-            Some(observed_comparison_fixture(0.38, 0.16));
+        observed_experiments.comparison_summary = Some(observed_comparison_fixture(0.38, 0.16));
         harness.dispatch(ShellMessage::SetExperimentsData(ScreenDataState::Data(
             observed_experiments,
         )));

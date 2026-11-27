@@ -63,10 +63,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let grid = vec2<f32>(in.world_position.x + far_color_mapping.x,
                          far_color_mapping.y - in.world_position.z) / cell;
     let size = vec2<f32>(textureDimensions(far_color_texture));
-    let uv = (grid + vec2<f32>(0.5)) / size;
+    // Follow the live tint immediately across the shared edge, then let the
+    // existing hillside colors take over. Never stretch an edge texel all
+    // the way up the hills.
+    let field_grid = clamp(grid, vec2<f32>(0.0), size);
+    let perimeter_weight = 1.0 - smoothstep(0.0, 4.0, distance(grid, field_grid));
+    let uv = (field_grid + vec2<f32>(0.5)) / size;
     let far_color = textureSample(far_color_texture, far_color_sampler, uv);
     let distance_cells = distance(view.world_position.xyz, in.world_position.xyz) / cell;
-    let fade = smoothstep(8.0, 16.0, distance_cells) * far_color.a * far_color_mapping.w;
+    let fade = smoothstep(8.0, 16.0, distance_cells) * far_color.a
+        * far_color_mapping.w * perimeter_weight;
     // Use the existing land photos as a small-scale lighting cue, without
     // moving the geometry used by creature contact and picking. Screen-space
     // surface gradients need no mesh tangents and fade before they alias in

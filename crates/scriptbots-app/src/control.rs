@@ -11718,9 +11718,9 @@ pub(crate) mod tests {
                 variant_id: "mlp".into(),
                 brain_family: "mlp".into(),
                 config_overrides: BTreeMap::from([
-                    ("world_width".into(), json!(100)),
-                    ("world_height".into(), json!(100)),
-                    ("food_cell_size".into(), json!(50)),
+                    ("world_width".into(), serde_json::json!(100)),
+                    ("world_height".into(), serde_json::json!(100)),
+                    ("food_cell_size".into(), serde_json::json!(50)),
                 ]),
                 interventions: Vec::new(),
             }],

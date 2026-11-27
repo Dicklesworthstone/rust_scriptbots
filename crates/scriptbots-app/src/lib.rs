@@ -5938,13 +5938,11 @@ pub mod renderer {
             let foreign = scriptbots_runtime::HostSessionId::new(source.get().wrapping_add(1));
             assert!(
                 provider(request(foreign, failed.generation))
-                    .unwrap_err()
-                    .contains("owner session")
+                    .is_err_and(|error| error.contains("owner session"))
             );
             assert!(
                 provider(request(source, failed.generation + 1))
-                    .unwrap_err()
-                    .contains("generation changed")
+                    .is_err_and(|error| error.contains("generation changed"))
             );
             assert_eq!(std::fs::read(&state_file).unwrap(), original_status);
             let Response::Experiment(admitted) =

@@ -9,9 +9,12 @@ pub mod creature_meshes;
 mod lab_workflows;
 mod particle_render;
 pub mod particles;
+mod selection_marker;
+mod terrain_cover;
 
 use anyhow::{Context, Result, anyhow};
 use appearance::{AppearanceMaterial, AppearancePart, AppearancePlugin, AppearanceTable};
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::app::AppExit;
 use bevy::asset::{AssetPlugin, RenderAssetUsages, embedded_asset};
 use bevy::camera::RenderTarget;
@@ -36,8 +39,7 @@ use bevy::render::storage::ShaderStorageBuffer;
 use bevy::render::view::{ColorGrading, Hdr};
 use bevy::shader::ShaderRef;
 use bevy::ui::{
-    BorderColor, BorderRadius, FocusPolicy, RelativeCursorPosition, ScrollPosition,
-    UiGlobalTransform, UiScale,
+    BorderColor, BorderRadius, FocusPolicy, ScrollPosition, UiGlobalTransform, UiScale,
 };
 use bevy::window::{PresentMode, PrimaryWindow, WindowPlugin, WindowRef};
 use bevy_mesh::{Indices, Mesh};
@@ -60,6 +62,7 @@ use scriptbots_runtime::{
     ApplicationState, CommandId, CommandStatus, FoodLayerSnapshot, HostAccessError, HostClient,
     HostPort, JournalState, RejectionReason, RenderSnapshot, channel::ChannelHostPort,
 };
+use selection_marker::{SelectionRingGroundContact, conform_selection_ring};
 use serde::Deserialize;
 use slotmap::Key;
 use std::{
@@ -738,7 +741,7 @@ fn renderer_plugins(logging: LoggingOwnership) -> bevy::app::PluginGroupBuilder 
     let mut plugins = DefaultPlugins
         .set(WindowPlugin {
             primary_window: Some(Window {
-                title: "ScriptBots • Bevy Renderer".to_string(),
+                title: "ScriptBots".to_owned(),
                 present_mode: PresentMode::AutoVsync,
                 ..Default::default()
             }),
@@ -892,6 +895,7 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     .insert_resource(TonemappingState::from_render_settings(
         &initial_render_settings,
     ))
+    .insert_resource(WorldAntialiasing::from(&initial_render_settings))
     .insert_resource(effective_render_settings)
     .add_plugins(renderer_plugins(logging))
     .add_plugins(TerrainMaterialPlugin)
@@ -921,7 +925,6 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
                 handle_hud_diagnostics,
                 handle_display_settings,
                 handle_follow_menu,
-                scroll_hud_panel,
             ),
             handle_tonemap_mode_buttons,
             // Nested so the outer tuple stays within Bevy's 20-system arity
@@ -937,6 +940,7 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
                 update_quality_tier_label,
                 apply_tier_to_sun_light,
                 apply_tier_to_bloom,
+                apply_world_antialiasing,
                 apply_tier_to_fog,
                 apply_tier_to_ssao,
                 apply_tier_to_reflection_probes,
@@ -965,7 +969,6 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
             sync_camera_tonemapping,
             (
                 poll_owner_inspector,
-                reveal_creature_details,
                 toggle_creature_details,
                 handle_inspector_page.run_if(lab_workflows::camera_controls_allowed),
                 update_genome_slice_button_visibility,
@@ -1044,6 +1047,8 @@ pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
                 .chain()
                 .after(control_camera),
         );
+    } else {
+        terrain_cover::install(&mut app);
     }
 
     let app_exit = app.run();
@@ -1587,16 +1592,10 @@ struct AgentDisplayPose {
     previous_target: AgentPoseTarget,
 }
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, PartialEq)]
 struct AgentGroundFootprint {
     radius: f32,
     spike_extension: f32,
-}
-
-/// A visible selection marker follows the displayed root over terrain.
-#[derive(Component)]
-struct SelectionRingGroundContact {
-    root: Entity,
 }
 
 /// A wheel may extend independently below the chassis to follow uneven ground.
@@ -1898,39 +1897,42 @@ pub(crate) struct AgentMeshes {
 
 pub(crate) const AGENT_BODY_CAPSULE: Capsule3d = Capsule3d::new(0.5, 1.6);
 
-/// Flat two-tone marker: a light center flanked by dark edges stays legible
-/// over both bright and dark ground. The same mesh drives terrain support.
+/// Four two-tone arcs leave the surface visible around the wheels.
 pub(crate) fn selection_ring_mesh() -> Mesh {
-    const SEGMENTS: u32 = 64;
+    const SEGMENTS: u32 = 7;
     const STRIDE: u32 = 6;
-    let mut positions = Vec::with_capacity(((SEGMENTS + 1) * STRIDE) as usize);
-    let mut normals = Vec::with_capacity(positions.capacity());
-    let mut colors = Vec::with_capacity(positions.capacity());
-    let mut indices = Vec::with_capacity((SEGMENTS * 18) as usize);
-    for i in 0..=SEGMENTS {
-        let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-        let (sin, cos) = angle.sin_cos();
-        // Duplicate boundary vertices to prevent color interpolation across bands.
-        for (radius, value) in [
-            (0.90, 0.0),
-            (0.93, 0.0),
-            (0.93, 1.0),
-            (0.97, 1.0),
-            (0.97, 0.0),
-            (1.0, 0.0),
-        ] {
-            positions.push([radius * cos, 0.0, radius * sin]);
-            normals.push([0.0, 1.0, 0.0]);
-            colors.push([value, value, value, 1.0]);
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    for quadrant in 0..4 {
+        let base = positions.len() as u32;
+        let middle = (quadrant as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
+        for i in 0..=SEGMENTS {
+            let angle = middle + (i as f32 / SEGMENTS as f32 - 0.5) * 0.57;
+            let (sin, cos) = angle.sin_cos();
+            // Duplicate vertices at band boundaries to keep the outline crisp.
+            for (radius, value) in [
+                (0.86, 0.0),
+                (0.90, 0.0),
+                (0.90, 1.0),
+                (0.96, 1.0),
+                (0.96, 0.0),
+                (1.0, 0.0),
+            ] {
+                positions.push([radius * cos, 0.0, radius * sin]);
+                normals.push([0.0, 1.0, 0.0]);
+                colors.push([value, value, value, 1.0]);
+            }
         }
-    }
-    for i in 0..SEGMENTS {
-        for band in [0, 2, 4] {
-            let a = i * STRIDE + band;
-            let b = a + 1;
-            let c = a + STRIDE;
-            let d = c + 1;
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        for i in 0..SEGMENTS {
+            for band in [0, 2, 4] {
+                let a = base + i * STRIDE + band;
+                let b = a + 1;
+                let c = a + STRIDE;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
         }
     }
     let mut mesh = Mesh::new(
@@ -3384,33 +3386,46 @@ const FOLLOW_CREATURE_RADIUS_FACTOR: f32 = 25.0;
 
 #[derive(Resource, Debug)]
 struct DiagnosticsTicker {
-    interval: u32,
-    frames_since_report: u32,
+    interval: usize,
+    frame_times_ms: Vec<f32>,
+    slowest_tick: Option<u64>,
+    slowest_ms: f32,
 }
 
 impl DiagnosticsTicker {
     fn new(interval: u32) -> Self {
         Self {
-            interval,
-            frames_since_report: 0,
-        }
-    }
-
-    fn tick(&mut self) -> bool {
-        self.frames_since_report = self.frames_since_report.saturating_add(1);
-        if self.frames_since_report >= self.interval {
-            self.frames_since_report = 0;
-            true
-        } else {
-            false
+            interval: interval.max(1) as usize,
+            frame_times_ms: Vec::with_capacity(interval.max(1) as usize),
+            slowest_tick: None,
+            slowest_ms: 0.0,
         }
     }
 }
 
-fn report_frame_metrics(mut ticker: ResMut<DiagnosticsTicker>, diagnostics: Res<DiagnosticsStore>) {
-    if !ticker.tick() {
+fn report_frame_metrics(
+    mut ticker: ResMut<DiagnosticsTicker>,
+    diagnostics: Res<DiagnosticsStore>,
+    time: Res<Time<Real>>,
+    state: Res<SnapshotState>,
+) {
+    let interval_ms = time.delta_secs() * 1000.0;
+    let tick = state.latest.as_ref().map(|snapshot| snapshot.tick);
+    if interval_ms <= 0.0 || tick.is_none() {
         return;
     }
+    ticker.frame_times_ms.push(interval_ms);
+    if interval_ms > ticker.slowest_ms {
+        ticker.slowest_ms = interval_ms;
+        ticker.slowest_tick = tick;
+    }
+    let frames = ticker.frame_times_ms.len();
+    if frames < ticker.interval {
+        return;
+    }
+    ticker.frame_times_ms.sort_unstable_by(f32::total_cmp);
+    let p95_ms = ticker.frame_times_ms[(frames * 95).div_ceil(100) - 1];
+    let over_33ms = frames - ticker.frame_times_ms.partition_point(|&ms| ms <= 33.333);
 
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
@@ -3422,30 +3437,49 @@ fn report_frame_metrics(mut ticker: ResMut<DiagnosticsTicker>, diagnostics: Res<
         .unwrap_or_default();
 
     info!(
+        frames,
+        tick,
+        p95_ms,
+        max_ms = ticker.slowest_ms,
+        slowest_tick = ticker.slowest_tick,
+        over_33ms,
         "Frame metrics: {:>6.1} fps • {:>6.3} ms per frame",
-        fps, frame_time_ms
+        fps,
+        frame_time_ms
     );
+    ticker.frame_times_ms.clear();
+    ticker.slowest_tick = None;
+    ticker.slowest_ms = 0.0;
 }
 
 fn follow_idle_color() -> Color {
-    Color::srgba(0.12, 0.20, 0.21, 0.94)
+    Color::srgb(0.14, 0.17, 0.19)
 }
 
 fn follow_hover_color() -> Color {
-    Color::srgba(0.18, 0.31, 0.29, 0.97)
+    Color::srgb(0.23, 0.28, 0.32)
 }
 
 fn follow_active_color() -> Color {
-    Color::srgba(0.24, 0.48, 0.36, 0.98)
+    Color::srgb(0.22, 0.38, 0.47)
 }
+
+const FIELD_SURFACE: Color = Color::srgba(0.064, 0.081, 0.095, 0.97);
+const FIELD_EDGE: Color = Color::srgb(0.24, 0.29, 0.31);
+const FIELD_INK: Color = Color::srgb(0.95, 0.94, 0.91);
+const FIELD_MUTED: Color = Color::srgb(0.68, 0.74, 0.76);
+
 pub(crate) const TERRAIN_CHUNK_SIZE: u32 = 64;
 // Vertical display scale for the normalized simulation heightfield. Keep the
 // underlying elevations unchanged while avoiding needle-like terrain relief.
-pub(crate) const TERRAIN_HEIGHT_SCALE: f32 = 60.0;
+pub(crate) const TERRAIN_HEIGHT_SCALE: f32 = 108.0;
 // Bevy's 150-unit default ends before even the closest 300-unit camera view.
 // Keep a stable range around the close creature view so shadows do not pop
 // as the camera eases, without spending the shadow map on the entire world.
 const CREATURE_SHADOW_DISTANCE: f32 = 1200.0;
+// The light's default bias displaces contact shadows by nearly two texels.
+// Retain some offset for shallow terrain slopes while tightening contact.
+const CREATURE_SHADOW_NORMAL_BIAS: f32 = 1.2;
 // The horizontal capsule extends 0.88 agent radii below its center. Keep the
 // body above a flat surface, with a small clearance for presentation motion.
 const AGENT_GROUND_OFFSET_FACTOR: f32 = 0.90;
@@ -3560,6 +3594,25 @@ impl CameraRig {
         Self {
             pending_fit: Some(FitCommand::World),
             ..default()
+        }
+    }
+
+    fn smooth_motion(&mut self, target: Vec2, fraction: f32) {
+        // A weighted sum can move equal f32 endpoints when the frame interval
+        // changes. Make the settled pose a fixed point and finish easing once
+        // the residual is below a visible world-space distance.
+        const SETTLED_DISTANCE: f32 = 0.002;
+        let focus_delta = target - self.focus_smoothed;
+        if focus_delta.length_squared() <= SETTLED_DISTANCE * SETTLED_DISTANCE {
+            self.focus_smoothed = target;
+        } else {
+            self.focus_smoothed += focus_delta * fraction;
+        }
+        let zoom_delta = self.distance - self.distance_smoothed;
+        if zoom_delta.abs() <= SETTLED_DISTANCE {
+            self.distance_smoothed = self.distance;
+        } else {
+            self.distance_smoothed += zoom_delta * fraction;
         }
     }
 
@@ -3940,10 +3993,12 @@ struct CreatureDetailsButton;
 #[derive(Component)]
 struct CreatureDetailsButtonLabel;
 
-#[derive(Component, Default)]
-struct CreatureDetailsSection {
-    reveal_next_frame: bool,
-}
+#[derive(Component)]
+struct CreatureDetailsSection;
+
+// Bevy clamps ScrollPosition against the content height during layout. Keep
+// the detail page visible at the end while live readings change its height.
+const HUD_SCROLL_END: f32 = f32::MAX;
 
 #[derive(Component)]
 struct CreatureBrainLayer(usize);
@@ -3965,20 +4020,19 @@ struct CreatureBrainSlot {
 
 fn toggle_creature_details(
     buttons: Query<&Interaction, (Changed<Interaction>, With<CreatureDetailsButton>)>,
-    mut sections: Query<(&mut Node, &mut CreatureDetailsSection)>,
+    mut sections: Query<&mut Node, With<CreatureDetailsSection>>,
     mut labels: Query<&mut Text, With<CreatureDetailsButtonLabel>>,
     mut panels: Query<&mut ScrollPosition, With<HudScenePanel>>,
 ) {
     for interaction in &buttons {
         if *interaction == Interaction::Pressed {
-            for (mut node, mut section) in &mut sections {
+            for mut node in &mut sections {
                 let opening = node.display == Display::None;
                 node.display = if opening {
                     Display::Flex
                 } else {
                     Display::None
                 };
-                section.reveal_next_frame = opening;
                 for mut label in &mut labels {
                     let text = if opening {
                         "Hide detailed readings"
@@ -3987,32 +4041,11 @@ fn toggle_creature_details(
                     };
                     set_hud_text_if_changed(&mut label, text.to_owned());
                 }
-                if !opening {
-                    for mut scroll in &mut panels {
-                        scroll.0.y = 0.0;
-                    }
+                for mut scroll in &mut panels {
+                    scroll.0.y = if opening { HUD_SCROLL_END } else { 0.0 };
                 }
             }
         }
-    }
-}
-
-/// The expanded section is laid out after Update, so reveal it on the next
-/// frame using the panel's new content height rather than its collapsed size.
-fn reveal_creature_details(
-    mut sections: Query<(&Node, &mut CreatureDetailsSection)>,
-    mut panels: Query<(&ComputedNode, &mut ScrollPosition), With<HudScenePanel>>,
-) {
-    for (node, mut section) in &mut sections {
-        if !section.reveal_next_frame || node.display == Display::None {
-            continue;
-        }
-        for (computed, mut scroll) in &mut panels {
-            scroll.0.y = ((computed.content_size.y - computed.size.y).max(0.0)
-                * computed.inverse_scale_factor)
-                .max(0.0);
-        }
-        section.reveal_next_frame = false;
     }
 }
 
@@ -4045,6 +4078,7 @@ type HudLayoutQuery<'w, 's> = Query<
         &'static mut Node,
         &'static mut Visibility,
         Option<&'static HudScenePanel>,
+        Option<&'static ComputedNode>,
     ),
     (HudPanelFilter, Without<SoftwareRendererWatermark>),
 >;
@@ -4065,6 +4099,8 @@ fn layout_hud_panels(
     windows: Query<&Window, With<PrimaryWindow>>,
     scale: Option<Res<UiScale>>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
+    state: Option<Res<SnapshotState>>,
+    diagnostics: Option<Res<HudDiagnostics>>,
     buttons: Query<&Interaction, (With<HudToggleButton>, Changed<Interaction>)>,
     mut panels: HudLayoutQuery<'_, '_>,
     mut watermarks: Query<(&ComputedNode, &mut Node), With<SoftwareRendererWatermark>>,
@@ -4095,20 +4131,36 @@ fn layout_hud_panels(
         };
     let available_height = (height - top - 12.0).max(1.0);
     let stacked = width < 1000.0;
+    let scene_width = if diagnostics.is_some_and(|mode| mode.0) {
+        480.0
+    } else if state.is_some_and(|state| state.selection_center.is_some()) {
+        400.0
+    } else {
+        272.0
+    };
+    let dock_height = panels
+        .iter()
+        .find_map(|(_, visibility, scene, computed)| {
+            let computed = computed?;
+            (scene.is_none() && *visibility != Visibility::Hidden)
+                .then_some(computed.size.y * computed.inverse_scale_factor)
+        })
+        .unwrap_or(0.0);
     let toggle = keys.is_some_and(|keys| keys.just_pressed(KeyCode::KeyV))
         || buttons
             .iter()
             .any(|interaction| *interaction == Interaction::Pressed);
-    for (mut node, mut visibility, scene) in &mut panels {
-        let panel_width = if stacked {
-            Val::Px(available_width)
+    for (mut node, mut visibility, scene, _) in &mut panels {
+        let is_scene = scene.is_some();
+        let panel_width = Val::Px(if stacked || !is_scene {
+            available_width
         } else {
-            Val::Px(560.0)
-        };
-        let max_width = if stacked {
-            Val::Px(available_width)
-        } else {
+            scene_width
+        });
+        let max_width = if !stacked && is_scene {
             Val::Percent(45.0)
+        } else {
+            Val::Px(available_width)
         };
         let max_height = Val::Px(if stacked {
             let share = ((available_height - 12.0).max(1.0)
@@ -4119,8 +4171,10 @@ fn layout_hud_panels(
             } else {
                 share
             }
+        } else if is_scene {
+            (available_height - dock_height - 12.0).max(1.0)
         } else {
-            available_height
+            (available_height * 0.45).max(1.0)
         });
         if node.width != panel_width || node.max_width != max_width || node.max_height != max_height
         {
@@ -4146,9 +4200,19 @@ fn layout_hud_panels(
 fn scroll_hud_panels(
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut wheel: MessageReader<MouseWheel>,
+    lab: Option<Res<lab_workflows::LabPresentation>>,
     mut capture: ResMut<HudPointerCapture>,
     mut panels: HudScrollQuery<'_, '_>,
 ) {
+    // Consume modal gestures and leave the world dashboard at its current
+    // scroll position, including on the frame that closes the modal.
+    if !lab_workflows::camera_controls_allowed(lab) {
+        wheel.clear();
+        if capture.0 {
+            capture.0 = false;
+        }
+        return;
+    }
     let window = windows.single().ok();
     let cursor = window.and_then(|(_, window)| window.physical_cursor_position());
     let mut captured = false;
@@ -4158,6 +4222,9 @@ fn scroll_hud_panels(
         }
         let hovered = cursor.is_some_and(|cursor| computed.contains_point(*transform, cursor));
         captured |= hovered;
+        if scroll.0.y == HUD_SCROLL_END {
+            continue;
+        }
         let max_y = ((f64::from(computed.content_size.y) - f64::from(computed.size.y)).max(0.0)
             * f64::from(computed.inverse_scale_factor))
         .min(f64::from(f32::MAX));
@@ -4203,7 +4270,16 @@ fn scroll_hud_panels(
                 * f64::from(computed.inverse_scale_factor))
             .min(f64::from(f32::MAX));
             if max_y.is_finite() {
-                let next = (f64::from(scroll.0.y) + delta).clamp(0.0, max_y.max(0.0)) as f32;
+                let max_y = max_y.max(0.0);
+                let start = if scroll.0.y == HUD_SCROLL_END {
+                    if delta >= 0.0 {
+                        continue;
+                    }
+                    max_y
+                } else {
+                    f64::from(scroll.0.y)
+                };
+                let next = (start + delta).clamp(0.0, max_y) as f32;
                 if scroll.0.y != next {
                     scroll.0.y = next;
                 }
@@ -4343,7 +4419,11 @@ impl SoundscapeAction {
             Self::Louder => "Volume +".into(),
             Self::Background => format!(
                 "Background: {}",
-                if preferences.mute_on_background { "mute" } else { "play" }
+                if preferences.mute_on_background {
+                    "mute"
+                } else {
+                    "play"
+                }
             ),
             layer => {
                 let (index, name) = match layer {
@@ -4399,7 +4479,8 @@ impl BevySoundscape {
         seed: u64,
         open: impl FnOnce(
             scriptbots_core::audio::AudioConfig,
-        ) -> std::result::Result<scriptbots_core::audio::KiraSoundscape, String>,
+        )
+            -> std::result::Result<scriptbots_core::audio::KiraSoundscape, String>,
     ) {
         if !requested || self.initialization_attempted {
             return;
@@ -4430,7 +4511,11 @@ impl BevySoundscape {
     ) {
         use scriptbots_core::audio::{AudioSendError, KiraSoundscape};
 
-        self.initialize_with(preferences.enabled, snapshot.visual_seed, KiraSoundscape::new);
+        self.initialize_with(
+            preferences.enabled,
+            snapshot.visual_seed,
+            KiraSoundscape::new,
+        );
         if let Some(error) = self.output.as_mut().and_then(KiraSoundscape::take_error) {
             warn!(%error, "Bevy soundscape device failed; sound is disabled for this session");
             self.output = None;
@@ -4540,7 +4625,12 @@ fn update_live_soundscape(
     // agent buffers is needed here.
     let snapshot = monitor.snapshots.latest();
     let focused = windows.iter().any(|window| window.focused);
-    soundscape.observe(&snapshot, &mut preferences, focused, presentation.reviewing());
+    soundscape.observe(
+        &snapshot,
+        &mut preferences,
+        focused,
+        presentation.reviewing(),
+    );
 }
 
 #[cfg(feature = "audio")]
@@ -4647,11 +4737,17 @@ mod live_soundscape_tests {
             app.world().get::<Text>(toggle_label).unwrap().0,
             "Sound: off (F9)"
         );
-        let original = app.world().resource::<SoundscapePreferences>().layer_gains();
+        let original = app
+            .world()
+            .resource::<SoundscapePreferences>()
+            .layer_gains();
         for (percent, gain) in [(50, original.bell * 0.5), (0, 0.0), (100, original.bell)] {
             *app.world_mut().get_mut::<Interaction>(births).unwrap() = Interaction::Pressed;
             app.update();
-            let current = app.world().resource::<SoundscapePreferences>().layer_gains();
+            let current = app
+                .world()
+                .resource::<SoundscapePreferences>()
+                .layer_gains();
             assert_eq!(current.bell, gain);
             assert_eq!(current.drone, original.drone);
             assert_eq!(current.thud, original.thud);
@@ -4755,7 +4851,10 @@ mod live_soundscape_tests {
         soundscape.observe(&snapshot, &mut preferences, true, false);
         assert!(!preferences.enabled);
         assert!(soundscape.status_line(&preferences).contains("unavailable"));
-        assert_eq!(host.scientific_digest_v1().expect("final digest").overall, before);
+        assert_eq!(
+            host.scientific_digest_v1().expect("final digest").overall,
+            before
+        );
         assert!(Arc::ptr_eq(&snapshot, &host.latest_snapshot()));
     }
 }
@@ -4879,46 +4978,6 @@ fn hud_diagnostic_node() -> Node {
     }
 }
 
-/// Scroll the left panel only while the pointer is over it. Camera input has
-/// its own message reader and ignores wheel events captured by a HUD node.
-fn scroll_hud_panel(
-    mut wheels: MessageReader<MouseWheel>,
-    lab: Option<Res<lab_workflows::LabPresentation>>,
-    mut panels: Query<
-        (&RelativeCursorPosition, &ComputedNode, &mut ScrollPosition),
-        With<HudScenePanel>,
-    >,
-) {
-    // The modal receives wheel input independently; do not scroll the
-    // geometrically underlying dashboard or replay the gesture after close.
-    if !lab_workflows::camera_controls_allowed(lab) {
-        wheels.clear();
-        return;
-    }
-    let scroll_pixels: f32 = wheels
-        .read()
-        .filter(|wheel| wheel.y.is_finite())
-        .map(|wheel| match wheel.unit {
-            MouseScrollUnit::Line => wheel.y.clamp(-100.0, 100.0) * 40.0,
-            MouseScrollUnit::Pixel => wheel.y.clamp(-4000.0, 4000.0),
-        })
-        .sum();
-    if scroll_pixels == 0.0 {
-        return;
-    }
-    for (cursor, computed, mut scroll) in &mut panels {
-        // Child buttons capture Interaction, but the cursor still lies within
-        // the panel. Bevy updates RelativeCursorPosition independently of focus.
-        if !cursor.cursor_over() {
-            continue;
-        }
-        let limit = ((computed.content_size.y - computed.size.y).max(0.0)
-            * computed.inverse_scale_factor)
-            .max(0.0);
-        scroll.0.y = (scroll.0.y - scroll_pixels).clamp(0.0, limit);
-    }
-}
-
 fn handle_hud_diagnostics(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut mode: ResMut<HudDiagnostics>,
@@ -4994,10 +5053,6 @@ mod hud_diagnostics_tests {
                 ))),
                 Visibility::Visible,
                 Interaction::Hovered,
-                RelativeCursorPosition {
-                    cursor_over: true,
-                    normalized: Some(Vec2::ZERO),
-                },
                 ScrollPosition::default(),
                 HudScenePanel,
             ))
@@ -5033,10 +5088,6 @@ mod hud_diagnostics_tests {
         // A child button captures interaction before the panel, but wheel
         // gestures over it must scroll the panel, not zoom the world.
         *app.world_mut().get_mut::<Interaction>(panel).unwrap() = Interaction::None;
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_physical_cursor_position(Some(Vec2::new(600.0, 500.0).as_dvec2()));
         let child = app
             .world_mut()
             .spawn((Node::default(), Interaction::Hovered))
@@ -5049,9 +5100,9 @@ mod hud_diagnostics_tests {
         );
         *app.world_mut().get_mut::<Interaction>(child).unwrap() = Interaction::None;
         app.world_mut()
-            .get_mut::<RelativeCursorPosition>(panel)
+            .get_mut::<Window>(window)
             .unwrap()
-            .cursor_over = false;
+            .set_physical_cursor_position(Some(Vec2::new(600.0, 500.0).as_dvec2()));
         send_wheel(&mut app, MouseScrollUnit::Line, -1.0);
         assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 40.0);
         assert_ne!(
@@ -5071,8 +5122,12 @@ mod hud_diagnostics_tests {
             .init_resource::<SnapshotState>()
             .init_resource::<CameraRig>()
             .init_resource::<Messages<MouseWheel>>()
+            .init_resource::<HudPointerCapture>()
             .insert_non_send_resource(lab_workflows::consumer(None))
-            .add_systems(Update, (lab_workflows::update, scroll_hud_panel).chain());
+            .add_systems(Update, (lab_workflows::update, scroll_hud_panels).chain());
+        let mut window = Window::default();
+        window.set_physical_cursor_position(Some(Vec2::splat(80.0).as_dvec2()));
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
         let panel = app
             .world_mut()
             .spawn((
@@ -5082,10 +5137,10 @@ mod hud_diagnostics_tests {
                     inverse_scale_factor: 1.0,
                     ..default()
                 },
-                RelativeCursorPosition {
-                    cursor_over: true,
-                    normalized: Some(Vec2::ZERO),
-                },
+                UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                    200.0, 150.0,
+                ))),
+                Visibility::Visible,
                 ScrollPosition::default(),
                 HudScenePanel,
             ))
@@ -5097,7 +5152,7 @@ mod hud_diagnostics_tests {
                     unit: MouseScrollUnit::Line,
                     x: 0.0,
                     y: -1.0,
-                    window: Entity::PLACEHOLDER,
+                    window,
                 });
             app.update();
         };
@@ -5272,6 +5327,9 @@ impl CameraView {
 struct CameraViewButton(CameraView);
 
 #[derive(Component)]
+struct CameraFrameButton;
+
+#[derive(Component)]
 struct PlaybackButton {
     action: PlaybackAction,
 }
@@ -5410,7 +5468,7 @@ struct TerrainHeightSnapshot {
     water_depth: Vec<f32>,
     fertility: Vec<f32>,
     temperature: Vec<f32>,
-    kinds: Vec<TerrainKind>,
+    kinds: Arc<[TerrainKind]>,
     daylight: f32,
     smooth_grid: Option<Arc<SmoothHeightGrid>>,
 }
@@ -5468,7 +5526,7 @@ impl TerrainHeightSnapshot {
             water_depth: water_depth.map_or_else(|| vec![0.0; total], |depth| depth.to_vec()),
             fertility,
             temperature,
-            kinds,
+            kinds: kinds.into(),
             daylight,
             smooth_grid: None,
         })
@@ -6729,7 +6787,7 @@ fn apply_daynight_lighting(
         }
     }
     if let (Some(mut backdrop), Some(mut images)) = (backdrop, images) {
-        let step = sky_daylight_step(day);
+        let step = daylight_color_step(day);
         if step != backdrop.daylight_step
             && let Some(image) = images.get_mut(&backdrop.image)
         {
@@ -6763,12 +6821,18 @@ struct SkyBackdrop {
     daylight_step: u8,
 }
 
-fn sky_daylight_step(day: f32) -> u8 {
+fn daylight_color_step(day: f32) -> u8 {
     if day.is_finite() {
         (day.clamp(0.0, 1.0) * 255.0).round() as u8
     } else {
         255
     }
+}
+
+// Keep exact daylight for the sun, ambient light and simulation. Static
+// albedo assets need only the same 8-bit daylight precision as the sky.
+fn terrain_albedo_daylight(day: f32) -> f32 {
+    f32::from(daylight_color_step(day)) / 255.0
 }
 
 fn sky_gradient_srgb(day: f32, up: f32) -> [f32; 3] {
@@ -6925,6 +6989,7 @@ fn setup_scene(
         DirectionalLight {
             illuminance: 9000.0,
             shadows_enabled: effective.features.shadows,
+            shadow_normal_bias: CREATURE_SHADOW_NORMAL_BIAS,
             ..default()
         },
         light_transform,
@@ -7000,10 +7065,10 @@ fn setup_scene(
         font_size: size,
         ..default()
     };
-    let primary_text_color = Color::WHITE;
-    let secondary_text_color = Color::srgb(0.80, 0.87, 0.84);
-    let primary_font = ui_font(16.0);
-    let secondary_font = ui_font(14.0);
+    let primary_text_color = FIELD_INK;
+    let secondary_text_color = FIELD_MUTED;
+    let primary_font = ui_font(15.0);
+    let secondary_font = ui_font(13.0);
 
     let button_node = Node {
         padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
@@ -7022,15 +7087,20 @@ fn setup_scene(
         ..default()
     };
     let toolbar_button = Node {
-        min_width: Val::Px(0.0),
-        padding: UiRect::axes(Val::Px(6.0), Val::Px(6.0)),
+        min_width: Val::Px(34.0),
+        min_height: Val::Px(34.0),
+        padding: UiRect::axes(Val::Px(9.0), Val::Px(4.0)),
+        border: UiRect::ZERO,
         ..button_node.clone()
     };
     let toolbar_row = Node {
-        column_gap: Val::Px(6.0),
+        column_gap: Val::Px(4.0),
+        row_gap: Val::Px(4.0),
+        margin: UiRect::ZERO,
+        align_items: AlignItems::Center,
         ..button_row_node.clone()
     };
-    let button_border_color = Color::srgba(0.34, 0.46, 0.40, 1.0);
+    let button_border_color = FIELD_EDGE;
 
     // Persistent SOFTWARE RENDERER watermark (bd-2z0.14.3.3 item 4).
     //
@@ -7072,20 +7142,21 @@ fn setup_scene(
                 position_type: PositionType::Absolute,
                 top: Val::Px(12.0),
                 left: Val::Px(12.0),
-                width: Val::Px(320.0),
+                width: Val::Px(272.0),
                 max_width: Val::Percent(45.0),
                 overflow: Overflow::scroll_y(),
                 max_height: Val::Percent(96.0),
-                padding: UiRect::all(Val::Px(10.0)),
+                padding: UiRect::all(Val::Px(14.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.05, 0.10, 0.09, 0.88)),
-            BorderRadius::all(Val::Px(10.0)),
+            BackgroundColor(FIELD_SURFACE),
+            BorderColor::all(FIELD_EDGE),
+            BorderRadius::all(Val::Px(8.0)),
             Interaction::default(),
             FocusPolicy::Pass,
-            RelativeCursorPosition::default(),
             HudScenePanel,
             ScrollPosition::default(),
         ))
@@ -7145,49 +7216,15 @@ fn setup_scene(
     commands.entity(hud_root).add_child(hud_content);
     commands.entity(hud_content).with_children(|parent| {
         parent.spawn((
-            Text::new("SCRIPTBOTS  /  LIVE WORLD"),
-            lab_workflows::LabWorldHeading,
+            Text::new("World"),
             panel_text_layout,
-            ui_font(13.0),
-            TextColor(Color::srgb(0.62, 0.82, 0.68)),
+            ui_font(22.0),
+            TextColor(FIELD_INK),
+            PopulationTrendPanel,
         ));
-        parent
-            .spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: Val::Px(16.0),
-                row_gap: Val::Px(2.0),
-                ..default()
-            })
-            .with_children(|row| {
-                tick = row
-                    .spawn((
-                        Text::new("Tick: --"),
-                        panel_text_layout,
-                        primary_font.clone(),
-                        TextColor(primary_text_color),
-                    ))
-                    .id();
-                agents = row
-                    .spawn((
-                        Text::new("Agents: --"),
-                        panel_text_layout,
-                        primary_font.clone(),
-                        TextColor(primary_text_color),
-                    ))
-                    .id();
-                playback = row
-                    .spawn((
-                        Text::new("Playback: --"),
-                        panel_text_layout,
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ))
-                    .id();
-            });
         selection = parent
             .spawn((
-                Text::new("Selection: --"),
+                Text::new("Select a creature in the field."),
                 panel_text_layout,
                 secondary_font.clone(),
                 TextColor(secondary_text_color),
@@ -7226,15 +7263,17 @@ fn setup_scene(
             .with_children(|trend| {
                 trend.spawn((
                     Text::new("Population history · collecting samples"),
+                    panel_text_layout,
                     ui_font(11.0),
-                    TextColor(Color::srgb(0.72, 0.85, 0.77)),
+                    TextColor(FIELD_MUTED),
                     PopulationTrendCaption,
                 ));
                 trend
                     .spawn(Node {
-                        height: Val::Px(24.0),
+                        height: Val::Px(33.0),
                         width: Val::Percent(100.0),
                         align_items: AlignItems::End,
+                        justify_content: JustifyContent::End,
                         column_gap: Val::Px(2.0),
                         ..default()
                     })
@@ -7245,6 +7284,7 @@ fn setup_scene(
                                     display: Display::None,
                                     flex_grow: 1.0,
                                     min_width: Val::Px(0.0),
+                                    max_width: Val::Px(7.0),
                                     height: Val::Percent(0.0),
                                     ..default()
                                 },
@@ -7255,61 +7295,59 @@ fn setup_scene(
                         }
                     });
             });
-        command_summary = parent
-            .spawn((
-                Text::default(),
-                panel_text_layout,
-                secondary_font.clone(),
-                TextColor(secondary_text_color),
-                Node::default(),
-                HudInspectorContent,
-            ))
-            .id();
         card_root = parent
-            .spawn((
-                Node {
-                    display: Display::None,
-                    min_width: Val::Px(0.0),
-                    max_width: Val::Percent(100.0),
-                    margin: UiRect {
-                        top: Val::Px(8.0),
-                        ..default()
-                    },
-                    padding: UiRect::all(Val::Px(12.0)),
-                    border: UiRect::all(Val::Px(1.0)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(2.0),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.08, 0.16, 0.14, 0.96)),
-                BorderColor::all(Color::srgb(0.26, 0.42, 0.36)),
-                BorderRadius::all(Val::Px(8.0)),
-            ))
+            .spawn((Node {
+                display: Display::None,
+                min_width: Val::Px(0.0),
+                max_width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },))
             .with_children(|card| {
-                card.spawn((
-                    Text::new("CREATURE  /  FIELD PROFILE"),
-                    panel_text_layout,
-                    ui_font(11.0),
-                    TextColor(Color::srgb(0.57, 0.78, 0.66)),
-                ));
-                card_identity = card
-                    .spawn((
-                        Text::default(),
-                        panel_text_layout,
-                        ui_font(21.0),
-                        TextColor(Color::srgb(0.95, 0.98, 0.93)),
-                    ))
-                    .id();
+                card.spawn(Node {
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|heading| {
+                    card_identity = heading
+                        .spawn((
+                            Text::default(),
+                            panel_text_layout,
+                            ui_font(27.0),
+                            TextColor(FIELD_INK),
+                        ))
+                        .id();
+                    heading
+                        .spawn((
+                            Button,
+                            toolbar_button.clone(),
+                            BackgroundColor(follow_idle_color()),
+                            BorderRadius::all(Val::Px(6.0)),
+                            ClearSelectionButton,
+                        ))
+                        .with_children(|button| {
+                            button.spawn((
+                                Text::new("Clear"),
+                                panel_text_layout,
+                                secondary_font.clone(),
+                                TextColor(FIELD_MUTED),
+                            ));
+                        });
+                });
                 card_context = card
                     .spawn((
                         Text::default(),
                         panel_text_layout,
                         ui_font(13.0),
-                        TextColor(Color::srgb(0.72, 0.83, 0.77)),
+                        TextColor(FIELD_MUTED),
                     ))
                     .id();
                 card.spawn((
                     Text::new("OWNER SAMPLE  ·  WAITING"),
+                    panel_text_layout,
                     ui_font(11.0),
                     TextColor(Color::srgb(0.65, 0.80, 0.71)),
                     CreatureOwnerStatus,
@@ -7338,6 +7376,7 @@ fn setup_scene(
                         .with_children(|cell| {
                             cell.spawn((
                                 Text::new(name),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.65, 0.80, 0.71)),
                             ));
@@ -7381,6 +7420,7 @@ fn setup_scene(
                                 }
                                 value.spawn((
                                     Text::new("--"),
+                                    panel_text_layout,
                                     ui_font(12.0),
                                     TextColor(Color::srgb(0.95, 0.98, 0.93)),
                                     metric,
@@ -7420,7 +7460,7 @@ fn setup_scene(
                                 row_gap: Val::Px(2.0),
                                 ..default()
                             },
-                            BackgroundColor(Color::srgba(0.13, 0.23, 0.19, 0.95)),
+                            BackgroundColor(Color::srgb(0.13, 0.16, 0.18)),
                             BorderRadius::all(Val::Px(5.0)),
                         ))
                         .with_children(|tile| {
@@ -7428,14 +7468,14 @@ fn setup_scene(
                                 Text::new(label),
                                 panel_text_layout,
                                 ui_font(10.0),
-                                TextColor(Color::srgb(0.65, 0.80, 0.71)),
+                                TextColor(FIELD_MUTED),
                             ));
                             *slot = tile
                                 .spawn((
                                     Text::default(),
                                     panel_text_layout,
                                     ui_font(17.0),
-                                    TextColor(Color::srgb(0.95, 0.98, 0.93)),
+                                    TextColor(FIELD_INK),
                                 ))
                                 .id();
                             if let Some(vital) = vital {
@@ -7445,7 +7485,7 @@ fn setup_scene(
                                         height: Val::Px(4.0),
                                         ..default()
                                     },
-                                    BackgroundColor(Color::srgb(0.15, 0.25, 0.21)),
+                                    BackgroundColor(Color::srgb(0.24, 0.29, 0.31)),
                                     BorderRadius::all(Val::Px(2.0)),
                                 ))
                                 .with_children(|track| {
@@ -7490,6 +7530,7 @@ fn setup_scene(
                     .with_children(|map| {
                         map.spawn((
                             Text::new("POSITION X→ Y↑ · GOLD: HEADING"),
+                            panel_text_layout,
                             ui_font(10.0),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
                         ));
@@ -7556,6 +7597,7 @@ fn setup_scene(
                         .with_children(|placeholder| {
                             placeholder.spawn((
                                 Text::new("MAP\nUNAVAILABLE"),
+                                panel_text_layout,
                                 ui_font(10.0),
                                 TextColor(Color::srgb(0.80, 0.89, 0.83)),
                             ));
@@ -7572,6 +7614,7 @@ fn setup_scene(
                     .with_children(|meters| {
                         meters.spawn((
                             Text::new("SPIKE / RADIUS · OTHERS 0–1 · * CLAMPED"),
+                            panel_text_layout,
                             ui_font(9.0),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
                         ));
@@ -7590,6 +7633,7 @@ fn setup_scene(
                                 .with_children(|meter| {
                                     meter.spawn((
                                         Text::default(),
+                                        panel_text_layout,
                                         ui_font(10.0),
                                         TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                         Node {
@@ -7646,6 +7690,7 @@ fn setup_scene(
                         .with_children(|column| {
                             column.spawn((
                                 Text::default(),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                 CreatureDriveLabel(drive),
@@ -7697,6 +7742,7 @@ fn setup_scene(
                         .with_children(|scale| {
                             scale.spawn((
                                 Text::default(),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                 CreaturePreferenceLabel(preference),
@@ -7759,6 +7805,7 @@ fn setup_scene(
                 });
                 card.spawn((
                     Text::new("TRAITS  ·  1× CENTER  ·  NONLINEAR"),
+                    panel_text_layout,
                     ui_font(11.0),
                     TextColor(Color::srgb(0.65, 0.80, 0.71)),
                 ));
@@ -7785,11 +7832,13 @@ fn setup_scene(
                         .with_children(|cell| {
                             cell.spawn((
                                 Text::new(name),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.65, 0.80, 0.71)),
                             ));
                             cell.spawn((
                                 Text::new("--"),
+                                panel_text_layout,
                                 ui_font(12.0),
                                 TextColor(Color::srgb(0.95, 0.98, 0.93)),
                                 CreatureTraitReading(index),
@@ -7834,6 +7883,7 @@ fn setup_scene(
                 });
                 card.spawn((
                     Text::new("INHERITED MUTATION  ·  DEFAULT AT CENTER  ·  NONLINEAR"),
+                    panel_text_layout,
                     ui_font(11.0),
                     TextColor(Color::srgb(0.65, 0.80, 0.71)),
                 ));
@@ -7860,6 +7910,7 @@ fn setup_scene(
                         .with_children(|cell| {
                             cell.spawn((
                                 Text::new(format!("{name}  --")),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                 CreatureMutationReading(metric),
@@ -7919,6 +7970,7 @@ fn setup_scene(
                     .with_children(|legend| {
                         legend.spawn((
                             Text::new("EYES  ↑ FWD"),
+                            panel_text_layout,
                             ui_font(10.5),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
                         ));
@@ -7945,6 +7997,7 @@ fn setup_scene(
                                     ));
                                     line.spawn((
                                         Text::new(label),
+                                        panel_text_layout,
                                         ui_font(10.5),
                                         TextColor(Color::srgb(0.65, 0.80, 0.71)),
                                     ));
@@ -7952,6 +8005,7 @@ fn setup_scene(
                         }
                         legend.spawn((
                             Text::new("COLOR / DENSITY"),
+                            panel_text_layout,
                             ui_font(10.5),
                             TextColor(Color::srgb(0.65, 0.80, 0.71)),
                         ));
@@ -7983,6 +8037,7 @@ fn setup_scene(
                             .with_children(|cell| {
                                 cell.spawn((
                                     Text::new(format!("E{}", eye + 1)),
+                                    panel_text_layout,
                                     ui_font(11.0),
                                     TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                 ));
@@ -8136,14 +8191,15 @@ fn setup_scene(
                     card_signal_status = row
                         .spawn((
                             Text::new("SIGNALS  /  WAITING FOR OWNER SAMPLE"),
+                            panel_text_layout,
                             ui_font(10.0),
-                            TextLayout::new_with_linebreak(bevy::text::LineBreak::NoWrap),
                             TextColor(Color::srgb(0.66, 0.81, 0.73)),
                         ))
                         .id();
                 });
                 card.spawn((
                     Text::new("OUTLINE: GRAY = UNAVAILABLE  ·  AMBER = OUTSIDE 0–1"),
+                    panel_text_layout,
                     ui_font(9.0),
                     TextColor(Color::srgb(0.65, 0.80, 0.71)),
                 ));
@@ -8183,6 +8239,7 @@ fn setup_scene(
                 ] {
                     card.spawn((
                         Text::new(title),
+                        panel_text_layout,
                         ui_font(10.0),
                         TextColor(Color::srgb(0.65, 0.80, 0.71)),
                     ));
@@ -8211,6 +8268,7 @@ fn setup_scene(
                                 .with_children(|header| {
                                     header.spawn((
                                         Text::new(label),
+                                        panel_text_layout,
                                         ui_font(10.0),
                                         TextColor(Color::srgb(0.80, 0.89, 0.83)),
                                     ));
@@ -8264,6 +8322,7 @@ fn setup_scene(
                     .with_children(|row| {
                         row.spawn((
                             Text::default(),
+                            panel_text_layout,
                             ui_font(10.0),
                             TextColor(Color::srgb(0.80, 0.89, 0.83)),
                             Node {
@@ -8334,6 +8393,7 @@ fn setup_scene(
                 .with_children(|button| {
                     button.spawn((
                         Text::new("Show detailed readings"),
+                        panel_text_layout,
                         ui_font(12.0),
                         TextColor(secondary_text_color),
                         CreatureDetailsButtonLabel,
@@ -8346,7 +8406,7 @@ fn setup_scene(
                         row_gap: Val::Px(7.0),
                         ..default()
                     },
-                    CreatureDetailsSection::default(),
+                    CreatureDetailsSection,
                 ))
                 .with_children(|card| {
                     card.spawn(Node {
@@ -8380,6 +8440,7 @@ fn setup_scene(
                             .with_children(|button| {
                                 button.spawn((
                                     Text::new(label),
+                                    panel_text_layout,
                                     ui_font(12.0),
                                     TextColor(secondary_text_color),
                                 ));
@@ -8425,6 +8486,7 @@ fn setup_scene(
                             .with_children(|button| {
                                 button.spawn((
                                     Text::new(label),
+                                    panel_text_layout,
                                     ui_font(12.0),
                                     TextColor(secondary_text_color),
                                 ));
@@ -8433,6 +8495,7 @@ fn setup_scene(
                         card_page_status = row
                             .spawn((
                                 Text::default(),
+                                panel_text_layout,
                                 ui_font(11.0),
                                 TextColor(Color::srgb(0.66, 0.81, 0.73)),
                                 Node {
@@ -8453,8 +8516,8 @@ fn setup_scene(
                     card_page_body = card
                         .spawn((
                             Text::default(),
-                            ui_font(13.0),
                             panel_text_layout,
+                            ui_font(13.0),
                             Node {
                                 width: Val::Percent(100.0),
                                 min_width: Val::Px(0.0),
@@ -8465,6 +8528,16 @@ fn setup_scene(
                         .id();
                 });
             })
+            .id();
+        command_summary = parent
+            .spawn((
+                Text::default(),
+                panel_text_layout,
+                ui_font(11.0),
+                TextColor(FIELD_MUTED),
+                Node::default(),
+                HudInspectorContent,
+            ))
             .id();
         command_feedback = parent
             .spawn((
@@ -8571,18 +8644,20 @@ fn setup_scene(
                 position_type: PositionType::Absolute,
                 bottom: Val::Px(12.0),
                 right: Val::Px(12.0),
-                width: Val::Px(560.0),
-                max_width: Val::Percent(45.0),
+                width: Val::Percent(98.0),
+                max_width: Val::Percent(100.0),
                 overflow: Overflow::scroll_y(),
-                padding: UiRect::all(Val::Px(10.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 // Expand optional rows upward so the playback and display
                 // controls do not move out from under the pointer.
                 flex_direction: FlexDirection::ColumnReverse,
                 row_gap: Val::Px(4.0),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.05, 0.10, 0.09, 0.90)),
-            BorderRadius::all(Val::Px(10.0)),
+            BackgroundColor(FIELD_SURFACE),
+            BorderColor::all(FIELD_EDGE),
+            BorderRadius::all(Val::Px(8.0)),
             Interaction::default(),
             FocusPolicy::Pass,
             HudControlDock,
@@ -8590,145 +8665,103 @@ fn setup_scene(
         ))
         .id();
 
-    let controls_content = commands.spawn(panel_content_node).id();
+    let controls_content = commands
+        .spawn(Node {
+            // The first child is the command rail. Keep it against the
+            // bottom even when subsequent settings or follow rows open.
+            flex_direction: FlexDirection::ColumnReverse,
+            ..panel_content_node
+        })
+        .id();
     commands.entity(controls_root).add_child(controls_content);
     commands.entity(controls_content).with_children(|parent| {
         let playback_buttons = [
-            (PlaybackAction::Play, "Run (Space)"),
+            (PlaybackAction::Play, "Run"),
             (PlaybackAction::Pause, "Pause"),
-            (PlaybackAction::Step, "Step (N)"),
-            (PlaybackAction::SpeedDown, "Speed (-)"),
-            (PlaybackAction::SpeedUp, "Speed (+)"),
+            (PlaybackAction::Step, "Step"),
+            (PlaybackAction::SpeedDown, "−"),
+            (PlaybackAction::SpeedUp, "+"),
         ];
 
         parent
-            .spawn((button_row_node.clone(),))
-            .with_children(|row| {
-                for (action, label) in playback_buttons {
-                    row.spawn((
-                        Button,
-                        button_node.clone(),
-                        BackgroundColor(follow_idle_color()),
-                        BorderRadius::all(Val::Px(6.0)),
-                        BorderColor::all(button_border_color),
-                        PlaybackButton { action },
-                    ))
-                    .with_children(|btn| {
-                        btn.spawn((
-                            Text::new(label),
-                            secondary_font.clone(),
-                            TextColor(secondary_text_color),
-                        ));
-                    });
-                }
-            });
-
-        // The camera controls and the follow mode form one group. Keeping
-        // tools on a separate row avoids a lone wrapped button at common
-        // window sizes while preserving the dock's bottom-up expansion.
-        parent.spawn((toolbar_row.clone(),)).with_children(|row| {
-            for (view, label) in [
-                (CameraView::Overhead, "Overhead"),
-                (CameraView::Isometric, "Isometric"),
-                (CameraView::Low, "Low"),
-            ] {
-                row.spawn((
-                    Button,
-                    toolbar_button.clone(),
-                    BackgroundColor(follow_idle_color()),
-                    BorderRadius::all(Val::Px(6.0)),
-                    BorderColor::all(button_border_color),
-                    CameraViewButton(view),
-                ))
-                .with_children(|btn| {
-                    btn.spawn((
-                        Text::new(label),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ));
-                });
-            }
-            row.spawn((
-                Button,
-                toolbar_button.clone(),
-                BackgroundColor(follow_idle_color()),
-                BorderRadius::all(Val::Px(6.0)),
-                BorderColor::all(button_border_color),
-                HudFollowMenuButton,
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Follow: Off"),
-                    secondary_font.clone(),
-                    TextColor(secondary_text_color),
-                    HudFollowMenuLabel,
-                ));
-            });
-        });
-
-        parent.spawn((toolbar_row,)).with_children(|row| {
-            row.spawn((
-                Button,
-                toolbar_button.clone(),
-                BackgroundColor(follow_idle_color()),
-                BorderRadius::all(Val::Px(6.0)),
-                BorderColor::all(button_border_color),
-                lab_workflows::OpenLabButton,
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Lab (F6)"),
-                    secondary_font.clone(),
-                    TextColor(secondary_text_color),
-                ));
-            });
-            for (label, diagnostic) in [("Settings", false), ("Diagnostics", true)] {
-                let mut button = row.spawn((
-                    Button,
-                    toolbar_button.clone(),
-                    BackgroundColor(follow_idle_color()),
-                    BorderRadius::all(Val::Px(6.0)),
-                    BorderColor::all(button_border_color),
-                ));
-                if diagnostic {
-                    button.insert(HudDiagnosticsButton);
-                } else {
-                    button.insert(HudDisplaySettingsButton);
-                }
-                button.with_children(|button| {
-                    button.spawn((
-                        Text::new(label),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ));
-                });
-            }
-            // Diagnostics replaces the creature card, so its page actions
-            // remain next to the diagnostics toggle when that mode is open.
-            row.spawn((
-                Node {
-                    display: Display::None,
-                    flex_direction: FlexDirection::Row,
-                    flex_shrink: 0.0,
-                    column_gap: Val::Px(8.0),
+            .spawn(Node {
+                flex_wrap: FlexWrap::Wrap,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(18.0),
+                row_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|rail| {
+                rail.spawn(Node {
+                    width: Val::Px(178.0),
+                    flex_direction: FlexDirection::Column,
+                    justify_content: JustifyContent::Center,
+                    row_gap: Val::Px(2.0),
                     ..default()
-                },
-                HudDiagnostic,
-                HudDiagnosticsPageControls,
-            ))
-            .with_children(|group| {
-                for (direction, label) in [
-                    (InspectorPageButton::Previous, "Page <"),
-                    (InspectorPageButton::Next, "Page >"),
-                ] {
-                    group
+                })
+                .with_children(|section| {
+                    section.spawn((
+                        Text::new("Live world"),
+                        lab_workflows::LabWorldHeading,
+                        panel_text_layout,
+                        primary_font.clone(),
+                        TextColor(FIELD_INK),
+                    ));
+                    section
+                        .spawn(Node {
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(10.0),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            tick = row
+                                .spawn((
+                                    Text::new("Tick —"),
+                                    panel_text_layout,
+                                    ui_font(11.0),
+                                    TextColor(FIELD_MUTED),
+                                ))
+                                .id();
+                            agents = row
+                                .spawn((
+                                    Text::new("— creatures"),
+                                    panel_text_layout,
+                                    ui_font(11.0),
+                                    TextColor(FIELD_MUTED),
+                                ))
+                                .id();
+                        });
+                });
+                rail.spawn((toolbar_row.clone(),)).with_children(|row| {
+                    playback = row
                         .spawn((
+                            Text::new("Paused · 1.0×"),
+                            panel_text_layout,
+                            ui_font(11.0),
+                            TextColor(FIELD_MUTED),
+                            Node {
+                                width: Val::Px(126.0),
+                                margin: UiRect::right(Val::Px(6.0)),
+                                ..default()
+                            },
+                        ))
+                        .id();
+                    for (action, label) in playback_buttons {
+                        let mut node = toolbar_button.clone();
+                        if matches!(action, PlaybackAction::Play | PlaybackAction::Pause) {
+                            node.min_width = Val::Px(62.0);
+                        }
+                        if matches!(action, PlaybackAction::Play) {
+                            node.display = Display::None;
+                        }
+                        row.spawn((
                             Button,
-                            toolbar_button.clone(),
+                            node,
                             BackgroundColor(follow_idle_color()),
                             BorderRadius::all(Val::Px(6.0)),
                             BorderColor::all(button_border_color),
-                            direction,
+                            PlaybackButton { action },
                         ))
                         .with_children(|btn| {
                             btn.spawn((
@@ -8737,9 +8770,139 @@ fn setup_scene(
                                 TextColor(secondary_text_color),
                             ));
                         });
-                }
+                    }
+                });
+
+                // Camera controls wrap as a group on smaller windows.
+                rail.spawn((toolbar_row.clone(),)).with_children(|row| {
+                    for (view, label) in [
+                        (CameraView::Overhead, "Overhead"),
+                        (CameraView::Isometric, "Isometric"),
+                        (CameraView::Low, "Low"),
+                    ] {
+                        row.spawn((
+                            Button,
+                            toolbar_button.clone(),
+                            BackgroundColor(follow_idle_color()),
+                            BorderRadius::all(Val::Px(6.0)),
+                            BorderColor::all(button_border_color),
+                            CameraViewButton(view),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(label),
+                                secondary_font.clone(),
+                                TextColor(secondary_text_color),
+                            ));
+                        });
+                    }
+                    row.spawn((
+                        Button,
+                        toolbar_button.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        CameraFrameButton,
+                    ))
+                    .with_children(|button| {
+                        button.spawn((
+                            Text::new("Frame"),
+                            secondary_font.clone(),
+                            TextColor(FIELD_INK),
+                        ));
+                    });
+                    row.spawn((
+                        Button,
+                        toolbar_button.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        BorderColor::all(button_border_color),
+                        HudFollowMenuButton,
+                    ))
+                    .with_children(|button| {
+                        button.spawn((
+                            Text::new("Follow: Off"),
+                            secondary_font.clone(),
+                            TextColor(secondary_text_color),
+                            HudFollowMenuLabel,
+                        ));
+                    });
+                });
+
+                rail.spawn((toolbar_row,)).with_children(|row| {
+                    row.spawn((
+                        Button,
+                        toolbar_button.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        BorderColor::all(button_border_color),
+                        lab_workflows::OpenLabButton,
+                    ))
+                    .with_children(|button| {
+                        button.spawn((
+                            Text::new("Lab"),
+                            secondary_font.clone(),
+                            TextColor(secondary_text_color),
+                        ));
+                    });
+                    for (label, diagnostic) in [("Settings", false), ("Diagnostics", true)] {
+                        let mut button = row.spawn((
+                            Button,
+                            toolbar_button.clone(),
+                            BackgroundColor(follow_idle_color()),
+                            BorderRadius::all(Val::Px(6.0)),
+                            BorderColor::all(button_border_color),
+                        ));
+                        if diagnostic {
+                            button.insert(HudDiagnosticsButton);
+                        } else {
+                            button.insert(HudDisplaySettingsButton);
+                        }
+                        button.with_children(|button| {
+                            button.spawn((
+                                Text::new(label),
+                                secondary_font.clone(),
+                                TextColor(secondary_text_color),
+                            ));
+                        });
+                    }
+                    // Diagnostics replaces the creature card, so its page actions
+                    // remain next to the diagnostics toggle when that mode is open.
+                    row.spawn((
+                        Node {
+                            display: Display::None,
+                            flex_direction: FlexDirection::Row,
+                            flex_shrink: 0.0,
+                            column_gap: Val::Px(8.0),
+                            ..default()
+                        },
+                        HudDiagnostic,
+                        HudDiagnosticsPageControls,
+                    ))
+                    .with_children(|group| {
+                        for (direction, label) in [
+                            (InspectorPageButton::Previous, "Page <"),
+                            (InspectorPageButton::Next, "Page >"),
+                        ] {
+                            group
+                                .spawn((
+                                    Button,
+                                    toolbar_button.clone(),
+                                    BackgroundColor(follow_idle_color()),
+                                    BorderRadius::all(Val::Px(6.0)),
+                                    BorderColor::all(button_border_color),
+                                    direction,
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        Text::new(label),
+                                        secondary_font.clone(),
+                                        TextColor(secondary_text_color),
+                                    ));
+                                });
+                        }
+                    });
+                });
             });
-        });
 
         let follow_buttons = [
             (FollowMode::Off, "Follow off"),
@@ -8769,22 +8932,6 @@ fn setup_scene(
                         ));
                     });
                 }
-
-                row.spawn((
-                    Button,
-                    button_node.clone(),
-                    BackgroundColor(follow_idle_color()),
-                    BorderRadius::all(Val::Px(6.0)),
-                    BorderColor::all(button_border_color),
-                    ClearSelectionButton,
-                ))
-                .with_children(|btn| {
-                    btn.spawn((
-                        Text::new("Clear (Esc)"),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ));
-                });
 
                 // Keep both directions together if the surrounding row wraps.
                 row.spawn(Node {
@@ -8825,21 +8972,6 @@ fn setup_scene(
                     BackgroundColor(follow_idle_color()),
                     BorderRadius::all(Val::Px(6.0)),
                     BorderColor::all(button_border_color),
-                    HudDiagnosticsButton,
-                ))
-                .with_children(|btn| {
-                    btn.spawn((
-                        Text::new("Diagnostics (H)"),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                    ));
-                });
-                row.spawn((
-                    Button,
-                    button_node.clone(),
-                    BackgroundColor(follow_idle_color()),
-                    BorderRadius::all(Val::Px(6.0)),
-                    BorderColor::all(button_border_color),
                     HudToggleButton,
                 ))
                 .with_children(|btn| {
@@ -8853,6 +8985,8 @@ fn setup_scene(
 
         let mut display_row = button_row_node.clone();
         display_row.display = Display::None;
+        display_row.justify_content = JustifyContent::End;
+        display_row.align_items = AlignItems::Center;
         let tonemap_modes = [
             TonemappingMode::Aces,
             TonemappingMode::Agx,
@@ -8862,6 +8996,11 @@ fn setup_scene(
         parent
             .spawn((display_row.clone(), HudDisplaySettingsPanel))
             .with_children(|row| {
+                row.spawn((
+                    Text::new("Tone mapping"),
+                    secondary_font.clone(),
+                    TextColor(FIELD_MUTED),
+                ));
                 for mode in tonemap_modes {
                     row.spawn((
                         Button,
@@ -8884,6 +9023,11 @@ fn setup_scene(
         parent
             .spawn((display_row, HudDisplaySettingsPanel))
             .with_children(|row| {
+                row.spawn((
+                    Text::new("Exposure and quality"),
+                    secondary_font.clone(),
+                    TextColor(FIELD_MUTED),
+                ));
                 row.spawn((
                     Button,
                     button_node.clone(),
@@ -9234,6 +9378,11 @@ fn same_terrain_except_daylight(a: &TerrainHeightSnapshot, b: &TerrainHeightSnap
         && a.fertility == b.fertility
         && a.temperature == b.temperature
         && a.kinds == b.kinds
+}
+
+fn same_terrain_albedo(a: &TerrainHeightSnapshot, b: &TerrainHeightSnapshot) -> bool {
+    daylight_color_step(a.daylight) == daylight_color_step(b.daylight)
+        && same_terrain_except_daylight(a, b)
 }
 
 // An opt-in visual study. These meshes are decorative: they are not food,
@@ -10202,7 +10351,7 @@ pub(crate) fn sync_world(
     let focus_point = selection_center.or(first_agent).unwrap_or(world_center);
 
     // Daylight may change every tick while the terrain surface stays still.
-    // Keep its geometry and recompute the same canonical vertex colors.
+    // Avoid re-uploading the whole mesh until its albedo step changes.
     let chunk_size = terrain_registry.chunk_size.max(1);
     let dims = snapshot.terrain_height.dims;
     let expected_chunks =
@@ -10217,19 +10366,19 @@ pub(crate) fn sync_world(
             .chunks
             .values()
             .all(|chunk| meshes.get(&chunk.mesh).is_some());
-    let terrain_unchanged = same_layout
-        && last_terrain
-            .as_ref()
-            .is_some_and(|previous| previous.terrain == snapshot.terrain_height);
-    let only_daylight_changed = same_layout
+    let same_substrate = same_layout
         && last_terrain.as_ref().is_some_and(|previous| {
             same_terrain_except_daylight(&previous.terrain, &snapshot.terrain_height)
         });
-    if terrain_unchanged {
+    let same_daylight_step = last_terrain.as_ref().is_some_and(|previous| {
+        daylight_color_step(previous.terrain.daylight)
+            == daylight_color_step(snapshot.terrain_height.daylight)
+    });
+    if same_substrate && same_daylight_step {
         for chunk in terrain_registry.chunks.values_mut() {
             chunk.last_tick = snapshot.tick;
         }
-    } else if only_daylight_changed {
+    } else if same_substrate {
         for chunk in terrain_registry.chunks.values_mut() {
             let colors = terrain_chunk_colors(&snapshot.terrain_height, chunk.bounds, palette);
             let changed = !matches!(
@@ -10344,6 +10493,7 @@ struct CreatureCardData<'w, 's> {
     owner: Option<NonSend<'w, OwnerInspector>>,
     page: Option<Res<'w, InspectorPage>>,
     nodes: Query<'w, 's, &'static mut Node>,
+    scroll: Query<'w, 's, &'static mut ScrollPosition>,
     texts: Query<'w, 's, &'static mut Text>,
     backgrounds: Query<'w, 's, &'static mut BackgroundColor>,
     borders: Query<'w, 's, &'static mut BorderColor>,
@@ -10388,6 +10538,7 @@ fn update_creature_card(
         owner,
         page,
         mut nodes,
+        mut scroll,
         mut texts,
         mut backgrounds,
         mut borders,
@@ -10426,19 +10577,6 @@ fn update_creature_card(
             .iter()
             .find(|agent| agent.selection == SelectionState::Selected)
     });
-    let width = if diagnostics.as_ref().is_some_and(|mode| mode.0) {
-        560.0
-    } else if selected.is_some() {
-        440.0
-    } else {
-        320.0
-    };
-    if let Ok(mut node) = nodes.get_mut(card.panel) {
-        let desired = Val::Px(width);
-        if node.width != desired {
-            node.width = desired;
-        }
-    }
     if let Ok(mut root) = nodes.get_mut(card.root) {
         let display = if selected.is_some() && !diagnostics.as_ref().is_some_and(|d| d.0) {
             Display::Flex
@@ -10447,6 +10585,11 @@ fn update_creature_card(
         };
         if root.display != display {
             root.display = display;
+            if let Ok(mut position) = scroll.get_mut(card.panel)
+                && position.0.y != 0.0
+            {
+                position.0.y = 0.0;
+            }
         }
     }
     if let Some(hud) = hud
@@ -10748,7 +10891,7 @@ fn update_creature_card(
                 .map_or_else(|| "--".to_owned(), |value| format!("{value:.2}"));
             let label = match label.0 {
                 CreaturePreference::Diet => format!("DIET {value}  ·  MEAT → PLANTS"),
-                CreaturePreference::Temperature => format!("TEMP PREF {value}  ·  COOL → WARM"),
+                CreaturePreference::Temperature => format!("TEMP PREF {value} · COOL–WARM"),
             };
             set_hud_text_if_changed(&mut text, label);
         }
@@ -11238,10 +11381,12 @@ fn update_population_trend(
         history.ticks.last(),
         history.agents.last(),
     ) {
-        (Some(first), Some(last), Some(latest)) => format!(
-            "Population · latest {latest} · sampled max {maximum}\n{} samples · ticks {first}–{last}",
-            history.agents.len()
-        ),
+        (Some(first), Some(last), Some(_)) => {
+            format!(
+                "Population history · peak {maximum}\nTicks {first}–{last} · {} samples",
+                history.agents.len()
+            )
+        }
         _ => "Population history · collecting samples".to_owned(),
     };
     for mut text in &mut captions {
@@ -11401,20 +11546,21 @@ fn update_hud(
             uid.0, age, health, extra
         )
     } else {
-        "Selection: none".to_string()
+        "Select a creature in the field.".to_owned()
     };
 
     if let Some(hud_elements) = hud {
         if let Ok(mut text) = texts.get_mut(hud_elements.tick) {
-            set_hud_text_if_changed(&mut text, format!("Tick: {}", tick));
+            set_hud_text_if_changed(&mut text, format!("Tick {tick}"));
         }
         if let Ok(mut text) = texts.get_mut(hud_elements.agents) {
             set_hud_text_if_changed(
                 &mut text,
-                format!(
-                    "Agents: {:>4} (selected {:>2})",
-                    agent_count, selected_count
-                ),
+                if selected_count > 1 {
+                    format!("{agent_count} creatures · {selected_count} selected")
+                } else {
+                    format!("{agent_count} creatures")
+                },
             );
         }
         if let Ok(mut text) = texts.get_mut(hud_elements.selection) {
@@ -11435,7 +11581,7 @@ fn update_hud(
             set_hud_text_if_changed(
                 &mut text,
                 format!(
-                    "Camera: dist {:>5.0} | yaw {:>6.1} | pitch {:>5.1} deg\nCtrl+F fit selection | Ctrl+W fit world",
+                    "Camera: dist {:>5.0} | yaw {:>6.1} | pitch {:>5.1} deg\n1 overhead · 2 isometric · 3 low\nCtrl+F fit selection | Ctrl+W fit world",
                     rig.distance, yaw_deg, pitch_deg
                 ),
             );
@@ -11444,16 +11590,12 @@ fn update_hud(
             let speed = control_snapshot.speed_multiplier.clamp(0.0, 999.9);
             let mut message = if lab.as_ref().is_some_and(|lab| lab.reviewing()) {
                 format!("Saved view at tick {tick} | live owner {playback_status}")
-            } else if selected_count > 0 && !diagnostics_visible {
-                format!("{playback_status} x{speed:.1}")
-            } else if speed > 0.0 {
-                format!("Playback: {} | x{speed:>4.1}", playback_status)
             } else {
-                format!("Playback: {} | x0.0", playback_status)
+                format!("{playback_status} · {speed:.1}×")
             };
             if let Some(reason) = control_snapshot.auto_pause_reason {
-                message.push_str(" | ");
-                message.push_str(&reason.replace('≥', ">=").replace('≤', "<="));
+                message.push('\n');
+                message.push_str(&reason);
             }
             set_hud_text_if_changed(&mut text, message);
         }
@@ -11693,8 +11835,14 @@ mod hud_inspector_tests {
     }
 
     #[test]
-    fn creature_details_reveal_after_layout_and_restore_the_overview() {
+    fn creature_details_stay_at_the_end_until_the_user_scrolls_up() {
         let mut app = App::new();
+        app.init_resource::<HudPointerCapture>()
+            .init_resource::<Messages<MouseWheel>>()
+            .add_systems(Update, (scroll_hud_panels, toggle_creature_details).chain());
+        let mut window = Window::default();
+        window.set_physical_cursor_position(Some(Vec2::splat(80.0).as_dvec2()));
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
         let section = app
             .world_mut()
             .spawn((
@@ -11702,7 +11850,7 @@ mod hud_inspector_tests {
                     display: Display::None,
                     ..default()
                 },
-                CreatureDetailsSection::default(),
+                CreatureDetailsSection,
             ))
             .id();
         let button = app
@@ -11725,15 +11873,15 @@ mod hud_inspector_tests {
                     inverse_scale_factor: 0.5,
                     ..default()
                 },
+                UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                    200.0, 150.0,
+                ))),
+                Visibility::Visible,
                 ScrollPosition::default(),
                 HudScenePanel,
             ))
             .id();
         let overview = app.world_mut().spawn(Node::default()).id();
-        app.add_systems(
-            Update,
-            (reveal_creature_details, toggle_creature_details).chain(),
-        );
         app.update();
         *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
         app.update();
@@ -11749,23 +11897,30 @@ mod hud_inspector_tests {
             app.world().get::<Text>(label).unwrap().0,
             "Hide detailed readings"
         );
-        assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 0.0);
-        // The expanded content size is available only after UI layout.
+        // Owner publications can briefly shorten the detail page and then
+        // expand it again. Layout should always clamp the end to the new size.
+        for content_height in [700.0, 400.0, 700.0] {
+            app.world_mut()
+                .get_mut::<ComputedNode>(panel)
+                .unwrap()
+                .content_size
+                .y = content_height;
+            app.update();
+            assert_eq!(
+                app.world().get::<ScrollPosition>(panel).unwrap().0.y,
+                HUD_SCROLL_END
+            );
+        }
         app.world_mut()
-            .get_mut::<ComputedNode>(panel)
-            .unwrap()
-            .content_size
-            .y = 700.0;
+            .resource_mut::<Messages<MouseWheel>>()
+            .write(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window,
+            });
         app.update();
-        assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 200.0);
-        // A later frame must not override the user's own scroll position.
-        app.world_mut()
-            .get_mut::<ScrollPosition>(panel)
-            .unwrap()
-            .0
-            .y = 50.0;
-        app.update();
-        assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 50.0);
+        assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 160.0);
         *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::None;
         app.update();
         *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
@@ -12680,7 +12835,10 @@ mod adaptive_governor_tests {
         let mut snapshot = WorldSnapshot::from_world(&world).unwrap();
         let kinds = BIOMES;
         assert!(snapshot.terrain_height.kinds.len() >= kinds.len());
-        for (index, kind) in snapshot.terrain_height.kinds.iter_mut().enumerate() {
+        for (index, kind) in Arc::make_mut(&mut snapshot.terrain_height.kinds)
+            .iter_mut()
+            .enumerate()
+        {
             *kind = kinds[index % kinds.len()];
         }
         app.insert_resource(SnapshotState {
@@ -12709,6 +12867,7 @@ mod adaptive_governor_tests {
     #[test]
     fn far_terrain_color_reuses_image_and_tracks_daylight_and_palette() {
         let mut app = terrain_detail_app();
+        terrain_cover::install(&mut app);
         app.add_systems(Update, sync_far_terrain_color.after(sync_world));
         app.update();
         let material_handle = app
@@ -12727,6 +12886,22 @@ mod adaptive_governor_tests {
             .unwrap();
         let image_handle = material.extension.far_color.clone().unwrap();
         assert_eq!(material.extension.far_color_mapping.w, 1.0);
+        let landscape = app
+            .world()
+            .resource::<terrain_cover::Cover>()
+            .landscape_material()
+            .unwrap()
+            .clone();
+        let exterior = app
+            .world()
+            .resource::<Assets<TerrainMaterial>>()
+            .get(&landscape)
+            .unwrap();
+        assert_eq!(exterior.extension.far_color.as_ref(), Some(&image_handle));
+        assert_eq!(
+            exterior.extension.far_color_mapping,
+            material.extension.far_color_mapping
+        );
         let images = app.world().resource::<Assets<Image>>();
         let image_count = images.len();
         let initial = images.get(&image_handle).unwrap().data.clone();
@@ -12757,6 +12932,18 @@ mod adaptive_governor_tests {
         let images = app.world().resource::<Assets<Image>>();
         assert_eq!(images.len(), image_count);
         assert_ne!(images.get(&image_handle).unwrap().data, initial);
+        assert_eq!(
+            app.world()
+                .resource::<terrain_cover::Cover>()
+                .landscape_material(),
+            Some(&landscape)
+        );
+        let exterior = app
+            .world()
+            .resource::<Assets<TerrainMaterial>>()
+            .get(&landscape)
+            .unwrap();
+        assert_eq!(exterior.extension.far_color.as_ref(), Some(&image_handle));
 
         app.world_mut().resource_mut::<AccessibilityState>().cycle();
         app.update();
@@ -12895,6 +13082,32 @@ mod adaptive_governor_tests {
                 .values()
                 .all(|chunk| !chunk.daylight_colors_dirty)
         );
+    }
+
+    #[test]
+    fn daylight_changes_within_a_color_step_keep_the_mesh_resident() {
+        let mut app = terrain_detail_app();
+        {
+            let mut state = app.world_mut().resource_mut::<SnapshotState>();
+            state.latest.as_mut().unwrap().terrain_height.daylight = 0.6;
+        }
+        app.update();
+        for (revision, daylight) in [(1, 0.6005), (2, 0.601), (3, 0.603)] {
+            {
+                let mut state = app.world_mut().resource_mut::<SnapshotState>();
+                let snapshot = state.latest.as_mut().unwrap();
+                snapshot.terrain_height.daylight = daylight;
+                snapshot.revision += 1;
+            }
+            app.update();
+            let changed = app
+                .world()
+                .resource::<TerrainChunkRegistry>()
+                .chunks
+                .values()
+                .any(|chunk| chunk.daylight_colors_dirty);
+            assert_eq!(changed, revision == 3);
+        }
     }
 
     #[test]
@@ -13084,7 +13297,7 @@ mod adaptive_governor_tests {
         {
             let mut state = app.world_mut().resource_mut::<SnapshotState>();
             let terrain = &mut state.latest.as_mut().unwrap().terrain_height;
-            terrain.kinds.fill(TerrainKind::Grass);
+            Arc::make_mut(&mut terrain.kinds).fill(TerrainKind::Grass);
             terrain.moisture.fill(0.6);
             terrain.fertility.fill(-1.0);
             terrain.water_depth.fill(0.0);
@@ -13469,9 +13682,9 @@ mod adaptive_governor_tests {
             .latest
             .clone()
             .unwrap();
-        snapshot.terrain_height.kinds.fill(TerrainKind::Rock);
-        snapshot.terrain_height.kinds[0] = TerrainKind::Grass;
-        snapshot.terrain_height.kinds[1] = TerrainKind::Sand;
+        Arc::make_mut(&mut snapshot.terrain_height.kinds).fill(TerrainKind::Rock);
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)[0] = TerrainKind::Grass;
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)[1] = TerrainKind::Sand;
         let build = |snapshot: &WorldSnapshot, width| {
             build_chunk_mesh(
                 snapshot,
@@ -13488,7 +13701,7 @@ mod adaptive_governor_tests {
             visual::terrain_kind_index(TerrainKind::Sand),
             "tie chooses the first canonical layer; surrounding Rock vertices do not vote"
         );
-        snapshot.terrain_height.kinds[2] = TerrainKind::Grass;
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)[2] = TerrainKind::Grass;
         assert_eq!(
             build(&snapshot, 3).stats.detail_layer,
             visual::terrain_kind_index(TerrainKind::Grass),
@@ -13530,7 +13743,7 @@ mod adaptive_governor_tests {
         {
             let mut state = app.world_mut().resource_mut::<SnapshotState>();
             let snapshot = state.latest.as_mut().unwrap();
-            snapshot.terrain_height.kinds[0] = TerrainKind::Rock;
+            Arc::make_mut(&mut snapshot.terrain_height.kinds)[0] = TerrainKind::Rock;
             snapshot.revision += 1;
         }
         app.update();
@@ -13838,7 +14051,7 @@ mod adaptive_governor_tests {
         let mut texts = world.query::<(&Text, &TextFont)>();
         let handle = texts
             .iter(world)
-            .find(|(text, _)| text.as_str() == "SCRIPTBOTS  /  LIVE WORLD")
+            .find(|(text, _)| text.as_str() == "Live world")
             .expect("world heading")
             .1
             .font
@@ -13866,9 +14079,12 @@ mod adaptive_governor_tests {
             world.get::<ChildOf>(hud.agents).unwrap().parent(),
             summary_row
         );
+        let summary_group = world.get::<ChildOf>(summary_row).unwrap().parent();
+        let playback_group = world.get::<ChildOf>(hud.playback).unwrap().parent();
+        assert_ne!(summary_group, playback_group);
         assert_eq!(
-            world.get::<ChildOf>(hud.playback).unwrap().parent(),
-            summary_row
+            world.get::<ChildOf>(summary_group).unwrap().parent(),
+            world.get::<ChildOf>(playback_group).unwrap().parent(),
         );
         assert_eq!(
             world.get::<Node>(summary_row).unwrap().flex_wrap,
@@ -13882,9 +14098,11 @@ mod adaptive_governor_tests {
         let status_row = world.get::<Node>(status_row).unwrap();
         assert_eq!(status_row.height, Val::Px(14.0));
         assert_eq!(status_row.overflow, Overflow::clip());
+        // Longer status messages wrap to the narrow panel. The fixed row
+        // clips additional lines so an owner refresh cannot move the meters.
         assert_eq!(
             world.get::<TextLayout>(signal_status).unwrap().linebreak,
-            bevy::text::LineBreak::NoWrap
+            bevy::text::LineBreak::WordOrCharacter
         );
         let mut eyes: Vec<_> = world
             .query::<&CreatureEyeSwatch>()
@@ -14156,7 +14374,14 @@ mod adaptive_governor_tests {
         assert_eq!(node.right, Val::Px(12.0));
         assert_eq!(node.flex_direction, FlexDirection::ColumnReverse);
         assert_eq!(*interaction, Interaction::None);
+        let dock = world
+            .query_filtered::<&Children, With<HudControlDock>>()
+            .single(world)
+            .unwrap();
+        let style = world.get::<Node>(dock[0]).unwrap();
+        assert_eq!(style.flex_direction, FlexDirection::ColumnReverse);
         assert_eq!(world.query::<&PlaybackButton>().iter(world).count(), 5);
+        assert_eq!(world.query::<&CameraFrameButton>().iter(world).count(), 1);
         assert_eq!(world.query::<&FollowButton>().iter(world).count(), 3);
         assert_eq!(
             world.query::<&ClearSelectionButton>().iter(world).count(),
@@ -14193,6 +14418,72 @@ mod adaptive_governor_tests {
                 "every actual card field must wrap long values within the responsive panel"
             );
         }
+    }
+
+    #[test]
+    fn playback_shows_only_the_action_that_can_change_transport_state() {
+        let mut app = App::new();
+        app.insert_resource(SimulationControl::new())
+            .add_systems(Update, update_playback_button_colors);
+        let [play, pause] = [PlaybackAction::Play, PlaybackAction::Pause].map(|action| {
+            app.world_mut()
+                .spawn((
+                    PlaybackButton { action },
+                    Interaction::None,
+                    BackgroundColor::default(),
+                    Node::default(),
+                ))
+                .id()
+        });
+        for paused in [true, false, true] {
+            app.world()
+                .resource::<SimulationControl>()
+                .update(|state| state.paused = paused);
+            app.update();
+            let shown = |entity| app.world().get::<Node>(entity).unwrap().display == Display::Flex;
+            assert_eq!(shown(play), paused);
+            assert_eq!(shown(pause), !paused);
+        }
+    }
+
+    #[test]
+    fn camera_keyboard_and_frame_controls_use_the_same_rig() {
+        let mut app = App::new();
+        app.init_resource::<CameraRig>()
+            .init_resource::<SnapshotState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, handle_camera_view_buttons);
+        let frame = app
+            .world_mut()
+            .spawn((
+                CameraFrameButton,
+                Interaction::Pressed,
+                BackgroundColor::default(),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit1);
+        app.update();
+        assert_eq!(
+            app.world().resource::<CameraRig>().pitch,
+            CAMERA_OVERHEAD_PITCH
+        );
+        assert_eq!(
+            app.world().resource::<CameraRig>().pending_fit,
+            Some(FitCommand::World)
+        );
+        app.world_mut()
+            .resource_mut::<SnapshotState>()
+            .selection_center = Some(Vec2::splat(20.0));
+        app.world_mut()
+            .entity_mut(frame)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert_eq!(
+            app.world().resource::<CameraRig>().pending_fit,
+            Some(FitCommand::Selection)
+        );
     }
 
     #[test]
@@ -14800,6 +15091,35 @@ mod adaptive_governor_tests {
 #[cfg(test)]
 mod quality_tier_consumer_tests {
     use super::*;
+
+    #[test]
+    fn fxaa_follows_the_world_camera_tier_and_respects_preference() {
+        use scriptbots_core::RenderAntiAliasing;
+
+        let mut app = App::new();
+        let settings = RenderSettings {
+            quality: Some(RenderQuality::High),
+            ..default()
+        };
+        app.insert_resource(resolve_effective_render_settings_for_gpu(&settings, None))
+            .init_resource::<WorldAntialiasing>()
+            .add_systems(Update, apply_world_antialiasing);
+        let world_camera = app.world_mut().spawn(WorldLightingCamera).id();
+        let hud_camera = app.world_mut().spawn(Camera::default()).id();
+        app.update();
+        assert!(app.world().get::<Fxaa>(world_camera).is_some());
+        assert!(app.world().get::<Fxaa>(hud_camera).is_none());
+
+        app.world_mut().resource_mut::<WorldAntialiasing>().0 = Some(RenderAntiAliasing::Off);
+        app.update();
+        assert!(app.world().get::<Fxaa>(world_camera).is_none());
+        app.world_mut()
+            .resource_mut::<EffectiveRenderSettings>()
+            .tier = RenderQuality::Low;
+        app.world_mut().resource_mut::<WorldAntialiasing>().0 = Some(RenderAntiAliasing::Fxaa);
+        app.update();
+        assert!(app.world().get::<Fxaa>(world_camera).is_some());
+    }
 
     #[test]
     fn atmosphere_study_toggles_only_the_primary_camera() {
@@ -16380,8 +16700,8 @@ mod hud_history_sparkline_tests {
             .query_filtered::<&Text, With<PopulationTrendCaption>>()
             .single(world)
             .unwrap();
-        assert!(caption.0.contains("latest 0 · sampled max 10"));
-        assert!(caption.0.contains("3 samples · ticks 5–7"));
+        assert!(caption.0.contains("Population history · peak 10"));
+        assert!(caption.0.contains("Ticks 5–7 · 3 samples"));
         let mut bars = world.query::<(&PopulationTrendBar, &Node, &BackgroundColor)>();
         let mut shown: Vec<_> = bars
             .iter(world)
@@ -16409,14 +16729,14 @@ mod hud_history_sparkline_tests {
             .push(agent);
         app.update();
         let world = app.world_mut();
-        let panel = world
+        let sections: Vec<_> = world
             .query_filtered::<&Node, With<PopulationTrendPanel>>()
-            .single(world)
-            .unwrap();
-        assert_eq!(
-            panel.display,
-            Display::None,
-            "creature details retain their space"
+            .iter(world)
+            .collect();
+        assert_eq!(sections.len(), 2);
+        assert!(
+            sections.iter().all(|node| node.display == Display::None),
+            "the World header and history leave room for creature details"
         );
 
         {
@@ -16427,11 +16747,12 @@ mod hud_history_sparkline_tests {
         }
         app.update();
         let world = app.world_mut();
-        let panel = world
+        let sections: Vec<_> = world
             .query_filtered::<&Node, With<PopulationTrendPanel>>()
-            .single(world)
-            .unwrap();
-        assert_eq!(panel.display, Display::Flex);
+            .iter(world)
+            .collect();
+        assert_eq!(sections.len(), 2);
+        assert!(sections.iter().all(|node| node.display == Display::Flex));
         let caption = world
             .query_filtered::<&Text, With<PopulationTrendCaption>>()
             .single(world)
@@ -18969,10 +19290,24 @@ mod owner_inspector_tests {
         let mut app = App::new();
         app.insert_resource(SnapshotState {
             latest: Some(frame),
+            selection_center: Some(Vec2::ZERO),
             ..default()
         });
         app.insert_resource(HudDiagnostics::default());
-        let panel = app.world_mut().spawn((Node::default(), HudScenePanel)).id();
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: bevy::window::WindowResolution::new(1280, 800),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let panel = app
+            .world_mut()
+            .spawn((Node::default(), Visibility::Visible, HudScenePanel))
+            .id();
         let root = app.world_mut().spawn(Node::default()).id();
         let mut label = || app.world_mut().spawn(Text::default()).id();
         let card = CreatureCardElements {
@@ -19010,11 +19345,11 @@ mod owner_inspector_tests {
             brain: Entity::PLACEHOLDER,
         });
         app.insert_resource(card)
-            .add_systems(Update, update_creature_card);
+            .add_systems(Update, (layout_hud_panels, update_creature_card).chain());
         app.update();
         assert_eq!(
             app.world().get::<Node>(panel).unwrap().width,
-            Val::Px(440.0)
+            Val::Px(400.0)
         );
         assert_eq!(
             app.world().get::<Node>(root).unwrap().display,
@@ -19024,11 +19359,25 @@ mod owner_inspector_tests {
             app.world().get::<Node>(selection).unwrap().display,
             Display::None
         );
+        let resize = |app: &mut App, width| {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .resolution
+                .set(width, 800.0);
+            app.update();
+        };
+        resize(&mut app, 800.0);
+        assert_eq!(
+            app.world().get::<Node>(panel).unwrap().width,
+            Val::Px(776.0)
+        );
+        resize(&mut app, 1280.0);
         app.world_mut().resource_mut::<HudDiagnostics>().0 = true;
         app.update();
         assert_eq!(
             app.world().get::<Node>(panel).unwrap().width,
-            Val::Px(560.0)
+            Val::Px(480.0)
         );
         assert_eq!(
             app.world().get::<Node>(root).unwrap().display,
@@ -19039,20 +19388,15 @@ mod owner_inspector_tests {
             Display::Flex
         );
         app.world_mut().resource_mut::<HudDiagnostics>().0 = false;
-        for agent in &mut app
-            .world_mut()
-            .resource_mut::<SnapshotState>()
-            .latest
-            .as_mut()
-            .unwrap()
-            .agents
-        {
+        let mut state = app.world_mut().resource_mut::<SnapshotState>();
+        state.selection_center = None;
+        for agent in &mut state.latest.as_mut().unwrap().agents {
             agent.selection = SelectionState::None;
         }
         app.update();
         assert_eq!(
             app.world().get::<Node>(panel).unwrap().width,
-            Val::Px(320.0)
+            Val::Px(272.0)
         );
         assert_eq!(
             app.world().get::<Node>(root).unwrap().display,
@@ -19736,7 +20080,7 @@ mod owner_inspector_tests {
         }
         assert_eq!(
             app.world().get::<Text>(temperature_label).unwrap().0,
-            "TEMP PREF 0.61  ·  COOL → WARM"
+            "TEMP PREF 0.61 · COOL–WARM"
         );
         {
             let mut state = app.world_mut().resource_mut::<SnapshotState>();
@@ -19749,7 +20093,7 @@ mod owner_inspector_tests {
         );
         assert_eq!(
             app.world().get::<Text>(temperature_label).unwrap().0,
-            "TEMP PREF --  ·  COOL → WARM"
+            "TEMP PREF -- · COOL–WARM"
         );
         {
             let mut state = app.world_mut().resource_mut::<SnapshotState>();
@@ -21874,27 +22218,44 @@ fn handle_playback_shortcuts(
 fn update_playback_button_colors(
     controls: Res<SimulationControl>,
     lab: Option<Res<lab_workflows::LabPresentation>>,
-    mut query: Query<(&PlaybackButton, &Interaction, &mut BackgroundColor)>,
+    mut query: Query<(
+        &PlaybackButton,
+        &Interaction,
+        &mut BackgroundColor,
+        Option<&mut Node>,
+    )>,
 ) {
     let enabled = lab_workflows::world_controls_allowed(lab);
     let snapshot = controls.snapshot();
-    for (button, interaction, mut color) in query.iter_mut() {
-        let highlight = match button.action {
-            PlaybackAction::Play => !snapshot.paused,
-            PlaybackAction::Pause => snapshot.paused,
-            _ => false,
+    for (button, interaction, mut color, node) in query.iter_mut() {
+        let primary = match button.action {
+            PlaybackAction::Play => Some(snapshot.paused),
+            PlaybackAction::Pause => Some(!snapshot.paused),
+            _ => None,
         };
+        if let (Some(visible), Some(mut node)) = (primary, node) {
+            let display = if visible {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if node.display != display {
+                node.display = display;
+            }
+        }
 
         let target = if !enabled {
             Color::srgba(0.10, 0.13, 0.12, 0.65)
-        } else if highlight {
-            follow_active_color()
         } else if matches!(interaction, Interaction::Hovered | Interaction::Pressed) {
             follow_hover_color()
+        } else if primary.is_some() {
+            follow_active_color()
         } else {
             follow_idle_color()
         };
-        *color = target.into();
+        if color.0 != target {
+            color.0 = target;
+        }
     }
 }
 fn handle_follow_button_interactions(
@@ -21911,8 +22272,49 @@ fn handle_follow_button_interactions(
 
 fn handle_camera_view_buttons(
     mut rig: ResMut<CameraRig>,
-    mut buttons: Query<(&CameraViewButton, Ref<Interaction>, &mut BackgroundColor)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    state: Option<Res<SnapshotState>>,
+    mut frame_button: Query<
+        (Ref<Interaction>, &mut BackgroundColor),
+        (With<CameraFrameButton>, Without<CameraViewButton>),
+    >,
+    mut buttons: Query<
+        (&CameraViewButton, Ref<Interaction>, &mut BackgroundColor),
+        Without<CameraFrameButton>,
+    >,
 ) {
+    if let Some(keys) = keys {
+        for (key, view) in [
+            (KeyCode::Digit1, CameraView::Overhead),
+            (KeyCode::Digit2, CameraView::Isometric),
+            (KeyCode::Digit3, CameraView::Low),
+        ] {
+            if keys.just_pressed(key) {
+                rig.pitch = view.pitch();
+            }
+        }
+    }
+    for (interaction, mut color) in &mut frame_button {
+        if interaction.is_changed() && *interaction == Interaction::Pressed {
+            let fit = if state
+                .as_ref()
+                .is_some_and(|state| state.selection_center.is_some())
+            {
+                FitCommand::Selection
+            } else {
+                FitCommand::World
+            };
+            rig.queue_fit(fit);
+        }
+        let desired = if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
+            follow_hover_color()
+        } else {
+            follow_idle_color()
+        };
+        if color.0 != desired {
+            color.0 = desired;
+        }
+    }
     for (button, interaction, mut color) in &mut buttons {
         if interaction.is_changed() && *interaction == Interaction::Pressed {
             rig.pitch = button.0.pitch();
@@ -22307,6 +22709,40 @@ fn apply_tier_to_ssao(world: &mut World) {
 }
 
 type WorldFogCameraFilter = Or<(With<PrimaryCamera>, With<WorldLightingCamera>)>;
+
+#[derive(Default, Resource)]
+struct WorldAntialiasing(Option<scriptbots_core::RenderAntiAliasing>);
+
+impl From<&RenderSettings> for WorldAntialiasing {
+    fn from(settings: &RenderSettings) -> Self {
+        Self(settings.post.as_ref().and_then(|post| post.anti_aliasing))
+    }
+}
+
+fn apply_world_antialiasing(
+    mut commands: Commands,
+    effective: Res<EffectiveRenderSettings>,
+    preference: Res<WorldAntialiasing>,
+    cameras: Query<(Entity, Has<Fxaa>), With<WorldLightingCamera>>,
+) {
+    let enabled = !effective
+        .gpu
+        .as_ref()
+        .is_some_and(|gpu| gpu.class == GpuClass::Software)
+        && preference.0.map_or(
+            matches!(effective.tier, RenderQuality::High | RenderQuality::Ultra),
+            |mode| mode == scriptbots_core::RenderAntiAliasing::Fxaa,
+        );
+    for (camera, has_fxaa) in &cameras {
+        if enabled && !has_fxaa {
+            commands.entity(camera).insert(Fxaa::default());
+            info!(?camera, "world camera FXAA enabled");
+        } else if !enabled && has_fxaa {
+            commands.entity(camera).remove::<Fxaa>();
+            info!(?camera, "world camera FXAA disabled");
+        }
+    }
+}
 
 fn apply_tier_to_fog(
     mut commands: Commands,
@@ -22939,8 +23375,7 @@ fn control_camera(
     }
 
     let smoothing = 1.0 - (-time.delta_secs() * CAMERA_SMOOTHING_LERP).exp();
-    rig.focus_smoothed = rig.focus_smoothed.lerp(target_focus, smoothing);
-    rig.distance_smoothed += (rig.distance - rig.distance_smoothed) * smoothing;
+    rig.smooth_motion(target_focus, smoothing);
 
     rig.pitch = rig.pitch.clamp(CAMERA_OVERHEAD_PITCH, -0.05);
     let yaw = rig.yaw;
@@ -23057,6 +23492,7 @@ fn food_surface_signature(snapshot: &WorldSnapshot, height_scale: f32) -> Option
         || !height_scale.is_finite()
         || height_scale < 0.0
         || count != terrain.elevation.len()
+        || count != terrain.kinds.len()
         || terrain
             .elevation
             .iter()
@@ -23065,15 +23501,17 @@ fn food_surface_signature(snapshot: &WorldSnapshot, height_scale: f32) -> Option
         return None;
     }
     let mut hash = blake3::Hasher::new();
-    hash.update(b"scriptbots.bevy-food-surface.v1");
+    hash.update(b"scriptbots.bevy-food-surface.v2");
     for value in [terrain.dims.x, terrain.dims.y, terrain.cell_size] {
         hash.update(&value.to_le_bytes());
     }
     for value in [snapshot.world_size.x, snapshot.world_size.y, height_scale] {
         hash.update(&value.to_bits().to_le_bytes());
     }
-    for height in terrain.elevation.iter() {
+    for (height, kind) in terrain.elevation.iter().zip(terrain.kinds.iter()) {
         hash.update(&height.to_bits().to_le_bytes());
+        // The rendered support has relief only in rock cells.
+        hash.update(&[u8::from(*kind == TerrainKind::Rock)]);
     }
     Some(*hash.finalize().as_bytes())
 }
@@ -23579,6 +24017,7 @@ fn far_terrain_color_image(terrain: &TerrainHeightSnapshot) -> Option<Image> {
     }
     let count = (width as usize) * (height as usize);
     let mut canonical = Vec::with_capacity(count);
+    let daylight = terrain_albedo_daylight(terrain.daylight);
     for z in 0..height {
         for x in 0..width {
             let sample = terrain.sample_tile(x, z);
@@ -23587,7 +24026,7 @@ fn far_terrain_color_image(terrain: &TerrainHeightSnapshot) -> Option<Image> {
                 sample,
                 slope,
                 terrain_sample_splat(sample, slope),
-                terrain.daylight,
+                daylight,
                 ColorPaletteMode::Natural,
             );
             let water = matches!(
@@ -23636,7 +24075,7 @@ fn far_terrain_color_image(terrain: &TerrainHeightSnapshot) -> Option<Image> {
 
 fn sync_far_terrain_color(
     state: Res<SnapshotState>,
-    registry: Res<TerrainChunkRegistry>,
+    (registry, cover): (Res<TerrainChunkRegistry>, Option<Res<terrain_cover::Cover>>),
     accessibility: Res<AccessibilityState>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -23649,9 +24088,9 @@ fn sync_far_terrain_color(
     let enabled = accessibility.palette() == ColorPaletteMode::Natural
         && far_terrain_color_supported(terrain.dims);
     if enabled
-        && cached
-            .as_ref()
-            .is_none_or(|cached| cached.terrain != *terrain || images.get(&cached.image).is_none())
+        && cached.as_ref().is_none_or(|cached| {
+            !same_terrain_albedo(&cached.terrain, terrain) || images.get(&cached.image).is_none()
+        })
         && let Some(image) = far_terrain_color_image(terrain)
     {
         if let Some(cached) = cached.as_mut() {
@@ -23684,11 +24123,15 @@ fn sync_far_terrain_color(
         terrain.cell_size.max(1) as f32,
         if enabled && image.is_some() { 1.0 } else { 0.0 },
     );
-    for chunk in registry.chunks.values() {
-        if let Some(material) = materials.get(&chunk.material)
+    let chunks = registry.chunks.values().map(|chunk| &chunk.material);
+    let landscape = cover
+        .as_deref()
+        .and_then(terrain_cover::Cover::landscape_material);
+    for handle in chunks.chain(landscape) {
+        if let Some(material) = materials.get(handle)
             && (material.extension.far_color != image
                 || material.extension.far_color_mapping != mapping)
-            && let Some(material) = materials.get_mut(&chunk.material)
+            && let Some(material) = materials.get_mut(handle)
         {
             material.extension.far_color.clone_from(&image);
             material.extension.far_color_mapping = mapping;
@@ -23923,7 +24366,7 @@ fn append_terrain_detail_mips(pixels: &mut Vec<u8>, side: u32) -> u32 {
 
 pub(crate) fn apply_tier_to_terrain_detail(
     effective: Res<EffectiveRenderSettings>,
-    registry: Res<TerrainChunkRegistry>,
+    (registry, cover): (Res<TerrainChunkRegistry>, Option<Res<terrain_cover::Cover>>),
     source: Res<TerrainDetailSource>,
     accessibility: Res<AccessibilityState>,
     mut active: Local<TerrainDetailTextures>,
@@ -23964,32 +24407,41 @@ pub(crate) fn apply_tier_to_terrain_detail(
     active.divisor = divisor;
     // New chunks also need binding when the tier has not changed. Existing
     // material parameters and vertex palette colors remain authoritative.
-    for chunk in registry.chunks.values() {
-        let handle = &active.handles[chunk.stats.detail_layer];
-        if materials.get(&chunk.material).is_some_and(|material| {
+    let natural = [0, 3, 2].map(terrain_albedo_layer);
+    let palette = accessibility.palette();
+    let variants = match palette {
+        ColorPaletteMode::Natural => natural,
+        ColorPaletteMode::HighContrast => [TERRAIN_ALBEDO_LAYERS * 2; 3],
+        _ => natural.map(|index| index + TERRAIN_ALBEDO_LAYERS),
+    };
+    let [water, grass, rock] = variants.map(|index| &active.albedo_handles[index]);
+    let dry_light_strength = dry_ground_light_strength(palette);
+    let landscape = cover
+        .as_deref()
+        .and_then(terrain_cover::Cover::landscape_material)
+        .map(|material| (material, visual::terrain_kind_index(TerrainKind::Grass)));
+    let chunks = registry
+        .chunks
+        .values()
+        .map(|chunk| (&chunk.material, chunk.stats.detail_layer));
+    for (material_handle, layer) in chunks.chain(landscape) {
+        let handle = &active.handles[layer];
+        if materials.get(material_handle).is_some_and(|material| {
             material.base.metallic_roughness_texture.as_ref() != Some(handle)
-        }) && let Some(material) = materials.get_mut(&chunk.material)
+        }) && let Some(material) = materials.get_mut(material_handle)
         {
             material.base.metallic_roughness_texture = Some(handle.clone());
         }
-        let natural = [0, 3, 2].map(terrain_albedo_layer);
-        let variants = match accessibility.palette() {
-            ColorPaletteMode::Natural => natural,
-            ColorPaletteMode::HighContrast => [TERRAIN_ALBEDO_LAYERS * 2; 3],
-            _ => natural.map(|index| index + TERRAIN_ALBEDO_LAYERS),
-        };
-        let [water, grass, rock] = variants.map(|index| active.albedo_handles[index].clone());
-        let dry_light_strength = dry_ground_light_strength(accessibility.palette());
-        if let Some(material) = materials.get(&chunk.material)
-            && (material.extension.water.as_ref() != Some(&water)
-                || material.extension.grass.as_ref() != Some(&grass)
-                || material.extension.rock.as_ref() != Some(&rock)
+        if let Some(material) = materials.get(material_handle)
+            && (material.extension.water.as_ref() != Some(water)
+                || material.extension.grass.as_ref() != Some(grass)
+                || material.extension.rock.as_ref() != Some(rock)
                 || material.extension.dry_light_strength.to_bits() != dry_light_strength.to_bits())
-            && let Some(material) = materials.get_mut(&chunk.material)
+            && let Some(material) = materials.get_mut(material_handle)
         {
-            material.extension.water = Some(water);
-            material.extension.grass = Some(grass);
-            material.extension.rock = Some(rock);
+            material.extension.water = Some(water.clone());
+            material.extension.grass = Some(grass.clone());
+            material.extension.rock = Some(rock.clone());
             material.extension.dry_light_strength = dry_light_strength;
         }
     }
@@ -24116,6 +24568,7 @@ const TERRAIN_SUBDIVISIONS: u32 = 4;
 
 struct SmoothHeightGrid {
     source: Arc<[f32]>,
+    kinds: Arc<[TerrainKind]>,
     dims: UVec2,
     cell_size: u32,
     width: usize,
@@ -24127,6 +24580,7 @@ impl SmoothHeightGrid {
         self.dims == terrain.dims
             && self.cell_size == terrain.cell_size
             && Arc::ptr_eq(&self.source, &terrain.elevation)
+            && Arc::ptr_eq(&self.kinds, &terrain.kinds)
     }
 
     fn height(&self, x: u32, z: u32) -> f32 {
@@ -24147,12 +24601,14 @@ fn prepare_smooth_height_grid(
         && previous.dims == terrain.dims
         && previous.cell_size == terrain.cell_size
         && previous.elevation == terrain.elevation
+        && previous.kinds == terrain.kinds
         && let Some(grid) = previous
             .smooth_grid
             .as_ref()
             .filter(|grid| grid.matches(previous))
     {
         terrain.elevation = Arc::clone(&previous.elevation);
+        terrain.kinds = Arc::clone(&previous.kinds);
         terrain.smooth_grid = Some(Arc::clone(grid));
         return;
     }
@@ -24170,6 +24626,7 @@ fn prepare_smooth_height_grid(
     }
     terrain.smooth_grid = Some(Arc::new(SmoothHeightGrid {
         source: Arc::clone(&terrain.elevation),
+        kinds: Arc::clone(&terrain.kinds),
         dims: terrain.dims,
         cell_size: terrain.cell_size,
         width: size.x as usize,
@@ -24232,13 +24689,35 @@ fn terrain_smooth_height(terrain: &TerrainHeightSnapshot, x: f32, z: f32, scale:
             tx,
         )
     };
-    bounded_cubic(
+    let surface = bounded_cubic(
         row(base_z - 1),
         row(base_z),
         row(base_z + 1),
         row(base_z + 2),
         tz,
-    ) * scale
+    );
+    let rock_relief = if tx > 0.0
+        && tz > 0.0
+        && terrain
+            .kinds
+            .get(terrain.index(base_x as u32, base_z as u32))
+            == Some(&TerrainKind::Rock)
+    {
+        // Embed outcrops in the same visual mesh the body and suspension
+        // sample. Taper them to zero at the original grid lines.
+        let hash =
+            (base_x as u64).wrapping_mul(0xe20c_df59) ^ (base_z as u64).wrapping_mul(0x9535_81cb);
+        let asymmetry = groundcover_study_random(hash ^ 0xb379);
+        let size = groundcover_study_random(hash ^ 0x6694);
+        let center = Vec2::new(0.28 + 0.38 * asymmetry, 0.36 + 0.22 * size);
+        let local = (Vec2::new(tx, tz) - center) * Vec2::new(1.9, 2.65);
+        let profile = (1.0 - local.length_squared()).max(0.0);
+        let taper = 16.0 * tx * (1.0 - tx) * tz * (1.0 - tz);
+        0.09 * (size - 0.20).max(0.0) * profile * taper
+    } else {
+        0.0
+    };
+    (surface + rock_relief) * scale
 }
 
 struct TerrainAppearanceGrid {
@@ -24254,19 +24733,15 @@ impl TerrainAppearanceGrid {
     ) -> Self {
         let stride = (bounds.size.x + 2) as usize;
         let mut samples = Vec::with_capacity(stride * (bounds.size.y + 2) as usize);
+        let daylight = terrain_albedo_daylight(terrain.daylight);
         for z in 0..=bounds.size.y + 1 {
             for x in 0..=bounds.size.x + 1 {
                 let point = bounds.origin + UVec2::new(x, z);
                 let sample = terrain.sample_tile(point.x, point.y);
                 let slope = compute_tile_slope(terrain, point.x, point.y);
                 let splat = terrain_sample_splat(sample, slope);
-                let color = terrain_vertex_color_from_splat(
-                    sample,
-                    slope,
-                    splat,
-                    terrain.daylight,
-                    palette,
-                );
+                let color =
+                    terrain_vertex_color_from_splat(sample, slope, splat, daylight, palette);
                 samples.push((
                     Vec4::from_array(color),
                     Vec2::new(splat[0] + splat[1], splat[3] + splat[4]),
@@ -24646,9 +25121,9 @@ fn creature_terrain_map_image(
     let output_width = width.min(128);
     let output_height = height.min(64);
     let output_count = (output_width as usize).checked_mul(output_height as usize)?;
-    // Compute each costly terrain color once; neighboring output pixels reuse
-    // it, even while the day/night cycle changes the miniature every tick.
+    // Compute each costly terrain color once and share it among filter taps.
     let mut samples = Vec::with_capacity(output_count);
+    let daylight = terrain_albedo_daylight(terrain.daylight);
     for output_y in 0..output_height {
         let source_y = height
             - 1
@@ -24659,7 +25134,12 @@ fn creature_terrain_map_image(
                 / (u64::from(output_width) * 2)) as u32;
             let tile = terrain.sample_tile(source_x, source_y);
             samples.push(CreatureMapSample {
-                color: terrain_tile_surface_srgb(terrain, source_x, source_y, palette),
+                color: terrain_tile_surface_srgb_from_sample(
+                    tile,
+                    compute_tile_slope(terrain, source_x, source_y),
+                    daylight,
+                    palette,
+                ),
                 water: matches!(
                     tile.kind,
                     TerrainKind::DeepWater | TerrainKind::ShallowWater
@@ -24726,7 +25206,7 @@ fn update_creature_terrain_map(
     };
     let palette = accessibility.palette();
     if cached.as_ref().is_some_and(|(terrain, previous_palette)| {
-        terrain == &frame.terrain_height && *previous_palette == palette
+        same_terrain_albedo(terrain, &frame.terrain_height) && *previous_palette == palette
     }) && images.get(&map.image).is_some()
     {
         return;
@@ -25650,8 +26130,22 @@ mod terrain_tests {
         let image = creature_terrain_map_image(&terrain, ColorPaletteMode::Natural).unwrap();
         let pixels = image.data.as_ref().unwrap();
         for (index, (x, y)) in [(0, 1), (1, 1), (0, 0), (1, 0)].into_iter().enumerate() {
-            let expected = terrain_tile_surface_srgb(&terrain, x, y, ColorPaletteMode::Natural)
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let expected = terrain_tile_surface_srgb_from_sample(
+                terrain.sample_tile(x, y),
+                compute_tile_slope(&terrain, x, y),
+                terrain_albedo_daylight(terrain.daylight),
+                ColorPaletteMode::Natural,
+            )
+            .map(to_byte);
+            let continuous =
+                terrain_tile_surface_srgb(&terrain, x, y, ColorPaletteMode::Natural).map(to_byte);
+            assert!(
+                expected
+                    .into_iter()
+                    .zip(continuous)
+                    .all(|(a, b)| a.abs_diff(b) <= 1)
+            );
             assert_eq!(&pixels[index * 4..index * 4 + 3], &expected);
             assert_eq!(pixels[index * 4 + 3], 255);
         }
@@ -26364,6 +26858,18 @@ mod terrain_tests {
     }
 
     #[test]
+    fn food_surface_key_changes_when_a_rock_outcrop_is_added() {
+        let mut snapshot = sample_world_snapshot();
+        Arc::make_mut(&mut snapshot.terrain_height.kinds).fill(TerrainKind::Grass);
+        let grass_key = food_surface_signature(&snapshot, TERRAIN_HEIGHT_SCALE).unwrap();
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)[0] = TerrainKind::Rock;
+        assert_ne!(
+            food_surface_signature(&snapshot, TERRAIN_HEIGHT_SCALE).unwrap(),
+            grass_key
+        );
+    }
+
+    #[test]
     fn food_sync_recovers_removed_assets_and_replaces_the_old_world_grid() {
         let world = food_test_world();
         let mut app = food_test_app();
@@ -26492,13 +26998,18 @@ mod terrain_tests {
             latest: Some(snapshot),
             ..default()
         });
+        let style = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(selection_ring_mesh());
+        app.world_mut().resource_mut::<AgentMeshes>().ring = style;
         app.add_systems(Update, (sync_world, conform_selection_ring).chain());
         app.update();
         app
     }
 
     #[test]
-    fn selection_ring_is_flat_thin_shadowless_and_tracks_selection() {
+    fn selection_marker_is_world_aligned_shadowless_and_tracks_selection() {
         let mut app = eye_geometry_test_app();
         let (entity, handle) = {
             let record = &app.world().resource::<AgentRegistry>().records[&AgentUid(1)];
@@ -26563,7 +27074,7 @@ mod terrain_tests {
         else {
             panic!("selection marker colors missing");
         };
-        assert_eq!(colors.len(), 390);
+        assert_eq!(colors.len(), 192);
         for band in colors.as_chunks::<6>().0 {
             assert_eq!(
                 band,
@@ -26637,15 +27148,10 @@ mod terrain_tests {
             .x += 20.0;
         app.update();
         let root_pose = *app.world().get::<Transform>(root).unwrap();
-        let footprint = *app.world().get::<AgentGroundFootprint>(root).unwrap();
-        let snapshot = app
-            .world()
-            .resource::<SnapshotState>()
-            .latest
-            .as_ref()
-            .unwrap();
-        let expected = selection_ring_grounded_transform(snapshot, &root_pose, footprint.radius);
-        assert_eq!(*app.world().get::<Transform>(ring).unwrap(), expected);
+        assert_eq!(
+            app.world().get::<Transform>(ring).unwrap().translation,
+            Vec3::new(root_pose.translation.x, 0.0, root_pose.translation.z),
+        );
         assert_ne!(
             before,
             app.world()
@@ -26699,77 +27205,51 @@ mod terrain_tests {
         terrain.water_depth = vec![0.0; 16];
         terrain.fertility = vec![0.0; 16];
         terrain.temperature = vec![0.0; 16];
-        terrain.kinds = vec![TerrainKind::Grass; 16];
-        let ring = selection_ring_mesh();
-        let VertexAttributeValues::Float32x3(vertices) =
-            ring.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
-        else {
-            panic!("ring positions missing")
-        };
-        let indices: Vec<usize> = match ring.indices().unwrap() {
-            Indices::U16(indices) => indices.iter().map(|&i| usize::from(i)).collect(),
-            Indices::U32(indices) => indices.iter().map(|&i| i as usize).collect(),
-        };
-        let mut minimum = f32::INFINITY;
-        let mut under = 0usize;
-        let mut total = 0usize;
-        for radius in [5.0, 10.0, 20.0] {
-            snapshot.agent_radius = radius;
-            for x in [65.0, 95.0, 105.0, 195.0, 205.0, 245.0] {
-                for z in [65.0, 95.0, 105.0, 195.0, 205.0, 245.0] {
-                    for heading in [0.0, 0.8, -1.7, 3.0] {
-                        let mut agent = sample_agent_visual();
-                        agent.position = Vec2::new(x, z);
-                        agent.heading = heading;
-                        agent.spike_length = 0.0;
-                        let (translation, rotation) = agent_surface_pose(&snapshot, &agent);
-                        let root = Transform::from_translation(translation).with_rotation(rotation);
-                        let local = selection_ring_grounded_transform(&snapshot, &root, radius);
-                        for point in vertices {
-                            let world = translation
-                                + rotation * local.transform_point(Vec3::from_array(*point));
-                            let pos = Vec2::new(world.x + 200.0, 200.0 - world.z);
-                            let ground = sample_height_world(
-                                &snapshot.terrain_height,
-                                pos,
-                                TERRAIN_HEIGHT_SCALE,
+        terrain.kinds = vec![TerrainKind::Grass; 16].into();
+        let template = selection_ring_mesh();
+        let bounds = snapshot.world_size;
+        let mut checked = 0;
+        for radius in [5.0, 10.0, 20.0, 88.0] {
+            for x in [1.0, 65.0, 95.0, 105.0, 195.0, 205.0, 245.0, 399.0] {
+                for z in [1.0, 65.0, 95.0, 105.0, 195.0, 205.0, 245.0, 399.0] {
+                    let center = Vec2::new(x, z);
+                    let ring = selection_marker::project_ring(&template, terrain, center, radius);
+                    let VertexAttributeValues::Float32x3(vertices) =
+                        ring.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+                    else {
+                        panic!("projected positions missing");
+                    };
+                    assert!(!vertices.is_empty(), "marker vanished at {center:?}");
+                    for face in vertices.as_chunks::<3>().0 {
+                        let [a, b, c] = face.map(Vec3::from_array);
+                        for point in [
+                            a,
+                            b,
+                            c,
+                            (a + b + c) / 3.0,
+                            (a + b) * 0.5,
+                            (b + c) * 0.5,
+                            (c + a) * 0.5,
+                        ] {
+                            let position = center + Vec2::new(point.x, -point.z);
+                            assert!(
+                                position.min_element() >= -0.001
+                                    && (position - bounds).max_element() <= 0.001
                             );
-                            let clearance = world.y - ground;
-                            minimum = minimum.min(clearance);
-                            under += usize::from(clearance < -0.01);
-                            total += 1;
-                        }
-                        // Independently sample triangle interiors and edges, not just vertices.
-                        for triangle in indices.as_chunks::<3>().0 {
-                            let a = Vec3::from_array(vertices[triangle[0]]);
-                            let b = Vec3::from_array(vertices[triangle[1]]);
-                            let c = Vec3::from_array(vertices[triangle[2]]);
-                            for point in [
-                                (a + b + c) / 3.0,
-                                (a + b) * 0.5,
-                                (b + c) * 0.5,
-                                (c + a) * 0.5,
-                            ] {
-                                let world = translation + rotation * local.transform_point(point);
-                                let pos = Vec2::new(world.x + 200.0, 200.0 - world.z);
-                                let ground = sample_height_world(
-                                    &snapshot.terrain_height,
-                                    pos,
-                                    TERRAIN_HEIGHT_SCALE,
-                                );
-                                let clearance = world.y - ground;
-                                minimum = minimum.min(clearance);
-                                under += usize::from(clearance < -0.01);
-                                total += 1;
-                            }
+                            let ground =
+                                sample_height_world(terrain, position, TERRAIN_HEIGHT_SCALE);
+                            let clearance = point.y - ground;
+                            assert!(
+                                (clearance - selection_marker::GROUND_LIFT).abs() < 0.001,
+                                "marker deviates from rendered triangle at {position:?}: {clearance}"
+                            );
+                            checked += 1;
                         }
                     }
                 }
             }
         }
-        assert!(total > 800_000);
-        assert!(minimum >= -0.01, "minimum sampled clearance: {minimum}");
-        assert_eq!(under, 0, "sampled marker points intersect the terrain");
+        assert!(checked > 100_000);
     }
 
     #[test]
@@ -28606,7 +29086,7 @@ mod terrain_tests {
                 elevation: sample.elevation,
                 slope: expected_slope,
                 accent: sample.accent,
-                daylight: terrain.daylight,
+                daylight: terrain_albedo_daylight(terrain.daylight),
                 accessibility: palette.accessibility(),
                 temperature: sample.temperature,
             });
@@ -29402,7 +29882,7 @@ mod terrain_tests {
         snapshot.terrain_height.water_depth = vec![0.0; 16];
         snapshot.terrain_height.fertility = vec![0.0; 16];
         snapshot.terrain_height.temperature = vec![0.0; 16];
-        snapshot.terrain_height.kinds = vec![TerrainKind::Grass; 16];
+        snapshot.terrain_height.kinds = vec![TerrainKind::Grass; 16].into();
         let build = |origin, size| {
             build_chunk_mesh(
                 &snapshot,
@@ -29529,6 +30009,67 @@ mod terrain_tests {
         prepare_smooth_height_grid(&mut resized, Some(&same));
         assert!(!Arc::ptr_eq(resized.smooth_grid.as_ref().unwrap(), grid));
         assert!(resized.smooth_grid.as_ref().unwrap().matches(&resized));
+    }
+
+    #[test]
+    fn rock_outcrops_share_the_creature_contact_heightfield() {
+        let mut snapshot = sample_world_snapshot();
+        snapshot.world_size = Vec2::splat(200.0);
+        snapshot.terrain_height.dims = UVec2::splat(4);
+        snapshot.terrain_height.cell_size = 50;
+        snapshot.terrain_height.elevation = vec![0.35; 16].into();
+        snapshot.terrain_height.kinds = vec![TerrainKind::Grass; 16].into();
+        let terrain = &mut snapshot.terrain_height;
+        terrain.moisture = vec![0.5; 16];
+        terrain.accent = vec![0.0; 16];
+        terrain.water_depth = vec![0.0; 16];
+        terrain.fertility = vec![0.0; 16];
+        terrain.temperature = vec![0.0; 16];
+        prepare_smooth_height_grid(terrain, None);
+        let grass = terrain.clone();
+        Arc::make_mut(&mut terrain.kinds).fill(TerrainKind::Rock);
+        assert!(!terrain.smooth_grid.as_ref().unwrap().matches(terrain));
+        let points: Vec<_> = (0..12)
+            .flat_map(|z| (0..12).map(move |x| Vec2::new(x as f32, z as f32) * 12.5))
+            .collect();
+        let heights: Vec<_> = points
+            .iter()
+            .map(|&point| sample_height_world(terrain, point, TERRAIN_HEIGHT_SCALE))
+            .collect();
+        prepare_smooth_height_grid(terrain, Some(&grass));
+        for (&point, &expected) in points.iter().zip(&heights) {
+            assert_eq!(
+                sample_height_world(terrain, point, TERRAIN_HEIGHT_SCALE),
+                expected
+            );
+        }
+        assert!(
+            heights
+                .iter()
+                .any(|&height| height > 0.35 * TERRAIN_HEIGHT_SCALE + 1.0)
+        );
+        assert_eq!(terrain.elevation, grass.elevation);
+        let built = build_chunk_mesh(
+            &snapshot,
+            TerrainChunkBounds {
+                origin: UVec2::ZERO,
+                size: UVec2::splat(4),
+            },
+            TERRAIN_HEIGHT_SCALE,
+            ColorPaletteMode::Natural,
+        );
+        let Some(VertexAttributeValues::Float32x3(vertices)) =
+            built.mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing rendered terrain vertices");
+        };
+        for &[x, y, z] in vertices {
+            let point = Vec2::new(x + 100.0, 100.0 - z);
+            assert_eq!(
+                y,
+                sample_height_world(&snapshot.terrain_height, point, TERRAIN_HEIGHT_SCALE)
+            );
+        }
     }
 
     #[test]
@@ -29743,8 +30284,10 @@ mod terrain_tests {
                 agent_ground_footprint(&snapshot, &agent),
             ))
             .id();
-        app.world_mut()
-            .spawn((Transform::default(), WheelGroundContact { root, side: 1.0 }));
+        let wheel = app
+            .world_mut()
+            .spawn((Transform::default(), WheelGroundContact { root, side: 1.0 }))
+            .id();
 
         app.update();
         app.update();
@@ -29754,9 +30297,20 @@ mod terrain_tests {
             .translation
             .y += 1.0;
         app.update();
+        let before = app.world().get::<Transform>(wheel).unwrap().translation;
+        app.world_mut()
+            .resource_mut::<SnapshotState>()
+            .latest
+            .as_mut()
+            .unwrap()
+            .terrain_height
+            .elevation = vec![0.6; 16].into();
+        app.update();
+        let after = app.world().get::<Transform>(wheel).unwrap().translation;
+        assert!((after.y - before.y - 10.8).abs() < 1e-4);
         assert_eq!(
             app.world().resource::<TransformChanges>().0,
-            [(1, 1), (0, 0), (1, 1)]
+            [(1, 1), (0, 0), (1, 1), (0, 1)]
         );
     }
 
@@ -29922,7 +30476,11 @@ mod terrain_tests {
                             assert!((joint.rotation * Vec3::Y).dot(span.normalize()) > 0.9999);
                             let nominal = Vec3::new(0.0, -0.46, side * 0.9856) * radius;
                             let travel = rotation * (nominal - wheel.translation);
-                            assert!(travel.y >= -0.001 && travel.y <= radius * 0.65 + 0.001);
+                            assert!(
+                                travel.y >= -0.001
+                                    && travel.x.abs() < 0.001
+                                    && travel.z.abs() < 0.001
+                            );
                             moved |= travel.y > 0.05;
                             include_ground_mesh(
                                 &support,
@@ -30136,8 +30694,11 @@ mod terrain_tests {
             .translation
             .y = 30.0;
         app.update();
-        let limited = app.world().get::<Transform>(wheel).unwrap();
-        assert!((limited.translation.y - (-4.6 - 6.5)).abs() < 0.001);
+        let extended = app.world().get::<Transform>(wheel).unwrap();
+        assert!(
+            (30.0 + extended.translation.y - (root_pose.translation.y + first.translation.y)).abs()
+                < 0.001
+        );
     }
 
     #[test]
@@ -30603,6 +31164,7 @@ fn spawn_agent_entity(
     palette: ColorPaletteMode,
 ) -> Result<AgentRecord> {
     let (translation, rotation) = agent_surface_pose(snapshot, agent);
+    let footprint = agent_ground_footprint(snapshot, agent);
     let root_transform = Transform::from_translation(translation).with_rotation(rotation);
     let target = AgentPoseTarget {
         translation: root_transform.translation,
@@ -30614,7 +31176,7 @@ fn spawn_agent_entity(
             root_transform,
             target,
             AgentMotionKey(agent.uid),
-            agent_ground_footprint(snapshot, agent),
+            footprint,
             AgentDisplayPose {
                 translation: target.translation,
                 rotation: target.rotation,
@@ -30662,7 +31224,7 @@ fn spawn_agent_entity(
         AlphaMode::Opaque,
         false,
         false,
-        Transform::IDENTITY,
+        wheel_rest_transform(footprint.radius, 1.0),
     )?;
     commands.entity(root).add_child(wheel_left.entity);
     commands
@@ -30678,7 +31240,7 @@ fn spawn_agent_entity(
         AlphaMode::Opaque,
         false,
         false,
-        Transform::IDENTITY,
+        wheel_rest_transform(footprint.radius, -1.0),
     )?;
     commands.entity(root).add_child(wheel_right.entity);
     commands
@@ -30796,10 +31358,12 @@ fn spawn_agent_entity(
         true,
         Transform::IDENTITY,
     )?;
-    commands.entity(root).add_child(selection.entity);
     commands.entity(selection.entity).insert((
         bevy::light::NotShadowCaster,
-        SelectionRingGroundContact { root },
+        SelectionRingGroundContact {
+            root,
+            projection: None,
+        },
     ));
 
     let indicator = spawn_part(
@@ -30919,7 +31483,10 @@ fn apply_agent_visuals(
             if entity.get::<Transform>() != Some(&root_transform) {
                 entity.insert(root_transform);
             }
-            entity.insert((footprint, target));
+            if entity.get::<AgentGroundFootprint>() != Some(&footprint) {
+                entity.insert(footprint);
+            }
+            entity.insert(target);
         });
 
     let scale_factor = (snapshot.agent_radius / meshes.base_radius).clamp(0.2, 1024.0);
@@ -30970,29 +31537,6 @@ fn apply_agent_visuals(
                 * (std::f32::consts::TAU / 1024.0),
         });
     update_agent_part_colors(materials, &record.stripe, stripe_color, stripe_emissive)?;
-
-    let wheel_offset = body_radius * 1.12;
-    // Torus lies in local XZ before the quarter-turn. Equal X/Z scales keep
-    // the visible wheel circular, and place its lowest point at the support
-    // plane used by the terrain footprint.
-    let wheel_vertical = -scale_factor * 0.46;
-    let wheel_scale = Vec3::new(
-        (scale_factor * 0.75).max(0.05),
-        (scale_factor * 0.4).max(0.05),
-        (scale_factor * 0.75).max(0.05),
-    );
-    let left_wheel_transform = Transform {
-        translation: Vec3::new(0.0, wheel_vertical, wheel_offset),
-        rotation: Quat::from_rotation_x(FRAC_PI_2),
-        scale: wheel_scale,
-    };
-    let right_wheel_transform = Transform {
-        translation: Vec3::new(0.0, wheel_vertical, -wheel_offset),
-        rotation: Quat::from_rotation_x(FRAC_PI_2),
-        scale: wheel_scale,
-    };
-    update_part_transform(commands, &record.wheel_left, left_wheel_transform);
-    update_part_transform(commands, &record.wheel_right, right_wheel_transform);
 
     let left_rgb = Vec3::from_array(visuals.wheel_colors[0]);
     let right_rgb = Vec3::from_array(visuals.wheel_colors[1]);
@@ -31369,7 +31913,6 @@ struct GroundMeshSamples {
     body: GroundSupportMesh,
     wheel: GroundSupportMesh,
     spike: GroundSupportMesh,
-    selection_ring: GroundSupportMesh,
 }
 
 fn ground_mesh_samples() -> &'static GroundMeshSamples {
@@ -31412,15 +31955,11 @@ fn ground_mesh_samples() -> &'static GroundMeshSamples {
             scale: Vec3::new(1.76, 2.35 / 2.6, 1.76) * (1.0 + BODY_IDLE_AMPLITUDE),
             ..default()
         };
-        let wheel_transform = Transform {
-            rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-            scale: Vec3::new(0.75, 0.4, 0.75),
-            ..default()
-        };
+        let mut wheel_transform = wheel_rest_transform(1.0, 1.0);
+        wheel_transform.translation = Vec3::ZERO;
         GroundMeshSamples {
             body: support_mesh(Mesh::from(AGENT_BODY_CAPSULE), body_transform),
             wheel: support_mesh(Mesh::from(Torus::new(0.3, 0.6)), wheel_transform),
-            selection_ring: support_mesh(selection_ring_mesh(), Transform::IDENTITY),
             spike: support_mesh(
                 Mesh::from(Cone {
                     radius: 0.45,
@@ -31531,103 +32070,85 @@ fn include_ground_mesh(
     }
 }
 
-/// Lower each wheel independently while keeping its complete triangulated
-/// surface above the rendered terrain. The motion is vertical in world space,
-/// so lowering a wheel does not also slide its contact patch sideways on a
-/// slope. Limit suspension travel to keep the wheel attached to the chassis.
-/// Place the UI marker beneath the displayed creature, lifting it only as
-/// needed to keep its geometry above the rendered piecewise-triangular field.
-fn selection_ring_grounded_transform(
-    snapshot: &WorldSnapshot,
-    root: &Transform,
-    radius: f32,
-) -> Transform {
-    let body_radius = radius * 0.88;
-    let mut ring = Transform::from_xyz(0.0, -body_radius * 0.82, 0.0)
-        .with_scale(Vec3::splat((body_radius * 1.75).max(0.1)));
-    let position = Vec2::new(
-        root.translation.x + snapshot.world_size.x * 0.5,
-        snapshot.world_size.y * 0.5 - root.translation.z,
-    );
-    let mut support = f32::NEG_INFINITY;
-    let mut heights = HashMap::new();
-    include_ground_mesh(
-        &ground_mesh_samples().selection_ring,
-        ring,
-        root.rotation,
-        position,
-        &snapshot.terrain_height,
-        |offset| {
-            let point = position + Vec2::new(offset.x, -offset.z);
-            support = support.max(
-                sample_height_world_cached(
-                    &snapshot.terrain_height,
-                    point,
-                    TERRAIN_HEIGHT_SCALE,
-                    &mut heights,
-                ) - offset.y,
-            );
-        },
-    );
-    if support.is_finite() {
-        let lift = (support - root.translation.y + radius * 0.02).max(0.0);
-        // Move in world Y; a local-Y offset would drift sideways on a slope.
-        ring.translation += root.rotation.inverse() * Vec3::Y * lift;
-    }
-    ring
-}
-
-fn conform_selection_ring(
-    state: Res<SnapshotState>,
-    roots: Query<(&Transform, &AgentGroundFootprint), With<AgentDisplayPose>>,
-    mut rings: Query<
-        (&SelectionRingGroundContact, &mut Transform, &Visibility),
-        Without<AgentDisplayPose>,
-    >,
-) {
-    let Some(snapshot) = &state.latest else {
-        return;
-    };
-    for (contact, mut transform, visibility) in &mut rings {
-        if *visibility == Visibility::Hidden {
-            continue;
-        }
-        let Ok((root, footprint)) = roots.get(contact.root) else {
-            continue;
-        };
-        let target = selection_ring_grounded_transform(snapshot, root, footprint.radius);
-        if *transform != target {
-            *transform = target;
-        }
+fn wheel_rest_transform(radius: f32, side: f32) -> Transform {
+    // The torus lies in local XZ before the quarter-turn.
+    Transform {
+        translation: Vec3::new(0.0, -0.46, side * 0.9856) * radius,
+        rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        scale: Vec3::new(0.75, 0.4, 0.75) * radius,
     }
 }
 
+struct TerrainSupportSurface {
+    origin: Vec2,
+    dims: UVec2,
+    cell_size: u32,
+    elevation: Arc<[f32]>,
+    kinds: Arc<[TerrainKind]>,
+}
+
+impl TerrainSupportSurface {
+    fn refresh(previous_surface: &mut Option<Self>, snapshot: &WorldSnapshot) -> bool {
+        let terrain = &snapshot.terrain_height;
+        let origin = snapshot.world_size * 0.5;
+        let surface_changed = previous_surface.as_ref().is_none_or(|surface| {
+            surface.origin != origin
+                || surface.dims != terrain.dims
+                || surface.cell_size != terrain.cell_size
+                || !Arc::ptr_eq(&surface.elevation, &terrain.elevation)
+                || !Arc::ptr_eq(&surface.kinds, &terrain.kinds)
+        });
+        if surface_changed {
+            *previous_surface = Some(Self {
+                origin,
+                dims: terrain.dims,
+                cell_size: terrain.cell_size,
+                elevation: terrain.elevation.clone(),
+                kinds: terrain.kinds.clone(),
+            });
+        }
+        surface_changed
+    }
+}
+
+/// Keep each complete wheel above the rendered triangles and retain its pose
+/// until the body, wheel or supporting terrain changes.
 fn conform_agent_wheels(
     state: Res<SnapshotState>,
-    roots: Query<(&Transform, &AgentGroundFootprint), With<AgentDisplayPose>>,
-    mut wheels: Query<(&WheelGroundContact, &mut Transform), Without<AgentDisplayPose>>,
+    roots: Query<(Ref<Transform>, Ref<AgentGroundFootprint>), With<AgentDisplayPose>>,
+    mut wheels: Query<(Ref<WheelGroundContact>, &mut Transform), Without<AgentDisplayPose>>,
+    mut previous_surface: Local<Option<TerrainSupportSurface>>,
 ) {
     let Some(snapshot) = &state.latest else {
+        *previous_surface = None;
         return;
     };
+    let terrain = &snapshot.terrain_height;
+    let origin = snapshot.world_size * 0.5;
+    let surface_changed = TerrainSupportSurface::refresh(&mut previous_surface, snapshot);
     let mut heights = HashMap::new();
     for (contact, mut wheel) in &mut wheels {
         let Ok((root, footprint)) = roots.get(contact.root) else {
             continue;
         };
+        if !surface_changed
+            && !root.is_changed()
+            && !footprint.is_changed()
+            && !contact.is_changed()
+            && !wheel.is_changed()
+        {
+            continue;
+        }
         let radius = footprint.radius;
-        let position = Vec2::new(
-            root.translation.x + snapshot.world_size.x * 0.5,
-            snapshot.world_size.y * 0.5 - root.translation.z,
-        );
-        let center = Vec3::new(0.0, -0.46, contact.side * 0.9856) * radius;
+        let position = Vec2::new(root.translation.x + origin.x, origin.y - root.translation.z);
+        let mut target = wheel_rest_transform(radius, contact.side);
         let mut support = f32::NEG_INFINITY;
         include_ground_mesh(
             &ground_mesh_samples().wheel,
-            Transform::from_translation(center).with_scale(Vec3::splat(radius)),
+            Transform::from_translation(target.translation).with_scale(Vec3::splat(radius)),
             root.rotation,
             position,
-            &snapshot.terrain_height,
+            terrain,
             |offset| {
                 let point = position + Vec2::new(offset.x, -offset.z);
                 support = support.max(
@@ -31641,11 +32162,14 @@ fn conform_agent_wheels(
             },
         );
         if support.is_finite() {
-            let travel = (root.translation.y - support).clamp(0.0, radius * 0.65);
-            let target = center - root.rotation.inverse() * Vec3::Y * travel;
-            if wheel.translation != target {
-                wheel.translation = target;
-            }
+            // Translation along world Y preserves the sampled wheel footprint.
+            // Seat the wheel at that support even when the body spans a crest
+            // or the extended spike lifts it. The joint follows this position.
+            let travel = root.translation.y - support;
+            target.translation -= root.rotation.inverse() * Vec3::Y * travel;
+        }
+        if *wheel != target {
+            *wheel = target;
         }
     }
 }
@@ -33638,7 +34162,7 @@ mod tests {
             .expect("tick text exists")
             .as_str()
             .to_string();
-        assert_eq!(tick_text, format!("Tick: {}", snapshot.tick));
+        assert_eq!(tick_text, format!("Tick {}", snapshot.tick));
 
         let agents_text = world
             .get::<Text>(hud_ids.1)
@@ -33646,8 +34170,8 @@ mod tests {
             .as_str()
             .to_string();
         assert!(
-            agents_text.starts_with("Agents: "),
-            "agents text missing prefix: {agents_text}"
+            agents_text.contains("creatures"),
+            "population status missing creature count: {agents_text}"
         );
 
         let selection_text = world
@@ -33743,7 +34267,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<Text>(hud_ids.5).unwrap().as_str(),
-            "Paused x0.0 | Spike hits detected (3)"
+            "Paused · 0.0×\nSpike hits detected (3)"
         );
         assert_eq!(
             app.world().get::<Text>(hud_ids.4).unwrap().as_str(),
@@ -33751,7 +34275,7 @@ mod tests {
         );
         assert_eq!(
             app.world().get::<Text>(hud_ids.0).unwrap().as_str(),
-            format!("Tick: {}", snapshot.tick + 1)
+            format!("Tick {}", snapshot.tick + 1)
         );
         app.world()
             .resource::<SimulationControl>()
@@ -33759,7 +34283,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<Text>(hud_ids.5).unwrap().as_str(),
-            "Paused x0.0"
+            "Paused · 0.0×"
         );
         app.world()
             .resource::<SimulationControl>()
@@ -33768,7 +34292,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<Text>(hud_ids.5).unwrap().as_str(),
-            "Playback: Paused | x0.0 | Spike hits detected (3)"
+            "Paused · 0.0×\nSpike hits detected (3)"
         );
         assert_ne!(
             app.world().get::<Text>(hud_ids.4).unwrap().as_str(),
@@ -34385,6 +34909,25 @@ mod tests {
     }
 
     #[test]
+    fn settled_camera_does_not_drift_at_variable_frame_intervals() {
+        let target = Vec2::new(3445.1482, 2014.3182);
+        let mut rig = CameraRig {
+            focus_smoothed: target + Vec2::splat(0.001),
+            distance_smoothed: 300.001,
+            distance: 300.0,
+            ..default()
+        };
+        for delta_ms in [6.94_f32, 8.33, 10.0, 11.11, 16.67, 24.0, 33.33] {
+            rig.smooth_motion(
+                target,
+                1.0 - (-delta_ms * 0.001 * CAMERA_SMOOTHING_LERP).exp(),
+            );
+            assert_eq!(rig.focus_smoothed, target);
+            assert_eq!(rig.distance_smoothed, rig.distance);
+        }
+    }
+
+    #[test]
     fn follow_camera_snaps_large_seam_jumps_without_snapping_zoom_or_free_pan() {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -34627,6 +35170,10 @@ mod tests {
             .world_mut()
             .spawn((PrimaryCamera, Transform::default()))
             .id();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
         for y in [f32::MAX, -1.0] {
             app.world_mut()
                 .resource_mut::<Messages<MouseWheel>>()
@@ -34634,7 +35181,7 @@ mod tests {
                     unit: MouseScrollUnit::Line,
                     x: 0.0,
                     y,
-                    window: Entity::PLACEHOLDER,
+                    window,
                 });
             app.update();
             let rig = app.world().resource::<CameraRig>();
@@ -36605,6 +37152,9 @@ mod acknowledgement_guard {
                 };
                 if SUBMITTING_CALLS.iter().any(|call| line.contains(call))
                     && !signature.contains(RECEIPT_TYPE)
+                    && !(signature.contains("-> Result<scriptbots_runtime::CommandStatus,")
+                        && line.starts_with("Ok(self.host.clone().submit(")
+                        && line.ends_with(")?)"))
                 {
                     out.push(Offence {
                         file: file.clone(),
@@ -37507,6 +38057,9 @@ mod acknowledgement_guard {
                 "    pub fn apply_patch(&self, patch: Value) -> Result<CommandStatusDto, ControlError> {",
                 "        let status = self.submit_control_command(ControlCommand::UpdateConfig(c))?;",
                 "        Ok(status)",
+                "    }",
+                "    pub fn guarded_config(&self) -> Result<scriptbots_runtime::CommandStatus, ControlError> {",
+                "        Ok(self.host.clone().submit(envelope)?)",
                 "    }",
             ]
             .join("\n"),

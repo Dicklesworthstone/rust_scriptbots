@@ -4808,6 +4808,14 @@ pub struct IslandNarrativeInputPageV1 {
 /// Storage error wrapper.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    /// A reader requested a run that the database does not contain.
+    #[error("run {0} does not exist")]
+    RunNotFound(RunId),
+
+    /// A reader must choose a run when a database contains more than one.
+    #[error("database contains multiple runs; select one with open_for_run")]
+    RunSelectionRequired,
+
     /// A checkpoint would exceed retention limits; existing checkpoints remain intact.
     #[error(
         "checkpoint retention exhausted for {scope}: retained {count} rows / {bytes} bytes, requested {requested_bytes} bytes, limits {max_count} rows / {max_bytes} bytes; existing checkpoints are preserved"
@@ -11552,10 +11560,7 @@ impl StorageReader {
                 &[sqlite_run_id(run_id)],
             )?;
             if rows.is_empty() {
-                return Err(StorageError::InvalidData {
-                    context: "runs.run_id",
-                    reason: format!("run {run_id} does not exist"),
-                });
+                return Err(StorageError::RunNotFound(run_id));
             }
             return Ok(run_id);
         }
@@ -11567,10 +11572,7 @@ impl StorageReader {
                 reason: "database contains no registered runs".to_owned(),
             }),
             [row] => decode_run_id(row, 0, "runs.run_id"),
-            [..] => Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                reason: "database contains multiple runs; select one with open_for_run".to_owned(),
-            }),
+            [..] => Err(StorageError::RunSelectionRequired),
         }
     }
 
@@ -34576,17 +34578,11 @@ mod tests {
         selected.verify_database_path(&path_string)?;
         assert!(matches!(
             reader.select_finished_run(None),
-            Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                ..
-            })
+            Err(StorageError::RunSelectionRequired)
         ));
         assert!(matches!(
             reader.select_finished_run(Some(RunId::new(999))),
-            Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                ..
-            })
+            Err(StorageError::RunNotFound(id)) if id == RunId::new(999)
         ));
         assert!(matches!(
             Storage::append_run(

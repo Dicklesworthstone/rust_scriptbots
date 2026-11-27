@@ -439,9 +439,9 @@ fn compiled_checkpoint_adapter(
         #[cfg(feature = "brain-ft")]
         FT_BRAIN_KIND => Ok(Box::new(FtBrainFamily::default())),
         #[cfg(feature = "neuro")]
-        kind if kind == NeuroflowBrain::KIND.as_str() => Ok(Box::new(
-            NeuroflowFamilyAdapter::new(NeuroflowBrainConfig::from_settings(&config.neuroflow))?,
-        )),
+        kind if kind == NeuroflowBrain::KIND.as_str() => Ok(Box::new(NeuroflowFamilyAdapter::new(
+            NeuroflowBrainConfig::from_settings(&config.neuroflow),
+        )?)),
         _ => bail!("checkpoint brain family {kind:?} is not available in this application build"),
     }
 }
@@ -610,7 +610,8 @@ mod tests {
                     registry.descriptors(),
                     original.brain_registry().descriptors()
                 );
-                let mut restored = WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
+                let mut restored =
+                    WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
                 assert_eq!(
                     restored.checkpoint_v1().unwrap().required_brain_registry(),
                     checkpoint.required_brain_registry()

@@ -1,0 +1,803 @@
+//! Decorative ground cover on the same triangles used for creature contact.
+
+use super::*;
+
+const CHUNK_SIDE: u32 = 16;
+const SCATTER_PER_CELL: u32 = 6;
+
+pub(super) fn install(app: &mut App) {
+    app.init_resource::<Cover>().add_systems(
+        Update,
+        sync.after(sync_world)
+            .before(sync_far_terrain_color)
+            .before(apply_tier_to_terrain_detail),
+    );
+}
+
+#[derive(Default, Resource)]
+pub(super) struct Cover {
+    input: Option<CoverInput>,
+    revision: Option<u64>,
+    chunks: Vec<(Entity, Handle<Mesh>)>,
+    material: Option<Handle<StandardMaterial>>,
+    landscape: Option<(Entity, Handle<Mesh>, Handle<TerrainMaterial>)>,
+    landscape_cover: Option<(Entity, Handle<Mesh>)>,
+}
+
+impl Cover {
+    pub(super) fn landscape_material(&self) -> Option<&Handle<TerrainMaterial>> {
+        self.landscape.as_ref().map(|(_, _, material)| material)
+    }
+
+    fn remove_assets(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        for (_, mesh) in &self.chunks {
+            meshes.remove(mesh);
+        }
+        if let Some((_, mesh)) = self.landscape_cover.take() {
+            meshes.remove(&mesh);
+        }
+        if let Some(material) = self.material.take() {
+            materials.remove(&material);
+        }
+    }
+
+    fn material(&mut self, materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
+        self.material
+            .get_or_insert_with(|| {
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    perceptual_roughness: 0.97,
+                    reflectance: 0.14,
+                    cull_mode: None,
+                    ..default()
+                })
+            })
+            .clone()
+    }
+}
+
+pub(super) fn reset(world: &mut World) {
+    if let Some(mut cover) = world.remove_resource::<Cover>() {
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            cover.remove_assets(
+                &mut meshes,
+                &mut world.resource_mut::<Assets<StandardMaterial>>(),
+            );
+            if let Some((_, mesh, material)) = cover.landscape {
+                meshes.remove(&mesh);
+                world
+                    .resource_mut::<Assets<TerrainMaterial>>()
+                    .remove(&material);
+            }
+        });
+        world.init_resource::<Cover>();
+    }
+}
+
+struct CoverInput {
+    seed: u64,
+    size: Vec2,
+    palette: ColorPaletteMode,
+    terrain: TerrainHeightSnapshot,
+}
+
+impl CoverInput {
+    fn same_landscape(&self, snapshot: &WorldSnapshot, palette: ColorPaletteMode) -> bool {
+        let a = &self.terrain;
+        let b = &snapshot.terrain_height;
+        self.seed == snapshot.world_seed.unwrap_or_default()
+            && self.size == snapshot.world_size
+            && self.palette == palette
+            && a.dims == b.dims
+            && a.cell_size == b.cell_size
+            && a.elevation == b.elevation
+            && a.moisture == b.moisture
+            && a.kinds == b.kinds
+    }
+
+    fn same_flood_mask(&self, terrain: &TerrainHeightSnapshot) -> bool {
+        self.terrain
+            .water_depth
+            .iter()
+            .map(|&d| flooded(d))
+            .eq(terrain.water_depth.iter().map(|&d| flooded(d)))
+    }
+}
+
+fn flooded(depth: f32) -> bool {
+    !depth.is_finite() || depth > 0.0
+}
+
+fn sync(
+    mut commands: Commands,
+    mut cover: ResMut<Cover>,
+    snapshots: Res<SnapshotState>,
+    accessibility: Res<AccessibilityState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut landscape_materials: ResMut<Assets<TerrainMaterial>>,
+    mut skip_landscape_cover: Local<Option<bool>>,
+) {
+    let Some(snapshot) = &snapshots.latest else {
+        return;
+    };
+    let palette = accessibility.palette();
+    if cover.revision == Some(snapshot.revision)
+        && cover
+            .input
+            .as_ref()
+            .is_some_and(|input| input.palette == palette)
+    {
+        return;
+    }
+    let same_landscape = cover
+        .input
+        .as_ref()
+        .is_some_and(|input| input.same_landscape(snapshot, palette));
+    if same_landscape
+        && cover
+            .input
+            .as_ref()
+            .is_some_and(|input| input.same_flood_mask(&snapshot.terrain_height))
+    {
+        cover.revision = Some(snapshot.revision);
+        return;
+    }
+    let input = CoverInput {
+        seed: snapshot.world_seed.unwrap_or_default(),
+        size: snapshot.world_size,
+        palette,
+        terrain: snapshot.terrain_height.clone(),
+    };
+    for (entity, mesh) in cover.chunks.drain(..) {
+        commands.entity(entity).despawn();
+        meshes.remove(&mesh);
+    }
+    // Flood-driven ground-cover changes should never resubmit the whole vista.
+    if !same_landscape {
+        if let Some((entity, mesh, material)) = cover.landscape.take() {
+            commands.entity(entity).despawn();
+            meshes.remove(&mesh);
+            landscape_materials.remove(&material);
+        }
+        if let Some((entity, mesh)) = cover.landscape_cover.take() {
+            commands.entity(entity).despawn();
+            meshes.remove(&mesh);
+        }
+        let skip = *skip_landscape_cover.get_or_insert_with(|| {
+            let skip = diagnostics_enabled()
+                && env::var("SB_DIAGNOSTICS_SKIP_PERIMETER_GRASS").as_deref() == Ok("1");
+            if skip {
+                info!("Perimeter grass disabled for frame-pacing comparison");
+            }
+            skip
+        });
+        if let Some((mesh, decoration)) = surrounding_landscape(&input, !skip) {
+            let material = landscape_materials.add(TerrainMaterial {
+                base: StandardMaterial {
+                    perceptual_roughness: 0.73,
+                    reflectance: 0.045,
+                    emissive: LinearRgba::rgb(0.032, 0.052, 0.043),
+                    ..default()
+                },
+                extension: TerrainBlend::default(),
+            });
+            let mesh = meshes.add(mesh);
+            let entity = commands
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    bevy::light::NotShadowCaster,
+                ))
+                .id();
+            cover.landscape = Some((entity, mesh, material));
+            if let Some(decoration) = decoration {
+                let mesh = meshes.add(decoration);
+                let entity = commands
+                    .spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(cover.material(&mut materials)),
+                        bevy::light::NotShadowCaster,
+                    ))
+                    .id();
+                cover.landscape_cover = Some((entity, mesh));
+            }
+        }
+    }
+    let dims = input.terrain.dims;
+    for y in (0..dims.y).step_by(CHUNK_SIDE as usize) {
+        for x in (0..dims.x).step_by(CHUNK_SIDE as usize) {
+            let origin = UVec2::new(x, y);
+            let end = (origin + UVec2::splat(CHUNK_SIDE)).min(dims);
+            let Some(mesh) = build_chunk(&input, origin, end) else {
+                continue;
+            };
+            let mesh = meshes.add(mesh);
+            let entity = commands
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(cover.material(&mut materials)),
+                    bevy::light::NotShadowCaster,
+                ))
+                .id();
+            cover.chunks.push((entity, mesh));
+        }
+    }
+    cover.input = Some(input);
+    cover.revision = Some(snapshot.revision);
+}
+
+fn random(seed: u64, x: u32, y: u32) -> f32 {
+    groundcover_study_random(
+        seed ^ u64::from(x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(y).wrapping_mul(0xbf58_476d_1ce4_e5b9),
+    )
+}
+
+fn patch(seed: u64, point: Vec2) -> f32 {
+    let cell = point.floor().as_uvec2();
+    let f = point.fract();
+    let t = f * f * (Vec2::splat(3.0) - 2.0 * f);
+    let sample = |x, y| random(seed, cell.x + x, cell.y + y);
+    let a = sample(0, 0) + (sample(1, 0) - sample(0, 0)) * t.x;
+    let b = sample(0, 1) + (sample(1, 1) - sample(0, 1)) * t.x;
+    a + (b - a) * t.y
+}
+
+fn hillside_height(seed: u64, point: Vec2) -> f32 {
+    let broad = patch(seed ^ 0xac7b, point / 1830.0);
+    let hills = patch(seed ^ 0x5466, point / 560.0);
+    let ridge = 1.0 - (patch(seed ^ 0xbf23, point / 300.0) * 2.0 - 1.0).abs();
+    let ravine = (1.0 - (patch(seed ^ 0x5d41, point / 720.0) - 0.5).abs() * 9.0)
+        .max(0.0)
+        .powi(2);
+    46.0 + broad.powi(3) * 780.0 + hills * 195.0 + ridge.powi(3) * 82.0
+        - ravine * (34.0 + hills * 40.0)
+}
+
+/// Concentric terrain strips. The inner perimeter has one vertex for each
+/// simulation-edge vertex, so this can meet the heightfield without overlap.
+fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Option<Mesh>)> {
+    let terrain = &input.terrain;
+    if terrain.dims.min_element() < 2 || terrain.cell_size == 0 {
+        return None;
+    }
+    let subdivisions = TERRAIN_SUBDIVISIONS;
+    let edge = terrain.dims * subdivisions;
+    let step = terrain.cell_size as f32 / subdivisions as f32;
+    let extent = edge.as_vec2() * step;
+    let center = extent * 0.5;
+    let world_center = input.size * 0.5;
+    let perimeter = (0..edge.x)
+        .map(|x| UVec2::new(x, 0))
+        .chain((0..edge.y).map(|y| UVec2::new(edge.x, y)))
+        .chain((1..=edge.x).rev().map(|x| UVec2::new(x, edge.y)))
+        .chain((1..=edge.y).rev().map(|y| UVec2::new(0, y)));
+    let boundary: Vec<_> = perimeter
+        .map(|vertex| {
+            let height =
+                terrain_render_vertex_height(terrain, vertex.x, vertex.y, TERRAIN_HEIGHT_SCALE);
+            let tile = vertex / subdivisions;
+            let local = vertex % subdivisions;
+            let appearance = TerrainAppearanceGrid::new(
+                terrain,
+                TerrainChunkBounds {
+                    origin: tile,
+                    size: UVec2::ZERO,
+                },
+                input.palette,
+            );
+            let (color, weights) = appearance.at(local.x, local.y);
+            let normal = terrain_vertex_normal(terrain, vertex, TERRAIN_HEIGHT_SCALE);
+            (
+                vertex.as_vec2() * step - center,
+                height,
+                Vec4::from_array(color),
+                Vec2::from_array(weights),
+                normal.to_array(),
+            )
+        })
+        .collect();
+    // Preserve the contour at the seam and shed its small-scale variation
+    // before the wider interpolation into the hills.
+    let count = boundary.len();
+    let radius = (180.0 / step).round().clamp(2.0, 48.0) as isize;
+    let averaged_edge: Vec<_> = (0..count)
+        .map(|i| {
+            let mut sum = 0.0;
+            let mut weight_sum = 0.0;
+            for offset in -radius..=radius {
+                let neighbor = (i as isize + offset).rem_euclid(count as isize) as usize;
+                let weight = (radius + 1 - offset.abs()) as f32;
+                sum += boundary[neighbor].1 * weight;
+                weight_sum += weight;
+            }
+            sum / weight_sum
+        })
+        .collect();
+    let layer_steps = [
+        0.0, 24.0, 58.0, 104.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0, 1150.0,
+        1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0, 5230.0,
+        5950.0, 6760.0,
+    ];
+    let mut positions = Vec::with_capacity(boundary.len() * layer_steps.len());
+    let mut colors = Vec::with_capacity(positions.capacity());
+    let mut uvs = Vec::with_capacity(positions.capacity());
+    let mut blend_weights = Vec::with_capacity(positions.capacity());
+    for distance in layer_steps {
+        let local_relief = (1.0 - distance / 230.0_f32).max(0.0).powi(2);
+        for (&(edge_point, edge_height, edge_color, edge_material, _), &averaged) in
+            boundary.iter().zip(&averaged_edge)
+        {
+            let point = edge_point * (Vec2::ONE + Vec2::splat(distance) / center) + center;
+            // Shift into the positive lattice range used by the patch sampler.
+            let p = point + Vec2::splat(8000.0);
+            let blend = (distance / 1550.0).clamp(0.0, 1.0);
+            let blend = blend * blend * (3.0 - 2.0 * blend);
+            let base_height = averaged + (edge_height - averaged) * local_relief;
+            let hillside = hillside_height(input.seed, p);
+            let height = base_height + (hillside - base_height) * blend;
+            let span = 46.0;
+            let rise = Vec2::new(
+                hillside_height(input.seed, p + Vec2::X * span)
+                    - hillside_height(input.seed, p - Vec2::X * span),
+                hillside_height(input.seed, p + Vec2::Y * span)
+                    - hillside_height(input.seed, p - Vec2::Y * span),
+            ) / (2.0 * span);
+            let moisture = 0.70 * patch(input.seed ^ 0x4e75, p / 545.0)
+                + 0.30 * patch(input.seed ^ 0x2dab, p / 150.0);
+            let exposed =
+                (0.85 * rise.length() + 0.54 * (height / 640.0) + 0.32 * (1.0 - moisture) - 0.28)
+                    .clamp(0.0, 1.0);
+            let scree = exposed * exposed * (3.0 - 2.0 * exposed);
+            let meadow = Vec3::new(0.50, 0.48, 0.30).lerp(Vec3::new(0.26, 0.39, 0.24), moisture);
+            let rock = Vec3::new(0.40, 0.43, 0.43).lerp(
+                Vec3::new(0.61, 0.55, 0.44),
+                patch(input.seed ^ 0x164d, p / 330.0),
+            );
+            let land = meadow.lerp(rock, scree);
+            let rgb = apply_palette_rgb(land, input.palette);
+            let linear = Vec3::from_array(srgb_to_linear_rgb(rgb.to_array())).extend(1.0);
+            let material = Vec2::new(0.0, 1.0 - scree);
+            let fade = (distance / moisture.mul_add(260.0, 225.0)).clamp(0.0, 1.0);
+            let edge_weight = 1.0 - fade * fade * (3.0 - 2.0 * fade);
+            positions.push([point.x - world_center.x, height, world_center.y - point.y]);
+            colors.push(linear.lerp(edge_color, edge_weight).to_array());
+            blend_weights.push(material.lerp(edge_material, edge_weight).to_array());
+            let tile = point / terrain.cell_size as f32;
+            uvs.push([
+                terrain_detail_uv(tile.x, terrain.dims.x),
+                terrain_detail_uv(tile.y, terrain.dims.y),
+            ]);
+        }
+    }
+    let width = boundary.len() as u32;
+    let mut indices = Vec::with_capacity((layer_steps.len() - 1) * boundary.len() * 6);
+    for layer in 0..layer_steps.len() as u32 - 1 {
+        for i in 0..width {
+            let inner = layer * width + i;
+            let next = layer * width + (i + 1) % width;
+            indices.extend([
+                inner,
+                inner + width,
+                next,
+                next,
+                inner + width,
+                next + width,
+            ]);
+        }
+    }
+    let decoration = if grass {
+        let cover_layers = layer_steps.partition_point(|&distance| distance <= 970.0) - 1;
+        landscape_groundcover(
+            input,
+            extent,
+            &positions,
+            &blend_weights,
+            &indices[..cover_layers * boundary.len() * 6],
+        )
+    } else {
+        None
+    };
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, blend_weights);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.compute_smooth_normals();
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+    {
+        for (normal, &(_, _, _, _, edge_normal)) in normals.iter_mut().zip(&boundary) {
+            *normal = edge_normal;
+        }
+    }
+    Some((mesh, decoration))
+}
+
+fn landscape_groundcover(
+    input: &CoverInput,
+    extent: Vec2,
+    positions: &[[f32; 3]],
+    biomes: &[[f32; 2]],
+    indices: &[u32],
+) -> Option<Mesh> {
+    let mut geometry = Geometry::default();
+    let cell = input.terrain.cell_size as f32;
+    let center = input.size * 0.5;
+    for (index, triangle) in indices.chunks_exact(3).enumerate() {
+        let draw = |salt| {
+            groundcover_study_random(input.seed ^ (index as u64).wrapping_mul(0xa076_1d64) ^ salt)
+        };
+        let [a, b, c] = std::array::from_fn(|i| Vec3::from_array(positions[triangle[i] as usize]));
+        let normal = (b - a).cross(c - a);
+        let area = normal.y * 0.5;
+        if area <= 0.0 {
+            continue;
+        }
+        let u = draw(0x1b).sqrt();
+        let v = draw(0x29);
+        let barycentric = [1.0 - u, u * (1.0 - v), u * v];
+        let ground = a * barycentric[0] + b * barycentric[1] + c * barycentric[2];
+        let root = Vec2::new(ground.x + center.x, center.y - ground.z);
+        let distance = (-root).max(root - extent).max_element();
+        let falloff = (1.0 - distance / 970.0).clamp(0.0, 1.0);
+        let [wet, vegetation] = std::array::from_fn(|channel| {
+            triangle
+                .iter()
+                .zip(barycentric)
+                .map(|(&vertex, weight)| biomes[vertex as usize][channel] * weight)
+                .sum::<f32>()
+        });
+        let patch_point = (root + Vec2::splat(1100.0)) / cell;
+        let grove = 0.68 * patch(input.seed, patch_point / 5.5)
+            + 0.32 * patch(input.seed ^ 0xa918, patch_point / 1.8);
+        let density = (area / (cell * cell)) * (0.18 + 1.82 * grove * grove);
+        let probability = density * vegetation * (1.0 - wet) * falloff;
+        if draw(0x8f) >= probability {
+            continue;
+        }
+        let size = cell.min(65.0) * (0.13 + 0.20 * draw(0x48));
+        let angle = std::f32::consts::TAU * draw(0x20);
+        let grass = Vec3::new(0.49, 0.41, 0.23).lerp(Vec3::new(0.29, 0.38, 0.20), vegetation);
+        let grass = apply_palette_rgb(grass, input.palette);
+        let surface = |point: Vec2, offset: f32| {
+            let delta = point - root;
+            Vec3::new(
+                point.x - center.x,
+                ground.y + offset - (normal.x * delta.x - normal.z * delta.y) / normal.y,
+                center.y - point.y,
+            )
+        };
+        for leaf in 0..5_u64 {
+            let heading = angle + leaf as f32 * 2.399_963 + 0.6 * draw(0x400 + leaf);
+            let reach = size * (0.55 + 0.44 * draw(0x100 + leaf));
+            let rise = size * (0.52 + 0.58 * draw(0x200 + leaf));
+            let color = grass * (0.79 + 0.28 * draw(0x300 + leaf));
+            geometry.leaf(surface, root, heading, Vec2::new(reach, rise), color);
+        }
+    }
+    geometry.mesh()
+}
+
+fn build_chunk(input: &CoverInput, origin: UVec2, end: UVec2) -> Option<Mesh> {
+    let mut geometry = Geometry::default();
+    let cell = input.terrain.cell_size as f32;
+    for y in origin.y..end.y {
+        for x in origin.x..end.x {
+            let tile = input.terrain.sample_tile(x, y);
+            if matches!(
+                tile.kind,
+                TerrainKind::DeepWater | TerrainKind::ShallowWater
+            ) || flooded(tile.water_depth)
+            {
+                continue;
+            }
+            let density = match tile.kind {
+                TerrainKind::Grass | TerrainKind::Bloom => 0.53,
+                TerrainKind::Sand => 0.24,
+                _ => 0.39,
+            };
+            for index in 0..SCATTER_PER_CELL {
+                let draw = |salt| {
+                    random(
+                        input.seed
+                            ^ (u64::from(index + 1).wrapping_mul(0xd6e8_feb8_6659_fd93))
+                            ^ salt,
+                        x,
+                        y,
+                    )
+                };
+                let point = Vec2::new(
+                    x as f32 + ((index % 3) as f32 + draw(0x31)) / 3.0,
+                    y as f32 + ((index / 3) as f32 + draw(0x52)) / 2.0,
+                );
+                let grove = 0.68 * patch(input.seed, point / 5.5)
+                    + 0.32 * patch(input.seed ^ 0xa918, point / 1.8);
+                let coverage = density * (0.16 + 1.42 * grove * grove);
+                if draw(0x8f) >= coverage {
+                    continue;
+                }
+                let root = point * cell;
+                let size = cell.min(65.0) * (0.105 + 0.155 * draw(0x48)) * (0.7 + 0.6 * grove);
+                let angle = std::f32::consts::TAU * draw(0x20);
+                // Rock biomes grow sparse tufts. Their outcrops are part of
+                // the terrain mesh, so wheels can track the actual surface.
+                if tile.kind == TerrainKind::Rock
+                    && draw(0x77) < 0.30 + 0.42 * patch(input.seed ^ 0x6a1d, point / 2.2)
+                {
+                    continue;
+                }
+                let moisture = tile.moisture.clamp(0.0, 1.0);
+                let grass = Vec3::new(0.50, 0.41, 0.24).lerp(Vec3::new(0.29, 0.38, 0.20), moisture);
+                for leaf in 0..5_u64 {
+                    let heading = angle + leaf as f32 * 2.399_963 + 0.6 * draw(0x400 + leaf);
+                    let reach = size * (0.55 + 0.44 * draw(0x100 + leaf));
+                    let rise = size * (0.52 + 0.58 * draw(0x200 + leaf));
+                    let color = grass * (0.79 + 0.28 * draw(0x300 + leaf));
+                    geometry.leaf(
+                        |point, offset| input.surface(point, offset),
+                        root,
+                        heading,
+                        Vec2::new(reach, rise),
+                        apply_palette_rgb(color, input.palette),
+                    );
+                }
+            }
+        }
+    }
+    geometry.mesh()
+}
+
+impl CoverInput {
+    fn surface(&self, point: Vec2, offset: f32) -> Vec3 {
+        let point = point.clamp(Vec2::ZERO, self.size);
+        let height = sample_height_world(&self.terrain, point, TERRAIN_HEIGHT_SCALE);
+        Vec3::new(
+            point.x - self.size.x * 0.5,
+            height + offset,
+            self.size.y * 0.5 - point.y,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Geometry {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl Geometry {
+    fn vertex(&mut self, point: Vec3, normal: Vec3, color: Vec3) {
+        self.positions.push(point.to_array());
+        self.normals.push(normal.to_array());
+        let linear = Color::srgb(color.x, color.y, color.z).to_linear();
+        self.colors
+            .push([linear.red, linear.green, linear.blue, 1.0]);
+    }
+
+    fn leaf(
+        &mut self,
+        surface: impl Fn(Vec2, f32) -> Vec3,
+        root: Vec2,
+        angle: f32,
+        shape: Vec2,
+        color: Vec3,
+    ) {
+        let forward = Vec2::from_angle(angle);
+        let across = forward.perp();
+        let base = self.positions.len() as u32;
+        let ground = surface(root, -0.10);
+        for (reach, height, width, shade) in [
+            (0.0, 0.0, 0.11, 0.62),
+            (0.24, 0.62, 0.14, 0.85),
+            (0.60, 0.94, 0.09, 0.96),
+        ] {
+            let point = root + forward * (reach * shape.x);
+            for side in [-1.0, 1.0] {
+                let edge = surface(point + across * (side * width * shape.x), -0.10);
+                let position = edge.with_y(edge.y.max(ground.y) + height * shape.y);
+                let normal = Vec3::new(-forward.x, 1.4 + height, forward.y).normalize();
+                self.vertex(position, normal, color * shade);
+            }
+        }
+        let tip = surface(root + forward * shape.x, 0.0);
+        self.vertex(
+            tip.with_y(tip.y.max(ground.y) + shape.y * 0.91),
+            Vec3::Y,
+            color,
+        );
+        for triangle in [[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4], [4, 5, 6]] {
+            self.indices.extend(triangle.map(|i| base + i));
+        }
+    }
+
+    fn mesh(self) -> Option<Mesh> {
+        if self.positions.is_empty() {
+            return None;
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        mesh.insert_indices(Indices::U32(self.indices));
+        Some(mesh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_mesh::VertexAttributeValues;
+    use scriptbots_core::{TerrainLayer, TerrainTile};
+
+    fn hillside() -> CoverInput {
+        let size = UVec2::new(12, 8);
+        let tiles = (0..size.x * size.y)
+            .map(|index| TerrainTile {
+                kind: TerrainKind::Grass,
+                elevation: (index % size.x) as f32 * 0.055 + (index / size.x) as f32 * 0.03,
+                moisture: 0.64,
+                accent: 0.0,
+                fertility_bias: 0.0,
+                temperature_bias: 0.0,
+                palette_index: 0,
+            })
+            .collect();
+        let terrain = TerrainLayer::from_tiles(size.x, size.y, 50, tiles).unwrap();
+        CoverInput {
+            seed: 42,
+            size: size.as_vec2() * 50.0,
+            palette: ColorPaletteMode::Natural,
+            terrain: TerrainHeightSnapshot::new(&terrain, None, visual::DAYLIGHT_STATIC).unwrap(),
+        }
+    }
+
+    #[test]
+    fn landscape_perimeter_matches_the_rendered_heightfield_and_faces_up() {
+        let input = hillside();
+        let (mesh, decoration) = surrounding_landscape(&input, true).unwrap();
+        let (without_grass, skipped) = surrounding_landscape(&input, false).unwrap();
+        assert!(skipped.is_none());
+        for attribute in [
+            Mesh::ATTRIBUTE_POSITION,
+            Mesh::ATTRIBUTE_COLOR,
+            Mesh::ATTRIBUTE_NORMAL,
+        ] {
+            assert_eq!(
+                mesh.attribute(attribute),
+                without_grass.attribute(attribute)
+            );
+        }
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing landscape positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(normals)) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("missing landscape normals");
+        };
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing landscape colors");
+        };
+        let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing landscape texture coordinates");
+        };
+        let Some(VertexAttributeValues::Float32x2(weights)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1)
+        else {
+            panic!("missing landscape texture weights");
+        };
+        let half = input.size * 0.5;
+        let inner_count = 2 * input.terrain.dims.element_sum() * TERRAIN_SUBDIVISIONS;
+        let appearance = TerrainAppearanceGrid::new(
+            &input.terrain,
+            TerrainChunkBounds {
+                origin: UVec2::ZERO,
+                size: input.terrain.dims,
+            },
+            input.palette,
+        );
+        for (index, &[x, height, z]) in positions[..inner_count as usize].iter().enumerate() {
+            let world = Vec2::new(x + half.x, half.y - z);
+            let ground = sample_height_world(&input.terrain, world, TERRAIN_HEIGHT_SCALE);
+            assert!((height - ground).abs() < 0.001, "seam at {world:?}");
+            let tile = world / input.terrain.cell_size as f32;
+            let grid = (tile * TERRAIN_SUBDIVISIONS as f32).round().as_uvec2();
+            let (color, weight) = appearance.at(grid.x, grid.y);
+            assert!(Vec4::from_array(colors[index]).distance(Vec4::from_array(color)) < 1e-6);
+            assert!(Vec2::from_array(weights[index]).distance(Vec2::from_array(weight)) < 1e-6);
+            assert_eq!(
+                normals[index],
+                terrain_vertex_normal(&input.terrain, grid, TERRAIN_HEIGHT_SCALE).to_array()
+            );
+            assert_eq!(
+                uvs[index],
+                [
+                    terrain_detail_uv(tile.x, input.terrain.dims.x),
+                    terrain_detail_uv(tile.y, input.terrain.dims.y),
+                ]
+            );
+        }
+        assert!(normals.iter().all(|normal| normal[1] > 0.0));
+        assert!(positions.iter().any(|position| position[1] > 200.0));
+        let Some(VertexAttributeValues::Float32x3(leaves)) = decoration
+            .as_ref()
+            .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
+        else {
+            panic!("expected grass on the surrounding slopes");
+        };
+        // The first two vertices straddle the root of each seven-vertex leaf.
+        for leaf in leaves.chunks_exact(7) {
+            let root = (Vec3::from_array(leaf[0]) + Vec3::from_array(leaf[1])) * 0.5;
+            let distance = (Vec2::new(root.x, root.z).abs() - half).max_element();
+            assert!(distance >= -0.001 && distance < 970.0);
+        }
+    }
+
+    #[test]
+    fn cover_scatter_is_seeded_and_skips_submerged_cells() {
+        let mut input = hillside();
+        let dims = input.terrain.dims;
+        let a = build_chunk(&input, UVec2::ZERO, dims).unwrap();
+        let b = build_chunk(&input, UVec2::ZERO, dims).unwrap();
+        assert_eq!(
+            a.attribute(Mesh::ATTRIBUTE_POSITION),
+            b.attribute(Mesh::ATTRIBUTE_POSITION)
+        );
+        assert!(a.count_vertices() > 300);
+        input.terrain.water_depth.fill(1.0);
+        assert!(build_chunk(&input, UVec2::ZERO, dims).is_none());
+    }
+
+    #[test]
+    fn flood_updates_cover_without_replacing_landscape() {
+        let input = hillside();
+        let mut snapshot = super::terrain_tests::sample_world_snapshot();
+        snapshot.world_size = input.size;
+        snapshot.world_seed = Some(input.seed);
+        snapshot.terrain_height = input.terrain;
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<TerrainMaterial>>()
+            .init_resource::<AccessibilityState>()
+            .insert_resource(SnapshotState {
+                latest: Some(snapshot),
+                ..default()
+            });
+        install(&mut app);
+        app.update();
+        let cover = app.world().resource::<Cover>();
+        assert!(!cover.chunks.is_empty());
+        let landscape = cover.landscape.as_ref().unwrap().0;
+        let decoration = cover.landscape_cover.as_ref().unwrap().clone();
+        let material = cover.landscape_material().unwrap().clone();
+        let mut state = app.world_mut().resource_mut::<SnapshotState>();
+        let snapshot = state.latest.as_mut().unwrap();
+        snapshot.revision += 1;
+        snapshot.terrain_height.water_depth.fill(1.0);
+        app.update();
+        let cover = app.world().resource::<Cover>();
+        assert!(cover.chunks.is_empty());
+        assert_eq!(cover.landscape.as_ref().unwrap().0, landscape);
+        assert_eq!(cover.landscape_cover.as_ref(), Some(&decoration));
+        assert_eq!(cover.landscape_material(), Some(&material));
+    }
+}

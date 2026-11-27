@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "audio")]
 use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum oneshot sounds triggered per tick.
 pub const MAX_ONESHOTS_PER_TICK: usize = 8;
@@ -526,9 +526,21 @@ pub fn map_frame_bounded(
 
     let mut plan = VoicePlan::default();
     // Muted layers must not consume tokens or starve other audible events.
-    let births = if config.layer_gains.bell > 0.0 { frame.births } else { 0 };
-    let deaths = if config.layer_gains.thud > 0.0 { frame.deaths } else { 0 };
-    let spikes = if config.layer_gains.transient > 0.0 { frame.spike_hits } else { 0 };
+    let births = if config.layer_gains.bell > 0.0 {
+        frame.births
+    } else {
+        0
+    };
+    let deaths = if config.layer_gains.thud > 0.0 {
+        frame.deaths
+    } else {
+        0
+    };
+    let spikes = if config.layer_gains.transient > 0.0 {
+        frame.spike_hits
+    } else {
+        0
+    };
     let total_triggers = u64::from(births) + u64::from(deaths) + u64::from(spikes);
 
     if total_triggers == 0 {
@@ -1060,7 +1072,6 @@ impl<D: AudioDevice> Sonifier<D> {
                 }
             }
         }
-
     }
 
     /// Render a device-sized block from the last observed parameters and active voices.
@@ -1185,43 +1196,42 @@ impl<D: AudioDevice> Sonifier<D> {
             };
 
             if self.log_telemetry {
-            tracing::debug!(
-                target: "scriptbots::audio",
-                voices_active = self.latest_telemetry.voices_active,
-                one_shots_emitted = self.latest_telemetry.one_shots_emitted,
-                one_shots_dropped = self.latest_telemetry.one_shots_dropped,
-                frames_dropped,
-                peak_dbfs,
-                rms_dbfs,
-                limiter_engaged_pct = engaged_pct,
-                drone_density = self.params.drone_density,
-                dissonance = self.params.dissonance,
-                master_gain = self.config.master_gain,
-                "audio telemetry"
-            );
-
-            if frames_dropped > 0 {
-                tracing::warn!(
+                tracing::debug!(
                     target: "scriptbots::audio",
+                    voices_active = self.latest_telemetry.voices_active,
+                    one_shots_emitted = self.latest_telemetry.one_shots_emitted,
+                    one_shots_dropped = self.latest_telemetry.one_shots_dropped,
                     frames_dropped,
-                    "audio thread is falling behind; frames dropped"
-                );
-            }
-            if engaged_pct > 20.0 {
-                tracing::warn!(
-                    target: "scriptbots::audio",
+                    peak_dbfs,
+                    rms_dbfs,
                     limiter_engaged_pct = engaged_pct,
-                    "audio mix is heavily limited (limiter engaged > 20%)"
+                    drone_density = self.params.drone_density,
+                    dissonance = self.params.dissonance,
+                    master_gain = self.config.master_gain,
+                    "audio telemetry"
                 );
-            }
-            if self.one_shots_dropped > (self.config.max_oneshots_per_tick as u64) * 10 {
-                tracing::warn!(
-                    target: "scriptbots::audio",
-                    one_shots_dropped = self.one_shots_dropped,
-                    "oneshots dropped exceeds threshold"
-                );
-            }
 
+                if frames_dropped > 0 {
+                    tracing::warn!(
+                        target: "scriptbots::audio",
+                        frames_dropped,
+                        "audio thread is falling behind; frames dropped"
+                    );
+                }
+                if engaged_pct > 20.0 {
+                    tracing::warn!(
+                        target: "scriptbots::audio",
+                        limiter_engaged_pct = engaged_pct,
+                        "audio mix is heavily limited (limiter engaged > 20%)"
+                    );
+                }
+                if self.one_shots_dropped > (self.config.max_oneshots_per_tick as u64) * 10 {
+                    tracing::warn!(
+                        target: "scriptbots::audio",
+                        one_shots_dropped = self.one_shots_dropped,
+                        "oneshots dropped exceeds threshold"
+                    );
+                }
             }
 
             // Reset reporting period accumulators
@@ -1529,7 +1539,10 @@ impl kira::sound::Sound for KiraSoundStream {
             self.sonifier.receiver.try_recv_with_budget(&mut remaining)
         {
             if frame_generation != self.sonifier.receiver.generation.load(Ordering::Acquire) {
-                self.sonifier.receiver.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                self.sonifier
+                    .receiver
+                    .frames_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 self.sonifier.reset_signal();
                 return;
             }
@@ -3068,10 +3081,16 @@ mod tests {
         };
         handle.sender.try_send(activity).expect("bounded admission");
         sound.process(&mut out, 1.0 / 44_100.0, &info);
-        assert!(out.iter().all(|frame| frame.left.to_bits() == 0 && frame.right.to_bits() == 0));
+        assert!(
+            out.iter()
+                .all(|frame| frame.left.to_bits() == 0 && frame.right.to_bits() == 0)
+        );
 
         handle.set_muted(false);
-        handle.sender.try_send(activity).expect("fresh observed tick");
+        handle
+            .sender
+            .try_send(activity)
+            .expect("fresh observed tick");
         sound.process(&mut out, 1.0 / 44_100.0, &info);
         assert!(out.iter().any(|frame| frame.left.abs() > 0.001));
         assert!(out.iter().all(|frame| frame.left.is_finite()
@@ -3083,11 +3102,17 @@ mod tests {
         assert!(out.iter().all(|frame| frame.left.to_bits() == 0));
         handle.set_muted(false);
         sound.process(&mut out, 1.0 / 44_100.0, &info);
-        assert!(out.iter().all(|frame| frame.left.to_bits() == 0), "old tails never resume");
+        assert!(
+            out.iter().all(|frame| frame.left.to_bits() == 0),
+            "old tails never resume"
+        );
 
         handle.sender.try_send(activity).expect("old owner input");
         handle.sender.reset();
-        handle.sender.try_send(AudioFrame::default()).expect("empty new owner");
+        handle
+            .sender
+            .try_send(AudioFrame::default())
+            .expect("empty new owner");
         sound.process(&mut out, 1.0 / 48_000.0, &info);
         assert!(out.iter().all(|frame| frame.left.to_bits() == 0));
         assert_eq!(handle.sender.frames_dropped(), 1);
@@ -3112,19 +3137,34 @@ mod tests {
         handle.set_muted(false);
         let mut out = [kira::Frame::ZERO; 512];
         for rate in [44_100.0, 48_000.0, 96_000.0] {
-            handle.sender.try_send(AudioFrame {
-                births: 1,
-                ..AudioFrame::default()
-            }).expect("new birth");
+            handle
+                .sender
+                .try_send(AudioFrame {
+                    births: 1,
+                    ..AudioFrame::default()
+                })
+                .expect("new birth");
             sound.process(&mut out, 1.0 / rate, &info);
-            assert!(out.iter().any(|frame| frame.left.abs() > 0.001), "fresh cue survives rate change");
+            assert!(
+                out.iter().any(|frame| frame.left.abs() > 0.001),
+                "fresh cue survives rate change"
+            );
         }
         for dt in [0.0, -1.0, f64::NAN, f64::INFINITY, 1.0 / 500_000.0] {
             out.fill(kira::Frame::from_mono(1.0));
             sound.process(&mut out, dt, &info);
-            assert!(out.iter().all(|frame| frame.left.to_bits() == 0 && frame.right.to_bits() == 0));
+            assert!(
+                out.iter()
+                    .all(|frame| frame.left.to_bits() == 0 && frame.right.to_bits() == 0)
+            );
         }
-        assert!(SoundscapeData::new(AudioConfig { sample_rate: 0, ..AudioConfig::default() }).is_err());
+        assert!(
+            SoundscapeData::new(AudioConfig {
+                sample_rate: 0,
+                ..AudioConfig::default()
+            })
+            .is_err()
+        );
         assert_eq!(bounded_gain(f32::NAN).to_bits(), 0);
     }
 
@@ -3132,12 +3172,25 @@ mod tests {
     fn transport_reset_preserves_lifetime_drop_counts_and_bounds_stale_drain() {
         let (sender, receiver) = audio_channel();
         for tick in 0..3 {
-            sender.try_send(AudioFrame { tick, ..AudioFrame::default() }).expect("old owner");
+            sender
+                .try_send(AudioFrame {
+                    tick,
+                    ..AudioFrame::default()
+                })
+                .expect("old owner");
         }
         sender.reset();
-        sender.try_send(AudioFrame { tick: 42, ..AudioFrame::default() }).expect("new owner");
+        sender
+            .try_send(AudioFrame {
+                tick: 42,
+                ..AudioFrame::default()
+            })
+            .expect("new owner");
         let mut remaining = 2;
-        assert_eq!(receiver.try_recv_with_budget(&mut remaining), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(
+            receiver.try_recv_with_budget(&mut remaining),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
         assert_eq!(remaining, 0);
         assert_eq!(receiver.try_recv().expect("current owner").tick, 42);
         assert_eq!(receiver.take_frames_dropped(), 3);
@@ -3150,13 +3203,24 @@ mod tests {
     fn transport_rejects_invalid_frames_without_poisoning_future_input() {
         let (sender, receiver) = audio_channel();
         for frame in [
-            AudioFrame { mean_energy: f32::NAN, ..AudioFrame::default() },
-            AudioFrame { spike_position_count: MAX_SPATIAL_EVENTS + 1, ..AudioFrame::default() },
+            AudioFrame {
+                mean_energy: f32::NAN,
+                ..AudioFrame::default()
+            },
+            AudioFrame {
+                spike_position_count: MAX_SPATIAL_EVENTS + 1,
+                ..AudioFrame::default()
+            },
         ] {
             assert_eq!(sender.try_send(frame), Err(AudioSendError::InvalidFrame));
         }
-        assert_eq!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
-        sender.try_send(AudioFrame::default()).expect("valid input survives");
+        assert_eq!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        sender
+            .try_send(AudioFrame::default())
+            .expect("valid input survives");
         assert!(receiver.try_recv().is_ok());
         assert_eq!(sender.frames_dropped(), 2);
     }
@@ -3167,7 +3231,11 @@ mod tests {
         let (_, second_receiver) = audio_channel();
         let mut first = Sonifier::new(first_receiver, AudioConfig::default());
         let mut second = Sonifier::new(second_receiver, AudioConfig::default());
-        let frame = AudioFrame { population: 500, births: 3, ..AudioFrame::default() };
+        let frame = AudioFrame {
+            population: 500,
+            births: 3,
+            ..AudioFrame::default()
+        };
         let mut single = [0.0; 2_048];
         let mut split = [0.0; 2_048];
         first.step_frame(&frame, &mut single);
@@ -3175,7 +3243,12 @@ mod tests {
         for chunk in split.chunks_mut(127) {
             second.render_samples(chunk);
         }
-        assert!(single.iter().zip(split).all(|(left, right)| left.to_bits() == right.to_bits()));
+        assert!(
+            single
+                .iter()
+                .zip(split)
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+        );
         assert_eq!(first.one_shots_emitted, 3);
         assert_eq!(second.one_shots_emitted, 3);
         assert_eq!(second.active_voice_count(), 3);
@@ -3189,14 +3262,26 @@ mod tests {
     fn live_layer_gain_changes_affect_active_cues_without_resurrecting_them() {
         let (_, receiver) = audio_channel();
         let mut sonifier = Sonifier::new(receiver, AudioConfig::default());
-        let frame = AudioFrame { births: 1, ..AudioFrame::default() };
+        let frame = AudioFrame {
+            births: 1,
+            ..AudioFrame::default()
+        };
         sonifier.observe_frame(&frame);
         let original = sonifier.active_voices[0].expect("active bell");
         sonifier.set_layer_gains(sonifier.config.layer_gains);
         assert_eq!(sonifier.active_voices[0], Some(original));
-        sonifier.set_layer_gains(LayerGains { bell: 0.3, ..sonifier.config.layer_gains });
-        assert!((sonifier.active_voices[0].expect("quieter bell").gain - original.gain * 0.5).abs() < 1e-6);
-        sonifier.set_layer_gains(LayerGains { bell: 0.0, ..sonifier.config.layer_gains });
+        sonifier.set_layer_gains(LayerGains {
+            bell: 0.3,
+            ..sonifier.config.layer_gains
+        });
+        assert!(
+            (sonifier.active_voices[0].expect("quieter bell").gain - original.gain * 0.5).abs()
+                < 1e-6
+        );
+        sonifier.set_layer_gains(LayerGains {
+            bell: 0.0,
+            ..sonifier.config.layer_gains
+        });
         assert_eq!(sonifier.active_voice_count(), 0);
         sonifier.observe_frame(&frame);
         assert_eq!(sonifier.active_voice_count(), 0);
@@ -3217,11 +3302,15 @@ mod tests {
             token_refill_rate: 100.0,
             ..AudioConfig::default()
         };
-        let (_, plan) = map_frame(&AudioParams::default(), &AudioFrame {
-            spike_hits: 100,
-            spike_position_count: usize::MAX,
-            ..AudioFrame::default()
-        }, &config);
+        let (_, plan) = map_frame(
+            &AudioParams::default(),
+            &AudioFrame {
+                spike_hits: 100,
+                spike_position_count: usize::MAX,
+                ..AudioFrame::default()
+            },
+            &config,
+        );
         assert_eq!(plan.len(), MAX_ONESHOTS_PER_TICK);
         assert_eq!(plan.dropped, 100 - MAX_ONESHOTS_PER_TICK as u64);
     }
@@ -3236,15 +3325,22 @@ mod tests {
             },
             ..AudioConfig::default()
         };
-        let (_, plan) = map_frame(&AudioParams::default(), &AudioFrame {
-            births: 1_000,
-            deaths: 1_000,
-            spike_hits: 1,
-            ..AudioFrame::default()
-        }, &config);
+        let (_, plan) = map_frame(
+            &AudioParams::default(),
+            &AudioFrame {
+                births: 1_000,
+                deaths: 1_000,
+                spike_hits: 1,
+                ..AudioFrame::default()
+            },
+            &config,
+        );
         assert_eq!(plan.len(), 1);
         assert_eq!(plan.one_shots()[0].kind, CueKind::Transient);
-        assert_eq!(plan.dropped, 0, "explicitly muted cues are not overload drops");
+        assert_eq!(
+            plan.dropped, 0,
+            "explicitly muted cues are not overload drops"
+        );
     }
 
     #[test]

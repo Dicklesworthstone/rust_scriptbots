@@ -192,10 +192,18 @@ impl SimulationView {
                     LabGuideStep::Identify => self.guide_navigate(DashboardTab::Overview),
                     LabGuideStep::Inspect => self.guide_navigate(DashboardTab::Inspect),
                     LabGuideStep::Pause => {
-                        self.submit_control_command(ControlCommand::Pause);
+                        if !self.submit_control_command(ControlCommand::Pause) {
+                            self.lab_workflows.set_notice(
+                                "Pause submission is unconfirmed. Check playback before retrying.",
+                            );
+                        }
                     }
                     LabGuideStep::Step => {
-                        self.submit_control_command(ControlCommand::Step);
+                        if !self.submit_control_command(ControlCommand::Step) {
+                            self.lab_workflows.set_notice(
+                                "Step submission is unconfirmed. Check the tick before retrying.",
+                            );
+                        }
                     }
                     LabGuideStep::Configure => {
                         if snapshot.revisions.config != expected.config_revision {

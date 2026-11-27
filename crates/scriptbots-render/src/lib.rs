@@ -11741,7 +11741,10 @@ impl SimulationView {
                 audio.master_gain,
                 audio.layer_gains,
                 audio.error.clone(),
-                audio.stream.as_ref().map_or(0, KiraSoundscape::frames_dropped),
+                audio
+                    .stream
+                    .as_ref()
+                    .map_or(0, KiraSoundscape::frames_dropped),
                 audio.projector.skipped_ticks(),
             )
         };
@@ -11767,13 +11770,13 @@ impl SimulationView {
             }
             .into(),
         )
-            .debug_selector(|| "audio-enable".to_owned())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.toggle_audio(window, cx);
-                }),
-            );
+        .debug_selector(|| "audio-enable".to_owned())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.toggle_audio(window, cx);
+            }),
+        );
         let rows = [
             (AudioMixChannel::Master, "Master", master_gain),
             (AudioMixChannel::Population, "Population", layers.drone),
@@ -11794,7 +11797,12 @@ impl SimulationView {
                         this.adjust_audio_gain(channel, -0.1, window, cx);
                     }),
                 ))
-                .child(div().w(px(42.0)).text_xs().child(format!("{:.0}%", gain * 100.0)))
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .text_xs()
+                        .child(format!("{:.0}%", gain * 100.0)),
+                )
                 .child(button("+".into()).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -11824,13 +11832,20 @@ impl SimulationView {
             .py_2()
             .child(div().text_sm().child("Soundscape"))
             .child(toggle)
-            .child(div().text_xs().text_color(chrome::text_secondary()).child(status))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_secondary())
+                    .child(status),
+            )
             .children(rows)
             .child(
                 div()
                     .text_xs()
                     .text_color(chrome::text_muted())
-                    .child(format!("Unheard ticks: {skipped} · Audio queue drops: {dropped}")),
+                    .child(format!(
+                        "Unheard ticks: {skipped} · Audio queue drops: {dropped}"
+                    )),
             )
     }
 
@@ -16489,7 +16504,6 @@ impl Render for SimulationView {
             self.last_perf = perf_snapshot;
         }
 
-
         // The perf readout is an Overview disclosure rather than a floating overlay.
         // It previously rendered only on frames where sample_count % 4 == 0; because
         // GPUI rebuilds the element tree every frame that throttled the panel's
@@ -18743,13 +18757,7 @@ impl AudioState {
                 || self.layer_gains.transient > 0.0)
     }
 
-    fn observe(
-        &mut self,
-        snapshot: &RenderSnapshot,
-        world_window: bool,
-        active: bool,
-        live: bool,
-    ) {
+    fn observe(&mut self, snapshot: &RenderSnapshot, world_window: bool, active: bool, live: bool) {
         if world_window {
             self.world_active = active;
             self.world_live = live;
@@ -18832,15 +18840,27 @@ mod soundscape_tests {
         audio.observe(&snapshot, true, true, true);
         assert!(!audio.muted);
         audio.observe(&snapshot, false, false, true);
-        assert!(!audio.muted, "an inactive Lab must not silence the active World");
+        assert!(
+            !audio.muted,
+            "an inactive Lab must not silence the active World"
+        );
         audio.observe(&snapshot, true, false, true);
         assert!(audio.muted, "both windows in background are silent");
         audio.observe(&snapshot, false, true, true);
-        assert!(!audio.muted, "the active Lab shares the same live soundscape");
+        assert!(
+            !audio.muted,
+            "the active Lab shares the same live soundscape"
+        );
         audio.observe(&snapshot, true, false, false);
-        assert!(audio.muted, "World history stays silent while Lab is active");
+        assert!(
+            audio.muted,
+            "World history stays silent while Lab is active"
+        );
         audio.retire_window(&snapshot, true);
-        assert!(audio.enabled && !audio.muted, "closing historical World releases its mute for Lab");
+        assert!(
+            audio.enabled && !audio.muted,
+            "closing historical World releases its mute for Lab"
+        );
 
         for _ in 0..10 {
             audio.adjust_gain(AudioMixChannel::Master, -0.1);
@@ -18858,8 +18878,14 @@ mod soundscape_tests {
             transient: 0.0,
         };
         audio.observe(&snapshot, false, true, true);
-        assert!(audio.muted, "a zeroed mixer clears pending cues before restoring gain");
-        assert!(audio.stream.is_none(), "policy observations never open devices");
+        assert!(
+            audio.muted,
+            "a zeroed mixer clears pending cues before restoring gain"
+        );
+        assert!(
+            audio.stream.is_none(),
+            "policy observations never open devices"
+        );
     }
 }
 
@@ -19365,7 +19391,6 @@ fn scale_rgb(color: Rgba, factor: f32) -> Rgba {
         a: color.a,
     }
 }
-
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RenderDetail {

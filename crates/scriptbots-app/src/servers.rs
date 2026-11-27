@@ -7804,6 +7804,10 @@ fn map_control_error(err: ControlError) -> McpError {
             crate::narrative_search::NarrativeSearchError::StorageUnavailable(msg) => {
                 McpError::new(McpErrorCode::InternalError, msg)
             }
+            crate::narrative_search::NarrativeSearchError::Storage(
+                error @ (scriptbots_storage::StorageError::RunNotFound(_)
+                | scriptbots_storage::StorageError::RunSelectionRequired),
+            ) => McpError::new(McpErrorCode::InvalidParams, error.to_string()),
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
             }

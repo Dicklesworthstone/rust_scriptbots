@@ -7,6 +7,7 @@
 use super::*;
 use bevy::ecs::message::{MessageCursor, Messages};
 use bevy::input::keyboard::{Key as LogicalKey, KeyboardInput};
+use bevy::ui::RelativeCursorPosition;
 use scriptbots_runtime::{
     HostSessionId,
     lab_workflows::{
@@ -2587,7 +2588,7 @@ pub(super) fn refresh_panel(
                 presentation
                     .review
                     .as_ref()
-                    .map_or("SCRIPTBOTS  /  LIVE WORLD", ReviewFrame::heading)
+                    .map_or("Live world", ReviewFrame::heading)
                     .into(),
             );
         }
