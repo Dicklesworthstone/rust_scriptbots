@@ -1,7 +1,7 @@
 //! Project selection marks onto the same triangles that support the wheels.
 
 use super::*;
-use bevy::camera::primitives::{Aabb, MeshAabb};
+use bevy::camera::primitives::MeshAabb;
 use bevy_mesh::VertexAttributeValues;
 
 #[derive(Component)]
@@ -60,7 +60,7 @@ pub(super) fn conform_selection_ring(
         };
         let projected = project_ring(template, &snapshot.terrain_height, center, radius);
         let bounds = projected.compute_aabb().unwrap_or_default();
-        commands.entity(entity).insert::<Aabb>(bounds);
+        commands.entity(entity).insert(bounds);
         if mesh.0 != styles.ring
             && let Some(existing) = meshes.get_mut(&mesh.0)
         {
@@ -138,7 +138,7 @@ pub(super) fn project_ring(
                     clip_into(&polygon, side * Vec2::ONE, side * (x + z + 1.0), &mut face);
                     if let [first, rest @ ..] = face.as_slice() {
                         for edge in rest.windows(2) {
-                            if (edge[0] - first).perp_dot(edge[1] - first).abs() <= f32::EPSILON {
+                            if (edge[0] - first).perp_dot(edge[1] - first) == 0.0 {
                                 continue;
                             }
                             for point in [*first, edge[0], edge[1]] {
