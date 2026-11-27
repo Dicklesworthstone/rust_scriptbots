@@ -259,6 +259,11 @@ fn hillside_height(seed: u64, point: Vec2) -> f32 {
         - ravine * (34.0 + hills * 40.0)
 }
 
+fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Concentric terrain strips. The inner perimeter has one vertex for each
 /// simulation-edge vertex, so this can meet the heightfield without overlap.
 fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Option<Mesh>)> {
@@ -320,25 +325,40 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
         })
         .collect();
     let layer_steps = [
-        0.0, 24.0, 58.0, 104.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0, 1150.0,
-        1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0, 5230.0,
-        5950.0, 6760.0,
+        0.0, 16.0, 38.0, 68.0, 108.0, 160.0, 228.0, 310.0, 410.0, 528.0, 660.0, 810.0, 970.0,
+        1150.0, 1350.0, 1570.0, 1820.0, 2100.0, 2400.0, 2740.0, 3120.0, 3560.0, 4050.0, 4600.0,
+        5230.0, 5950.0, 6760.0,
     ];
     let mut positions = Vec::with_capacity(boundary.len() * layer_steps.len());
     let mut colors = Vec::with_capacity(positions.capacity());
     let mut uvs = Vec::with_capacity(positions.capacity());
     let mut blend_weights = Vec::with_capacity(positions.capacity());
     for distance in layer_steps {
-        let local_relief = (1.0 - distance / 230.0_f32).max(0.0).powi(2);
-        for (&(edge_point, edge_height, edge_color, edge_material, _), &averaged) in
+        let local_relief = 1.0 - smoothstep(0.0, 465.0, distance);
+        let reflection = smoothstep(24.0, 175.0, distance);
+        for (&(edge_point, edge_height, edge_color, edge_material, edge_normal), &averaged) in
             boundary.iter().zip(&averaged_edge)
         {
-            let point = edge_point * (Vec2::ONE + Vec2::splat(distance) / center) + center;
+            let offset = edge_point * (Vec2::splat(distance) / center);
+            let point = edge_point + center + offset;
             // Shift into the positive lattice range used by the patch sampler.
             let p = point + Vec2::splat(8000.0);
-            let blend = (distance / 1550.0).clamp(0.0, 1.0);
-            let blend = blend * blend * (3.0 - 2.0 * blend);
-            let base_height = averaged + (edge_height - averaged) * local_relief;
+            let foothill_width = 420.0 + 1180.0 * patch(input.seed ^ 0x7348, p / 830.0);
+            let blend = smoothstep(38.0, foothill_width, distance);
+            let mut base_height = averaged;
+            if local_relief > 0.0 {
+                // Continue the derivative at the actual seam. Further out,
+                // echo adjacent field relief before letting the valley widen.
+                let [nx, ny, nz] = edge_normal;
+                let grade = (Vec2::new(-nx, nz) / ny).clamp_length_max(0.48);
+                let tangent = edge_height + grade.dot(offset);
+                let clamped = point.clamp(Vec2::ZERO, extent);
+                let reflected = (clamped * 2.0 - point).clamp(Vec2::ZERO, extent);
+                let reflected_height =
+                    sample_height_world(terrain, reflected, TERRAIN_HEIGHT_SCALE);
+                let bank = tangent + (reflected_height - tangent) * reflection;
+                base_height = averaged + (bank - averaged) * local_relief;
+            }
             let hillside = hillside_height(input.seed, p);
             let height = base_height + (hillside - base_height) * blend;
             let span = 46.0;
@@ -363,11 +383,18 @@ fn surrounding_landscape(input: &CoverInput, grass: bool) -> Option<(Mesh, Optio
             let rgb = apply_palette_rgb(land, input.palette);
             let linear = Vec3::from_array(srgb_to_linear_rgb(rgb.to_array())).extend(1.0);
             let material = Vec2::new(0.0, 1.0 - scree);
-            let fade = (distance / moisture.mul_add(260.0, 225.0)).clamp(0.0, 1.0);
-            let edge_weight = 1.0 - fade * fade * (3.0 - 2.0 * fade);
+            let bank_width = moisture.mul_add(270.0, 145.0);
+            let edge_weight = 1.0 - smoothstep(0.0, bank_width, distance);
+            let water_weight = 1.0 - smoothstep(0.0, bank_width * 0.56, distance);
+            let mut weights = material.lerp(edge_material, edge_weight);
+            weights.x = edge_material.x * water_weight;
+            // As the shallows become dry land, shift their material share
+            // into the same mix of grass and rock as the local bank.
+            weights.y += edge_material.x * (edge_weight - water_weight) * (1.0 - scree);
             positions.push([point.x - world_center.x, height, world_center.y - point.y]);
-            colors.push(linear.lerp(edge_color, edge_weight).to_array());
-            blend_weights.push(material.lerp(edge_material, edge_weight).to_array());
+            let color_weight = edge_weight + (water_weight - edge_weight) * edge_material.x;
+            colors.push(linear.lerp(edge_color, color_weight).to_array());
+            blend_weights.push(weights.to_array());
             let tile = point / terrain.cell_size as f32;
             uvs.push([
                 terrain_detail_uv(tile.x, terrain.dims.x),
@@ -466,9 +493,6 @@ fn landscape_groundcover(
             continue;
         }
         let size = cell.min(65.0) * (0.13 + 0.20 * draw(0x48));
-        let angle = std::f32::consts::TAU * draw(0x20);
-        let grass = Vec3::new(0.49, 0.41, 0.23).lerp(Vec3::new(0.29, 0.38, 0.20), vegetation);
-        let grass = apply_palette_rgb(grass, input.palette);
         let surface = |point: Vec2, offset: f32| {
             let delta = point - root;
             Vec3::new(
@@ -477,13 +501,7 @@ fn landscape_groundcover(
                 center.y - point.y,
             )
         };
-        for leaf in 0..5_u64 {
-            let heading = angle + leaf as f32 * 2.399_963 + 0.6 * draw(0x400 + leaf);
-            let reach = size * (0.55 + 0.44 * draw(0x100 + leaf));
-            let rise = size * (0.52 + 0.58 * draw(0x200 + leaf));
-            let color = grass * (0.79 + 0.28 * draw(0x300 + leaf));
-            geometry.leaf(surface, root, heading, Vec2::new(reach, rise), color);
-        }
+        geometry.tuft(surface, root, size, vegetation, input.palette, draw);
     }
     geometry.mesh()
 }
@@ -528,7 +546,6 @@ fn build_chunk(input: &CoverInput, origin: UVec2, end: UVec2) -> Option<Mesh> {
                 }
                 let root = point * cell;
                 let size = cell.min(65.0) * (0.105 + 0.155 * draw(0x48)) * (0.7 + 0.6 * grove);
-                let angle = std::f32::consts::TAU * draw(0x20);
                 // Rock biomes grow sparse tufts. Their outcrops are part of
                 // the terrain mesh, so wheels can track the actual surface.
                 if tile.kind == TerrainKind::Rock
@@ -537,20 +554,14 @@ fn build_chunk(input: &CoverInput, origin: UVec2, end: UVec2) -> Option<Mesh> {
                     continue;
                 }
                 let moisture = tile.moisture.clamp(0.0, 1.0);
-                let grass = Vec3::new(0.50, 0.41, 0.24).lerp(Vec3::new(0.29, 0.38, 0.20), moisture);
-                for leaf in 0..5_u64 {
-                    let heading = angle + leaf as f32 * 2.399_963 + 0.6 * draw(0x400 + leaf);
-                    let reach = size * (0.55 + 0.44 * draw(0x100 + leaf));
-                    let rise = size * (0.52 + 0.58 * draw(0x200 + leaf));
-                    let color = grass * (0.79 + 0.28 * draw(0x300 + leaf));
-                    geometry.leaf(
-                        |point, offset| input.surface(point, offset),
-                        root,
-                        heading,
-                        Vec2::new(reach, rise),
-                        apply_palette_rgb(color, input.palette),
-                    );
-                }
+                geometry.tuft(
+                    |point, offset| input.surface(point, offset),
+                    root,
+                    size,
+                    moisture,
+                    input.palette,
+                    draw,
+                );
             }
         }
     }
@@ -586,12 +597,46 @@ impl Geometry {
             .push([linear.red, linear.green, linear.blue, 1.0]);
     }
 
+    fn tuft(
+        &mut self,
+        surface: impl Fn(Vec2, f32) -> Vec3,
+        root: Vec2,
+        size: f32,
+        moisture: f32,
+        palette: ColorPaletteMode,
+        draw: impl Fn(u64) -> f32,
+    ) {
+        let heading = std::f32::consts::TAU * draw(0x20);
+        let broad = moisture.mul_add(0.62, 0.38 * draw(0x96));
+        let spread = broad.mul_add(1.80, 0.60);
+        let blade_count = 3 + (3.0 * draw(0x66)) as u64;
+        let dry = Vec3::new(0.54, 0.45, 0.29);
+        let fresh = Vec3::new(0.30, 0.41, 0.25);
+        let base = dry.lerp(fresh, moisture);
+        for blade in 0..blade_count {
+            let azimuth = heading + blade as f32 * spread + 0.6 * draw(0x400 + blade);
+            let reach = size * (0.38 + 0.64 * draw(0x100 + blade)) * (0.72 + 0.42 * broad);
+            let rise = size * (0.48 + 0.72 * draw(0x200 + blade));
+            let half_width = size * (0.035 + 0.075 * broad) * (0.72 + 0.48 * draw(0x500 + blade));
+            let color = base * (0.77 + 0.36 * draw(0x300 + blade));
+            self.leaf(
+                &surface,
+                root,
+                azimuth,
+                Vec2::new(reach, rise),
+                half_width,
+                apply_palette_rgb(color, palette),
+            );
+        }
+    }
+
     fn leaf(
         &mut self,
         surface: impl Fn(Vec2, f32) -> Vec3,
         root: Vec2,
         angle: f32,
         shape: Vec2,
+        half_width: f32,
         color: Vec3,
     ) {
         let forward = Vec2::from_angle(angle);
@@ -599,13 +644,13 @@ impl Geometry {
         let base = self.positions.len() as u32;
         let ground = surface(root, -0.10);
         for (reach, height, width, shade) in [
-            (0.0, 0.0, 0.11, 0.62),
-            (0.24, 0.62, 0.14, 0.85),
-            (0.60, 0.94, 0.09, 0.96),
+            (0.0, 0.0, 0.45, 0.70),
+            (0.18, 0.54, 1.0, 0.91),
+            (0.54, 0.88, 0.60, 1.0),
         ] {
             let point = root + forward * (reach * shape.x);
             for side in [-1.0, 1.0] {
-                let edge = surface(point + across * (side * width * shape.x), -0.10);
+                let edge = surface(point + across * (side * width * half_width), -0.10);
                 let position = edge.with_y(edge.y.max(ground.y) + height * shape.y);
                 let normal = Vec3::new(-forward.x, 1.4 + height, forward.y).normalize();
                 self.vertex(position, normal, color * shade);
@@ -613,7 +658,7 @@ impl Geometry {
         }
         let tip = surface(root + forward * shape.x, 0.0);
         self.vertex(
-            tip.with_y(tip.y.max(ground.y) + shape.y * 0.91),
+            tip.with_y(tip.y.max(ground.y) + shape.y * 0.97),
             Vec3::Y,
             color,
         );
@@ -714,6 +759,7 @@ mod tests {
             },
             input.palette,
         );
+        let mut sloped_join = false;
         for (index, &[x, height, z]) in positions[..inner_count as usize].iter().enumerate() {
             let world = Vec2::new(x + half.x, half.y - z);
             let ground = sample_height_world(&input.terrain, world, TERRAIN_HEIGHT_SCALE);
@@ -727,6 +773,14 @@ mod tests {
                 normals[index],
                 terrain_vertex_normal(&input.terrain, grid, TERRAIN_HEIGHT_SCALE).to_array()
             );
+            let [nx, ny, nz] = normals[index];
+            let next = positions[index + inner_count as usize];
+            let expected_rise = -(nx * (next[0] - x) + nz * (next[2] - z)) / ny;
+            sloped_join |= expected_rise.abs() > 0.5;
+            assert!(
+                (next[1] - height - expected_rise).abs() < 0.25,
+                "first exterior strip lost the grade at {world:?}"
+            );
             assert_eq!(
                 uvs[index],
                 [
@@ -735,6 +789,7 @@ mod tests {
                 ]
             );
         }
+        assert!(sloped_join, "fixture must exercise a sloped seam");
         assert!(normals.iter().all(|normal| normal[1] > 0.0));
         assert!(positions.iter().any(|position| position[1] > 200.0));
         let Some(VertexAttributeValues::Float32x3(leaves)) = decoration

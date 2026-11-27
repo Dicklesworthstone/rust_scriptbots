@@ -63,12 +63,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let grid = vec2<f32>(in.world_position.x + far_color_mapping.x,
                          far_color_mapping.y - in.world_position.z) / cell;
     let size = vec2<f32>(textureDimensions(far_color_texture));
-    // Follow the live tint immediately across the shared edge, then let the
-    // existing hillside colors take over. Never stretch an edge texel all
-    // the way up the hills.
+    // Carry nearby texture detail across the join before blending into the
+    // bank. Extending just the last texel turns each side into a long band.
     let field_grid = clamp(grid, vec2<f32>(0.0), size);
     let perimeter_weight = 1.0 - smoothstep(0.0, 4.0, distance(grid, field_grid));
-    let uv = (field_grid + vec2<f32>(0.5)) / size;
+    let reflected_grid = clamp(2.0 * field_grid - grid, vec2<f32>(0.0), size);
+    let uv = (reflected_grid + vec2<f32>(0.5)) / size;
     let far_color = textureSample(far_color_texture, far_color_sampler, uv);
     let distance_cells = distance(view.world_position.xyz, in.world_position.xyz) / cell;
     let fade = smoothstep(8.0, 16.0, distance_cells) * far_color.a
