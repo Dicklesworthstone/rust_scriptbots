@@ -288,15 +288,7 @@ fn apply(
         rig.pending_fit = None;
     }
     if let Some(focus) = update.focus {
-        rig.toggle_follow_mode(FollowMode::Off);
-        rig.pending_fit = None;
-        rig.free_focus = Some(Vec2::from_array(focus));
-        rig.free_edge_anchor = None;
-        rig.free_height_bias = 0.0;
-        rig.framing_offset = Vec2::ZERO;
-        rig.pan = Vec2::ZERO;
-        rig.pan_velocity = Vec2::ZERO;
-        rig.recenter_now = false;
+        rig.focus_at(Vec2::from_array(focus));
     }
     if let Some(frame) = update.frame {
         rig.queue_fit(match frame {

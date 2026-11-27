@@ -3846,6 +3846,18 @@ impl CameraRig {
         self.pan = Vec2::ZERO;
         self.recenter_now = true;
     }
+
+    fn focus_at(&mut self, focus: Vec2) {
+        self.toggle_follow_mode(FollowMode::Off);
+        self.pending_fit = None;
+        self.free_focus = Some(focus);
+        self.free_edge_anchor = None;
+        self.free_height_bias = 0.0;
+        self.framing_offset = Vec2::ZERO;
+        self.pan = Vec2::ZERO;
+        self.pan_velocity = Vec2::ZERO;
+        self.recenter_now = false;
+    }
 }
 
 #[derive(Resource)]
@@ -7251,6 +7263,9 @@ fn setup_scene(
                 .expect("bundled Inter font must be valid"),
         )
     });
+    if let Some(font) = interface_font.clone() {
+        commands.insert_resource(observatory::InterfaceFont(font));
+    }
     let ui_font = |size| TextFont {
         font: interface_font.clone().unwrap_or_default(),
         font_size: size,
@@ -8914,13 +8929,39 @@ fn setup_scene(
                     ..default()
                 })
                 .with_children(|section| {
-                    section.spawn((
-                        Text::new("Live world"),
-                        lab_workflows::LabWorldHeading,
-                        panel_text_layout,
-                        primary_font.clone(),
-                        TextColor(FIELD_INK),
-                    ));
+                    section
+                        .spawn(Node {
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(6.0),
+                            ..default()
+                        })
+                        .with_children(|title| {
+                            title.spawn((
+                                Text::new("Live world"),
+                                lab_workflows::LabWorldHeading,
+                                panel_text_layout,
+                                primary_font.clone(),
+                                TextColor(FIELD_INK),
+                            ));
+                            title
+                                .spawn((
+                                    Button,
+                                    Node {
+                                        padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                                        flex_shrink: 0.0,
+                                        ..default()
+                                    },
+                                    BackgroundColor(follow_idle_color()),
+                                    BorderRadius::all(Val::Px(5.0)),
+                                    observatory::OpenButton,
+                                ))
+                                .with_child((
+                                    Text::new("Observatory"),
+                                    ui_font(11.0),
+                                    TextColor(FIELD_INK),
+                                    toolbar_probe::ToolbarLabel,
+                                ));
+                        });
                     section
                         .spawn(Node {
                             flex_wrap: FlexWrap::Wrap,
@@ -9058,20 +9099,6 @@ fn setup_scene(
                 });
 
                 rail.spawn((toolbar_row,)).with_children(|row| {
-                    row.spawn((
-                        Button,
-                        toolbar_button.clone(),
-                        BackgroundColor(follow_idle_color()),
-                        BorderRadius::all(Val::Px(6.0)),
-                        BorderColor::all(button_border_color),
-                        observatory::OpenButton,
-                    ))
-                    .with_child((
-                        Text::new("Observatory"),
-                        secondary_font.clone(),
-                        TextColor(secondary_text_color),
-                        toolbar_probe::ToolbarLabel,
-                    ));
                     row.spawn((
                         Button,
                         toolbar_button.clone(),

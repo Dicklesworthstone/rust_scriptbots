@@ -2874,6 +2874,7 @@ digest evidence within its window.
 - Open **Observatory** from the native World toolbar or press `O`. It follows the entire
   live population and shows synchronized trends, a spatial density map, diet and
   generation distributions, and recent population and mortality changes.
+  Click a density cell to inspect that part of the field.
   **Back to field** or `Escape` returns to the running scene. Changing the displayed
   window does not change the underlying simulation.
 - Tools exposed:

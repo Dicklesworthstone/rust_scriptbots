@@ -16,6 +16,12 @@ const BLUE: Color = Color::srgb(0.40, 0.68, 0.93);
 pub(super) struct OpenButton;
 
 #[derive(Resource)]
+pub(super) struct InterfaceFont(pub(super) Handle<Font>);
+
+#[derive(Component)]
+struct ObservatoryText;
+
+#[derive(Resource)]
 pub(super) struct PanelState {
     hub: SnapshotHub,
     open: bool,
@@ -96,7 +102,10 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
         refresh_after: 0.0,
         requested_open: None,
     })
-    .add_systems(Startup, setup)
+    .add_systems(
+        Startup,
+        (setup, apply_font).chain().after(super::setup_scene),
+    )
     .add_systems(
         Update,
         (
@@ -105,8 +114,34 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
                 .before(super::handle_selection_input)
                 .before(super::close_on_esc),
             refresh.after(interact),
+            reserve_dock_space.after(super::layout_hud_panels),
         ),
     );
+}
+
+fn apply_font(
+    font: Option<Res<InterfaceFont>>,
+    mut labels: Query<&mut TextFont, With<ObservatoryText>>,
+) {
+    if let Some(font) = font {
+        for mut label in &mut labels {
+            label.font = font.0.clone();
+        }
+    }
+}
+
+fn reserve_dock_space(
+    dock: Query<&ComputedNode, With<super::HudControlDock>>,
+    mut panel: Single<&mut Node, With<Panel>>,
+) {
+    let Ok(dock) = dock.single() else {
+        return;
+    };
+    let logical_height = dock.size().y * dock.inverse_scale_factor();
+    let bottom = Val::Px(24.0 + logical_height);
+    if panel.bottom != bottom {
+        panel.bottom = bottom;
+    }
 }
 
 pub(super) fn world_input_allowed(state: Option<Res<PanelState>>) -> bool {
@@ -135,27 +170,33 @@ fn setup(mut commands: Commands) {
             GlobalZIndex(30),
         ))
         .with_children(|panel| {
-            panel.spawn(row(12.0)).with_children(|header| {
-                header.spawn(column()).with_children(|title| {
-                    title.spawn(label("Observatory", 24.0, TEXT));
-                    title.spawn((
-                        label("Waiting for world data", 12.0, MUTED),
-                        Readout::Boundary,
-                    ));
+            panel
+                .spawn(Node {
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: Val::Px(6.0),
+                    ..row(12.0)
+                })
+                .with_children(|header| {
+                    header.spawn(column()).with_children(|title| {
+                        title.spawn(label("Observatory", 24.0, TEXT));
+                        title.spawn((
+                            label("Waiting for world data", 12.0, MUTED),
+                            Readout::Boundary,
+                        ));
+                    });
+                    header.spawn(Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    });
+                    for (name, window) in [
+                        ("120 ticks", 120),
+                        ("480 ticks", 480),
+                        ("Full window", telemetry::MAX_WINDOW),
+                    ] {
+                        button(header, name, PanelAction::Window(window));
+                    }
+                    button(header, "Back to field", PanelAction::Back);
                 });
-                header.spawn(Node {
-                    flex_grow: 1.0,
-                    ..default()
-                });
-                for (name, window) in [
-                    ("120 ticks", 120),
-                    ("480 ticks", 480),
-                    ("Full window", telemetry::MAX_WINDOW),
-                ] {
-                    button(header, name, PanelAction::Window(window));
-                }
-                button(header, "Back to field", PanelAction::Back);
-            });
             panel.spawn(row(12.0)).with_children(|cards| {
                 for (label_text, readout, color) in [
                     ("Living creatures", Readout::Population, MINT),
@@ -212,6 +253,7 @@ fn setup(mut commands: Commands) {
                                 .with_children(|row| {
                                     for x in 0..telemetry::MAP_COLUMNS {
                                         row.spawn((
+                                            Button,
                                             Node {
                                                 flex_basis: Val::Px(0.0),
                                                 flex_grow: 1.0,
@@ -248,11 +290,12 @@ fn setup(mut commands: Commands) {
         });
 }
 
-fn label(text: &str, size: f32, color: Color) -> (Text, TextFont, TextColor) {
+fn label(text: &str, size: f32, color: Color) -> (Text, TextFont, TextColor, ObservatoryText) {
     (
         Text::new(text),
         TextFont::from_font_size(size),
         TextColor(color),
+        ObservatoryText,
     )
 }
 
@@ -376,6 +419,8 @@ pub(super) fn interact(
     mut panel: Single<&mut Node, With<Panel>>,
     lab: Option<Res<super::lab_workflows::LabPresentation>>,
     mut state: ResMut<PanelState>,
+    cells: Query<(&DensityCell, &Interaction), Changed<Interaction>>,
+    mut rig: ResMut<super::CameraRig>,
 ) {
     state.closed_this_frame = false;
     let mut open = state.open;
@@ -411,6 +456,23 @@ pub(super) fn interact(
         if background.0 != color {
             background.0 = color;
         }
+    }
+    if open
+        && let Some((cell, _)) = cells
+            .iter()
+            .find(|(_, interaction)| **interaction == Interaction::Pressed)
+    {
+        let snapshot = state.hub.latest();
+        let world = &snapshot.world.world;
+        let column = cell.0 % telemetry::MAP_COLUMNS;
+        let row = cell.0 / telemetry::MAP_COLUMNS;
+        let focus = Vec2::new(
+            (column as f32 + 0.5) * world.width as f32 / telemetry::MAP_COLUMNS as f32,
+            (row as f32 + 0.5) * world.height as f32 / telemetry::MAP_ROWS as f32,
+        );
+        rig.focus_at(focus);
+        rig.distance = rig.distance.min(900.0);
+        open = false;
     }
     if state.open != open {
         state.closed_this_frame = !open;
@@ -529,7 +591,7 @@ fn readout_text(
         Readout::Energy => mean(view.mean_energy),
         Readout::Window => match (view.trend.first(), view.trend.last()) {
             (Some(first), Some(last)) => format!(
-                "Ticks {}–{}  ·  {} samples, {} missing ticks\nPeak {}  ·  Turnover 0–{:.2}/tick  ·  Health 0–2  ·  Energy 0–{:.2}",
+                "Ticks {}–{}  ·  {} samples, {} missing ticks\nCompleted peak {}  ·  Turnover 0–{:.2}/tick  ·  Health 0–2  ·  Energy 0–{:.2}",
                 first.first_tick,
                 last.last_tick,
                 view.history_samples,
@@ -542,7 +604,9 @@ fn readout_text(
         },
         Readout::Density => {
             let [width, height] = view.world_size;
-            format!("{width} × {height} world units  ·  0–{density} creatures per cell")
+            format!(
+                "{width} × {height} units  ·  0–{density} creatures per cell  ·  Click a cell to visit"
+            )
         }
         Readout::Diet => {
             let [meat, mixed, plants] = view.diets;
