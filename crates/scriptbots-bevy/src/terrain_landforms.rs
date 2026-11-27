@@ -198,10 +198,12 @@ mod tests {
         let before = world.world_digest_v1().unwrap();
         let mut state = SnapshotState::default();
         state.install_snapshot(source.clone());
-        let terrain = &state.latest.as_ref().unwrap().terrain_height;
+        let display = state.latest.as_ref().unwrap();
+        let terrain = &display.terrain_height;
         let original = &source.terrain_height;
         assert!(interior_curvature(terrain) < interior_curvature(original) * 0.50);
         assert!(terrain.elevation.iter().any(|&height| height > 1.15));
+        assert!(food_surface_signature(display, TERRAIN_HEIGHT_SCALE).is_some());
         assert!(original.elevation.iter().any(|&height| height < WATERLINE));
         for ((&raw, &graded), kind) in original
             .elevation

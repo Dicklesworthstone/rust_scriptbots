@@ -23628,10 +23628,11 @@ fn food_surface_signature(snapshot: &WorldSnapshot, height_scale: f32) -> Option
         || height_scale < 0.0
         || count != terrain.elevation.len()
         || count != terrain.kinds.len()
-        || terrain
-            .elevation
-            .iter()
-            .any(|height| !height.is_finite() || !(0.0..=1.0).contains(height))
+        // The presentation heightfield can exceed the normalized source
+        // range where landforms raise the inland ridges.
+        || terrain.elevation.iter().any(|&height| {
+            height < 0.0 || !height.is_finite() || !(height * height_scale).is_finite()
+        })
     {
         return None;
     }
@@ -23737,6 +23738,18 @@ fn build_food_chunk_mesh(
     let cell = snapshot.food_cell_size as f32;
     let half = snapshot.world_size * 0.5;
     let lift = (cell.min(snapshot.terrain_height.cell_size as f32) * 0.015).max(0.02);
+    let base_style = visual::food_visual_params(0.0);
+    let core = srgb_to_linear_rgb(
+        apply_palette_rgb(Vec3::from_array(base_style.core_srgb), palette).to_array(),
+    );
+    let halo = srgb_to_linear_rgb(
+        apply_palette_rgb(Vec3::from_array(base_style.halo_srgb), palette).to_array(),
+    );
+    let ring: [Vec2; FOOD_MOTE_SEGMENTS as usize] = std::array::from_fn(|i| {
+        let angle = i as f32 * std::f32::consts::TAU / FOOD_MOTE_SEGMENTS as f32;
+        let (sin, cos) = angle.sin_cos();
+        Vec2::new(cos, sin)
+    });
     for y in bounds.origin.y..bounds.origin.y + bounds.size.y {
         for x in bounds.origin.x..bounds.origin.x + bounds.size.x {
             let amount =
@@ -23746,12 +23759,6 @@ fn build_food_chunk_mesh(
             }
             let density = (amount / snapshot.food_max).clamp(0.0, 1.0);
             let style = visual::food_visual_params(density);
-            let core = srgb_to_linear_rgb(
-                apply_palette_rgb(Vec3::from_array(style.core_srgb), palette).to_array(),
-            );
-            let halo = srgb_to_linear_rgb(
-                apply_palette_rgb(Vec3::from_array(style.halo_srgb), palette).to_array(),
-            );
             // Keep the footprint inside its own source cell, even at maximum
             // density. Radius and opacity carry quantity without changing hue.
             let radius = cell * 0.2 * style.relative_radius.min(2.0);
@@ -23764,10 +23771,7 @@ fn build_food_chunk_mesh(
                 let (point, rgb, alpha) = if vertex == 0 {
                     (center, core, style.alpha * density.sqrt())
                 } else {
-                    let angle =
-                        (vertex - 1) as f32 * std::f32::consts::TAU / FOOD_MOTE_SEGMENTS as f32;
-                    let (sin, cos) = angle.sin_cos();
-                    (center + Vec2::new(cos, sin) * radius, halo, 0.0)
+                    (center + ring[vertex as usize - 1] * radius, halo, 0.0)
                 };
                 positions.push([point.x - half.x, height, half.y - point.y]);
                 colors.push([
@@ -26961,7 +26965,7 @@ mod terrain_tests {
             let mut state = app.world_mut().resource_mut::<SnapshotState>();
             let snapshot = state.latest.as_mut().unwrap();
             snapshot.terrain_height.elevation =
-                vec![0.8; snapshot.terrain_height.elevation.len()].into();
+                vec![1.35; snapshot.terrain_height.elevation.len()].into();
             snapshot.terrain_height.smooth_grid = None;
             snapshot.revision += 1;
         }
@@ -26970,7 +26974,7 @@ mod terrain_tests {
         assert_ne!(food_positions(lifted), food_positions(&accessible));
         assert_eq!(food_colors(lifted), food_colors(&accessible));
         for point in food_positions(lifted) {
-            assert!(point[1] > 0.8 * TERRAIN_HEIGHT_SCALE);
+            assert!(point[1] > 1.35 * TERRAIN_HEIGHT_SCALE);
         }
         let previous_positions = food_positions(lifted).to_vec();
         app.world_mut()
@@ -26987,7 +26991,7 @@ mod terrain_tests {
         assert_ne!(food_positions(rescaled), previous_positions);
         assert_eq!(food_colors(rescaled), food_colors(&accessible));
         for point in food_positions(rescaled) {
-            assert!(point[1] > 16.0 && point[1] < 17.0);
+            assert!(point[1] > 27.0 && point[1] < 28.0);
         }
         assert_eq!(world.tick().0, 0);
     }
@@ -27112,7 +27116,7 @@ mod terrain_tests {
         for scale in [-1.0, f32::NAN, f32::INFINITY] {
             assert!(food_surface_signature(&snapshot, scale).is_none());
         }
-        for height in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+        for height in [-0.01, f32::MAX, f32::NAN, f32::INFINITY] {
             let mut invalid = snapshot.clone();
             Arc::make_mut(&mut invalid.terrain_height.elevation)[0] = height;
             assert!(food_surface_signature(&invalid, TERRAIN_HEIGHT_SCALE).is_none());
