@@ -11072,7 +11072,11 @@ activation = "Sigmoid"
         world.apply_map_artifact(&map)?;
         let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
         seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
-        let agent = world.agents().iter().next().expect("nonempty MLP world").0;
+        let agent = world
+            .agents()
+            .iter_handles()
+            .next()
+            .expect("nonempty MLP world");
         let agent_uid = world.agent_uid(agent).expect("stable founder identity");
         let session = HostSessionId::new(0x6370_7265);
         let journal = pipeline.journal_port(session, Default::default())?;
@@ -11357,7 +11361,7 @@ activation = "Sigmoid"
             WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
         let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
         seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
-        let agent = world.agents().iter().next().expect("seeded agent").0;
+        let agent = world.agents().iter_handles().next().expect("seeded agent");
         let agent_uid = world.agent_uid(agent).expect("stable founder identity");
         let session = HostSessionId::new(0x6361_6465);
         let journal = pipeline.journal_port(session, Default::default())?;
