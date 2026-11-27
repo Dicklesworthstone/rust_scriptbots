@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
+    pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT,
     mesh_view_bindings::view,
 }
 #ifdef PREPASS_PIPELINE
@@ -90,24 +91,33 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let relief = gradient * cell * 0.025 * natural_palette
         * (1.0 - smoothstep(4.0, 12.0, distance_cells));
     pbr_input.N = normalize(n - relief / max(1.0, length(relief) / 0.4));
-    let base = mix(pbr_input.material.base_color.rgb, far_color.rgb, fade);
+    let tint = mix(pbr_input.material.base_color.rgb, far_color.rgb, fade);
     // Interior chunks and the exterior hills share these surface properties.
     // Using a chunk average for the natural palette draws its mesh partition
     // into the reflected and ambient light even where the vertex colors meet.
     let shares = vec3<f32>(weights.x, weights.y, rock_weight) / total;
+    let land = 1.0 - shares.x;
+    let luminance = dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let base = mix(tint, vec3<f32>(luminance), 0.17 * land * natural_palette);
     let previous_roughness = clamp(pbr_input.material.perceptual_roughness
         * mix(1.0, 0.4, shares.x), 0.12, 1.0);
-    let roughness = dot(shares, vec3<f32>(0.29, 0.78, 0.64))
+    let roughness = dot(shares, vec3<f32>(0.36, 0.78, 0.64))
         * mix(0.92, 1.08, height_hint);
-    let reflectance = dot(shares, vec3<f32>(0.21, 0.07, 0.10));
+    let reflectance = dot(shares, vec3<f32>(0.13, 0.07, 0.10));
     let indirect_fill = dot(shares, vec3<f32>(0.19, 0.25, 0.19));
     pbr_input.material.perceptual_roughness = mix(previous_roughness, roughness, natural_palette);
     pbr_input.material.metallic *= 1.0 - natural_palette;
     pbr_input.material.reflectance = mix(pbr_input.material.reflectance,
         vec3<f32>(reflectance), natural_palette);
-    pbr_input.material.emissive = vec4<f32>(
-        mix(pbr_input.material.emissive.rgb, base * indirect_fill, natural_palette),
-        pbr_input.material.emissive.a);
+    // Keep authored emission textures authoritative, including the capture
+    // path that verifies genuine terrain changes can be detected.
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) == 0u {
+        let warm_bounce = sqrt(max(base, vec3<f32>(0.0)))
+            * vec3<f32>(0.067, 0.050, 0.030) * land;
+        pbr_input.material.emissive = vec4<f32>(
+            mix(pbr_input.material.emissive.rgb, base * indirect_fill + warm_bounce, natural_palette),
+            pbr_input.material.emissive.a);
+    }
     let peak = max(max(base.r, base.g), base.b);
     let max_gain = max(1.0, 1.0 / max(peak, 0.00001));
     let gain = min(1.0 + dry_light_strength * rock_weight / total, max_gain);
