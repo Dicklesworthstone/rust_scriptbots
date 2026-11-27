@@ -6,6 +6,7 @@
 mod appearance;
 pub mod capture;
 pub mod creature_meshes;
+mod food_forage;
 mod frame_pacing;
 mod lab_workflows;
 mod particle_render;
@@ -48,6 +49,7 @@ use bevy::window::{PresentMode, PrimaryWindow, WindowPlugin, WindowRef};
 use bevy_mesh::{Indices, Mesh};
 use bevy_post_process::auto_exposure::{AutoExposure, AutoExposurePlugin};
 use bevy_post_process::bloom::Bloom;
+use food_forage::build_food_chunk_mesh;
 use image::{ImageBuffer, Rgba as ImgRgba};
 use scriptbots_core::{
     AccessibilityPalette, AgentId, AgentUid, BrainInspectionLimits, ControlCommand, GpuClass,
@@ -5675,7 +5677,6 @@ struct TerrainChunkRegistry {
 // Food is a separate consumable layer. Fertile terrain is not evidence that
 // food remains in a cell, and drawing food must never recolor that substrate.
 const FOOD_CHUNK_SIDE: u32 = 16;
-const FOOD_MOTE_SEGMENTS: u32 = 8;
 
 #[derive(Default)]
 struct FoodLayerPresentation {
@@ -23659,7 +23660,7 @@ fn food_chunk_signature(
     palette: ColorPaletteMode,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"scriptbots.bevy-food-chunk.v1");
+    hash.update(b"scriptbots.bevy-food-chunk.v2");
     hash.update(surface);
     for value in [
         snapshot.food.width,
@@ -23687,121 +23688,6 @@ fn food_chunk_signature(
         }
     }
     *hash.finalize().as_bytes()
-}
-
-fn food_footprint_height(
-    terrain: &TerrainHeightSnapshot,
-    center: Vec2,
-    radius: f32,
-    height_scale: f32,
-) -> f32 {
-    // The rendered terrain is piecewise planar: the maximum of every
-    // triangle touching the footprint is bounded by its three vertices.
-    // A horizontal fan above those vertices cannot cut through an interior
-    // ridge, as a fan that only samples its own vertices can. Clamp the
-    // support scan to the source grid, including its constant edge extension.
-    let last = (terrain.dims - UVec2::ONE) * TERRAIN_SUBDIVISIONS;
-    let cell = terrain.cell_size as f32;
-    let subdivisions = TERRAIN_SUBDIVISIONS as f32;
-    let first = ((center - Vec2::splat(radius)) / cell * subdivisions)
-        .floor()
-        .max(Vec2::ZERO)
-        .as_uvec2()
-        .min(last);
-    let end = ((center + Vec2::splat(radius)) / cell * subdivisions)
-        .ceil()
-        .max(Vec2::ZERO)
-        .as_uvec2()
-        .min(last);
-    let mut support = 0.0_f32;
-    for y in first.y..=end.y {
-        for x in first.x..=end.x {
-            support = support.max(terrain_render_vertex_height(terrain, x, y, height_scale));
-        }
-    }
-    support
-}
-
-fn build_food_chunk_mesh(
-    snapshot: &WorldSnapshot,
-    bounds: TerrainChunkBounds,
-    palette: ColorPaletteMode,
-    height_scale: f32,
-) -> Mesh {
-    // Each positive source cell contributes one bounded fan. No per-cell
-    // entity, material, animation clock or simulated growth is introduced.
-    let capacity = (bounds.size.x * bounds.size.y * (FOOD_MOTE_SEGMENTS + 1)) as usize;
-    let mut positions = Vec::with_capacity(capacity);
-    let mut colors = Vec::with_capacity(capacity);
-    let mut indices =
-        Vec::with_capacity((bounds.size.x * bounds.size.y * FOOD_MOTE_SEGMENTS * 3) as usize);
-    let cell = snapshot.food_cell_size as f32;
-    let half = snapshot.world_size * 0.5;
-    let lift = (cell.min(snapshot.terrain_height.cell_size as f32) * 0.015).max(0.02);
-    let base_style = visual::food_visual_params(0.0);
-    let core = srgb_to_linear_rgb(
-        apply_palette_rgb(Vec3::from_array(base_style.core_srgb), palette).to_array(),
-    );
-    let halo = srgb_to_linear_rgb(
-        apply_palette_rgb(Vec3::from_array(base_style.halo_srgb), palette).to_array(),
-    );
-    let ring: [Vec2; FOOD_MOTE_SEGMENTS as usize] = std::array::from_fn(|i| {
-        let angle = i as f32 * std::f32::consts::TAU / FOOD_MOTE_SEGMENTS as f32;
-        let (sin, cos) = angle.sin_cos();
-        Vec2::new(cos, sin)
-    });
-    for y in bounds.origin.y..bounds.origin.y + bounds.size.y {
-        for x in bounds.origin.x..bounds.origin.x + bounds.size.x {
-            let amount =
-                snapshot.food.cells[y as usize * snapshot.food.width as usize + x as usize];
-            if amount <= 0.0 {
-                continue;
-            }
-            let density = (amount / snapshot.food_max).clamp(0.0, 1.0);
-            let style = visual::food_visual_params(density);
-            // Keep the footprint inside its own source cell, even at maximum
-            // density. Radius and opacity carry quantity without changing hue.
-            let radius = cell * 0.2 * style.relative_radius.min(2.0);
-            let center = Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
-            let height =
-                food_footprint_height(&snapshot.terrain_height, center, radius, height_scale)
-                    + lift;
-            let first = positions.len() as u32;
-            for vertex in 0..=FOOD_MOTE_SEGMENTS {
-                let (point, rgb, alpha) = if vertex == 0 {
-                    (center, core, style.alpha * density.sqrt())
-                } else {
-                    (center + ring[vertex as usize - 1] * radius, halo, 0.0)
-                };
-                positions.push([point.x - half.x, height, half.y - point.y]);
-                colors.push([
-                    rgb[0] * style.emissive_gain,
-                    rgb[1] * style.emissive_gain,
-                    rgb[2] * style.emissive_gain,
-                    alpha,
-                ]);
-            }
-            for side in 0..FOOD_MOTE_SEGMENTS {
-                indices.extend_from_slice(&[
-                    first,
-                    first + side + 1,
-                    first + (side + 1) % FOOD_MOTE_SEGMENTS + 1,
-                ]);
-            }
-        }
-    }
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    );
-    mesh.insert_attribute(
-        Mesh::ATTRIBUTE_NORMAL,
-        vec![[0.0, 1.0, 0.0]; positions.len()],
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(Indices::U32(indices));
-    mesh
 }
 
 fn sync_food_layer(
@@ -23853,8 +23739,8 @@ fn sync_food_layer(
                 if material_missing {
                     state.material = Some(materials.add(StandardMaterial {
                         base_color: Color::WHITE,
-                        alpha_mode: AlphaMode::Blend,
-                        unlit: true,
+                        perceptual_roughness: 0.88,
+                        reflectance: 0.06,
                         double_sided: true,
                         cull_mode: None,
                         ..default()
@@ -25490,6 +25376,7 @@ fn srgb_to_linear_component(value: f32) -> f32 {
 #[cfg(test)]
 mod terrain_tests {
     use super::*;
+    use crate::food_forage::FOOD_PATCH_VERTICES;
     use bevy_mesh::VertexAttributeValues;
     use scriptbots_core::{
         TerrainKind, TerrainLayer, TerrainTile,
@@ -26619,18 +26506,23 @@ mod terrain_tests {
         );
         let points = food_positions(&mesh);
         let colors = food_colors(&mesh);
-        let vertices = (FOOD_MOTE_SEGMENTS + 1) as usize;
+        let vertices = FOOD_PATCH_VERTICES;
         assert_eq!(points.len(), vertices * 2);
-        assert_eq!([points[0][0], points[0][2]], [-37.5, 37.5]);
-        assert_eq!([points[vertices][0], points[vertices][2]], [37.5, -37.5]);
-        let sparse_radius = (points[1][0] - points[0][0]).abs();
-        let dense_radius = (points[vertices + 1][0] - points[vertices][0]).abs();
-        assert!(sparse_radius > 0.0 && dense_radius > sparse_radius);
-        assert!(colors[vertices][3] > colors[0][3] && colors[0][3] > 0.0);
-        assert!(
-            colors[vertices][1] > colors[0][1],
-            "density must reach HDR color data"
+        let root = points[0];
+        assert_ne!([root[0], root[2]], [-37.5, 37.5], "no cell center lattice");
+        assert_eq!(colors[0][3], 1.0, "leaves are opaque");
+        Arc::make_mut(&mut snapshot.food).cells[0] = 1.0;
+        let grown = build_food_chunk_mesh(
+            &snapshot,
+            bounds,
+            ColorPaletteMode::Natural,
+            TERRAIN_HEIGHT_SCALE,
         );
+        let grown_points = food_positions(&grown);
+        let reach = |tip: [f32; 3]| Vec2::new(tip[0] - root[0], tip[2] - root[2]).length();
+        assert_eq!(grown_points[0], root, "growth keeps the same root");
+        assert!(reach(grown_points[3]) > reach(points[3]));
+        assert!(food_colors(&grown)[0][1] > colors[0][1]);
         for (index, point) in points.iter().enumerate() {
             let source = Vec2::new(point[0] + 50.0, 50.0 - point[2]);
             let cell = if index < vertices {
@@ -26649,7 +26541,7 @@ mod terrain_tests {
         let Indices::U32(indices) = mesh.indices().unwrap() else {
             panic!("food indices")
         };
-        assert_eq!(indices.len(), FOOD_MOTE_SEGMENTS as usize * 6);
+        assert_eq!(indices.len(), (FOOD_PATCH_VERTICES - 1) * 4);
         for triangle in indices.as_chunks::<3>().0 {
             let a = Vec3::from_array(points[triangle[0] as usize]);
             let b = Vec3::from_array(points[triangle[1] as usize]);
@@ -26672,7 +26564,7 @@ mod terrain_tests {
     }
 
     #[test]
-    fn food_mesh_clears_an_interior_ridge_between_its_vertices() {
+    fn food_leaves_follow_rendered_triangles_across_a_narrow_ridge() {
         let mut snapshot = sample_world_snapshot();
         let mut tiles = vec![
             TerrainTile {
@@ -26686,39 +26578,22 @@ mod terrain_tests {
             };
             20 * 20
         ];
-        // A narrow peak at (60, 55) lies strictly inside the first food
-        // triangle. All nine food vertices themselves sit above flat ground.
         tiles[11 * 20 + 12].elevation = 1.0;
         let terrain = TerrainLayer::from_tiles(20, 20, 5, tiles).unwrap();
         snapshot.terrain_height =
             TerrainHeightSnapshot::new(&terrain, None, visual::DAYLIGHT_STATIC).unwrap();
-        snapshot.food_cell_size = 100;
+        snapshot.food_cell_size = 4;
         snapshot.food = Arc::new(FoodLayerSnapshot {
-            width: 1,
-            height: 1,
-            cells: vec![1.0],
+            width: 25,
+            height: 25,
+            cells: vec![1.0; 25 * 25],
         });
         let bounds = TerrainChunkBounds {
-            origin: UVec2::ZERO,
-            size: UVec2::ONE,
+            origin: UVec2::new(12, 11),
+            size: UVec2::splat(5),
         };
         let height_scale = 37.0;
-        let ground = build_chunk_mesh(
-            &snapshot,
-            TerrainChunkBounds {
-                origin: UVec2::ZERO,
-                size: UVec2::splat(20),
-            },
-            height_scale,
-            ColorPaletteMode::Natural,
-        );
-        let stride = 20 * TERRAIN_SUBDIVISIONS as usize + 1;
-        let peak = Vec3::from_array(
-            food_positions(&ground.mesh)
-                [11 * TERRAIN_SUBDIVISIONS as usize * stride + 12 * TERRAIN_SUBDIVISIONS as usize],
-        );
-        assert_eq!(peak, Vec3::new(10.0, height_scale, -5.0));
-        let world = |point: Vec3| Vec2::new(point.x + 50.0, 50.0 - point.z);
+        let field = |point: Vec3| Vec2::new(point.x + 50.0, 50.0 - point.z);
         for cached in [false, true] {
             if cached {
                 prepare_smooth_height_grid(&mut snapshot.terrain_height, None);
@@ -26726,54 +26601,36 @@ mod terrain_tests {
             let mesh =
                 build_food_chunk_mesh(&snapshot, bounds, ColorPaletteMode::Natural, height_scale);
             let points = food_positions(&mesh);
+            assert_eq!(points.len(), 25 * FOOD_PATCH_VERTICES);
+            assert!(points.iter().any(|point| point[1] > 10.0));
+            for (index, patch) in points.chunks_exact(FOOD_PATCH_VERTICES).enumerate() {
+                let root = Vec3::from_array(patch[0]);
+                let base = sample_height_world(&snapshot.terrain_height, field(root), height_scale);
+                assert!((root.y - base - 0.03).abs() < 0.001);
+                let cell = (bounds.origin + UVec2::new(index as u32 % 5, index as u32 / 5))
+                    .as_vec2()
+                    * 4.0;
+                for point in patch.iter().copied().map(Vec3::from_array) {
+                    let offset = field(point) - cell;
+                    assert!(offset.min_element() >= 0.0 && offset.max_element() < 4.0);
+                }
+            }
             let Indices::U32(indices) = mesh.indices().unwrap() else {
                 panic!("food indices")
             };
-            let a = Vec3::from_array(points[indices[0] as usize]);
-            let b = Vec3::from_array(points[indices[1] as usize]);
-            let c = Vec3::from_array(points[indices[2] as usize]);
-            let u = world(b) - world(a);
-            let v = world(c) - world(a);
-            let offset = world(peak) - world(a);
-            let s = offset.perp_dot(v) / u.perp_dot(v);
-            let t = u.perp_dot(offset) / u.perp_dot(v);
-            assert!(s > 0.0 && t > 0.0 && s + t < 1.0);
-            let old_height = [a, b, c]
-                .into_iter()
-                .zip([1.0 - s - t, s, t])
-                .map(|(point, weight)| {
-                    sample_height_world(&snapshot.terrain_height, world(point), height_scale)
-                        * weight
-                })
-                .sum::<f32>();
-            assert!(
-                old_height + 1.0 < peak.y,
-                "vertex-only grounding buries this fan"
-            );
-            let visible = a * (1.0 - s - t) + b * s + c * t;
-            assert!(
-                visible.y > peak.y,
-                "the actual food mesh must clear the rendered peak"
-            );
-            assert!(food_colors(&mesh)[0][3] * (1.0 - s - t) > 0.0);
-            for triangle in indices.as_chunks::<3>().0 {
-                let a = Vec3::from_array(points[triangle[0] as usize]);
-                let b = Vec3::from_array(points[triangle[1] as usize]);
-                let c = Vec3::from_array(points[triangle[2] as usize]);
-                for i in 1..12 {
-                    for j in 1..12 - i {
-                        let s = i as f32 / 12.0;
-                        let t = j as f32 / 12.0;
+            for &[a, b, c] in indices.as_chunks::<3>().0 {
+                let [a, b, c] = [a, b, c].map(|index| Vec3::from_array(points[index as usize]));
+                for i in 1..6 {
+                    for j in 1..6 - i {
+                        let s = i as f32 / 6.0;
+                        let t = j as f32 / 6.0;
                         let point = a * (1.0 - s - t) + b * s + c * t;
-                        assert!(
-                            point.y
-                                > sample_height_world(
-                                    &snapshot.terrain_height,
-                                    world(point),
-                                    height_scale,
-                                ),
-                            "food triangle interior must stay above its rendered terrain"
+                        let height = sample_height_world(
+                            &snapshot.terrain_height,
+                            field(point),
+                            height_scale,
                         );
+                        assert!(point.y > height, "leaves must clear the rendered slope");
                     }
                 }
             }
@@ -26852,7 +26709,7 @@ mod terrain_tests {
             .unwrap();
         assert_eq!(
             food_positions(mesh).len(),
-            (FOOD_CHUNK_SIDE as usize - 1) * (FOOD_MOTE_SEGMENTS + 1) as usize
+            (FOOD_CHUNK_SIDE as usize - 1) * FOOD_PATCH_VERTICES
         );
         assert_eq!(
             app.world()
@@ -26890,10 +26747,7 @@ mod terrain_tests {
             .resource::<Assets<Mesh>>()
             .get(&layer.chunks[&right].mesh)
             .unwrap();
-        assert_eq!(
-            food_positions(mesh).len(),
-            (FOOD_MOTE_SEGMENTS + 1) as usize
-        );
+        assert_eq!(food_positions(mesh).len(), FOOD_PATCH_VERTICES);
         assert!(food_colors(mesh)[0][3] > 0.0);
     }
 
@@ -26936,7 +26790,7 @@ mod terrain_tests {
             .unwrap()
             .clone();
         assert_ne!(food_positions(&lower), food_positions(&before));
-        assert!(food_colors(&lower)[0][3] < food_colors(&before)[0][3]);
+        assert!(food_colors(&lower)[0][1] < food_colors(&before)[0][1]);
         let unchanged_terrain = app
             .world()
             .resource::<Assets<Mesh>>()
@@ -27074,10 +26928,15 @@ mod terrain_tests {
             .get(&layer.chunks[&left].mesh)
             .unwrap();
         let points = food_positions(mesh);
-        assert_eq!(points.len(), 8 * 4 * (FOOD_MOTE_SEGMENTS + 1) as usize);
-        assert_eq!([points[0][0], points[0][2]], [-28.0, 12.0]);
-        let last = points.len() - (FOOD_MOTE_SEGMENTS + 1) as usize;
-        assert_eq!([points[last][0], points[last][2]], [28.0, -12.0]);
+        assert_eq!(points.len(), 8 * 4 * FOOD_PATCH_VERTICES);
+        for (index, patch) in points.chunks_exact(FOOD_PATCH_VERTICES).enumerate() {
+            let min_x = (index % 8) as f32 * 8.0 - 32.0;
+            let max_z = 16.0 - (index / 8) as f32 * 8.0;
+            for &[x, _, z] in patch {
+                assert!((min_x..min_x + 8.0).contains(&x));
+                assert!((max_z - 8.0..max_z).contains(&z));
+            }
+        }
     }
 
     #[test]
@@ -27241,7 +27100,8 @@ mod terrain_tests {
             .resource::<Assets<StandardMaterial>>()
             .get(&handle)
             .unwrap();
-        assert_eq!(selected.alpha_mode, AlphaMode::Blend);
+        assert_eq!(selected.alpha_mode, AlphaMode::Opaque);
+        assert!(!selected.unlit && !selected.double_sided);
         assert_eq!(selected.base_color.to_srgba().alpha, 1.0);
         {
             let mut snapshots = app.world_mut().resource_mut::<SnapshotState>();
@@ -31563,9 +31423,11 @@ fn spawn_agent_entity(
         materials,
         Color::srgb(0.24, 0.52, 1.0),
         Color::linear_rgb(0.22, 0.58, 1.2),
-        AlphaMode::Blend,
-        true,
-        true,
+        // Use the wheel material class and vertex layout. The first visible
+        // marker can then draw through a pipeline already used by the wheels.
+        AlphaMode::Opaque,
+        false,
+        false,
         Transform::IDENTITY,
     )?;
     commands.entity(selection.entity).insert((
@@ -31902,7 +31764,8 @@ fn apply_agent_visuals(
         ),
     };
     let ring_rgb = Vec3::from_array(visuals.selection_rim_color);
-    let ring_color = srgb_from_vec_with_palette(ring_rgb, ring_alpha, palette);
+    let ring_color =
+        srgb_from_vec_with_palette(ring_rgb * (0.64 + 0.36 * ring_alpha), ring_alpha, palette);
     let ring_emissive = palette_emissive_from_vec(
         Vec3::new(
             ring_rgb.x * ring_emissive_scale,
