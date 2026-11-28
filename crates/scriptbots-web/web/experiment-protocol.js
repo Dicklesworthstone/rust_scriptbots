@@ -11,6 +11,9 @@ export const EXPERIMENT_LIMITS = Object.freeze({
   maxRequestBytes: 64 * 1024,
   maxPlanBytes: 64 * 1024 + 1024,
   maxResponseBytes: 1024 * 1024,
+  maxComparisonFamilyBytes: 256 * 1024,
+  maxComparisonRequestBytes: 4096,
+  maxComparisonChallengers: 7,
   maxStatusRuns: 4096,
   maxStatusVariants: 64,
   maxStatusSeeds: 128,
@@ -185,7 +188,7 @@ function parseBoundedExperimentJson(source, portablePlan = false) {
         if (Object.hasOwn(result, key)) refuse("duplicate JSON field " + key.slice(0, 128));
         whitespace();
         if (source[position++] !== ":") refuse("missing JSON colon");
-        result[key] = read(depth + 1, !portablePlan && key === "seed",
+        result[key] = read(depth + 1, !portablePlan && (key === "seed" || key === "resampling_seed"),
           portablePlan ? planDraft && key === "seeds" : key === "matched_seeds" || key === "seeds",
           portablePlan && depth === 0 && key === "draft");
         whitespace();
@@ -646,12 +649,15 @@ export function validateExperimentRunArtifacts(value, context) {
 }
 
 export function validateExperimentComparison(value, context) {
+  if (!context?.status) refuse("comparison requires the currently observed experiment status");
+  return comparisonAgainstStatus(value, context, validateExperimentStatus(context.status));
+}
+
+function comparisonAgainstStatus(value, context, status) {
   shape(value, ["experiment_id", "baseline_variant", "challenger_variant", "metric", "endpoint_tick",
     "matched_seeds", "mean_difference", "ci_95", "standardized_effect", "p_value", "adjusted_p_value",
     "significant", "descriptive_only", "underpowered_reason", "undefined_effect_reason", "plan_digest",
     "status_generation"], [], "experiment comparison");
-  if (!context?.status) refuse("comparison requires the currently observed experiment status");
-  const status = validateExperimentStatus(context.status);
   const baseline = validateExperimentIdentifier(value.baseline_variant, "baseline arm");
   const challenger = validateExperimentIdentifier(value.challenger_variant, "challenger arm");
   if (baseline === challenger || (context.baselineVariant !== undefined && baseline !== context.baselineVariant)
@@ -691,4 +697,106 @@ export function validateExperimentComparison(value, context) {
     ci_95: interval, standardized_effect: effect, p_value: p, adjusted_p_value: adjusted,
     significant, descriptive_only: descriptive, underpowered_reason: underpowered,
     undefined_effect_reason: undefinedEffect, plan_digest: status.plan_digest, status_generation: status.generation });
+}
+
+/** One declared family; the server performs all endpoint inference together. */
+export function prepareExperimentComparisonFamilyRequest(value) {
+  shape(value, ["baseline_variant", "challenger_variants", "metrics"], [], "comparison family request");
+  const baseline = validateExperimentIdentifier(value.baseline_variant, "baseline arm");
+  if (!Array.isArray(value.challenger_variants) || !value.challenger_variants.length
+      || value.challenger_variants.length > EXPERIMENT_LIMITS.maxComparisonChallengers) {
+    refuse("choose between one and seven challenger arms");
+  }
+  const challengers = value.challenger_variants.map((id) => validateExperimentIdentifier(id, "challenger arm"));
+  if (new Set([baseline, ...challengers]).size !== challengers.length + 1) refuse("comparison family arms must be distinct");
+  if (!Array.isArray(value.metrics) || !value.metrics.length || value.metrics.length > EXPERIMENT_ENDPOINT_METRICS.length
+      || new Set(value.metrics).size !== value.metrics.length
+      || value.metrics.some((metric) => !EXPERIMENT_ENDPOINT_METRICS.includes(metric))) {
+    refuse("choose distinct supported endpoint metrics for the comparison family");
+  }
+  const request = { baseline_variant: baseline, challenger_variants: challengers, metrics: [...value.metrics] };
+  if (utf8.encode(JSON.stringify(request)).length > EXPERIMENT_LIMITS.maxComparisonRequestBytes) {
+    refuse("comparison family request exceeds its byte bound");
+  }
+  return freeze(request);
+}
+
+export function validateExperimentComparisonFamily(value, context) {
+  shape(value, ["schema_version", "experiment_id", "baseline_variant", "challenger_variants", "metrics",
+    "endpoint_tick", "matched_seeds", "plan_digest", "status_generation", "params", "inference", "comparisons"],
+  [], "comparison family");
+  if (value.schema_version !== 1) refuse("unsupported comparison family schema");
+  if (!context?.status) refuse("comparison family requires the currently observed experiment status");
+  const expected = prepareExperimentComparisonFamilyRequest({ baseline_variant: context.baselineVariant,
+    challenger_variants: context.challengerVariants, metrics: context.metrics });
+  const request = prepareExperimentComparisonFamilyRequest({ baseline_variant: value.baseline_variant,
+    challenger_variants: value.challenger_variants, metrics: value.metrics });
+  if (JSON.stringify(request) !== JSON.stringify(expected)) refuse("comparison family differs from its requested arms or metrics");
+  const status = validateExperimentStatus(context.status);
+  if (value.experiment_id !== status.experiment_id || digest(value.plan_digest, "family plan") !== status.plan_digest
+      || integer(value.status_generation, "family generation") !== status.generation) {
+    refuse("comparison family does not match the observed plan and generation");
+  }
+  const endpoint = integer(value.endpoint_tick, "family endpoint", 1, EXPERIMENT_LIMITS.maxTicks);
+  if (!Array.isArray(value.matched_seeds) || !value.matched_seeds.length
+      || value.matched_seeds.length > EXPERIMENT_LIMITS.maxStatusSeeds) refuse("comparison family seed cohort is missing or too large");
+  const seeds = value.matched_seeds.map((seed) => unsigned(seed, "family seed"));
+  if (seeds.some((seed, index) => index > 0 && BigInt(seed) <= BigInt(seeds[index - 1]))) {
+    refuse("comparison family seeds must be distinct and numerically ordered");
+  }
+  shape(value.params, ["alpha", "correction", "alternative", "bootstrap_iterations", "permutation_iterations",
+    "resampling_seed", "recommended_pairs"], [], "comparison analysis parameters");
+  const alpha = finite(value.params.alpha, "comparison alpha", 0, 1);
+  if (alpha === 0 || alpha === 1 || value.params.correction !== "benjamini_hochberg"
+      || value.params.alternative !== "two_sided") refuse("unsupported comparison analysis procedure");
+  const params = { alpha, correction: value.params.correction, alternative: value.params.alternative,
+    bootstrap_iterations: integer(value.params.bootstrap_iterations, "bootstrap count", 1, 1_000_000),
+    permutation_iterations: integer(value.params.permutation_iterations, "permutation count", 1, 1_000_000),
+    resampling_seed: unsigned(value.params.resampling_seed, "resampling seed"),
+    recommended_pairs: integer(value.params.recommended_pairs, "recommended pairs", 1, EXPERIMENT_LIMITS.maxStatusSeeds) };
+  let inference = null;
+  if (seeds.length < 2) {
+    if (value.inference !== null) refuse("one independent seed cannot declare family inference");
+  } else {
+    shape(value.inference, ["p_value_procedure", "sign_assignments_evaluated", "confidence_interval_procedure"], [], "family inference");
+    const exact = seeds.length <= 12;
+    if (value.inference.p_value_procedure !== (exact ? "paired_sign_flip_exact" : "paired_sign_flip_monte_carlo")
+        || value.inference.sign_assignments_evaluated !== (exact ? 2 ** seeds.length : params.permutation_iterations)
+        || value.inference.confidence_interval_procedure !== "percentile_bootstrap") {
+      refuse("comparison family inference metadata disagrees with its seed cohort or parameters");
+    }
+    inference = { ...value.inference };
+  }
+  const cells = request.challenger_variants.length * request.metrics.length;
+  if (!Array.isArray(value.comparisons) || value.comparisons.length !== cells) refuse("comparison family has an incomplete endpoint matrix");
+  const comparisons = value.comparisons.map((cell, index) => {
+    const checked = comparisonAgainstStatus(cell, { baselineVariant: request.baseline_variant,
+      challengerVariant: request.challenger_variants[Math.floor(index / request.metrics.length)],
+      metric: request.metrics[index % request.metrics.length] }, status);
+    if (checked.endpoint_tick !== endpoint || checked.matched_seeds.length !== seeds.length
+        || checked.matched_seeds.some((seed, offset) => seed !== seeds[offset])) {
+      refuse("comparison family cells disagree on endpoint or exact ordered seeds");
+    }
+    return checked;
+  });
+  if (inference !== null) {
+    // Verify the declared adjustment using only the bounded reported p-values.
+    // Science estimates and unadjusted tests remain exclusively server-owned.
+    // Eight f64 epsilon units allow rounding in rank scaling and alpha comparison.
+    const tolerance = 8 * Number.EPSILON;
+    const ranked = comparisons.map((cell, index) => ({ cell, index }))
+      .sort((left, right) => left.cell.p_value - right.cell.p_value || left.index - right.index);
+    let adjusted = 1;
+    for (let rank = ranked.length; rank > 0; rank -= 1) {
+      const cell = ranked[rank - 1].cell;
+      adjusted = Math.min(adjusted, ranked.length * cell.p_value / rank);
+      if (Math.abs(cell.adjusted_p_value - adjusted) > tolerance
+          || (Math.abs(adjusted - alpha) > tolerance && cell.significant !== (adjusted <= alpha))) {
+        refuse("comparison family does not apply its declared joint Benjamini–Hochberg adjustment");
+      }
+    }
+  }
+  return freeze({ schema_version: 1, experiment_id: status.experiment_id, ...request,
+    endpoint_tick: endpoint, matched_seeds: seeds, plan_digest: status.plan_digest, status_generation: status.generation,
+    params, inference, comparisons });
 }

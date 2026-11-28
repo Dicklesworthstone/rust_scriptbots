@@ -9407,13 +9407,26 @@ depends on the host's defaults and founder policy; it is not a captured world
 checkpoint or a cross-build replay guarantee. Native and real-package browser
 acceptance remain separate.
 
-[Currently In Progress — Codex, 2026-11-28; `bd-2z0.12.2`, `bd-2z0.12.3`]
-Whole-experiment result comparison will verify the selected completed arms once,
-compare every requested endpoint against one baseline, and apply one correction
-family across the complete arm-by-metric matrix. REST, MCP and browser consumers
-will share that result contract, including exact seed cohorts, saved-plan identity
-and status generation. Single-seed results remain descriptive, and a missing or
-unverifiable endpoint refuses the requested family rather than substituting zero.
+[Implementation contributed — Codex, 2026-11-28; `bd-2z0.12.2`, `bd-2z0.12.3`;
+native and packaged-browser qualification open]
+Whole-experiment result comparison now verifies each selected completed run once,
+compares up to seven challengers and eight endpoints against one baseline, and
+applies one correction family across the complete arm-by-metric matrix. REST
+`compare-family`, MCP `experiment_compare_family` and the browser share exact seed
+cohorts, saved-plan identity and observed status generation. The browser presents
+the complete matrix and exports the retained report with its provenance. It
+validates the joint BH correction without recomputing inference from raw runs.
+Single-seed results remain descriptive, and a missing or unverifiable endpoint
+refuses the requested family rather than substituting zero. Existing pair
+comparison consumers retain their API.
+
+Official DSR quality passed all 523 browser module tests (including thirteen new
+family regressions), JavaScript syntax checks and pinned-nightly formatting for
+the four changed Rust files. Frozen-source fingerprints were unchanged and the
+working source matched the tested candidates. Workspace check, strict Clippy and
+both filtered native test runs stopped before compilation because the pinned
+`rust-xcb` revision was absent from the offline Cargo cache. Native execution and
+packaged WASM/browser acceptance remain unverified; neither parent bead is closed.
 
 - status/health/read snapshots;
 - command receipts;

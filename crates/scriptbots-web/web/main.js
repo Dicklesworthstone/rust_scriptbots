@@ -14,7 +14,7 @@ import { validateContinuationBrains, validateLaunchInfo, launchInfoText, renderB
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment } from "./checkpoint-lab.js";
 import { ExperimentController } from "./experiments.js";
 import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initializeExperimentPlanEditor,
-  readExperimentForm, renderExperimentLab,
+  readExperimentForm, renderExperimentLab, experimentFamilyMetrics,
   experimentObservationExport } from "./experiment-view.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
@@ -229,6 +229,7 @@ const experiments = new ExperimentController({
   resume: (request, signal) => remoteClient.resumeExperiment(request.experimentId, { sessionId: request.sessionId, signal }),
   retryFailed: (request, signal) => remoteClient.retryFailedExperiment(request.experimentId, { ...request, signal }),
   compare: (request, signal) => remoteClient.compareExperiment(request.experimentId, { ...request, signal }),
+  compareFamily: (request, signal) => remoteClient.compareExperimentFamily(request.experimentId, { ...request, signal }),
   artifacts: (request, signal) => remoteClient.experimentRunArtifacts(request.experimentId, request.runId, { ...request, signal }),
   download: (request, signal) => remoteClient.downloadArtifact(request.artifactId, { ...request, signal }),
   onChange: (controller) => renderExperimentLab(experimentPanel, controller),
@@ -304,11 +305,18 @@ for (const [id, action] of [
     challengerVariant: document.getElementById("experiment-compare-challenger").value,
     metric: document.getElementById("experiment-metric").value,
   })],
+  ["compare-family", () => experiments.compareFamily({
+    baselineVariant: document.getElementById("experiment-family-baseline").value,
+    metrics: experimentFamilyMetrics(experimentPanel),
+  })],
 ]) {
   document.getElementById("experiment-" + id)?.addEventListener("click", () => { void experimentAction(action); });
 }
 for (const id of ["compare-baseline", "compare-challenger", "metric"]) {
   document.getElementById("experiment-" + id)?.addEventListener("change", () => experiments.clearComparison());
+}
+for (const id of ["family-baseline", "family-metrics"]) {
+  document.getElementById("experiment-" + id)?.addEventListener("change", () => renderExperimentLab(experimentPanel, experiments));
 }
 document.getElementById("experiment-export")?.addEventListener("click", () => {
   const status = document.getElementById("experiment-export-status");

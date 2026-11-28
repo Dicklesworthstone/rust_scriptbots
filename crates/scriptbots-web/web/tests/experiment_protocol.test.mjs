@@ -4,6 +4,7 @@ import {
   EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, prepareExperimentRequest,
   parseExperimentJson, validateExperimentStatus, validateExperimentCatalog,
   validateExperimentComparison, validateExperimentIdentifier, experimentCanResume,
+  prepareExperimentComparisonFamilyRequest, validateExperimentComparisonFamily,
   validateExperimentRunArtifacts, experimentRunArtifactPath,
   EXPERIMENT_SWEEP_PARAMETERS, createExperimentSweep,
   EXPERIMENT_PLAN_SCHEMA, serializeExperimentPlan, parseExperimentPlan,
@@ -349,6 +350,32 @@ function comparisonFixture(status = statusFixture()) {
     underpowered_reason: "small_sample(have=2)", undefined_effect_reason: null,
     plan_digest: status.plan_digest, status_generation: status.generation,
   };
+}
+
+function comparisonFamilyFixture(status = statusFixture({ arms: ["control", "treatment", "third"] }), metrics = ["alive_agents", "total_food"]) {
+  const challengers = [...new Set(status.runs.map((run) => run.variant_id))].filter((id) => id !== "control");
+  const seeds = status.runs.filter((run) => run.variant_id === "control").map((run) => run.seed)
+    .sort((left, right) => BigInt(left) < BigInt(right) ? -1 : 1);
+  const comparisons = challengers.flatMap((challenger, arm) => metrics.map((metric, column) => ({
+    ...comparisonFixture(status), challenger_variant: challenger, metric,
+    matched_seeds: [...seeds], mean_difference: (arm + 1) * 10 + column,
+    ci_95: [(arm + 1) * 10 + column - 2, (arm + 1) * 10 + column + 2],
+    p_value: 0.04 * (arm * metrics.length + column + 1) / (challengers.length * metrics.length),
+    adjusted_p_value: 0.04, significant: true,
+  })));
+  return { schema_version: 1, experiment_id: status.experiment_id, baseline_variant: "control",
+    challenger_variants: challengers, metrics: [...metrics], endpoint_tick: 200,
+    matched_seeds: seeds, plan_digest: status.plan_digest, status_generation: status.generation,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided",
+      bootstrap_iterations: 2000, permutation_iterations: 4000, resampling_seed: 29779, recommended_pairs: 10 },
+    inference: { p_value_procedure: seeds.length <= 12 ? "paired_sign_flip_exact" : "paired_sign_flip_monte_carlo",
+      sign_assignments_evaluated: seeds.length <= 12 ? 2 ** seeds.length : 4000,
+      confidence_interval_procedure: "percentile_bootstrap" }, comparisons };
+}
+
+function familyContext(status, family = comparisonFamilyFixture(status)) {
+  return { status, baselineVariant: family.baseline_variant,
+    challengerVariants: family.challenger_variants, metrics: family.metrics };
 }
 
 function catalogFixture() {
@@ -784,6 +811,134 @@ test("comparison refuses stale provenance, unpaired seeds, incomplete arms and i
   assert.throws(() => validateExperimentComparison(base, { status, metric: "total_energy" }), /metric disagrees/);
   assert.throws(() => validateExperimentComparison(base, { status: statusFixture({ state: "running" }) }), /every declared seed/);
   assert.throws(() => validateExperimentComparison(base, {}), /currently observed/);
+});
+
+test("a whole-experiment family retains the exact rectangle, shared source and full-width seeds", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const value = comparisonFamilyFixture(status);
+  const result = validateExperimentComparisonFamily(value, familyContext(status));
+  assert.deepEqual(result.comparisons.map((cell) => [cell.challenger_variant, cell.metric, cell.mean_difference]), [
+    ["treatment", "alive_agents", 10], ["treatment", "total_food", 11],
+    ["third", "alive_agents", 20], ["third", "total_food", 21],
+  ]);
+  assert.deepEqual(result.matched_seeds, ["7", largestSeed]);
+  assert.equal(result.params.resampling_seed, "29779");
+  assert.equal(result.inference.sign_assignments_evaluated, 4);
+  assert.ok(Object.isFrozen(result.comparisons[3].ci_95));
+  assert.ok(Object.isFrozen(result.params));
+  value.comparisons[0].mean_difference = 1000;
+  assert.equal(result.comparisons[0].mean_difference, 10);
+  const wire = parseExperimentJson('{"params":{"resampling_seed":18446744073709551615},"matched_seeds":[7,18446744073709551615]}');
+  assert.equal(wire.params.resampling_seed, largestSeed);
+  assert.deepEqual(wire.matched_seeds, ["7", largestSeed]);
+});
+
+test("comparison-family requests refuse ambiguous identity, excess cells and undeclared metrics", () => {
+  const valid = { baseline_variant: "control", challenger_variants: ["treatment", "third"], metrics: ["alive_agents", "total_food"] };
+  const prepared = prepareExperimentComparisonFamilyRequest(valid);
+  assert.deepEqual(prepared, valid);
+  valid.metrics.reverse();
+  assert.deepEqual(prepared.metrics, ["alive_agents", "total_food"]);
+  for (const override of [
+    { baseline_variant: "../other" }, { challenger_variants: [] }, { challenger_variants: null },
+    { challenger_variants: ["control"] }, { challenger_variants: ["treatment", "treatment"] },
+    { challenger_variants: Array.from({ length: 8 }, (_, index) => "arm" + index) },
+    { metrics: [] }, { metrics: ["total_food", "total_food"] }, { metrics: ["fitness"] },
+    { metrics: [...EXPERIMENT_ENDPOINT_METRICS, "alive_agents"] }, { unexpected: true },
+  ]) assert.throws(() => prepareExperimentComparisonFamilyRequest({ ...prepared, ...override }), /Experiment refused/);
+});
+
+test("the maximum family has 56 distinct cells and retains all 128 independent seeds", () => {
+  const status = statusFixture({ arms: ["control", ...Array.from({ length: 7 }, (_, index) => "arm" + index)],
+    seeds: Array.from({ length: 128 }, (_, index) => String(index)) });
+  const family = comparisonFamilyFixture(status, EXPERIMENT_ENDPOINT_METRICS);
+  const result = validateExperimentComparisonFamily(family, familyContext(status, family));
+  assert.equal(result.comparisons.length, 56);
+  assert.equal(new Set(result.comparisons.map((cell) => cell.challenger_variant + ":" + cell.metric)).size, 56);
+  assert.equal(result.matched_seeds.length, 128);
+  assert.equal(result.inference.p_value_procedure, "paired_sign_flip_monte_carlo");
+  assert.equal(result.inference.sign_assignments_evaluated, 4000);
+  assert.ok(new TextEncoder().encode(JSON.stringify(family)).length < EXPERIMENT_LIMITS.maxComparisonFamilyBytes);
+});
+
+test("family validation rejects missing, reordered, duplicated or cross-source cells as a whole", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const original = comparisonFamilyFixture(status);
+  const changes = [
+    (r) => { r.schema_version = 2; }, (r) => { r.extra = true; },
+    (r) => { r.experiment_id = "foreign"; }, (r) => { r.plan_digest = hash("f"); },
+    (r) => { r.status_generation += 1; }, (r) => { r.endpoint_tick -= 1; },
+    (r) => { r.challenger_variants.reverse(); }, (r) => { r.metrics.reverse(); },
+    (r) => { r.comparisons.pop(); }, (r) => { r.comparisons.push(clone(r.comparisons[0])); },
+    (r) => { r.comparisons.reverse(); }, (r) => { r.comparisons[1] = clone(r.comparisons[0]); },
+    (r) => { r.comparisons[3].plan_digest = hash("e"); },
+    (r) => { r.comparisons[2].status_generation += 1; },
+    (r) => { r.comparisons[2].matched_seeds.reverse(); },
+    (r) => { r.matched_seeds = ["7", "7"]; }, (r) => { r.matched_seeds.reverse(); },
+    (r) => { r.matched_seeds = ["7", "8"]; }, (r) => { r.comparisons[0].mean_difference = Infinity; },
+  ];
+  for (const change of changes) {
+    const value = clone(original); change(value);
+    assert.throws(() => validateExperimentComparisonFamily(value, familyContext(status)), /Experiment refused/);
+  }
+  assert.throws(() => validateExperimentComparisonFamily(original, {}), /currently observed/);
+  assert.throws(() => validateExperimentComparisonFamily(original,
+    familyContext(statusFixture({ state: "running", arms: ["control", "treatment", "third"] }))), /every declared seed/);
+});
+
+test("family inference metadata cannot replace the declared correction or invent replication", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const original = comparisonFamilyFixture(status);
+  for (const change of [
+    (r) => { r.params.correction = "none"; }, (r) => { r.params.alternative = "treatment_greater"; },
+    (r) => { r.params.alpha = 0; }, (r) => { r.params.alpha = 1; },
+    (r) => { r.params.bootstrap_iterations = 0; }, (r) => { r.params.resampling_seed = Number.MAX_SAFE_INTEGER + 1; },
+    (r) => { r.inference = null; }, (r) => { r.inference.sign_assignments_evaluated = 4000; },
+    (r) => { r.inference.p_value_procedure = "paired_sign_flip_monte_carlo"; },
+    (r) => { r.inference.confidence_interval_procedure = "student_t"; },
+    (r) => { r.comparisons[0].adjusted_p_value = 0.001; },
+    (r) => { r.comparisons[0].significant = false; },
+  ]) {
+    const value = clone(original); change(value);
+    assert.throws(() => validateExperimentComparisonFamily(value, familyContext(status)), /Experiment refused/);
+  }
+  const singleton = statusFixture({ arms: ["control", "treatment", "third"], seeds: [largestSeed] });
+  const descriptive = comparisonFamilyFixture(singleton);
+  descriptive.inference = null;
+  for (const cell of descriptive.comparisons) Object.assign(cell, { descriptive_only: true,
+    ci_95: null, standardized_effect: null, p_value: null, adjusted_p_value: null, significant: null,
+    undefined_effect_reason: "insufficient_pairs(have=1, need=2)" });
+  const result = validateExperimentComparisonFamily(descriptive, familyContext(singleton));
+  assert.equal(result.inference, null);
+  assert.ok(result.comparisons.every((cell) => cell.significant === null));
+  descriptive.inference = original.inference;
+  assert.throws(() => validateExperimentComparisonFamily(descriptive, familyContext(singleton)), /one independent seed/);
+});
+
+test("family adjustment verifies one joint family including ties and zero-or-one p-values", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const report = comparisonFamilyFixture(status);
+  // Both independent one-endpoint corrections would equal their own p-values.
+  // That is insufficient evidence of the jointly declared four-cell family.
+  const separate = clone(report);
+  for (const cell of separate.comparisons) cell.adjusted_p_value = cell.p_value;
+  assert.throws(() => validateExperimentComparisonFamily(separate, familyContext(status)), /joint Benjamini/);
+  for (const [pValues, adjusted] of [
+    [[0.01, 0.01, 0.04, 0.5], [0.02, 0.02, 0.04 * 4 / 3, 0.5]],
+    [[0, 1, 0, 1], [0, 1, 0, 1]],
+    [[0.6, 0.8, 0.7, 0.9], [0.9, 0.9, 0.9, 0.9]],
+  ]) {
+    const value = clone(report);
+    value.comparisons.forEach((cell, index) => Object.assign(cell, {
+      p_value: pValues[index], adjusted_p_value: adjusted[index], significant: adjusted[index] <= value.params.alpha,
+    }));
+    assert.deepEqual(validateExperimentComparisonFamily(value, familyContext(status)).comparisons
+      .map((cell) => cell.adjusted_p_value), adjusted);
+    value.comparisons[0].adjusted_p_value += Number.EPSILON;
+    if (value.comparisons[0].adjusted_p_value <= 1) {
+      assert.ok(validateExperimentComparisonFamily(value, familyContext(status)), "one final-bit rounding difference is tolerated");
+    }
+  }
 });
 
 test("only an explicit observed retry generation can replace failed run evidence", () => {

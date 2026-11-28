@@ -745,6 +745,117 @@ function renderComparison(panel, comparison) {
   target.replaceChildren(...results);
 }
 
+export function experimentFamilyMetrics(panel) {
+  return [...(panel.querySelector("#experiment-family-metrics")?.querySelectorAll("[data-experiment-family-metric]") ?? [])]
+    .filter((input) => input.checked).map((input) => input.value);
+}
+
+function renderFamilyControls(panel, controller, completed) {
+  const group = panel.querySelector("#experiment-family-metrics");
+  if (group && !group.dataset.initialized) {
+    for (const metric of EXPERIMENT_ENDPOINT_METRICS) {
+      const label = node(group.ownerDocument, "label");
+      const input = node(group.ownerDocument, "input");
+      input.type = "checkbox";
+      input.value = metric;
+      input.dataset.experimentFamilyMetric = metric;
+      input.checked = metric === "alive_agents" || metric === "total_food";
+      label.append(input, node(group.ownerDocument, "span", metric));
+      group.append(label);
+    }
+    group.dataset.initialized = "true";
+  }
+  const baseline = panel.querySelector("#experiment-family-baseline");
+  choices(baseline, completed);
+  disable(panel, "family-baseline", !controller.canCompareFamily);
+  for (const input of group?.querySelectorAll("[data-experiment-family-metric]") ?? []) input.disabled = !controller.canCompareFamily;
+  const metrics = experimentFamilyMetrics(panel);
+  disable(panel, "compare-family", !controller.canCompareFamily || !metrics.length);
+  const count = Math.max(0, completed.length - 1) * metrics.length;
+  setText(panel, "family-scope", controller.canCompareFamily
+    ? "Requested report: " + completed.filter(([id]) => id !== baseline?.value).map(([id]) => id).join(", ")
+      + " versus " + baseline?.value + " · " + metrics.length + " endpoint(s) · " + count + " comparisons in one family."
+    : controller.busy ? "A host request is pending. The report controls remain fixed until it finishes."
+      : "Whole-experiment comparison requires every run to complete in an experiment with two to eight arms.");
+}
+
+function renderComparisonFamily(panel, family) {
+  const target = panel.querySelector("#experiment-comparison-family");
+  if (!target) return;
+  target.hidden = !family;
+  if (!family) {
+    target.replaceChildren();
+    delete target.dataset.family;
+    return;
+  }
+  const signature = JSON.stringify(family);
+  if (target.dataset.family === signature) return;
+  target.dataset.family = signature;
+  const document = target.ownerDocument;
+  const inferential = family.inference !== null;
+  const results = [
+    node(document, "h4", "Last observed experiment report · baseline " + family.baseline_variant),
+    node(document, "p", family.challenger_variants.length + " challenger(s) × " + family.metrics.length
+      + " endpoint(s) · " + family.comparisons.length + " comparisons · tick " + family.endpoint_tick
+      + " · " + family.matched_seeds.length + " independent matched seed(s)."),
+    node(document, "p", "Differences are challenger minus baseline. Larger endpoint values alone do not establish better fitness. Each seed contributes one terminal observation per arm."),
+  ];
+  if (inferential) {
+    results.push(node(document, "p", "Benjamini–Hochberg correction across all " + family.comparisons.length
+      + " comparisons in this report · nominal false-discovery threshold " + number(family.params.alpha)
+      + ". Shared controls can make tests dependent. The 95% intervals are individual, not simultaneous. Other report requests form separate correction families."));
+    results.push(node(document, "p", "Two-sided " + family.inference.p_value_procedure.replaceAll("_", " ")
+      + " · " + family.inference.sign_assignments_evaluated + " sign assignments · percentile bootstrap with "
+      + family.params.bootstrap_iterations + " resamples · resampling seed " + family.params.resampling_seed + "."));
+    results.push(node(document, "p", "The sign-flip procedure assumes independent seed differences symmetric about zero under the null; matching seeds alone does not establish that assumption."));
+  } else results.push(node(document, "p", "Descriptive only: one independent seed cannot support confidence intervals or significance claims."));
+  const table = node(document, "table");
+  table.setAttribute("aria-label", "Observed matched-seed experiment comparisons");
+  const header = node(document, "tr");
+  const columns = ["Challenger", "Endpoint", "Mean difference"];
+  if (inferential) columns.push("95% interval", "Paired effect", "Raw p", "Adjusted p", "Server decision");
+  for (const title of columns) {
+    const cell = node(document, "th", title);
+    cell.setAttribute("scope", "col");
+    header.append(cell);
+  }
+  const head = node(document, "thead");
+  head.append(header);
+  const body = node(document, "tbody");
+  const limitations = [];
+  for (const comparison of family.comparisons) {
+    const row = node(document, "tr");
+    const values = [comparison.challenger_variant, comparison.metric, number(comparison.mean_difference)];
+    if (inferential) values.push(comparison.ci_95 ? "[" + comparison.ci_95.map(number).join(", ") + "]" : "unavailable",
+      number(comparison.standardized_effect), number(comparison.p_value), number(comparison.adjusted_p_value),
+      comparison.significant ? "Flagged at declared level" : "Not flagged at declared level");
+    for (const value of values) row.append(node(document, "td", value));
+    body.append(row);
+    const reasons = [comparison.underpowered_reason, comparison.undefined_effect_reason].filter(Boolean);
+    if (reasons.length) limitations.push(node(document, "li", comparison.challenger_variant + " / " + comparison.metric + ": " + reasons.join("; ")));
+  }
+  table.append(head, body);
+  const viewport = node(document, "div");
+  viewport.className = "experiment-family-table";
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "Scrollable experiment report table");
+  viewport.append(table);
+  results.push(viewport);
+  if (limitations.length) {
+    const notes = node(document, "details");
+    const list = node(document, "ul");
+    list.append(...limitations);
+    notes.append(node(document, "summary", "Uncertainty and unavailable effects"), list);
+    results.push(notes);
+  }
+  const seeds = node(document, "details");
+  seeds.append(node(document, "summary", "Exact matched seed cohort"), node(document, "p", family.matched_seeds.join(", ")));
+  results.push(seeds, node(document, "p", "Observed plan digest: " + family.plan_digest
+    + " · status generation " + family.status_generation + ". Export browser observations to retain this complete report."));
+  target.replaceChildren(...results);
+}
+
 export function renderExperimentLab(panel, controller) {
   if (!panel) return;
   const selected = controller.selected;
@@ -795,7 +906,7 @@ export function renderExperimentLab(panel, controller) {
     ["artifact-download", controller.canDownloadArtifact], ["bundle-download", controller.canDownloadBundle],
     ["run-previous", !!selected && controller.runPageIndex > 0],
     ["run-next", !!selected && controller.runPageIndex + 1 < controller.totalRunPages],
-    ["export", !!selected || !!controller.comparison],
+    ["export", !!selected || !!controller.comparison || !!controller.comparisonFamily],
   ]) disable(panel, id, !allowed);
   renderRuns(panel, controller);
   choices(panel.querySelector("#experiment-artifact-run"), controller.completedRuns.length
@@ -831,16 +942,18 @@ export function renderExperimentLab(panel, controller) {
   choices(panel.querySelector("#experiment-metric"), EXPERIMENT_ENDPOINT_METRICS.map((metric) => [metric, metric]));
   for (const id of ["compare-baseline", "compare-challenger", "metric"]) disable(panel, id, !controller.canCompare);
   renderComparison(panel, controller.comparison);
+  renderFamilyControls(panel, controller, completed);
+  renderComparisonFamily(panel, controller.comparisonFamily);
 }
 
 /** Browser observations are useful provenance, but are not the host's audited run bundle. */
 export function experimentObservationExport(controller) {
-  if (!controller.selected && !controller.comparison) throw new Error("Observe an experiment before exporting.");
+  if (!controller.selected && !controller.comparison && !controller.comparisonFamily) throw new Error("Observe an experiment before exporting.");
   const admitted = controller.creation?.state === "observed"
     && controller.creation.experimentId === controller.selected?.experiment_id;
   const payload = {
     schema: "scriptbots.browser-experiment-observation.v1",
-    scope: "Browser-observed request, status, and comparison; this is not a server run bundle.",
+    scope: "Browser-observed request, status, paired comparison, and complete comparison family; this is not a server run bundle.",
     source_session_id: controller.source?.sessionId || null,
     request_json: admitted ? controller.creation.prepared.body : null,
     request_context: admitted
@@ -849,6 +962,7 @@ export function experimentObservationExport(controller) {
     admission_state: admitted ? controller.creation.state : null,
     status: controller.selected || null,
     comparison: controller.comparison || null,
+    comparison_family: controller.comparisonFamily || null,
     seed_encoding: "Status and comparison seeds are decimal strings; request_json preserves exact numeric JSON seed tokens.",
   };
   const content = JSON.stringify(payload, null, 2) + "\n";

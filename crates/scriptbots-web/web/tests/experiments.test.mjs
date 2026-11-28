@@ -95,10 +95,10 @@ function comparison(observed) {
 }
 
 async function harness(page = catalog(), { tabStorage, sessionId = SESSION, source = SOURCE } = {}) {
-  const calls = { list: [], create: [], status: [], cancel: [], resume: [], retryFailed: [], compare: [], artifacts: [], download: [] };
+  const calls = { list: [], create: [], status: [], cancel: [], resume: [], retryFailed: [], compare: [], compareFamily: [], artifacts: [], download: [] };
   let clock = 0, sequence = 0;
   const services = {};
-  for (const kind of ["create", "status", "cancel", "resume", "retryFailed", "compare", "artifacts", "download"]) {
+  for (const kind of ["create", "status", "cancel", "resume", "retryFailed", "compare", "compareFamily", "artifacts", "download"]) {
     services[kind] = (request, signal) => new Promise((resolve, reject) => {
       calls[kind].push({ request, signal, resolve, reject });
     });
@@ -124,6 +124,37 @@ async function launch(h, observed = status(), input = request()) {
 }
 
 const pair = { baselineVariant: "control", challengerVariant: "treatment", metric: "alive_agents" };
+
+function threeArmStatus() {
+  const value = status({ state: "completed" });
+  value.runs.push(...value.runs.filter((run) => run.variant_id === "treatment").map((run) => ({
+    ...clone(run), run_id: value.experiment_id + "-third-seed" + run.seed,
+    variant_id: "third", brain_family: "assembly.experimental",
+  })));
+  value.total_runs = value.completed_runs = value.runs.length;
+  return value;
+}
+
+function threeArmRequest() {
+  const value = request();
+  value.variants.push({ variant_id: "third", brain_family: "assembly" });
+  return value;
+}
+
+function familyComparison(observed, spec) {
+  return { schema_version: 1, experiment_id: observed.experiment_id,
+    baseline_variant: spec.baseline_variant, challenger_variants: [...spec.challenger_variants], metrics: [...spec.metrics],
+    endpoint_tick: 20, matched_seeds: [...request().seeds], plan_digest: observed.plan_digest, status_generation: observed.generation,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided", bootstrap_iterations: 2000,
+      permutation_iterations: 4000, resampling_seed: 29779, recommended_pairs: 10 },
+    inference: { p_value_procedure: "paired_sign_flip_exact", sign_assignments_evaluated: 4,
+      confidence_interval_procedure: "percentile_bootstrap" },
+    comparisons: spec.challenger_variants.flatMap((variant, index) => spec.metrics.map((metric) => ({
+      ...comparison(observed), baseline_variant: spec.baseline_variant, challenger_variant: variant,
+      metric, mean_difference: -2 + index,
+    }))),
+  };
+}
 
 function tabFixture() {
   const data = new Map();
@@ -825,6 +856,90 @@ test("one seed stays descriptive and source reset invalidates a late comparison"
   await late;
   assert.equal(h.controller.comparison, null);
   assert.equal(h.controller.selected, null);
+});
+
+test("whole-experiment comparison captures every challenger and selected endpoint in one read", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  assert.equal(h.controller.canCompareFamily, true);
+  const metrics = ["alive_agents", "total_food"];
+  const pending = h.controller.compareFamily({ baselineVariant: "treatment", metrics });
+  metrics.reverse();
+  assert.equal(h.controller.canCompareFamily, false);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(await h.controller.compareFamily({ baselineVariant: "control", metrics }), null);
+  assert.equal(h.calls.compareFamily.length, 1);
+  const call = h.calls.compareFamily[0];
+  assert.deepEqual(call.request, { sessionId: SESSION, experimentId: "cohort", baseline_variant: "treatment",
+    challenger_variants: ["control", "third"], metrics: ["alive_agents", "total_food"] });
+  const response = familyComparison(terminal, call.request);
+  call.resolve(response);
+  const report = await pending;
+  assert.equal(report.comparisons.length, 4);
+  assert.equal(report.comparisons[2].mean_difference, -1);
+  assert.equal(report.matched_seeds[1], "18446744073709551615");
+  assert.ok(Object.isFrozen(report.comparisons[0]));
+  response.comparisons[0].mean_difference = 999;
+  assert.equal(h.controller.comparisonFamily.comparisons[0].mean_difference, -2);
+  assert.equal(h.calls.create.length, 1, "comparison never launches replacement science");
+  assert.equal(h.calls.compare.length, 0, "one family is not assembled from separate pair requests");
+});
+
+test("failed or incomplete family reads preserve the last complete observed report", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  const spec = { baselineVariant: "control", metrics: ["alive_agents", "total_food"] };
+  const initial = h.controller.compareFamily(spec);
+  h.calls.compareFamily[0].resolve(familyComparison(terminal, h.calls.compareFamily[0].request));
+  const observed = await initial;
+  const failed = h.controller.compareFamily({ ...spec, metrics: ["total_energy"] });
+  assert.equal(h.controller.comparisonFamily, observed);
+  h.calls.compareFamily[1].reject(new Error("host analysis capacity is busy"));
+  assert.equal(await failed, null);
+  assert.equal(h.controller.comparisonFamily, observed);
+  const incomplete = h.controller.compareFamily(spec);
+  const corrupt = familyComparison(terminal, h.calls.compareFamily[2].request);
+  corrupt.comparisons.pop();
+  h.calls.compareFamily[2].resolve(corrupt);
+  assert.equal(await incomplete, null);
+  assert.equal(h.controller.comparisonFamily, observed);
+  assert.match(h.controller.notice, /incomplete endpoint matrix/);
+  for (const change of [{ baselineVariant: "foreign" }, { metrics: [] }, { metrics: ["alive_agents", "alive_agents"] }]) {
+    assert.equal(await h.controller.compareFamily({ ...spec, ...change }), null);
+  }
+  assert.equal(h.calls.compareFamily.length, 3, "invalid selections never reach the host");
+  assert.equal(h.controller.comparisonFamily, observed);
+  h.controller.acceptStatus({ ...terminal, generation: terminal.generation + 1 }, "cohort");
+  assert.equal(h.controller.comparisonFamily, null, "new observed status invalidates older report evidence");
+});
+
+test("whole-experiment reports require every arm and reject late source-replaced completion", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  const pending = h.controller.compareFamily({ baselineVariant: "control", metrics: ["alive_agents"] });
+  const call = h.calls.compareFamily[0];
+  h.controller.observe({ identity: { sessionId: "7" } }, SOURCE);
+  assert.equal(call.signal.aborted, true);
+  call.resolve(familyComparison(terminal, call.request));
+  assert.equal(await pending, null);
+  assert.equal(h.controller.comparisonFamily, null);
+
+  const partial = threeArmStatus();
+  partial.status = "running";
+  partial.completed_runs -= 2;
+  for (const run of partial.runs.filter((run) => run.variant_id === "third")) {
+    Object.assign(run, { state: "pending", total_ticks: 0, checkpoint_progress: { state: "unavailable", reason: "not_started" },
+      final_digest: null, bundle_path: null });
+  }
+  const current = await harness();
+  await launch(current, partial, threeArmRequest());
+  assert.equal(current.controller.canCompare, true, "finished pairs remain available");
+  assert.equal(current.controller.canCompareFamily, false, "unfinished arms cannot disappear from whole-experiment analysis");
+  assert.equal(await current.controller.compareFamily({ baselineVariant: "control", metrics: ["alive_agents"] }), null);
+  assert.equal(current.calls.compareFamily.length, 0);
 });
 
 test("invalid input never reaches the host and an inconsistent receipt remains unconfirmed", async () => {

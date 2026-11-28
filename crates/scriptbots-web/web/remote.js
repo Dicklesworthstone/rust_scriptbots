@@ -4,7 +4,7 @@
 import { MAX_LAB_ARTIFACT_BYTES, parseReplayTarget, validateCheckpointCanvas, validateCheckpointReplay,
   validateLabArtifact, validateLabCheckpoint, validateLabIntervention, validateLabTreatmentDelay } from "./checkpoint-lab.js";
 import { EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, parseExperimentJson,
-  prepareExperimentRequest } from "./experiment-protocol.js";
+  prepareExperimentRequest, prepareExperimentComparisonFamilyRequest } from "./experiment-protocol.js";
 
 const VERSION = 1;
 const STREAM_VERSION = 2;
@@ -1215,6 +1215,13 @@ export class RemoteStreamClient {
     const body = JSON.stringify({ baseline_variant, challenger_variant, metric });
     return this.labJson("/api/v1/experiments/" + experimentIdentifier(experimentId) + "/compare",
       sessionId, EXPERIMENT_LIMITS.maxResponseBytes, { signal, method: "POST", body, parse: parseExperimentJson });
+  }
+
+  async compareExperimentFamily(experimentId, { sessionId, baseline_variant, challenger_variants, metrics, signal } = {}) {
+    const request = prepareExperimentComparisonFamilyRequest({ baseline_variant, challenger_variants, metrics });
+    return this.labJson("/api/v1/experiments/" + experimentIdentifier(experimentId) + "/compare-family",
+      sessionId, EXPERIMENT_LIMITS.maxComparisonFamilyBytes,
+      { signal, method: "POST", body: JSON.stringify(request), parse: parseExperimentJson });
   }
 
   async listCheckpoints({ sessionId, cursor = null, limit = 12, signal } = {}) {

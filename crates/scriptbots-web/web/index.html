@@ -255,7 +255,13 @@
         #experiment-runs { padding-left: 1.15rem; max-height: 30rem; overflow: auto; font-size: 0.75rem; }
         #experiment-runs li { padding: 0.5rem 0; border-bottom: 1px solid #334155; overflow-wrap: anywhere; }
         #experiment-runs p { margin: 0.25rem 0; }
-        #experiment-comparison { margin-top: 0.6rem; padding: 0.6rem; background: #101b2e; border: 1px solid #334155; border-radius: 0.35rem; }
+        #experiment-comparison, #experiment-comparison-family { margin-top: 0.6rem; padding: 0.6rem; background: #101b2e; border: 1px solid #334155; border-radius: 0.35rem; }
+        #experiment-family-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.4rem; margin: 0.5rem 0; border: 1px solid #475569; padding: 0.5rem; }
+        #experiment-family-metrics label { display: flex; align-items: center; gap: 0.3rem; font-size: 0.7rem; overflow-wrap: anywhere; }
+        #experiment-family-metrics input { width: auto; flex-shrink: 0; }
+        .experiment-family-table { overflow-x: auto; }
+        .experiment-family-table table { border-collapse: collapse; font-size: 0.7rem; }
+        .experiment-family-table th, .experiment-family-table td { border: 1px solid #334155; padding: 0.4rem; text-align: left; min-width: 5rem; }
         #checkpoint-lab { border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem; }
         #checkpoint-lab summary { cursor: pointer; font-weight: 700; }
         #checkpoint-lab p { font-size: 0.75rem; overflow-wrap: anywhere; }
@@ -757,8 +763,17 @@
                 </label>
                 <button id="experiment-compare" type="button" disabled>Compare completed arms</button>
                 <section id="experiment-comparison" aria-label="Observed paired comparison" hidden></section>
+                <h3>Whole-experiment report</h3>
+                <p>Compare every other arm against one baseline after all runs finish. Choose the endpoints before requesting one jointly corrected report. Every arm keeps the complete matched seed cohort.</p>
+                <label>Report baseline arm
+                    <select id="experiment-family-baseline" disabled></select>
+                </label>
+                <fieldset id="experiment-family-metrics"><legend>Endpoints in this analysis</legend></fieldset>
+                <p id="experiment-family-scope" role="status" aria-live="polite"></p>
+                <button id="experiment-compare-family" type="button" disabled>Compare whole experiment</button>
+                <section id="experiment-comparison-family" aria-label="Last observed whole-experiment report" hidden></section>
                 <button id="experiment-export" type="button" disabled>Export browser observation JSON</button>
-                <p id="experiment-export-status" role="status">Exports retain observed status and comparison. A matching admitted request is included only when this browser still has it. This export is separate from the server's run bundles.</p>
+                <p id="experiment-export-status" role="status">Exports retain observed status, the paired comparison and the complete whole-experiment report. A matching admitted request is included only when this browser still has it. This export is separate from the server's run bundles.</p>
             </details>
             <details id="checkpoint-lab" class="controls">
                 <summary>Saved-world experiments</summary>

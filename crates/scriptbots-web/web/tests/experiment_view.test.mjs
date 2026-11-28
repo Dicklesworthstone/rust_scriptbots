@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readExperimentForm, renderExperimentLab, experimentObservationExport, initializeExperimentArmEditor,
-  initializeExperimentSweepEditor, initializeExperimentPlanEditor, replaceExperimentForm } from "../experiment-view.js";
+  initializeExperimentSweepEditor, initializeExperimentPlanEditor, replaceExperimentForm, experimentFamilyMetrics } from "../experiment-view.js";
 import { EXPERIMENT_LIMITS, EXPERIMENT_SWEEP_PARAMETERS, prepareExperimentRequest,
   createExperimentSweep, serializeExperimentPlan, parseExperimentPlan } from "../experiment-protocol.js";
 
@@ -616,8 +616,8 @@ function model(changes = {}) {
   return {
     enabled: true, source: { sessionId: "session-a", token: "https://private.invalid/token" },
     busy: false, canOperate: true, canLaunch: true, canSelect: true,
-    canCancel: false, canResume: false, canCompare: true, canRetry: false,
-    page: null, cursor: null, selected, creation: null, comparison: null, notice: "",
+    canCancel: false, canResume: false, canCompare: true, canCompareFamily: true, canRetry: false,
+    page: null, cursor: null, selected, creation: null, comparison: null, comparisonFamily: null, notice: "",
     runPageIndex: 0, totalRunPages: 1, visibleRuns: selected.runs,
     completedRuns: selected.runs.filter((run) => run.state === "completed"), artifactRunId: null,
     runArtifacts: null, selectedArtifact: null,
@@ -634,6 +634,19 @@ function comparison(changes = {}) {
     p_value: 0.25, adjusted_p_value: 0.25, significant: false, descriptive_only: false,
     underpowered_reason: "Few independent seed pairs.", undefined_effect_reason: "Paired effect denominator is zero.",
     plan_digest: "plan-abc", status_generation: 3, ...changes,
+  };
+}
+
+function comparisonFamily() {
+  return { schema_version: 1, experiment_id: "experiment-a", baseline_variant: "baseline",
+    challenger_variants: ["challenger", "third"], metrics: ["alive_agents", "total_food"],
+    endpoint_tick: 200, matched_seeds: ["11", "18446744073709551615"], plan_digest: "plan-abc", status_generation: 3,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided", bootstrap_iterations: 2000,
+      permutation_iterations: 4000, resampling_seed: "29779", recommended_pairs: 10 },
+    inference: { p_value_procedure: "paired_sign_flip_exact", sign_assignments_evaluated: 4,
+      confidence_interval_procedure: "percentile_bootstrap" },
+    comparisons: ["challenger", "third"].flatMap((arm, index) => ["alive_agents", "total_food"].map((metric, column) =>
+      comparison({ challenger_variant: arm, metric, mean_difference: 20 * index + column }))),
   };
 }
 
@@ -1001,6 +1014,85 @@ test("large endpoint differences retain trailing integer zeroes", () => {
   renderExperimentLab(root, model({ comparison: comparison({ mean_difference: 100000, ci_95: [10000, 200000] }) }));
   assert.match(root.at("comparison").textContent, /Mean paired difference: 100000/);
   assert.match(root.at("comparison").textContent, /\[10000, 200000\]/);
+});
+
+test("whole-experiment controls preserve explicit metric choices and freeze during host reads", () => {
+  const root = panel();
+  const selected = status([run(), run("challenger"), run("third")]);
+  const ready = model({ selected });
+  renderExperimentLab(root, ready);
+  assert.deepEqual(experimentFamilyMetrics(root), ["alive_agents", "total_food"]);
+  assert.equal(root.at("compare-family").disabled, false);
+  assert.match(root.at("family-scope").textContent, /challenger, third versus baseline/);
+  assert.match(root.at("family-scope").textContent, /4 comparisons in one family/);
+  const inputs = root.at("family-metrics").querySelectorAll("[data-experiment-family-metric]");
+  assert.equal(inputs.length, 8);
+  inputs.find((input) => input.value === "total_food").checked = false;
+  inputs.find((input) => input.value === "total_energy").checked = true;
+  root.at("family-baseline").value = "third";
+  renderExperimentLab(root, ready);
+  assert.deepEqual(experimentFamilyMetrics(root), ["alive_agents", "total_energy"]);
+  assert.equal(root.at("family-baseline").value, "third");
+  assert.match(root.at("family-scope").textContent, /baseline, challenger versus third/);
+  renderExperimentLab(root, { ...ready, busy: true, canCompare: false, canCompareFamily: false });
+  assert.equal(root.at("family-baseline").disabled, true);
+  assert.equal(root.at("compare-family").disabled, true);
+  assert.ok(inputs.every((input) => input.disabled));
+  assert.deepEqual(experimentFamilyMetrics(root), ["alive_agents", "total_energy"]);
+  for (const input of inputs) input.checked = false;
+  renderExperimentLab(root, ready);
+  assert.equal(root.at("compare-family").disabled, true, "an empty endpoint family cannot be submitted");
+});
+
+test("whole-experiment report renders the complete varied matrix and its joint inference scope", async () => {
+  const root = panel();
+  const report = comparisonFamily();
+  const controller = model({ comparisonFamily: report });
+  renderExperimentLab(root, controller);
+  const target = root.at("comparison-family");
+  assert.equal(target.hidden, false);
+  const text = target.textContent;
+  assert.match(text, /Last observed experiment report · baseline baseline/);
+  assert.match(text, /2 challenger\(s\) × 2 endpoint\(s\) · 4 comparisons/);
+  assert.match(text, /Benjamini–Hochberg correction across all 4 comparisons/);
+  assert.match(text, /nominal false-discovery threshold 0.05/);
+  assert.match(text, /intervals are individual, not simultaneous/);
+  assert.match(text, /independent seed differences symmetric/);
+  assert.match(text, /18446744073709551615/);
+  assert.match(text, /plan-abc · status generation 3/);
+  const table = target.children.find((node) => node.className === "experiment-family-table").children[0];
+  const rows = table.children[1].children;
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.map((row) => row.children.slice(0, 3).map((cell) => cell.textContent)), [
+    ["challenger", "alive_agents", "0"], ["challenger", "total_food", "1"],
+    ["third", "alive_agents", "20"], ["third", "total_food", "21"],
+  ]);
+  assert.match(text, /Paired effect denominator is zero/);
+  const download = experimentObservationExport(controller);
+  const exported = JSON.parse(await download.blob.text());
+  assert.deepEqual(exported.comparison_family, report);
+  assert.equal(exported.comparison_family.params.resampling_seed, "29779");
+  assert.doesNotMatch(await download.blob.text(), /private.invalid/);
+  renderExperimentLab(root, model());
+  assert.equal(target.hidden, true);
+  assert.equal(target.textContent, "");
+});
+
+test("one-seed family displays only descriptive cells and retained results survive control edits", () => {
+  const root = panel();
+  const report = comparisonFamily();
+  report.matched_seeds = ["11"];
+  report.inference = null;
+  for (const cell of report.comparisons) Object.assign(cell, { matched_seeds: ["11"], descriptive_only: true,
+    ci_95: null, standardized_effect: null, p_value: null, adjusted_p_value: null, significant: null });
+  const controller = model({ comparisonFamily: report });
+  renderExperimentLab(root, controller);
+  root.at("family-baseline").value = "challenger";
+  renderExperimentLab(root, controller);
+  const text = root.at("comparison-family").textContent;
+  assert.match(text, /Last observed experiment report · baseline baseline/);
+  assert.match(text, /Descriptive only/);
+  assert.doesNotMatch(text, /Raw p|Adjusted p|Server decision|Benjamini–Hochberg correction/);
 });
 
 test("single-pair comparison is descriptive and clearing it removes stale inference", () => {

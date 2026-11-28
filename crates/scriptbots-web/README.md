@@ -399,3 +399,54 @@ The same surfaces work against the connected native owner. Its HTTP endpoints ar
 `after_seq` and `limit`. Preserve decimal strings for 64-bit source identities and
 counters, and the canonical 32-character hexadecimal command ID. Request and
 response sizes, owner work, page size and browser read time are bounded.
+
+## Whole-experiment comparisons
+
+Connect to a native server and open **Matched-seed experiments**. Create or reopen
+a retained experiment with 2–8 arms, then refresh its observed status once all
+runs have completed. Under **Whole-experiment report**, choose the baseline arm and
+the endpoint metrics, review the displayed comparison scope, and press
+**Compare whole experiment**. The report compares every other declared arm with
+that baseline, using the complete common seed cohort. Each distinct matched seed
+contributes one pair; agents and repeated ticks are not independent observations.
+
+The eight available terminal metrics are `alive_agents`, `total_energy`,
+`average_energy`, `average_health`, `mean_age`, `max_age`, `max_generation`, and
+`total_food`. One request produces the complete challenger-by-metric matrix:
+up to seven challengers and eight metrics, or 56 comparisons. The native analysis
+applies one Benjamini–Hochberg correction across that whole requested matrix.
+Changing the baseline or endpoints and requesting another report defines another
+correction family; separate requests do not share a correction.
+
+Each row reports challenger minus baseline, its individual 95% interval, paired
+effect, raw and adjusted p-values, and server decision. Larger values alone do
+not imply better fitness. The report identifies the p-value procedure, number of
+sign assignments, bootstrap settings, exact seeds, plan digest, and observed
+status generation. With only one seed, it shows descriptive differences and
+explicitly unavailable inference. The nominal false-discovery threshold does not
+remove the dependence introduced by shared controls; the intervals are individual,
+not simultaneous. Sign-flip inference assumes independent seed differences that
+are symmetric about zero under the null.
+
+The existing **Paired endpoint comparison** still compares two completed arms and
+one metric through `POST /api/v1/experiments/{id}/compare`. The whole-experiment
+view makes one read-only request to
+`POST /api/v1/experiments/{id}/compare-family`, with `baseline_variant`,
+`challenger_variants`, and `metrics`. It accepts only a complete response with the
+requested arm and metric order and common experiment, plan, generation, endpoint,
+and exact seed provenance. It also checks that the reported adjusted p-values
+agree with the declared joint correction. The 4 KiB request and 256 KiB response
+limits apply alongside the existing connection, owner-session, and timeout guards.
+
+Editing the controls leaves the **last observed** report labelled with its own
+baseline and scope. Failed retries preserve that observation; a different source
+or observed status generation clears it. **Export browser observation JSON**
+includes the observed status, paired comparison, and complete family report, plus
+the matching admitted request when this tab still retains it. The export preserves
+full-width seeds as decimal strings and is separate from the server's run bundles.
+
+Official DSR JavaScript module tests and syntax checks cover the family protocol,
+controller, view, export, and transport, including the maximum matrix and stale
+source rejection. This is module-level validation with controlled responses and
+DOM doubles; it does not establish a packaged-browser/WASM end-to-end run or close
+the separate browser qualification requirements above.

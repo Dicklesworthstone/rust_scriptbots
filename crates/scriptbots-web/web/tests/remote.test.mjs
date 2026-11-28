@@ -2196,6 +2196,35 @@ test("cohort transport keeps exact u64 seeds, unchanged retry bytes and the full
   } finally { globalThis.fetch = original; }
 });
 
+test("whole-experiment transport sends one bounded family with exact source and seed metadata", async () => {
+  const original = globalThis.fetch, requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: new URL(url), ...options });
+    return new Response('{"matched_seeds":[9007199254740993,18446744073709551615],"params":{"resampling_seed":18446744073709551615}}');
+  };
+  try {
+    const { client, sessionId } = experimentTransport();
+    const spec = { baseline_variant: "control", challenger_variants: ["treatment", "third"], metrics: ["total_food", "alive_agents"] };
+    const response = await client.compareExperimentFamily("cohort.example", { sessionId, ...spec });
+    assert.deepEqual(response.matched_seeds, ["9007199254740993", "18446744073709551615"]);
+    assert.equal(response.params.resampling_seed, "18446744073709551615");
+    assert.equal(requests[0].method, "POST");
+    assert.equal(requests[0].url.pathname, "/prefix/api/v1/experiments/cohort.example/compare-family");
+    assert.equal(requests[0].headers["X-ScriptBots-Session"], sessionId);
+    assert.equal(requests[0].credentials, "omit");
+    assert.deepEqual(JSON.parse(requests[0].body), spec);
+    for (const change of [{ baseline_variant: "../control" }, { challenger_variants: ["control"] },
+      { challenger_variants: Array.from({ length: 8 }, (_, index) => "arm" + index) },
+      { challenger_variants: ["treatment", "treatment"] }, { metrics: [] }, { metrics: ["fitness"] },
+      { metrics: ["total_food", "total_food"] }, { sessionId: "7" }]) {
+      await assert.rejects(client.compareExperimentFamily("cohort.example", { sessionId, ...spec, ...change }));
+    }
+    assert.equal(requests.length, 1, "invalid family input never reaches the host");
+    globalThis.fetch = async () => new Response(' '.repeat(256 * 1024 + 1));
+    await assert.rejects(client.compareExperimentFamily("cohort.example", { sessionId, ...spec }), /bound|large|limit/i);
+  } finally { globalThis.fetch = original; }
+});
+
 test("owner HTTP requests refuse malformed or overflowing sessions before any fetch", async () => {
   const original = globalThis.fetch;
   let calls = 0;

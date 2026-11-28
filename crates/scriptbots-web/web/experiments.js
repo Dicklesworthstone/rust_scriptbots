@@ -4,6 +4,7 @@ import { exactIdentity } from "./inspector.js";
 import { interventionRequestId } from "./interventions.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest, validateExperimentCatalog, validateExperimentStatus,
   validateExperimentComparison, validateExperimentRunArtifacts, experimentRunArtifactPath,
+  prepareExperimentComparisonFamilyRequest, validateExperimentComparisonFamily,
   experimentCanResume } from "./experiment-protocol.js";
 
 export const EXPERIMENT_PAGE_SIZE = 12;
@@ -237,9 +238,9 @@ function verifyBundleIndex(files, inventory) {
 
 /** One in-flight operation and one exact uncertain creation request per observed source. */
 export class ExperimentController {
-  constructor({ list, create, status, cancel, resume, retryFailed, compare, artifacts, download, onChange = () => {},
+  constructor({ list, create, status, cancel, resume, retryFailed, compare, compareFamily, artifacts, download, onChange = () => {},
     id = interventionRequestId, now = () => performance.now(), tabStorage }) {
-    this.services = { list, create, status, cancel, resume, retryFailed, compare, artifacts, download };
+    this.services = { list, create, status, cancel, resume, retryFailed, compare, compareFamily, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
@@ -258,6 +259,7 @@ export class ExperimentController {
     this.creation = null;
     this.failedRetry = null;
     this.comparison = null;
+    this.comparisonFamily = null;
     this.artifactRunId = null;
     this.runArtifacts = null;
     this.selectedArtifact = null;
@@ -289,6 +291,9 @@ export class ExperimentController {
     && this.selected?.failed_runs > 0
     && ["stopped", "cancelled", "failed"].includes(this.selected.status); }
   get canCompare() { return this.canOperate && completedVariants(this.selected).size >= 2; }
+  get comparisonVariants() { return [...new Set(this.selected?.runs.map((run) => run.variant_id) ?? [])]; }
+  get canCompareFamily() { return this.canCompare && this.selected.status === "completed"
+    && this.comparisonVariants.length <= EXPERIMENT_LIMITS.maxComparisonChallengers + 1; }
   get completedRuns() { return this.selected?.runs.filter((run) => run.state === "completed") ?? []; }
   get canReadArtifacts() { return this.canOperate && this.completedRuns.some((run) => run.run_id === this.artifactRunId); }
   get canDownloadBundle() { return this.canReadArtifacts && this.runArtifacts?.run.run_id === this.artifactRunId; }
@@ -426,6 +431,7 @@ export class ExperimentController {
       return Promise.resolve(null);
     }
     this.comparison = null;
+    this.comparisonFamily = null;
     return this.submitCreation();
   }
 
@@ -485,6 +491,10 @@ export class ExperimentController {
     if (this.comparison && (this.comparison.experiment_id !== checked.experiment_id
         || this.comparison.plan_digest !== checked.plan_digest || this.comparison.status_generation !== checked.generation)) {
       this.comparison = null;
+    }
+    if (this.comparisonFamily && (this.comparisonFamily.experiment_id !== checked.experiment_id
+        || this.comparisonFamily.plan_digest !== checked.plan_digest || this.comparisonFamily.status_generation !== checked.generation)) {
+      this.comparisonFamily = null;
     }
     this.selected = copy(checked);
     if (!previous || !this.completedRuns.some((run) => run.run_id === this.artifactRunId)) {
@@ -576,6 +586,31 @@ export class ExperimentController {
   }
 
   clearComparison() { this.comparison = null; this.emit(); }
+
+  compareFamily({ baselineVariant, metrics }) {
+    if (!this.canCompareFamily) return Promise.resolve(null);
+    const status = this.selected;
+    let spec;
+    try {
+      if (!this.comparisonVariants.includes(baselineVariant)) throw new Error("Choose a baseline from this completed experiment.");
+      spec = prepareExperimentComparisonFamilyRequest({ baseline_variant: baselineVariant,
+        challenger_variants: this.comparisonVariants.filter((id) => id !== baselineVariant), metrics });
+    } catch (error) {
+      this.notice = "Experiment comparison refused before submission: " + errorText(error);
+      this.emit();
+      return Promise.resolve(null);
+    }
+    const request = copy({ sessionId: this.source.sessionId, experimentId: status.experiment_id, ...spec });
+    this.notice = "The host is verifying every selected endpoint and analyzing one complete comparison family. Any earlier report remains the last observed result.";
+    return this.run("Experiment family comparison unavailable", (signal) => this.services.compareFamily(request, signal), (value) => {
+      this.comparisonFamily = validateExperimentComparisonFamily(value, { status,
+        baselineVariant: spec.baseline_variant, challengerVariants: spec.challenger_variants, metrics: spec.metrics });
+      this.notice = this.comparisonFamily.inference === null
+        ? "Completed experiment report loaded. One matched seed supports descriptive differences only."
+        : "Completed experiment report loaded. Every arm and endpoint shares one server-computed Benjamini–Hochberg correction family.";
+      return this.comparisonFamily;
+    });
+  }
 
   selectArtifactRun(runId) {
     if (!this.canOperate || !this.completedRuns.some((run) => run.run_id === runId)) return false;
