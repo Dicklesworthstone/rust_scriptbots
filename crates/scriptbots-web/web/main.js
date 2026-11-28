@@ -13,7 +13,8 @@ import { NarrativeController, renderNarrative, renderNarrativeSource } from "./n
 import { validateContinuationBrains, validateLaunchInfo, launchInfoText, renderBuildComparison } from "./recipes.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment } from "./checkpoint-lab.js";
 import { ExperimentController } from "./experiments.js";
-import { initializeExperimentArmEditor, initializeExperimentSweepEditor, readExperimentForm, renderExperimentLab,
+import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initializeExperimentPlanEditor,
+  readExperimentForm, renderExperimentLab,
   experimentObservationExport } from "./experiment-view.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
@@ -213,6 +214,9 @@ const experimentFormError = document.getElementById("experiment-form-error");
 if (experimentForm) {
   initializeExperimentArmEditor(experimentForm);
   initializeExperimentSweepEditor(experimentForm);
+  initializeExperimentPlanEditor(experimentForm, {
+    saveDownload: (download) => saveExperimentDownload(() => download),
+  });
 }
 let experimentExportUrl = null;
 let experimentDownloadUrl = null;

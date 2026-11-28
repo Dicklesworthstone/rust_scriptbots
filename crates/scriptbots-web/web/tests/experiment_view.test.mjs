@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readExperimentForm, renderExperimentLab, experimentObservationExport, initializeExperimentArmEditor,
-  initializeExperimentSweepEditor, replaceExperimentForm } from "../experiment-view.js";
-import { EXPERIMENT_SWEEP_PARAMETERS, prepareExperimentRequest } from "../experiment-protocol.js";
+  initializeExperimentSweepEditor, initializeExperimentPlanEditor, replaceExperimentForm } from "../experiment-view.js";
+import { EXPERIMENT_LIMITS, EXPERIMENT_SWEEP_PARAMETERS, prepareExperimentRequest,
+  createExperimentSweep, serializeExperimentPlan, parseExperimentPlan } from "../experiment-protocol.js";
 
 class Element {
   constructor(ownerDocument, tag = "div") {
@@ -17,6 +18,13 @@ class Element {
     this.parentNode = null;
     this.listeners = new Map();
   }
+  // Model the browser textarea value algorithm relevant to imported CRLF JSON.
+  // This harness still exercises controller/DOM contracts, not a live browser.
+  set value(value) {
+    const text = String(value);
+    this._value = this.tagName === "textarea" ? text.replace(/\r\n?/g, "\n") : text;
+  }
+  get value() { return this._value ?? ""; }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map((child) => child.textContent).join(" "); }
   set innerHTML(_) { throw new Error("Untrusted experiment data must use textContent."); }
@@ -107,6 +115,359 @@ function sweepForm(changes = {}) {
   root.at("values").value = "0.001, 0.003, 0.01";
   return root;
 }
+
+function planTimers() {
+  let serial = 0;
+  const pending = new Map();
+  return {
+    setTimer(callback, milliseconds) {
+      const id = ++serial;
+      pending.set(id, { callback, milliseconds });
+      return id;
+    },
+    clearTimer(id) { pending.delete(id); },
+    get size() { return pending.size; },
+    expire() {
+      assert.equal(pending.size, 1, "exactly one selected file has a deadline");
+      const [id, timer] = pending.entries().next().value;
+      assert.equal(timer.milliseconds, 10_000);
+      pending.delete(id);
+      timer.callback();
+    },
+  };
+}
+
+function planDeferred() {
+  let resolve, reject;
+  const promise = new Promise((accept, refuse) => { resolve = accept; reject = refuse; });
+  return { promise, resolve, reject };
+}
+
+function planForm(changes = {}, options = {}) {
+  const root = form(changes);
+  root.downloads = [];
+  root.timers = planTimers();
+  root.plan = initializeExperimentPlanEditor(root, {
+    saveDownload: async (output) => { root.downloads.push(output); },
+    setTimer: root.timers.setTimer, clearTimer: root.timers.clearTimer, ...options,
+  });
+  root.at = (name) => root.querySelector("#experiment-plan-" + name);
+  return root;
+}
+
+function rawPlanDraft(root) {
+  return {
+    fields: Object.fromEntries(["id", "description", "seeds", "ticks", "concurrency"]
+      .map((name) => [name, root.querySelector("#experiment-" + name).value])),
+    arms: cards(root).map((card) => Object.fromEntries(["id", "family", "config", "schedule"]
+      .map((name) => [name, armField(card, name).value]))),
+  };
+}
+
+function portablePlanFixture(description = "  Shared Δ climate study 🌿  ") {
+  return {
+    experiment_id: "imported-lab", description,
+    seeds: ["9007199254740993", "18446744073709551615"], ticks_per_run: 500, max_concurrency: 2,
+    variants: [
+      { variant_id: "control", brain_family: "mlp.baseline",
+        config_overrides: { population_minimum: 20, food_growth_rate: 0.02 },
+        interventions: [
+          { tick: 25, set: { food_growth_rate: 0.03 } },
+          { tick: 25, set: { food_growth_rate: 0.01 } },
+        ] },
+      { variant_id: "challenger", brain_family: "dwraon.baseline",
+        config_overrides: { population_minimum: 20, food_growth_rate: 0.04 }, interventions: [] },
+    ],
+  };
+}
+
+function planBuffer(source) { return new TextEncoder().encode(source).buffer; }
+
+test("portable download retains the exact-seed expanded matrix without submitting a request", async () => {
+  const root = planForm({ seeds: "9007199254740993, 18446744073709551615", description: "  Climate controls  " });
+  const expanded = createExperimentSweep(readExperimentForm(root), {
+    variantId: "baseline", parameter: "food_growth_rate", values: [0, 0.01, 0.04],
+  });
+  replaceExperimentForm(root, expanded);
+  const before = rawPlanDraft(root);
+  let submissions = 0;
+  root.addEventListener("submit", () => { submissions += 1; });
+  assert.equal(initializeExperimentPlanEditor(root), root.plan);
+  for (const name of ["save", "preview", "apply", "cancel"]) assert.equal(root.at(name).type, "button");
+  assert.equal(await root.plan.exportDraft(), true);
+  assert.equal(root.downloads.length, 1);
+  assert.equal(root.downloads[0].filename, "scriptbots-experiment-plan.json");
+  assert.equal(root.downloads[0].blob.type, "application/json;charset=utf-8");
+  const source = await root.downloads[0].blob.text();
+  assert.match(source, /"seeds":\[9007199254740993,18446744073709551615\]/);
+  assert.deepEqual(parseExperimentPlan(source), expanded);
+  assert.doesNotMatch(source, /"idempotency_key"|"session_id"|"endpoint"|"status"/);
+  assert.deepEqual(rawPlanDraft(root), before);
+  assert.equal(root.at("save").disabled, false);
+  assert.equal(submissions, 0);
+  assert.match(root.at("status").textContent, /does not submit runs/);
+});
+
+test("portable review shows complete inputs and only explicit apply replaces an unfinished draft", () => {
+  const root = planForm({ description: "Unfinished original" });
+  armField(cards(root)[0], "config").value = '{"unfinished":';
+  const before = rawPlanDraft(root), originalCards = [...cards(root)];
+  const plan = portablePlanFixture('<img src=x onerror="never executed">');
+  const source = serializeExperimentPlan(plan);
+  root.at("json").value = source;
+  let submissions = 0;
+  root.addEventListener("submit", () => { submissions += 1; });
+  root.at("preview").click();
+  assert.deepEqual(rawPlanDraft(root), before);
+  assert.deepEqual(cards(root), originalCards);
+  assert.equal(root.at("review").hidden, false);
+  assert.equal(root.at("apply").disabled, false);
+  const preview = root.at("review").textContent;
+  assert.match(preview, /2 arms × 2 seeds = 4 planned runs.*500 ticks.*concurrency 2/);
+  assert.match(preview, /9007199254740993, 18446744073709551615/);
+  assert.match(preview, /Proposed experiment ID: imported-lab/);
+  assert.match(preview, /mlp\.baseline[\s\S]*"food_growth_rate": 0\.02[\s\S]*"population_minimum": 20/);
+  assert.ok(preview.indexOf("0.03") >= 0 && preview.indexOf("0.01") > preview.indexOf("0.03"),
+    "simultaneous changes retain their authored order");
+  assert.match(preview, /<img src=x onerror="never executed">/);
+  root.at("apply").click();
+  const restored = readExperimentForm(root);
+  assert.equal(restored.description, plan.description);
+  assert.equal(restored.experiment_id, plan.experiment_id);
+  assert.deepEqual(restored.seeds, plan.seeds);
+  assert.equal(restored.ticks_per_run, 500);
+  assert.deepEqual(restored.variants[0].config_overrides, plan.variants[0].config_overrides);
+  assert.deepEqual(restored.variants[0].interventions, plan.variants[0].interventions);
+  assert.equal(root.at("review").hidden, true);
+  assert.equal(root.at("apply").disabled, true);
+  assert.match(root.at("status").textContent, /Plan loaded.*Existing requests and runs are unchanged/);
+  assert.equal(submissions, 0);
+});
+
+test("portable apply refuses raw edits, structural changes and changed source text after review", () => {
+  const edits = [
+    (root) => { root.querySelector("#experiment-ticks").value = "0200"; },
+    (root) => { armField(cards(root)[0], "config").value += " "; },
+    (root) => { root.editor.moveArm(0, 1); },
+    (root) => { root.editor.addArm(); },
+    (root) => { root.at("json").value += " "; },
+    (root) => { root.at("json").value += "\n"; root.at("json").fire("input"); },
+  ];
+  for (const edit of edits) {
+    const root = planForm();
+    root.at("json").value = serializeExperimentPlan(portablePlanFixture());
+    assert.equal(root.plan.previewText(), true);
+    edit(root);
+    const edited = rawPlanDraft(root);
+    assert.equal(root.plan.apply(), false);
+    assert.deepEqual(rawPlanDraft(root), edited);
+    assert.equal(root.at("apply").disabled, true);
+    assert.equal(root.at("review").hidden, true);
+  }
+  const root = planForm();
+  root.at("json").value = serializeExperimentPlan(portablePlanFixture());
+  assert.equal(root.plan.previewText(), true);
+  root.querySelector("#experiment-description").value = "changed through an input event";
+  root.querySelector("#experiment-description").fire("input");
+  assert.equal(root.at("apply").disabled, true);
+  assert.match(root.at("status").textContent, /draft or plan text changed/);
+});
+
+test("portable file admission refuses byte bounds, invalid UTF-8 and changed sizes before draft mutation", async () => {
+  const root = planForm();
+  const before = rawPlanDraft(root);
+  let readCalls = 0;
+  for (const size of [0, -1, 1.5, NaN, EXPERIMENT_LIMITS.maxPlanBytes + 1]) {
+    assert.equal(await root.plan.loadFile({ size, arrayBuffer: async () => { readCalls += 1; return new ArrayBuffer(0); } }), false);
+    assert.deepEqual(rawPlanDraft(root), before);
+    assert.equal(root.timers.size, 0);
+  }
+  assert.equal(readCalls, 0, "invalid metadata is refused before file reading");
+  const source = serializeExperimentPlan(portablePlanFixture());
+  const bytes = planBuffer(source);
+  const invalid = [
+    [{ size: bytes.byteLength + 1, arrayBuffer: async () => bytes }, /size changed/],
+    [{ size: bytes.byteLength, arrayBuffer: async () => new Uint8Array(bytes) }, /size changed/],
+    [{ size: 2, arrayBuffer: async () => Uint8Array.of(0xc3, 0x28).buffer }, /valid UTF-8/],
+    [{ size: 4, arrayBuffer: async () => Uint8Array.of(0xf0, 0x28, 0x8c, 0xbc).buffer }, /valid UTF-8/],
+  ];
+  for (const [file, error] of invalid) {
+    assert.equal(await root.plan.loadFile(file), false);
+    assert.match(root.at("status").textContent, error);
+    assert.deepEqual(rawPlanDraft(root), before);
+    assert.equal(root.at("apply").disabled, true);
+    assert.equal(root.at("cancel").disabled, true);
+    assert.equal(root.timers.size, 0);
+  }
+  assert.equal(await root.plan.loadFile(new Blob([source])), true);
+  assert.equal(root.at("apply").disabled, false);
+  assert.deepEqual(rawPlanDraft(root), before);
+});
+
+test("the newest portable file read wins and stale success or failure cannot erase its review", async () => {
+  for (const lateOutcome of ["success", "failure"]) {
+    const root = planForm();
+    const oldSource = serializeExperimentPlan(portablePlanFixture("Old file"));
+    const newSource = serializeExperimentPlan(portablePlanFixture("Newest file"));
+    const old = planDeferred(), fresh = planDeferred();
+    const olderRead = root.plan.loadFile({ size: planBuffer(oldSource).byteLength, arrayBuffer: () => old.promise });
+    await Promise.resolve();
+    const newerRead = root.plan.loadFile({ size: planBuffer(newSource).byteLength, arrayBuffer: () => fresh.promise });
+    await Promise.resolve();
+    fresh.resolve(planBuffer(newSource));
+    assert.equal(await newerRead, true);
+    assert.equal(await olderRead, false);
+    const reviewed = root.at("review").textContent, message = root.at("status").textContent;
+    if (lateOutcome === "success") old.resolve(planBuffer(oldSource));
+    else old.reject(new Error("late old-file failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(root.at("review").textContent, reviewed);
+    assert.equal(root.at("status").textContent, message);
+    assert.match(reviewed, /Newest file/);
+    assert.equal(root.at("apply").disabled, false);
+    assert.equal(root.timers.size, 0);
+    assert.equal(root.plan.apply(), true);
+    assert.equal(readExperimentForm(root).description, "Newest file");
+  }
+});
+
+test("portable file reads cannot overwrite edits made during reading and a later read can recover", async () => {
+  for (const edit of [
+    (root) => { armField(cards(root)[0], "config").value = '{"unfinished":'; },
+    (root) => { root.querySelector("#experiment-description").value = "Manual edit"; root.fire("input"); },
+    (root) => { root.at("json").value = "unfinished replacement text"; root.at("json").fire("input"); },
+  ]) {
+    const root = planForm();
+    const source = serializeExperimentPlan(portablePlanFixture());
+    const delayed = planDeferred();
+    const reading = root.plan.loadFile({ size: planBuffer(source).byteLength, arrayBuffer: () => delayed.promise });
+    await Promise.resolve();
+    edit(root);
+    const edited = rawPlanDraft(root);
+    delayed.resolve(planBuffer(source));
+    assert.equal(await reading, false);
+    assert.deepEqual(rawPlanDraft(root), edited);
+    assert.equal(root.at("apply").disabled, true);
+    assert.equal(root.at("cancel").disabled, true);
+    assert.equal(root.timers.size, 0);
+    assert.match(root.at("status").textContent, /editor changed/);
+    assert.equal(await root.plan.loadFile(new Blob([source])), true);
+    assert.deepEqual(rawPlanDraft(root), edited, "a new review still does not replace the edited draft");
+    assert.equal(root.plan.apply(), true);
+    assert.deepEqual(readExperimentForm(root).seeds, portablePlanFixture().seeds);
+  }
+});
+
+test("portable file deadlines and explicit cancellation fence late reads and allow recovery", async () => {
+  for (const stop of ["timeout", "cancel", "pasted-preview"]) {
+    const root = planForm();
+    const source = serializeExperimentPlan(portablePlanFixture());
+    const delayed = planDeferred();
+    const before = rawPlanDraft(root);
+    const reading = root.plan.loadFile({ size: planBuffer(source).byteLength, arrayBuffer: () => delayed.promise });
+    await Promise.resolve();
+    assert.equal(root.timers.size, 1);
+    assert.equal(root.at("cancel").disabled, false);
+    if (stop === "timeout") root.timers.expire();
+    else if (stop === "cancel") root.at("cancel").click();
+    else {
+      root.at("json").value = source;
+      assert.equal(root.plan.previewText(), true);
+    }
+    assert.equal(await reading, false);
+    const message = root.at("status").textContent;
+    if (stop === "timeout") assert.match(message, /exceeded ten seconds/);
+    if (stop === "cancel") assert.match(message, /cancelled/);
+    delayed.resolve(planBuffer(serializeExperimentPlan(portablePlanFixture("Stale file"))));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(root.at("status").textContent, message);
+    assert.deepEqual(rawPlanDraft(root), before);
+    assert.equal(root.at("cancel").disabled, true);
+    assert.equal(root.timers.size, 0);
+    if (stop === "pasted-preview") assert.equal(root.at("apply").disabled, false);
+    else {
+      assert.equal(root.at("apply").disabled, true);
+      assert.equal(await root.plan.loadFile(new Blob([source])), true);
+    }
+    assert.equal(root.plan.apply(), true);
+    assert.equal(readExperimentForm(root).description, portablePlanFixture().description);
+  }
+});
+
+test("portable export guards concurrent downloads, reports failure and recovers without changing edits", async () => {
+  const first = planDeferred(), outputs = [];
+  let calls = 0;
+  const root = planForm({}, { saveDownload: (output) => {
+    outputs.push(output);
+    calls += 1;
+    return calls === 1 ? first.promise : Promise.resolve();
+  } });
+  const before = rawPlanDraft(root);
+  const exporting = root.plan.exportDraft();
+  assert.equal(root.at("save").disabled, true);
+  assert.equal(await root.plan.exportDraft(), false);
+  assert.equal(calls, 1);
+  root.querySelector("#experiment-description").value = "Edited during download";
+  const edited = rawPlanDraft(root);
+  first.reject(new Error("download destination unavailable"));
+  assert.equal(await exporting, false);
+  assert.match(root.at("status").textContent, /Plan export unavailable.*download destination unavailable/);
+  assert.equal(root.at("save").disabled, false);
+  assert.deepEqual(rawPlanDraft(root), edited);
+  assert.equal(parseExperimentPlan(await outputs[0].blob.text()).description, before.fields.description || null);
+  assert.equal(await root.plan.exportDraft(), true);
+  assert.equal(calls, 2);
+  assert.equal(parseExperimentPlan(await outputs[1].blob.text()).description, "Edited during download");
+  armField(cards(root)[0], "config").value = '{"unfinished":';
+  assert.equal(await root.plan.exportDraft(), false);
+  assert.equal(calls, 2, "invalid drafts never call the download boundary");
+  assert.equal(root.at("save").disabled, false);
+});
+
+test("Windows-formatted portable files review and apply against normalized textarea text", async () => {
+  const root = planForm();
+  const plan = portablePlanFixture();
+  const source = serializeExperimentPlan(plan).replace(',"draft":', ',\r\n"draft":').replace(/\n$/, "\r\n");
+  assert.match(source, /\r\n/);
+  assert.equal(await root.plan.loadFile(new Blob([source], { type: "application/json" })), true);
+  assert.doesNotMatch(root.at("json").value, /\r/);
+  assert.equal(root.at("apply").disabled, false);
+  assert.equal(root.plan.apply(), true);
+  const restored = readExperimentForm(root);
+  assert.equal(restored.description, plan.description);
+  assert.deepEqual(restored.seeds, plan.seeds);
+  assert.deepEqual(restored.variants[0].interventions, plan.variants[0].interventions);
+  assert.equal(root.timers.size, 0);
+});
+
+test("pasted portable schema, authority and byte errors invalidate old review and preserve unfinished inputs", () => {
+  const source = serializeExperimentPlan(portablePlanFixture());
+  for (const invalid of [
+    "{",
+    source.replace("scriptbots.browser-experiment-plan.v1", "scriptbots.browser-experiment-plan.v2"),
+    source.replace('"draft":{', '"draft":{"idempotency_key":"old-admission",'),
+    " ".repeat(EXPERIMENT_LIMITS.maxPlanBytes + 1),
+    "€".repeat(Math.floor(EXPERIMENT_LIMITS.maxPlanBytes / 3) + 1),
+  ]) {
+    const root = planForm();
+    armField(cards(root)[0], "schedule").value = "[";
+    const before = rawPlanDraft(root);
+    root.at("json").value = source;
+    assert.equal(root.plan.previewText(), true);
+    root.at("json").value = invalid;
+    assert.equal(root.plan.previewText(), false);
+    assert.equal(root.at("apply").disabled, true);
+    assert.equal(root.at("review").hidden, true);
+    assert.deepEqual(rawPlanDraft(root), before);
+    assert.ok(root.at("status").textContent.length > 0);
+    root.at("json").value = source;
+    assert.equal(root.plan.previewText(), true);
+    assert.equal(root.plan.apply(), true);
+    assert.deepEqual(readExperimentForm(root).seeds, portablePlanFixture().seeds);
+  }
+});
 
 test("sweep authoring previews the matched matrix without editing or submitting a request", () => {
   const root = sweepForm({ seeds: "11, 18446744073709551615" });

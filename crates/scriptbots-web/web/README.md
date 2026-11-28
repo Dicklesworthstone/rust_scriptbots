@@ -400,6 +400,32 @@ initial overrides; it does not start from the current canvas or a checkpoint.
    an eligible stopped batch. Closing the panel stops browser reads and leaves
    the host's experiment lifecycle under its existing owner.
 
+For a controlled ecological sweep, open **Create a numeric parameter sweep**,
+choose a template arm and one coefficient, and enter two to eight values.
+**Preview sweep** shows the expanded matrix before **Replace arms with this sweep**
+installs it. Each arm keeps the template's family, other overrides and ordered
+schedule, and all arms use the same exact seeds. Values that become equal at
+the runner's f32 precision and tick-zero schedules that erase the treatment
+are refused. The guarded undo restores the prior draft only while the expanded
+draft remains unchanged. These actions edit the draft without submitting runs.
+
+**Save or open an experiment plan** downloads the current valid draft as
+`scriptbots-experiment-plan.json`. The versioned JSON preserves the expanded
+arm matrix, exact unsigned 64-bit seeds, overrides, ordered schedules, horizon,
+concurrency, description and proposed experiment ID. Open a saved file or paste
+its JSON, inspect the complete review, then explicitly select **Replace draft
+with reviewed plan**. Review remains available when the existing draft is
+unfinished. Editing either the draft or the reviewed JSON requires a new review
+before replacement. File reads are bounded to 66,560 bytes and ten seconds;
+**Cancel file read** releases a stalled read without changing the draft.
+
+A plan has no endpoint, owner session, admission key, observed status or results.
+Import and export leave running experiments and any retained unconfirmed launch
+request intact. A proposed experiment ID is retained; choose a new ID in the
+loaded draft when creating a separate experiment. Fresh worlds still depend on
+the receiving host's defaults and founder policy. This authored-input artifact
+is not a saved world checkpoint or a cross-build replay guarantee.
+
 Before submitting, the tab saves the original seed tokens, configuration,
 schedule and idempotency key for the connected endpoint and owner session.
 After a reload, reconnect to that endpoint and session and select **Retry exact

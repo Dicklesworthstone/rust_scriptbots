@@ -6,6 +6,7 @@ import {
   validateExperimentComparison, validateExperimentIdentifier, experimentCanResume,
   validateExperimentRunArtifacts, experimentRunArtifactPath,
   EXPERIMENT_SWEEP_PARAMETERS, createExperimentSweep,
+  EXPERIMENT_PLAN_SCHEMA, serializeExperimentPlan, parseExperimentPlan,
 } from "../experiment-protocol.js";
 
 const hash = (letter) => letter.repeat(64);
@@ -154,6 +155,168 @@ test("sweeps refuse tick-zero replacement but retain later and unrelated schedul
   const before = clone(draft);
   assert.throws(() => createExperimentSweep(draft, specification), /tick-zero intervention/);
   assert.deepEqual(draft, before);
+});
+
+test("portable plans retain ordered full drafts and exact u64 seeds without admission authority", () => {
+  const draft = draftFixture();
+  draft.description = "  Regrowth and movement at shared seeds  ";
+  draft.seeds = [largestSeed, "9007199254740993", "0"];
+  draft.variants.reverse();
+  draft.variants[0].brain_family = "neuroflow";
+  draft.variants[0].config_overrides = { food_growth_rate: 0.02, population_minimum: 20,
+    terrain: { climate: "temperate", enabled: true } };
+  draft.variants[0].interventions = [
+    { tick: 0, set: { movement_drain: 0.01 } },
+    { tick: 10, set: { food_growth_rate: 0.07 } },
+    { tick: 10, set: { food_growth_rate: 0.03 } },
+  ];
+  const before = clone(draft);
+  const source = serializeExperimentPlan(draft);
+  const restored = parseExperimentPlan(source);
+  assert.deepEqual(draft, before);
+  assert.match(source, /"seeds":\[18446744073709551615,9007199254740993,0\]/);
+  assert.equal(JSON.parse(source).schema, EXPERIMENT_PLAN_SCHEMA);
+  assert.deepEqual(Object.keys(JSON.parse(source)), ["schema", "draft"]);
+  assert.deepEqual(restored.seeds, before.seeds);
+  assert.equal(restored.description, before.description);
+  assert.equal(restored.experiment_id, before.experiment_id);
+  assert.equal(restored.ticks_per_run, before.ticks_per_run);
+  assert.equal(restored.max_concurrency, before.max_concurrency);
+  assert.deepEqual(restored.variants.map((arm) => arm.variant_id), ["treatment", "control"]);
+  assert.equal(restored.variants[0].brain_family, "ml.neuroflow");
+  assert.deepEqual(restored.variants[0].config_overrides, before.variants[0].config_overrides);
+  assert.deepEqual(restored.variants[0].interventions, before.variants[0].interventions);
+  assert.equal(serializeExperimentPlan(restored), source);
+  assert.equal(Object.hasOwn(restored, "idempotency_key"), false);
+  assert.ok(Object.isFrozen(restored));
+  assert.ok(Object.isFrozen(restored.seeds));
+  assert.ok(Object.isFrozen(restored.variants[0].config_overrides.terrain));
+  assert.ok(Object.isFrozen(restored.variants[0].interventions[1].set));
+  draft.variants[0].interventions[1].set.food_growth_rate = 0.8;
+  assert.equal(restored.variants[0].interventions[1].set.food_growth_rate, 0.07);
+  assert.match(prepareExperimentRequest({ ...restored, idempotency_key: "only-on-explicit-launch" }).body,
+    /"seeds":\[18446744073709551615,9007199254740993,0\]/);
+});
+
+test("portable plans store expanded sweep arms rather than an executable sweep recipe", () => {
+  const expanded = createExperimentSweep(draftFixture(), {
+    variantId: "control", parameter: "food_growth_rate", values: [0, 0.02, 0.05, 0.1],
+  });
+  const source = serializeExperimentPlan(expanded);
+  assert.deepEqual(parseExperimentPlan(source), expanded);
+  const envelope = JSON.parse(source);
+  assert.equal(Object.hasOwn(envelope, "sweep"), false);
+  assert.deepEqual(envelope.draft.variants.map((arm) => arm.config_overrides.food_growth_rate), [0, 0.02, 0.05, 0.1]);
+  const changed = source.replace('"draft":{', '"draft":{"sweep":{"parameter":"food_growth_rate","values":[0,1]},');
+  assert.throws(() => parseExperimentPlan(changed), /draft.*unsupported fields/);
+});
+
+test("portable plan seed parsing is scoped and leaves ordinary nested configuration JSON intact", () => {
+  const draft = draftFixture();
+  // These are protocol-preservation fixtures, not a claim that an owner's
+  // ecological configuration accepts these deliberately generic field names.
+  draft.variants[0].config_overrides = {
+    seed: "opaque authored value", seeds: [1, 2], matched_seeds: [3, 4],
+    nested: { seed: 0.25, seeds: ["one", "two"], deeper: { seed: null } },
+  };
+  draft.variants[0].interventions = [{ tick: 0, set: { nested: { seed: 0.5 } } }];
+  const restored = parseExperimentPlan(serializeExperimentPlan(draft));
+  assert.deepEqual(restored.variants[0].config_overrides, draft.variants[0].config_overrides);
+  assert.deepEqual(restored.variants[0].interventions, draft.variants[0].interventions);
+  assert.deepEqual(restored.seeds, ["7", largestSeed]);
+  assert.throws(() => parseExperimentJson('{"seeds":["7"]}'), /unsigned JSON integers/);
+  assert.throws(() => parseExperimentJson('{"nested":{"seed":"7"}}'), /unsigned JSON integers/);
+  assert.deepEqual([...parseExperimentJson('{"nested":{"seeds":[18446744073709551615]}}').nested.seeds], [largestSeed]);
+});
+
+test("portable plans refuse unknown schema and owner or result authority at every record boundary", () => {
+  const original = JSON.parse(serializeExperimentPlan({ ...draftFixture(), seeds: ["7", "11"] }));
+  const defects = [
+    (plan) => { plan.schema = "scriptbots.browser-experiment-plan.v2"; },
+    (plan) => { delete plan.schema; },
+    (plan) => { delete plan.draft; },
+    (plan) => { plan.draft = []; },
+    (plan) => { plan.draft.variants[0].command_id = "old-command"; },
+    (plan) => { plan.draft.variants[0].interventions = [{ tick: 1, set: { food_growth_rate: 0.2 }, applied: true }]; },
+  ];
+  for (const name of ["idempotency_key", "endpoint", "session_id", "plan_digest", "status", "admission", "result"]) {
+    defects.push((plan) => { plan[name] = "untrusted-authority"; });
+    defects.push((plan) => { plan.draft[name] = "untrusted-authority"; });
+    assert.throws(() => serializeExperimentPlan({ ...draftFixture(), [name]: "untrusted-authority" }), /draft.*unsupported fields/);
+  }
+  for (const change of defects) {
+    const plan = clone(original);
+    change(plan);
+    assert.throws(() => parseExperimentPlan(JSON.stringify(plan)), /Experiment refused/);
+  }
+  assert.throws(() => serializeExperimentPlan(requestFixture()), /draft.*unsupported fields/);
+});
+
+test("portable plan parsing refuses duplicate fields, malformed seeds and unsafe nested JSON", () => {
+  const source = serializeExperimentPlan(draftFixture());
+  const defects = [
+    source.replace('"schema":', '"schema":"duplicate","schema":'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":0.02,"food_growth_rate":0.01'),
+    source.replace('"draft":{', '"draft":{"__proto__":{},'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":["7",18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7,18446744073709551616]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7e0,18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[-1,18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7,7]'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":9007199254740993'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":1e999'),
+    source + "true",
+    '{"nested":' + '['.repeat(25) + '0' + ']'.repeat(25) + '}',
+  ];
+  for (const candidate of defects) {
+    assert.notEqual(candidate, source, "the negative must actually change its input");
+    assert.throws(() => parseExperimentPlan(candidate), /Experiment refused/);
+  }
+  for (const candidate of [null, {}, 123, "", "null", "[]"]) {
+    assert.throws(() => parseExperimentPlan(candidate), /Experiment refused/);
+  }
+});
+
+test("portable plan source size uses UTF-8 bytes and admits the exact declared boundary", () => {
+  const source = serializeExperimentPlan(draftFixture());
+  const bytes = new TextEncoder().encode(source).length;
+  const atLimit = " ".repeat(EXPERIMENT_LIMITS.maxPlanBytes - bytes) + source;
+  assert.equal(new TextEncoder().encode(atLimit).length, EXPERIMENT_LIMITS.maxPlanBytes);
+  assert.deepEqual(parseExperimentPlan(atLimit), parseExperimentPlan(source));
+  assert.throws(() => parseExperimentPlan(" " + atLimit), /portable plan.*byte bound/);
+  const multibyte = "€".repeat(Math.floor(EXPERIMENT_LIMITS.maxPlanBytes / 3) + 1);
+  assert.ok(multibyte.length < EXPERIMENT_LIMITS.maxPlanBytes);
+  assert.throws(() => parseExperimentPlan(multibyte), /portable plan.*byte bound/);
+  const unicodeDescription = "Δ temperatures 🌿";
+  assert.equal(parseExperimentPlan(serializeExperimentPlan({ ...draftFixture(), description: unicodeDescription })).description,
+    unicodeDescription);
+});
+
+test("portable plans validate production editor fidelity before returning a replaceable draft", () => {
+  const original = draftFixture();
+  for (const patch of [{ experiment_id: "valid-native.but-not-browser" }, { description: "x".repeat(1025) },
+    { description: "first\nsecond" }, { description: "first\rsecond" }]) {
+    const draft = { ...original, ...patch };
+    // Each fixture satisfies the transport contract; the authoring editor has
+    // narrower constraints and must reject before it can alter the field values.
+    prepareExperimentRequest({ ...draft, idempotency_key: "transport-validation" });
+    assert.throws(() => serializeExperimentPlan(draft), /portable plan/);
+  }
+  for (const description of ["", null, "  meaningful surrounding whitespace  ", "\tkept\t"]) {
+    const restored = parseExperimentPlan(serializeExperimentPlan({ ...original, description }));
+    assert.equal(restored.description, description === "" ? null : description);
+  }
+  const schedule = Array.from({ length: 64 }, () => ({ tick: 0,
+    set: Object.fromEntries(Array.from({ length: 32 }, (_, index) => ["p" + index, index / 100])) }));
+  assert.ok(JSON.stringify(schedule).length > 16384);
+  const scheduled = draftFixture();
+  scheduled.variants[0].interventions = schedule;
+  prepareExperimentRequest({ ...scheduled, idempotency_key: "transport-validation" });
+  assert.throws(() => serializeExperimentPlan(scheduled), /16 KiB.*editor limit/);
+  // The reader uses the same editor check even when another producer wrote it.
+  scheduled.seeds = [7, 11];
+  assert.throws(() => parseExperimentPlan(JSON.stringify({ schema: EXPERIMENT_PLAN_SCHEMA, draft: scheduled })),
+    /16 KiB.*editor limit/);
 });
 
 function statusFixture({ seeds = ["7", largestSeed], state = "completed", arms = ["control", "treatment"] } = {}) {

@@ -1,10 +1,12 @@
 import { EXPERIMENT_ENDPOINT_METRICS, EXPERIMENT_LIMITS, EXPERIMENT_SWEEP_PARAMETERS,
-  createExperimentSweep, experimentRunArtifactPath, prepareExperimentRequest } from "./experiment-protocol.js";
+  createExperimentSweep, experimentRunArtifactPath, prepareExperimentRequest,
+  parseExperimentPlan, serializeExperimentPlan } from "./experiment-protocol.js";
 
 const MAX_SEED = 18446744073709551615n;
 const EDITOR_VALIDATION_KEY = "browser-experiment-draft-validation";
 const armEditors = new WeakMap();
 const sweepEditors = new WeakMap();
+const planEditors = new WeakMap();
 const ARM_FAMILIES = Object.freeze([
   ["mlp", "MLP baseline"], ["dwraon", "DWRAON baseline"],
   ["neuroflow", "NeuroFlow (requires host support)"], ["assembly", "Assembly (experimental)"],
@@ -86,7 +88,7 @@ export function readExperimentForm(form) {
   if (experimentId && !/^[A-Za-z0-9_-]{1,128}$/.test(experimentId)) {
     throw new Error("Experiment ID must contain 1–128 letters, digits, underscores, or hyphens.");
   }
-  const description = field(form, "description").trim();
+  const description = field(form, "description");
   if (description.length > 1024) throw new Error("Description must not exceed 1024 characters.");
   const cards = [...form.querySelectorAll("[data-experiment-arm]")];
   if (cards.length < 2 || cards.length > EXPERIMENT_LIMITS.maxVariants) throw new Error("Create between 2 and 8 experiment arms.");
@@ -145,6 +147,7 @@ export function initializeExperimentArmEditor(form, { onChange = () => {} } = {}
       + " Copied arms must differ in family, settings, or schedule before launch.";
     if (changed) {
       sweepEditors.get(form)?.refresh();
+      planEditors.get(form)?.refresh();
       onChange();
     }
   };
@@ -427,6 +430,217 @@ export function initializeExperimentSweepEditor(form) {
   const api = Object.freeze({ refresh });
   sweepEditors.set(form, api);
   refresh();
+  return api;
+}
+
+// An import may replace an unfinished draft. Capture raw editor text instead of
+// requiring that existing work to validate, and detect even unannounced edits.
+function experimentEditorSignature(form) {
+  return JSON.stringify([
+    ["id", "description", "seeds", "ticks", "concurrency"].map((name) => field(form, name)),
+    [...form.querySelectorAll("[data-experiment-arm]")].map((card) =>
+      ["id", "family", "config", "schedule"].map((name) =>
+        card.querySelector('[data-experiment-field="' + name + '"]').value)),
+  ]);
+}
+
+/** Review, save and load authored plans without acquiring simulation authority. */
+export function initializeExperimentPlanEditor(form, {
+  saveDownload, setTimer = setTimeout, clearTimer = clearTimeout,
+} = {}) {
+  if (planEditors.has(form)) return planEditors.get(form);
+  if (typeof saveDownload !== "function") throw new Error("Experiment plan download handler is missing.");
+  const container = form.querySelector("#experiment-plan-tools");
+  if (!container) throw new Error("Experiment plan controls are missing.");
+  const document = form.ownerDocument;
+  const details = node(document, "details");
+  details.id = "experiment-plan-files";
+  details.append(node(document, "summary", "Save or open an experiment plan"));
+  details.append(node(document, "p", "Plans retain your arms, exact seeds, settings and timed changes. Fresh runs use the connected host's defaults and founder policy. A plan contains authored inputs, not a saved world or measured results."));
+  const saveButton = node(document, "button", "Download current draft as JSON");
+  Object.assign(saveButton, { type: "button", id: "experiment-plan-save" });
+  details.append(saveButton);
+  const fileLabel = node(document, "label", "Open a plan file for review");
+  const fileInput = node(document, "input");
+  Object.assign(fileInput, { type: "file", accept: ".json,application/json", id: "experiment-plan-file" });
+  fileLabel.htmlFor = fileInput.id;
+  fileLabel.append(fileInput);
+  const sourceLabel = node(document, "label", "Plan JSON (or paste a saved plan)");
+  const sourceInput = node(document, "textarea");
+  Object.assign(sourceInput, { id: "experiment-plan-json", rows: 5, maxLength: EXPERIMENT_LIMITS.maxPlanBytes, spellcheck: false });
+  sourceLabel.htmlFor = sourceInput.id;
+  sourceLabel.append(sourceInput);
+  const previewButton = node(document, "button", "Review pasted plan");
+  Object.assign(previewButton, { type: "button", id: "experiment-plan-preview" });
+  const cancelButton = node(document, "button", "Cancel file read");
+  Object.assign(cancelButton, { type: "button", id: "experiment-plan-cancel", disabled: true });
+  const applyButton = node(document, "button", "Replace draft with reviewed plan");
+  Object.assign(applyButton, { type: "button", id: "experiment-plan-apply", disabled: true });
+  const preview = node(document, "section");
+  preview.id = "experiment-plan-review";
+  preview.hidden = true;
+  preview.setAttribute("aria-label", "Reviewed experiment plan");
+  const status = node(document, "p");
+  status.id = "experiment-plan-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  details.append(fileLabel, sourceLabel, previewButton, cancelButton, preview, applyButton, status);
+  container.append(details);
+  let generation = 0, pending = null, candidate = null, installing = false, exporting = false;
+  const clearPreview = () => {
+    candidate = null;
+    applyButton.disabled = true;
+    preview.hidden = true;
+    preview.replaceChildren();
+  };
+  const cancelRead = (message) => {
+    if (!pending) return;
+    const prior = pending;
+    generation += 1;
+    pending = null;
+    clearTimer(prior.timer);
+    prior.cancel();
+    cancelButton.disabled = true;
+    if (message) status.textContent = message;
+  };
+  const fail = (error) => {
+    clearPreview();
+    status.textContent = String(error.message || error).slice(0, 512);
+    return false;
+  };
+  const review = (source, original) => {
+    const plan = parseExperimentPlan(source);
+    const rows = plan.variants.map((variant) => {
+      const item = node(document, "details");
+      item.append(node(document, "summary", variant.variant_id + " · " + variant.brain_family));
+      const draft = armDraft(variant);
+      item.append(node(document, "p", "Initial overrides"), node(document, "pre", draft.config),
+        node(document, "p", "Timed changes in execution order"), node(document, "pre", draft.schedule));
+      return item;
+    });
+    preview.replaceChildren(
+      node(document, "h4", plan.description || "Experiment plan"),
+      node(document, "p", plan.variants.length + " arms × " + plan.seeds.length + " seeds = "
+        + plan.variants.length * plan.seeds.length + " planned runs · " + plan.ticks_per_run + " ticks per run · concurrency " + plan.max_concurrency + "."),
+      node(document, "p", "Exact shared seeds: " + plan.seeds.join(", ")),
+      node(document, "p", plan.experiment_id ? "Proposed experiment ID: " + plan.experiment_id
+        + ". Choose a new ID in the draft to create a separate experiment." : "The host will assign an experiment ID at launch."),
+      ...rows,
+    );
+    sourceInput.value = source;
+    // A textarea normalizes CR/LF whitespace in valid JSON. Bind review to the
+    // actual displayed text so a Windows-formatted file remains usable.
+    candidate = { plan, source: sourceInput.value, original };
+    preview.hidden = false;
+    applyButton.disabled = false;
+    status.textContent = "Plan reviewed. Inspect its inputs, then explicitly replace the draft. Reviewing a plan does not submit runs.";
+    return true;
+  };
+  const refresh = () => {
+    if (installing) return;
+    const original = experimentEditorSignature(form);
+    if (pending && (original !== pending.original || sourceInput.value !== pending.source)) {
+      cancelRead("The editor changed while the file was being read. Open the file again to review it against the current draft.");
+    }
+    if (candidate && (original !== candidate.original || sourceInput.value !== candidate.source)) {
+      clearPreview();
+      status.textContent = "The draft or plan text changed. Review the plan again before replacing the draft.";
+    }
+  };
+  const api = Object.freeze({
+    refresh,
+    cancelRead() { cancelRead("File read cancelled. Your draft remains intact."); },
+    previewText() {
+      cancelRead();
+      clearPreview();
+      try { return review(sourceInput.value, experimentEditorSignature(form)); }
+      catch (error) { return fail(error); }
+    },
+    async loadFile(file) {
+      cancelRead();
+      clearPreview();
+      const token = ++generation;
+      const original = experimentEditorSignature(form);
+      try {
+        const size = file?.size;
+        if (!Number.isSafeInteger(size) || size < 1 || size > EXPERIMENT_LIMITS.maxPlanBytes
+            || typeof file.arrayBuffer !== "function") {
+          throw new Error("Choose a nonempty JSON plan file of at most " + EXPERIMENT_LIMITS.maxPlanBytes + " bytes.");
+        }
+        const stopped = new Promise((resolve, reject) => {
+          pending = { token, original, source: sourceInput.value, cancel: () => resolve(null),
+            timer: setTimer(() => reject(new Error("Plan file read exceeded ten seconds. Choose the file again to retry.")), 10_000) };
+        });
+        status.textContent = "Reading the selected plan file for review…";
+        cancelButton.disabled = false;
+        const result = await Promise.race([
+          Promise.resolve().then(() => file.arrayBuffer()).then((buffer) => ({ buffer })), stopped,
+        ]);
+        if (token !== generation || !result) return false;
+        if (experimentEditorSignature(form) !== original || sourceInput.value !== pending.source) {
+          throw new Error("The editor changed while the file was being read. Open the file again before replacing the draft.");
+        }
+        if (!(result.buffer instanceof ArrayBuffer) || result.buffer.byteLength !== size) {
+          throw new Error("The plan file size changed during reading.");
+        }
+        let source;
+        try { source = new TextDecoder("utf-8", { fatal: true }).decode(result.buffer); }
+        catch { throw new Error("The plan file must contain valid UTF-8 JSON."); }
+        return review(source, original);
+      } catch (error) {
+        return token === generation ? fail(error) : false;
+      } finally {
+        if (pending?.token === token) {
+          clearTimer(pending.timer);
+          pending = null;
+          cancelButton.disabled = true;
+        }
+      }
+    },
+    apply() {
+      if (!candidate) return fail(new Error("Review a plan before replacing the draft."));
+      if (experimentEditorSignature(form) !== candidate.original || sourceInput.value !== candidate.source) {
+        return fail(new Error("The draft or plan text changed. Review the plan again before replacing the draft."));
+      }
+      const plan = candidate.plan;
+      installing = true;
+      try {
+        replaceExperimentForm(form, plan);
+        clearPreview();
+        status.textContent = "Plan loaded into the draft. Review the arms and use Create matched-seed experiment to submit it. Existing requests and runs are unchanged.";
+        return true;
+      } catch (error) { return fail(error); }
+      finally { installing = false; }
+    },
+    async exportDraft() {
+      if (exporting) return false;
+      exporting = true;
+      saveButton.disabled = true;
+      try {
+        const content = serializeExperimentPlan(readExperimentForm(form));
+        await saveDownload({ filename: "scriptbots-experiment-plan.json",
+          blob: new Blob([content], { type: "application/json;charset=utf-8" }) });
+        status.textContent = "Experiment plan prepared for download. Your browser manages the file save. This action does not submit runs.";
+        return true;
+      } catch (error) {
+        status.textContent = "Plan export unavailable: " + String(error.message || error).slice(0, 512);
+        return false;
+      } finally {
+        exporting = false;
+        saveButton.disabled = false;
+      }
+    },
+  });
+  planEditors.set(form, api);
+  saveButton.addEventListener("click", () => { void api.exportDraft(); });
+  previewButton.addEventListener("click", () => api.previewText());
+  applyButton.addEventListener("click", () => api.apply());
+  cancelButton.addEventListener("click", () => api.cancelRead());
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (file) void api.loadFile(file);
+  });
   return api;
 }
 

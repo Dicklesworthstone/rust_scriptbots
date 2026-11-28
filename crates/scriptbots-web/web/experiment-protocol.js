@@ -9,6 +9,7 @@ export const EXPERIMENT_LIMITS = Object.freeze({
   maxConcurrency: 8,
   maxTicks: 10_000_000,
   maxRequestBytes: 64 * 1024,
+  maxPlanBytes: 64 * 1024 + 1024,
   maxResponseBytes: 1024 * 1024,
   maxStatusRuns: 4096,
   maxStatusVariants: 64,
@@ -28,6 +29,8 @@ export const EXPERIMENT_ENDPOINT_METRICS = Object.freeze([
   "alive_agents", "total_energy", "average_energy", "average_health",
   "mean_age", "max_age", "max_generation", "total_food",
 ]);
+
+export const EXPERIMENT_PLAN_SCHEMA = "scriptbots.browser-experiment-plan.v1";
 
 // A bounded authoring subset of core::KNOB_RANGES. These are ecological f32
 // coefficients, never identity, recording, geometry or population-size controls.
@@ -137,6 +140,13 @@ export function validateExperimentIdentifier(value, label = "experiment identity
 // reader retains only seed lanes as decimal strings and refuses unsafe integers
 // elsewhere. Duplicate fields cannot replace identities before validation.
 export function parseExperimentJson(source) {
+  return parseBoundedExperimentJson(source);
+}
+
+// Portable plans have one exact seed lane: draft.seeds. A configuration field
+// named seed or seeds remains ordinary authored JSON rather than wire identity.
+// Network responses retain their existing protocol-wide seed-field convention.
+function parseBoundedExperimentJson(source, portablePlan = false) {
   if (typeof source !== "string" || source.length > EXPERIMENT_LIMITS.maxResponseBytes
       || utf8.encode(source).length > EXPERIMENT_LIMITS.maxResponseBytes) refuse("response exceeds the 1 MiB browser bound");
   let position = 0, nodes = 0;
@@ -156,7 +166,7 @@ export function parseExperimentJson(source) {
     }
     refuse("unterminated JSON string");
   };
-  const read = (depth, isSeed = false, seedArray = false) => {
+  const read = (depth, isSeed = false, seedArray = false, planDraft = false) => {
     whitespace();
     if (++nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH) refuse("JSON structure exceeds the browser bound");
     const next = source[position];
@@ -175,7 +185,9 @@ export function parseExperimentJson(source) {
         if (Object.hasOwn(result, key)) refuse("duplicate JSON field " + key.slice(0, 128));
         whitespace();
         if (source[position++] !== ":") refuse("missing JSON colon");
-        result[key] = read(depth + 1, key === "seed", key === "matched_seeds" || key === "seeds");
+        result[key] = read(depth + 1, !portablePlan && key === "seed",
+          portablePlan ? planDraft && key === "seeds" : key === "matched_seeds" || key === "seeds",
+          portablePlan && depth === 0 && key === "draft");
         whitespace();
         const separator = source[position++];
         if (separator === "}") return result;
@@ -305,6 +317,50 @@ function experimentDraft(input) {
   return freeze({ experiment_id: request.experiment_id, description: request.description,
     variants: request.variants, seeds: request.seeds, ticks_per_run: request.ticks_per_run,
     max_concurrency: request.max_concurrency });
+}
+
+function portableExperimentDraft(input) {
+  const draft = experimentDraft(input);
+  // Match the production editor before any controls are replaced. HTML text
+  // inputs strip CR/LF, while large schedules can satisfy individual statement
+  // bounds but exceed the editor's complete-arm limit.
+  if (draft.experiment_id !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(draft.experiment_id)) {
+    refuse("a portable plan's proposed experiment ID must contain only letters, digits, underscores or hyphens");
+  }
+  if (draft.description !== null
+      && (draft.description.length > 1024 || /[\r\n]/.test(draft.description))) {
+    refuse("a portable plan description must fit 1024 characters without line breaks");
+  }
+  if (draft.variants.some((variant) => JSON.stringify(variant.config_overrides).length > 16384
+      || JSON.stringify(variant.interventions).length > 16384)) {
+    refuse("a portable plan arm exceeds the 16 KiB configuration or schedule editor limit");
+  }
+  return draft.description === "" ? freeze({ ...draft, description: null }) : draft;
+}
+
+/** Export authored initial overrides and schedules, without host or admission authority. */
+export function serializeExperimentPlan(input) {
+  const draft = portableExperimentDraft(input);
+  const body = "{" + Object.entries(draft).map(([name, value]) => JSON.stringify(name) + ":"
+    + (name === "seeds" ? "[" + draft.seeds.join(",") + "]" : JSON.stringify(value))).join(",") + "}";
+  const source = '{"schema":' + JSON.stringify(EXPERIMENT_PLAN_SCHEMA) + ',"draft":' + body + "}\n";
+  if (utf8.encode(source).length > EXPERIMENT_LIMITS.maxPlanBytes) refuse("portable plan exceeds its byte bound");
+  return source;
+}
+
+/** Read a bounded authoring artifact; importing it never admits or resumes an experiment. */
+export function parseExperimentPlan(source) {
+  if (typeof source !== "string" || source.length > EXPERIMENT_LIMITS.maxPlanBytes
+      || utf8.encode(source).length > EXPERIMENT_LIMITS.maxPlanBytes) {
+    refuse("portable plan exceeds its byte bound");
+  }
+  const envelope = parseBoundedExperimentJson(source, true);
+  shape(envelope, ["schema", "draft"], [], "portable plan");
+  if (envelope.schema !== EXPERIMENT_PLAN_SCHEMA) refuse("unsupported portable experiment plan schema");
+  // Retain the expanded ordered matrix, not a recipe that a future sweep
+  // algorithm could reinterpret. The proposed ID is text for a later launch;
+  // defaults and founder construction still belong to that connected host.
+  return portableExperimentDraft(envelope.draft);
 }
 
 /** Replace a draft's arms with a matched-seed sweep of one selected template. */

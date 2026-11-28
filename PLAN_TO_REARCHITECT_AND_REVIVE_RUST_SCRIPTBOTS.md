@@ -9378,11 +9378,35 @@ receipt returned, so no completed DSR aggregate, native or packaged-browser pass
 is claimed. The five recovered code/test files match their recorded Git blob
 identities. Concurrent main commits were preserved when publishing.
 
-Portable initial-condition plans remain the next implementation slice.
-Authoring, loading or exporting a plan must not launch, resume or replace
-scientific work. An authored override plan depends on the host's defaults and
-founder policy; it is not a captured world checkpoint or a cross-build replay
-guarantee. Native and real-package browser acceptance remain separate.
+[Portable authored experiment plans contributed — Codex, 2026-11-28;
+`bd-2z0.12.2`, `bd-2z0.12.3`; browser module and syntax DSR checks passed]
+The browser exports and imports a bounded, versioned JSON plan retaining the
+expanded arm matrix, exact u64 seeds, initial overrides, ordered schedules,
+horizon, concurrency and proposed experiment identity. Strict parsing rejects
+duplicate or unknown fields, authority-bearing records and editor-incompatible
+inputs. Full preview precedes explicit draft replacement, including when the
+existing draft is unfinished. Changed inputs invalidate a review. Size-bounded
+file reads verify UTF-8 and byte counts, expire after ten seconds, can be
+cancelled, and ignore stale completions and failures.
+
+Seven protocol regressions and ten editor regressions cover full-width seeds,
+round-trip fidelity, authority and byte bounds, unfinished drafts, stale reads,
+cancel/deadline recovery and explicit replacement. Official DSR quality passed
+506 browser module tests, all 38 JavaScript syntax checks and `git diff --check`
+against an unchanged candidate on base `a34ae932`. Concurrent continuation
+recovery changes were subsequently preserved in the final integration. That
+full run passed 493 tests but reported a file-level failure in the unchanged
+checkpoint Lab module; a focused DSR rerun then passed all 82 checkpoint Lab
+tests. The complete diagnostic rerun was interrupted by execution-host loss
+before a final receipt, so a full pass on the final integrated tree is not
+claimed. Native and packaged-browser execution also remain unqualified.
+
+Plan operations do not launch, resume or replace scientific work, and preserve
+the controller's retained original admission request. An authored override plan
+depends on the host's defaults and founder policy; it is not a captured world
+checkpoint or a cross-build replay guarantee. Native and real-package browser
+acceptance remain separate. Whole-sweep result comparison is the next browser
+analysis slice; the existing endpoint still exposes one matched pair at a time.
 
 - status/health/read snapshots;
 - command receipts;
