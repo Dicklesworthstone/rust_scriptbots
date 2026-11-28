@@ -906,7 +906,7 @@ pub struct ExperimentComparisonDto {
 }
 
 /// Procedures used for the reported intervals and p-values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ExperimentComparisonInference {
     pub p_value_procedure: crate::lab::stats::PValueProcedure,
     /// Actual number of paired sign assignments evaluated per endpoint.
@@ -925,6 +925,34 @@ pub struct ExperimentComparisonFamily {
     pub comparisons: Vec<ExperimentComparisonDto>,
 }
 
+/// Maximum number of challengers compared with one shared baseline.
+pub const MAX_EXPERIMENT_COMPARISON_CHALLENGERS: usize = 7;
+/// Maximum encoded complete comparison report shared by REST and MCP.
+pub const MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// One complete, source-verified family across the requested arms and endpoints.
+///
+/// Rows are challenger-major, then metric-major, in the request's order. Every
+/// raw p-value enters one Benjamini-Hochberg correction across this entire
+/// rectangle. The common provenance names the single observed status generation;
+/// companion runs outside the selected family need not have completed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExperimentComparisonFamilyDto {
+    pub schema_version: u16,
+    pub experiment_id: String,
+    pub baseline_variant: String,
+    pub challenger_variants: Vec<String>,
+    pub metrics: Vec<String>,
+    pub endpoint_tick: u64,
+    pub matched_seeds: Vec<u64>,
+    pub plan_digest: String,
+    pub status_generation: u64,
+    pub params: crate::lab::stats::AnalysisParams,
+    /// Explicitly null when the cohort contains only one independent seed pair.
+    pub inference: Option<ExperimentComparisonInference>,
+    pub comparisons: Vec<ExperimentComparisonDto>,
+}
+
 impl ExperimentComparisonFamily {
     fn single(self) -> Result<ExperimentComparisonDto, ControlError> {
         let [comparison] = <[_; 1]>::try_from(self.comparisons).map_err(|_| {
@@ -934,21 +962,33 @@ impl ExperimentComparisonFamily {
     }
 }
 
-fn validate_experiment_comparison(
+fn validate_experiment_comparison_family(
     experiment_id: &str,
     baseline_variant: &str,
-    challenger_variant: &str,
+    challenger_variants: &[&str],
     metrics: &[&str],
 ) -> Result<(), ControlError> {
     use crate::experiment_runner::{
         EXPERIMENT_ENDPOINT_METRICS, MAX_RUN_COMPONENT_BYTES, validate_path_component,
     };
 
+    if challenger_variants.is_empty()
+        || challenger_variants.len() > MAX_EXPERIMENT_COMPARISON_CHALLENGERS
+    {
+        return Err(ControlError::BadRequest(format!(
+            "choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants"
+        )));
+    }
     for (label, value) in [
         ("experiment_id", experiment_id),
         ("baseline_variant", baseline_variant),
-        ("challenger_variant", challenger_variant),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        challenger_variants
+            .iter()
+            .map(|&id| ("challenger_variant", id)),
+    ) {
         if value.len() > MAX_RUN_COMPONENT_BYTES {
             return Err(ControlError::BadRequest(format!(
                 "{label} exceeds the {MAX_RUN_COMPONENT_BYTES}-byte experiment identity bound"
@@ -957,10 +997,12 @@ fn validate_experiment_comparison(
         validate_path_component(label, value)
             .map_err(|error| ControlError::BadRequest(error.to_string()))?;
     }
-    if baseline_variant == challenger_variant {
-        return Err(ControlError::BadRequest(
-            "comparison requires two distinct variants".into(),
-        ));
+    for (index, &challenger) in challenger_variants.iter().enumerate() {
+        if baseline_variant == challenger || challenger_variants[..index].contains(&challenger) {
+            return Err(ControlError::BadRequest(
+                "comparison requires distinct baseline and challenger variants".into(),
+            ));
+        }
     }
     if metrics.is_empty() || metrics.len() > EXPERIMENT_ENDPOINT_METRICS.len() {
         return Err(ControlError::BadRequest(format!(
@@ -1013,17 +1055,40 @@ pub fn compare_saved_experiment_metrics(
     challenger_variant: &str,
     metrics: &[&str],
 ) -> Result<ExperimentComparisonFamily, ControlError> {
-    validate_experiment_comparison(
+    let family = compare_saved_experiment_family(
+        runner,
+        state_file,
+        baseline_variant,
+        &[challenger_variant],
+        metrics,
+    )?;
+    Ok(ExperimentComparisonFamily {
+        params: family.params,
+        inference: family.inference,
+        comparisons: family.comparisons,
+    })
+}
+
+/// Compare selected arms of a saved experiment as one jointly analyzed endpoint
+/// family, without launching workers or changing any scientific artifact.
+pub fn compare_saved_experiment_family(
+    runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
+    state_file: &Path,
+    baseline_variant: &str,
+    challenger_variants: &[&str],
+    metrics: &[&str],
+) -> Result<ExperimentComparisonFamilyDto, ControlError> {
+    validate_experiment_comparison_family(
         &runner.experiment_id,
         baseline_variant,
-        challenger_variant,
+        challenger_variants,
         metrics,
     )?;
     compare_verified_variant_endpoints(
         runner,
         state_file,
         baseline_variant,
-        challenger_variant,
+        challenger_variants,
         metrics,
     )
 }
@@ -1032,16 +1097,21 @@ fn compare_verified_variant_endpoints(
     runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
     state_file: &Path,
     baseline_variant: &str,
-    challenger_variant: &str,
+    challenger_variants: &[&str],
     requested_metrics: &[&str],
-) -> Result<ExperimentComparisonFamily, ControlError> {
+) -> Result<ExperimentComparisonFamilyDto, ControlError> {
     use crate::experiment_runner::RunState;
     use crate::lab::stats::{
         AnalysisParams, RunSummary, RunSummaryParts, analyze_matched_seed_runs,
     };
 
     let experiment_id = &runner.experiment_id;
-    let variants = [baseline_variant, challenger_variant]
+    let variant_ids = std::iter::once(baseline_variant)
+        .chain(challenger_variants.iter().copied())
+        .collect::<Vec<_>>();
+    let variants = variant_ids
+        .iter()
+        .copied()
         .map(|id| {
             runner
                 .variants
@@ -1053,14 +1123,12 @@ fn compare_verified_variant_endpoints(
                     ))
                 })
         })
-        .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let status = runner
         .status_snapshot(state_file)
         .map_err(|error| ControlError::Serialization(error.to_string()))?;
     if let Some(run) = status.runs.iter().find(|run| {
-        (run.variant_id == baseline_variant || run.variant_id == challenger_variant)
-            && run.state != RunState::Completed
+        variant_ids.contains(&run.variant_id.as_str()) && run.state != RunState::Completed
     }) {
         return Err(ControlError::Conflict(format!(
             "comparison run '{}' is {:?}; every declared seed must be completed",
@@ -1068,13 +1136,13 @@ fn compare_verified_variant_endpoints(
         )));
     }
     let endpoints = runner
-        .verified_comparison_endpoints(state_file, &status, baseline_variant, challenger_variant)
+        .verified_comparison_endpoints(state_file, &status, &variant_ids)
         .map_err(|error| ControlError::Serialization(error.to_string()))?;
     let matched_seeds = endpoints[0]
         .iter()
         .map(|state| state.summary.seed)
         .collect::<Vec<_>>();
-    let mut summaries = Vec::with_capacity(matched_seeds.len().saturating_mul(2));
+    let mut summaries = Vec::with_capacity(matched_seeds.len().saturating_mul(variant_ids.len()));
     for (arm, states) in endpoints.into_iter().enumerate() {
         let variant = variants[arm];
         for state in states {
@@ -1099,7 +1167,7 @@ fn compare_verified_variant_endpoints(
                         .into_owned(),
                 ),
                 run_id: state.run_id,
-                arm_id: u16::try_from(arm).expect("two comparison arms fit u16"),
+                arm_id: u16::try_from(arm).expect("bounded comparison arms fit u16"),
                 seed: state.summary.seed,
                 config_digest: state.config_digest,
                 digest: state.scientific_digest,
@@ -1119,13 +1187,23 @@ fn compare_verified_variant_endpoints(
         .collect::<Vec<_>>();
     let analysis = analyze_matched_seed_runs(&summaries, &metrics, AnalysisParams::default())
         .map_err(|error| ControlError::Conflict(format!("comparison unavailable: {error}")))?;
-    if analysis.effects.len() != requested_metrics.len() {
+    if analysis.effects.len() != requested_metrics.len() * challenger_variants.len() {
         return Err(ControlError::Serialization(
             "analysis returned an incomplete endpoint family".into(),
         ));
     }
     let mut comparisons = Vec::with_capacity(analysis.effects.len());
-    for effect in analysis.effects {
+    for (index, effect) in analysis.effects.into_iter().enumerate() {
+        let challenger_index = index / requested_metrics.len();
+        if effect.control_arm != 0
+            || usize::from(effect.treatment_arm) != challenger_index + 1
+            || effect.metric != requested_metrics[index % requested_metrics.len()]
+            || effect.n_pairs != matched_seeds.len()
+        {
+            return Err(ControlError::Serialization(
+                "analysis changed the requested arm, endpoint or matched-seed family".into(),
+            ));
+        }
         if !effect.mean_difference.is_finite()
             || effect
                 .standardized_effect
@@ -1144,7 +1222,7 @@ fn compare_verified_variant_endpoints(
         comparisons.push(ExperimentComparisonDto {
             experiment_id: experiment_id.clone(),
             baseline_variant: baseline_variant.to_owned(),
-            challenger_variant: challenger_variant.to_owned(),
+            challenger_variant: challenger_variants[challenger_index].to_owned(),
             metric: effect.metric,
             endpoint_tick: runner.max_ticks,
             matched_seeds: matched_seeds.clone(),
@@ -1163,7 +1241,19 @@ fn compare_verified_variant_endpoints(
             status_generation: status.generation,
         });
     }
-    Ok(ExperimentComparisonFamily {
+    let result = ExperimentComparisonFamilyDto {
+        schema_version: 1,
+        experiment_id: experiment_id.clone(),
+        baseline_variant: baseline_variant.to_owned(),
+        challenger_variants: challenger_variants
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect(),
+        metrics,
+        endpoint_tick: runner.max_ticks,
+        matched_seeds: matched_seeds.clone(),
+        plan_digest: status.plan_digest,
+        status_generation: status.generation,
         params: analysis.params,
         inference: (matched_seeds.len() >= 2).then_some(ExperimentComparisonInference {
             p_value_procedure: analysis.p_value_procedure,
@@ -1171,7 +1261,17 @@ fn compare_verified_variant_endpoints(
             confidence_interval_procedure: analysis.confidence_interval_procedure,
         }),
         comparisons,
-    })
+    };
+    if serde_json::to_vec_pretty(&result)
+        .map_err(ControlError::serialization)?
+        .len()
+        > MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES
+    {
+        return Err(ControlError::PayloadTooLarge(
+            "comparison family exceeds its encoded response bound".into(),
+        ));
+    }
+    Ok(result)
 }
 
 /// Summary of an experiment for paginated listings.
@@ -5542,6 +5642,7 @@ impl ControlHandle {
                 "/api/v1/experiments".into(),
                 "/api/v1/experiments/{experiment_id}".into(),
                 "/api/v1/experiments/{experiment_id}/compare".into(),
+                "/api/v1/experiments/{experiment_id}/compare-family".into(),
                 "/api/v1/experiments/{experiment_id}/runs/{run_id}/artifacts".into(),
                 "/api/v1/experiments/{experiment_id}/cancel".into(),
                 "/api/v1/experiments/{experiment_id}/resume".into(),
@@ -5581,6 +5682,7 @@ impl ControlHandle {
                 "experiment_list".into(),
                 "experiment_status".into(),
                 "experiment_compare".into(),
+                "experiment_compare_family".into(),
                 "experiment_run_artifacts".into(),
                 "experiment_cancel".into(),
                 "experiment_resume".into(),
@@ -5601,8 +5703,12 @@ impl ControlHandle {
                 "ExperimentBatchStatusDto".into(),
                 "ExperimentSummaryDto".into(),
                 "ExperimentComparisonDto".into(),
+                "ExperimentComparisonFamilyDto".into(),
+                "ExperimentComparisonInference".into(),
+                "AnalysisParams".into(),
                 "ExperimentRunArtifactsDto".into(),
                 "ExperimentComparisonRequest".into(),
+                "ExperimentComparisonFamilyRequest".into(),
                 "ExperimentCreateRequest".into(),
                 "ExperimentRetryFailedRequest".into(),
                 "ExperimentVariantDto".into(),
@@ -6005,11 +6111,38 @@ impl ControlHandle {
         challenger_variant: &str,
         metric: &str,
     ) -> Result<ExperimentComparisonDto, ControlError> {
-        validate_experiment_comparison(
+        let family = self.compare_experiment_family(
             experiment_id,
             baseline_variant,
-            challenger_variant,
+            &[challenger_variant],
             &[metric],
+        )?;
+        ExperimentComparisonFamily {
+            params: family.params,
+            inference: family.inference,
+            comparisons: family.comparisons,
+        }
+        .single()
+    }
+
+    /// Compare every requested challenger and endpoint with one shared baseline.
+    ///
+    /// All selected runs are verified once at one immutable status observation,
+    /// and all endpoint p-values are corrected jointly. A missing or unavailable
+    /// member refuses the entire family; there are no independently accepted
+    /// pairwise fragments. The same bounded analysis slot is shared with `/compare`.
+    pub fn compare_experiment_family(
+        &self,
+        experiment_id: &str,
+        baseline_variant: &str,
+        challenger_variants: &[&str],
+        metrics: &[&str],
+    ) -> Result<ExperimentComparisonFamilyDto, ControlError> {
+        validate_experiment_comparison_family(
+            experiment_id,
+            baseline_variant,
+            challenger_variants,
+            metrics,
         )?;
         // The slot protects only read/analysis capacity, not mutable science.
         // Recover its empty value after a panic; RAII releases it on every return.
@@ -6036,10 +6169,9 @@ impl ControlHandle {
             &runner,
             &state_file,
             baseline_variant,
-            challenger_variant,
-            &[metric],
-        )?
-        .single()
+            challenger_variants,
+            metrics,
+        )
     }
 
     /// Request cooperative cancellation at the next durable tick boundary.
@@ -10638,6 +10770,22 @@ pub(crate) mod tests {
         seeds: Vec<u64>,
         metabolism_drain: f64,
     ) -> crate::experiment_runner::MatchedSeedExperimentRunner {
+        comparison_catalog_family_runner(
+            root,
+            id,
+            seeds,
+            metabolism_drain,
+            &[("baseline", 0.0), ("challenger", 10.0)],
+        )
+    }
+
+    fn comparison_catalog_family_runner(
+        root: &Path,
+        id: &str,
+        seeds: Vec<u64>,
+        metabolism_drain: f64,
+        food_conditions: &[(&str, f64)],
+    ) -> crate::experiment_runner::MatchedSeedExperimentRunner {
         use crate::experiment_runner::{
             MatchedSeedCohort, MatchedSeedExperimentRunner, ScenarioVariant,
         };
@@ -10677,9 +10825,9 @@ pub(crate) mod tests {
             ("spike_damage".into(), serde_json::json!(0.0)),
             ("spike_energy_cost".into(), serde_json::json!(0.0)),
         ]);
-        let variants = [("baseline", 0.0), ("challenger", 10.0)]
-            .into_iter()
-            .map(|(variant_id, initial_food)| {
+        let variants = food_conditions
+            .iter()
+            .map(|&(variant_id, initial_food)| {
                 let mut config_overrides = common.clone();
                 config_overrides.insert("initial_food".into(), serde_json::json!(initial_food));
                 ScenarioVariant {
@@ -11042,6 +11190,301 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(host.port.scientific_digest_v1().unwrap(), live);
+    }
+
+    #[test]
+    fn experiment_comparison_family_corrects_all_arms_and_endpoints_together() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "family",
+            vec![29, 7, 11],
+            0.0,
+            &[("baseline", 0.0), ("food", 10.0), ("null", 0.0)],
+        );
+        let path = runner.output_dir.join("status.json");
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "family",
+                "baseline",
+                &["food", "null"],
+                &["total_food", "alive_agents"]
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 9, "{completed:?}");
+        let status_before = fs::read(&path).unwrap();
+        let live_before = host.port.scientific_digest_v1().unwrap();
+        let family = handle
+            .compare_experiment_family(
+                "family",
+                "baseline",
+                &["food", "null"],
+                &["total_food", "alive_agents"],
+            )
+            .unwrap();
+        assert_eq!(family.schema_version, 1);
+        assert_eq!(family.experiment_id, "family");
+        assert_eq!(family.baseline_variant, "baseline");
+        assert_eq!(family.challenger_variants, ["food", "null"]);
+        assert_eq!(family.metrics, ["total_food", "alive_agents"]);
+        assert_eq!(family.matched_seeds, [7, 11, 29]);
+        assert_eq!(family.endpoint_tick, runner.max_ticks);
+        assert_eq!(family.status_generation, completed.generation);
+        assert_eq!(family.plan_digest, completed.plan_digest);
+        assert_eq!(
+            family.params.correction,
+            crate::lab::stats::Correction::BenjaminiHochberg
+        );
+        assert_eq!(family.inference.unwrap().sign_assignments_evaluated, 8);
+        let observed = family
+            .comparisons
+            .iter()
+            .map(|cell| (cell.challenger_variant.as_str(), cell.metric.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed,
+            [
+                ("food", "total_food"),
+                ("food", "alive_agents"),
+                ("null", "total_food"),
+                ("null", "alive_agents")
+            ]
+        );
+        // Three positive paired food contrasts give exact p=2/8. The three
+        // other cells are true nulls with p=1. Joint BH yields min(4*0.25,1)=1;
+        // independently correcting either arm or endpoint would give 0.5 or 0.25.
+        assert!(family.comparisons[0].mean_difference > 0.0);
+        assert_eq!(family.comparisons[0].p_value, Some(0.25));
+        assert_eq!(family.comparisons[0].adjusted_p_value, Some(1.0));
+        for cell in &family.comparisons[1..] {
+            assert_eq!(cell.mean_difference, 0.0);
+            assert_eq!(cell.p_value, Some(1.0));
+        }
+        for cell in &family.comparisons {
+            assert_eq!(cell.matched_seeds, family.matched_seeds);
+            assert_eq!(cell.status_generation, family.status_generation);
+            assert_eq!(cell.plan_digest, family.plan_digest);
+            assert_eq!(cell.endpoint_tick, family.endpoint_tick);
+        }
+        let pair = handle
+            .compare_experiment_variants("family", "baseline", "food", "total_food")
+            .unwrap();
+        assert_eq!(pair.mean_difference, family.comparisons[0].mean_difference);
+        assert_eq!(pair.adjusted_p_value, Some(0.25));
+        let reordered = handle
+            .compare_experiment_family(
+                "family",
+                "baseline",
+                &["null", "food"],
+                &["alive_agents", "total_food"],
+            )
+            .unwrap();
+        for (cell, expected) in reordered
+            .comparisons
+            .iter()
+            .zip(family.comparisons.iter().rev())
+        {
+            assert_eq!(cell, expected);
+        }
+        assert_eq!(fs::read(&path).unwrap(), status_before);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live_before);
+    }
+
+    #[test]
+    fn experiment_comparison_family_preserves_all_cells_and_exact_single_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, _host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "single-family",
+            vec![u64::MAX],
+            0.0,
+            &[
+                ("baseline", 0.0),
+                ("a", 1.0),
+                ("b", 2.0),
+                ("c", 3.0),
+                ("d", 4.0),
+                ("e", 5.0),
+                ("f", 6.0),
+                ("g", 7.0),
+            ],
+        );
+        let path = runner.output_dir.join("status.json");
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 8, "{completed:?}");
+        let metrics = crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS;
+        let family = handle
+            .compare_experiment_family(
+                "single-family",
+                "baseline",
+                &["g", "f", "e", "d", "c", "b", "a"],
+                &metrics,
+            )
+            .unwrap();
+        assert_eq!(family.comparisons.len(), 7 * metrics.len());
+        assert_eq!(family.matched_seeds, [u64::MAX]);
+        assert!(family.inference.is_none());
+        for (index, cell) in family.comparisons.iter().enumerate() {
+            assert_eq!(
+                cell.challenger_variant,
+                family.challenger_variants[index / metrics.len()]
+            );
+            assert_eq!(cell.metric, metrics[index % metrics.len()]);
+            assert_eq!(cell.matched_seeds, [u64::MAX]);
+            assert!(cell.descriptive_only);
+            assert!(cell.ci_95.is_none());
+            assert!(cell.standardized_effect.is_none());
+            assert!(cell.p_value.is_none());
+            assert!(cell.adjusted_p_value.is_none());
+            assert!(cell.significant.is_none());
+            assert!(cell.underpowered_reason.is_some());
+            assert!(cell.undefined_effect_reason.is_some());
+        }
+        let encoded = serde_json::to_vec_pretty(&family).unwrap();
+        assert!(encoded.len() <= MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES);
+        assert_eq!(
+            serde_json::from_slice::<ExperimentComparisonFamilyDto>(&encoded).unwrap(),
+            family
+        );
+        assert_eq!(
+            serde_json::to_value(&family).unwrap()["inference"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn experiment_comparison_family_refuses_missing_members_and_rechecks_selected_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "guarded-family",
+            vec![7],
+            0.0,
+            &[("baseline", 0.0), ("food", 10.0), ("late", 5.0)],
+        );
+        let path = runner.output_dir.join("status.json");
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 3, "{completed:?}");
+        let compare = || {
+            handle.compare_experiment_family(
+                "guarded-family",
+                "baseline",
+                &["food", "late"],
+                &["total_food", "alive_agents"],
+            )
+        };
+        let expected = compare().unwrap();
+        let before = fs::read(&path).unwrap();
+        let live = host.port.scientific_digest_v1().unwrap();
+        let late = completed
+            .runs
+            .iter()
+            .find(|run| run.variant_id == "late")
+            .unwrap();
+        let summary_path =
+            Path::new(late.bundle_path.as_ref().unwrap()).join("exports/summary.csv");
+        let summary = fs::read(&summary_path).unwrap();
+        fs::write(&summary_path, b"corrupt later selected arm\n").unwrap();
+        // A bad unselected companion does not veto a valid subset. Selecting it
+        // must refuse the entire report, even after its good result was cached.
+        assert!(
+            handle
+                .compare_experiment_family("guarded-family", "baseline", &["food"], &["total_food"])
+                .is_ok()
+        );
+        assert!(compare().is_err());
+        assert_eq!(
+            fs::read(&summary_path).unwrap(),
+            b"corrupt later selected arm\n"
+        );
+        fs::write(&summary_path, summary).unwrap();
+        assert_eq!(compare().unwrap(), expected);
+
+        for (challengers, metrics) in [
+            (vec![], vec!["total_food"]),
+            (
+                vec!["food"; MAX_EXPERIMENT_COMPARISON_CHALLENGERS + 1],
+                vec!["total_food"],
+            ),
+            (vec!["baseline"], vec!["total_food"]),
+            (vec!["food", "food"], vec!["total_food"]),
+            (vec!["food"], vec![]),
+            (vec!["food"], vec!["total_food", "total_food"]),
+            (vec!["food"], vec!["not_an_endpoint"]),
+            (vec!["../outside"], vec!["total_food"]),
+        ] {
+            assert!(matches!(
+                handle.compare_experiment_family(
+                    "guarded-family",
+                    "baseline",
+                    &challengers,
+                    &metrics
+                ),
+                Err(ControlError::BadRequest(_))
+            ));
+        }
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "guarded-family",
+                "baseline",
+                &["food", "missing"],
+                &["total_food"]
+            ),
+            Err(ControlError::NotFound(_))
+        ));
+        let held = handle.data_services.experiment_comparison.lock().unwrap();
+        assert!(matches!(
+            compare(),
+            Err(ControlError::ExperimentComparisonBusy)
+        ));
+        drop(held);
+        assert_eq!(compare().unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live);
+
+        let extinct = comparison_catalog_family_runner(
+            root.path(),
+            "extinct-family",
+            vec![7],
+            1.0,
+            &[("baseline", 0.0), ("food", 10.0), ("late", 5.0)],
+        );
+        let extinct_path = extinct.output_dir.join("status.json");
+        let completed = extinct.execute_batch(&extinct_path).unwrap();
+        assert_eq!(completed.completed_runs, 3, "{completed:?}");
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "extinct-family",
+                "baseline",
+                &["food", "late"],
+                &["total_food", "average_energy"]
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        assert!(
+            handle
+                .compare_experiment_family(
+                    "extinct-family",
+                    "baseline",
+                    &["food", "late"],
+                    &["total_food", "total_energy"]
+                )
+                .is_ok()
+        );
     }
 
     #[test]

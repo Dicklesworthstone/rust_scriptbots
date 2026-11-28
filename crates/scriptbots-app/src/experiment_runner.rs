@@ -1915,38 +1915,44 @@ impl MatchedSeedExperimentRunner {
         Ok(())
     }
 
-    /// Restore both complete variant cohorts from one plan-validated status.
+    /// Restore every selected variant cohort from one plan-validated status.
     ///
     /// Every call rechecks the bounded bundle bytes, run/plan/family/config
     /// identities and final owner state. Published artifact-cache membership is
     /// not evidence for a later analysis. Results are ordered by the exact seed
-    /// schedule, independently of the order in which workers completed.
+    /// schedule, independently of the order in which workers completed. Each
+    /// selected run is verified exactly once, including the shared baseline.
     pub(crate) fn verified_comparison_endpoints(
         &self,
         state_file: &Path,
         status: &ExperimentBatchStatus,
-        baseline_variant: &str,
-        challenger_variant: &str,
-    ) -> Result<[Vec<VerifiedExperimentFinalState>; 2], ExperimentRunnerError> {
-        if baseline_variant == challenger_variant {
+        variant_ids: &[&str],
+    ) -> Result<Vec<Vec<VerifiedExperimentFinalState>>, ExperimentRunnerError> {
+        if variant_ids.len() < 2 {
             return Err(ExperimentRunnerError::InvalidPlan {
-                reason: "comparison requires two distinct variants".to_owned(),
+                reason: "comparison requires at least two distinct variants".to_owned(),
             });
         }
         let plan = self.validated_plan()?;
         self.validate_status(state_file, status, &plan)?;
+        let mut selected = BTreeSet::new();
+        for &variant_id in variant_ids {
+            if !selected.insert(variant_id) {
+                return Err(ExperimentRunnerError::InvalidPlan {
+                    reason: format!("duplicate comparison variant `{variant_id}`"),
+                });
+            }
+            if !plan.variants.contains_key(variant_id) {
+                return Err(ExperimentRunnerError::InvalidPlan {
+                    reason: format!("comparison variant `{variant_id}` is not in this batch"),
+                });
+            }
+        }
         let mut expected_seeds = self.cohort.seeds.clone();
         expected_seeds.sort_unstable();
-        let mut endpoints = [Vec::new(), Vec::new()];
-        for (arm, variant_id) in [baseline_variant, challenger_variant]
-            .into_iter()
-            .enumerate()
-        {
-            let (variant, family) = plan.variants.get(variant_id).ok_or_else(|| {
-                ExperimentRunnerError::InvalidPlan {
-                    reason: format!("comparison variant `{variant_id}` is not in this batch"),
-                }
-            })?;
+        let mut endpoints = Vec::with_capacity(variant_ids.len());
+        for &variant_id in variant_ids {
+            let (variant, family) = &plan.variants[variant_id];
             let records = status
                 .runs
                 .iter()
@@ -1961,16 +1967,17 @@ impl MatchedSeedExperimentRunner {
                     ),
                 });
             }
+            let mut states = Vec::with_capacity(records.len());
             for record in records {
-                endpoints[arm].push(self.verify_completed_bundle(
+                states.push(self.verify_completed_bundle(
                     record,
                     variant,
                     *family,
                     &plan.digest,
                 )?);
             }
-            endpoints[arm].sort_by_key(|state| state.summary.seed);
-            if endpoints[arm]
+            states.sort_by_key(|state| state.summary.seed);
+            if states
                 .iter()
                 .map(|state| state.summary.seed)
                 .ne(expected_seeds.iter().copied())
@@ -1982,6 +1989,7 @@ impl MatchedSeedExperimentRunner {
                     ),
                 });
             }
+            endpoints.push(states);
         }
         Ok(endpoints)
     }

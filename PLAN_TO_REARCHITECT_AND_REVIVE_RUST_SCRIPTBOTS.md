@@ -9405,8 +9405,15 @@ Plan operations do not launch, resume or replace scientific work, and preserve
 the controller's retained original admission request. An authored override plan
 depends on the host's defaults and founder policy; it is not a captured world
 checkpoint or a cross-build replay guarantee. Native and real-package browser
-acceptance remain separate. Whole-sweep result comparison is the next browser
-analysis slice; the existing endpoint still exposes one matched pair at a time.
+acceptance remain separate.
+
+[Currently In Progress — Codex, 2026-11-28; `bd-2z0.12.2`, `bd-2z0.12.3`]
+Whole-experiment result comparison will verify the selected completed arms once,
+compare every requested endpoint against one baseline, and apply one correction
+family across the complete arm-by-metric matrix. REST, MCP and browser consumers
+will share that result contract, including exact seed cohorts, saved-plan identity
+and status generation. Single-seed results remain descriptive, and a missing or
+unverifiable endpoint refuses the requested family rather than substituting zero.
 
 - status/health/read snapshots;
 - command receipts;

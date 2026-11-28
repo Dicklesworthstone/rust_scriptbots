@@ -41,10 +41,10 @@ use crate::control::{
     CheckpointBranchRequest, CheckpointBranchStatusDto, CheckpointCreateRequest,
     CheckpointMetadataDto, CheckpointRetentionDto, CommandFailureDto, CommandStatusDto,
     ConfigSnapshot, ControlError, ControlHandle, DietClassDto, EventEntry, EventKind,
-    ExperimentBatchStatusDto, ExperimentComparisonDto, ExperimentCreateRequest,
-    ExperimentExecutionCapacityDto, ExperimentRetryFailedRequest, ExperimentRunArtifactsDto,
-    ExperimentRunRecordDto, ExperimentSummaryDto, ExperimentVariantDto, HydrologySnapshot,
-    InterveneRequestBody, InterventionsPollDto, KnobEntry, KnobUpdate,
+    ExperimentBatchStatusDto, ExperimentComparisonDto, ExperimentComparisonFamilyDto,
+    ExperimentCreateRequest, ExperimentExecutionCapacityDto, ExperimentRetryFailedRequest,
+    ExperimentRunArtifactsDto, ExperimentRunRecordDto, ExperimentSummaryDto, ExperimentVariantDto,
+    HydrologySnapshot, InterveneRequestBody, InterventionsPollDto, KnobEntry, KnobUpdate,
     MAX_CHECKPOINT_BRANCH_ID_BYTES, MAX_CHECKPOINT_BRANCH_KEY_BYTES,
     MAX_CHECKPOINT_BRANCH_NAME_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
     MAX_CHECKPOINT_BRANCH_TICKS, MAX_STEP_BATCH, MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_SIZE,
@@ -1762,6 +1762,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_experiment_by_id,
         get_v1_experiment_run_artifacts,
         post_v1_experiment_compare,
+        post_v1_experiment_compare_family,
         post_v1_experiment_cancel,
         post_v1_experiment_resume,
         post_v1_experiment_retry_failed,
@@ -1836,6 +1837,8 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             ExperimentBatchStatusDto,
             ExperimentComparisonRequest,
             ExperimentComparisonDto,
+            ExperimentComparisonFamilyRequest,
+            ExperimentComparisonFamilyDto,
             ExperimentExecutionCapacityDto,
             ExperimentSummaryDto,
             CheckpointCreateRequest,
@@ -4865,6 +4868,32 @@ struct McpExperimentComparisonRequest {
     metric: String,
 }
 
+/// Compare a bounded rectangular family with one joint multiplicity correction.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ExperimentComparisonFamilyRequest {
+    /// Exact variant ID used as the control arm for every comparison.
+    baseline_variant: String,
+    /// One to seven distinct non-baseline variants, in the report's arm order.
+    challenger_variants: Vec<String>,
+    /// Distinct canonical endpoints, in the report's metric order.
+    metrics: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpExperimentComparisonFamilyRequest {
+    experiment_id: String,
+    baseline_variant: String,
+    challenger_variants: Vec<String>,
+    metrics: Vec<String>,
+}
+
+// Pair and family requests share ingress capacity. The canonical control service
+// separately holds its analysis lease across every transport and saved-run read.
+static EXPERIMENT_COMPARISON_REQUEST_SLOT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(1);
+
 #[utoipa::path(
     post,
     path = "/api/v1/experiments/{experiment_id}/compare",
@@ -4891,8 +4920,7 @@ async fn post_v1_experiment_compare(
     // occupied. The shared control service separately bounds actual analysis
     // across HTTP and terminal callers. Hold this permit in the worker so a
     // dropped HTTP response cannot release admission while work still runs.
-    static REQUEST_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let permit = REQUEST_SLOT.try_acquire().map_err(|_| {
+    let permit = EXPERIMENT_COMPARISON_REQUEST_SLOT.try_acquire().map_err(|_| {
         AppError::service_unavailable(
             "an experiment comparison request is already waiting or running; retry after it finishes",
         )
@@ -4908,6 +4936,52 @@ async fn post_v1_experiment_compare(
     })
     .await?;
     Ok(Json(comparison))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/experiments/{experiment_id}/compare-family",
+    tag = "experiments",
+    params(("experiment_id" = String, Path, description = "Unique experiment identifier")),
+    request_body = ExperimentComparisonFamilyRequest,
+    responses(
+        (status = 200, description = "Complete verified challenger-by-metric family with joint correction and exact source provenance; single-seed results are descriptive only", body = ExperimentComparisonFamilyDto),
+        (status = 400, description = "Invalid or duplicate variants/metrics, empty selection, or more than seven challengers"),
+        (status = 404, description = "Experiment or selected variant not found"),
+        (status = 409, description = "Incomplete cohort or unavailable endpoint metric"),
+        (status = 413, description = "Request exceeds 4 KiB or response exceeds 256 KiB"),
+        (status = 422, description = "Malformed request fields"),
+        (status = 500, description = "Saved status or artifact evidence failed verification"),
+        (status = 503, description = "Comparison capacity is already in use")
+    )
+)]
+async fn post_v1_experiment_compare_family(
+    State(state): State<ApiState>,
+    axum::extract::Path(experiment_id): axum::extract::Path<String>,
+    Json(body): Json<ExperimentComparisonFamilyRequest>,
+) -> Result<Json<ExperimentComparisonFamilyDto>, AppError> {
+    let permit = EXPERIMENT_COMPARISON_REQUEST_SLOT.try_acquire().map_err(|_| {
+        AppError::service_unavailable(
+            "an experiment comparison request is already waiting or running; retry after it finishes",
+        )
+    })?;
+    let family = run_control(ControlWorkLane::Work, move || {
+        let _permit = permit;
+        let challengers = body
+            .challenger_variants
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let metrics = body.metrics.iter().map(String::as_str).collect::<Vec<_>>();
+        state.handle.compare_experiment_family(
+            &experiment_id,
+            &body.baseline_variant,
+            &challengers,
+            &metrics,
+        )
+    })
+    .await?;
+    Ok(Json(family))
 }
 
 #[utoipa::path(
@@ -5665,6 +5739,10 @@ fn prepare_rest_server(
         .route(
             "/api/v1/experiments/{experiment_id}/compare",
             post(post_v1_experiment_compare).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/experiments/{experiment_id}/compare-family",
+            post(post_v1_experiment_compare_family).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/v1/experiments/{experiment_id}/runs/{run_id}/artifacts",
@@ -6445,6 +6523,49 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
 
     builder = register_tool(
         builder,
+        "experiment_compare_family",
+        "Compare every selected completed variant and endpoint against one baseline. Revalidates each selected saved bundle once, then analyzes the entire challenger-by-metric matrix with one joint Benjamini-Hochberg family. Returns exact plan, generation, seed and inference metadata in at most 256 KiB; one seed is descriptive only. Missing metrics refuse the whole family. Does not advance science or change experiment status.",
+        json!({
+            "type": "object",
+            "properties": {
+                "experiment_id": {
+                    "type": "string", "minLength": 1,
+                    "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                },
+                "baseline_variant": {
+                    "type": "string", "minLength": 1,
+                    "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                },
+                "challenger_variants": {
+                    "type": "array", "minItems": 1,
+                    "maxItems": crate::control::MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string", "minLength": 1,
+                        "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                    },
+                    "description": "Distinct non-baseline variants, in report arm order"
+                },
+                "metrics": {
+                    "type": "array", "minItems": 1,
+                    "maxItems": crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS.len(),
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "enum": crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS
+                    },
+                    "description": "Distinct endpoint metrics, in report metric order; every requested cell must be available"
+                }
+            },
+            "required": ["experiment_id", "baseline_variant", "challenger_variants", "metrics"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::ExperimentCompareFamily,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
         "experiment_cancel",
         "Cancel an active or pending experiment",
         json!({
@@ -6997,6 +7118,7 @@ enum ControlToolKind {
     ExperimentStatus,
     ExperimentRunArtifacts,
     ExperimentCompare,
+    ExperimentCompareFamily,
     ExperimentCancel,
     ExperimentResume,
     ExperimentRetryFailed,
@@ -7042,6 +7164,7 @@ impl ControlToolKind {
             "experiment_status" => Self::ExperimentStatus,
             "experiment_run_artifacts" => Self::ExperimentRunArtifacts,
             "experiment_compare" => Self::ExperimentCompare,
+            "experiment_compare_family" => Self::ExperimentCompareFamily,
             "experiment_cancel" => Self::ExperimentCancel,
             "experiment_resume" => Self::ExperimentResume,
             "experiment_retry_failed" => Self::ExperimentRetryFailed,
@@ -7090,6 +7213,7 @@ impl ControlToolKind {
             | Self::ExperimentStatus
             | Self::ExperimentRunArtifacts
             | Self::ExperimentCompare
+            | Self::ExperimentCompareFamily
             | Self::ExperimentResume
             | Self::ExperimentRetryFailed
             | Self::CheckpointCreate
@@ -7563,6 +7687,35 @@ impl ToolHandler for ControlTool {
                     )
                 })?;
                 make_tool_result(comparison)
+            }
+            ControlToolKind::ExperimentCompareFamily => {
+                let request: McpExperimentComparisonFamilyRequest =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid experiment_compare_family parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let family = run_control_mcp_sync(move || {
+                    let challengers = request
+                        .challenger_variants
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let metrics = request
+                        .metrics
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    handle.compare_experiment_family(
+                        &request.experiment_id,
+                        &request.baseline_variant,
+                        &challengers,
+                        &metrics,
+                    )
+                })?;
+                make_tool_result(family)
             }
             ControlToolKind::ExperimentCancel => {
                 let experiment_id = arguments
@@ -11768,6 +11921,49 @@ mod tests {
         .unwrap();
         assert_eq!(rest, observed);
 
+        let family_arguments = json!({
+            "experiment_id": "mcp-comparison", "baseline_variant": "baseline",
+            "challenger_variants": ["challenger"], "metrics": ["total_food", "alive_agents"]
+        });
+        let family_response = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":"experiment_compare_family", "arguments":family_arguments}}),
+        )
+        .await;
+        assert!(family_response.get("error").is_none(), "{family_response}");
+        assert_ne!(
+            family_response["result"]["isError"], true,
+            "{family_response}"
+        );
+        let family: ExperimentComparisonFamilyDto = serde_json::from_str(
+            family_response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(family.comparisons.len(), 2);
+        assert_eq!(family.comparisons[0], observed);
+        assert_eq!(family.metrics, ["total_food", "alive_agents"]);
+        assert_eq!(family.inference, None);
+        assert_eq!(family.matched_seeds, [7]);
+        let Json(rest_family) = post_v1_experiment_compare_family(
+            State(ApiState {
+                handle: handle.clone(),
+                scenario: None,
+                presented_frame: empty_presented_frame(),
+            }),
+            axum::extract::Path("mcp-comparison".to_owned()),
+            Json(ExperimentComparisonFamilyRequest {
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["challenger".into()],
+                metrics: vec!["total_food".into(), "alive_agents".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rest_family, family);
+
         // A second request must inspect the retained bytes again, rather than
         // returning an earlier successful analysis from the catalog cache.
         let bundle = Path::new(completed.runs[0].bundle_path.as_ref().unwrap());
@@ -11783,9 +11979,92 @@ mod tests {
             i32::from(McpErrorCode::InternalError),
             "{refused}"
         );
+        let family_refused = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":5, "method":"tools/call",
+                "params":{"name":"experiment_compare_family", "arguments":family_arguments}}),
+        )
+        .await;
+        assert_eq!(
+            family_refused["error"]["code"],
+            i32::from(McpErrorCode::InternalError),
+            "{family_refused}"
+        );
         assert_eq!(std::fs::read(&status_path).unwrap(), saved_status);
         assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
         let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.world, live.world);
+        assert_eq!(after.revisions, live.revisions);
+        assert_eq!(after.last_applied_command, live.last_applied_command);
+    }
+
+    #[tokio::test]
+    async fn mcp_experiment_family_rejects_invalid_selection_before_catalog_access() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let live = handle.read_snapshot().unwrap();
+        let tool = ControlTool {
+            handle: handle.clone(),
+            kind: ControlToolKind::ExperimentCompareFamily,
+            name: "experiment_compare_family".into(),
+            description: "Compare completed experiment cohorts".into(),
+            schema: json!({"type":"object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        let valid = json!({
+            "experiment_id":"missing", "baseline_variant":"baseline",
+            "challenger_variants":["challenger"], "metrics":["alive_agents"]
+        });
+        let mut cases = vec![json!(null), json!([]), json!(false)];
+        for field in [
+            "experiment_id",
+            "baseline_variant",
+            "challenger_variants",
+            "metrics",
+        ] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            cases.push(missing);
+            let mut wrong_type = valid.clone();
+            wrong_type[field] = json!(7);
+            cases.push(wrong_type);
+        }
+        for (field, value) in [
+            ("experiment_id", json!("../outside")),
+            ("baseline_variant", json!("")),
+            ("challenger_variants", json!([])),
+            ("challenger_variants", json!(["baseline"])),
+            ("challenger_variants", json!(["challenger", "challenger"])),
+            ("challenger_variants", json!(["../outside"])),
+            (
+                "challenger_variants",
+                json!(["a", "b", "c", "d", "e", "f", "g", "h"]),
+            ),
+            ("metrics", json!([])),
+            ("metrics", json!(["fitness"])),
+            ("metrics", json!(["alive_agents", "alive_agents"])),
+            ("unexpected", json!(true)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            cases.push(invalid);
+        }
+        for arguments in cases {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(!error.message.contains("not found"), "{error}");
+        }
+        assert!(!root.path().join("experiments").exists());
+        let after = host.handle().read_snapshot().unwrap();
         assert_eq!(after.world, live.world);
         assert_eq!(after.revisions, live.revisions);
         assert_eq!(after.last_applied_command, live.last_applied_command);
@@ -13997,6 +14276,7 @@ mod tests {
             "experiment_status",
             "experiment_run_artifacts",
             "experiment_compare",
+            "experiment_compare_family",
             "experiment_cancel",
             "experiment_resume",
             "experiment_retry_failed",
@@ -14106,6 +14386,60 @@ mod tests {
                 crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
             );
         }
+        let family_schema = &tools
+            .iter()
+            .find(|tool| tool.name == "experiment_compare_family")
+            .unwrap()
+            .input_schema;
+        assert_eq!(family_schema["additionalProperties"], false);
+        assert_eq!(
+            family_schema["required"],
+            json!([
+                "experiment_id",
+                "baseline_variant",
+                "challenger_variants",
+                "metrics"
+            ]),
+        );
+        assert_eq!(
+            family_schema["properties"]["challenger_variants"]["uniqueItems"],
+            true
+        );
+        assert_eq!(
+            family_schema["properties"]["challenger_variants"]["maxItems"],
+            crate::control::MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
+        );
+        assert_eq!(family_schema["properties"]["metrics"]["uniqueItems"], true);
+        assert_eq!(
+            family_schema["properties"]["metrics"]["items"]["enum"],
+            json!(crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS),
+        );
+        let family_path = "/api/v1/experiments/{experiment_id}/compare-family";
+        assert!(discovery.routes.iter().any(|path| path == family_path));
+        assert!(
+            discovery
+                .schemas
+                .iter()
+                .any(|name| name == "ExperimentComparisonFamilyDto")
+        );
+        let family_openapi = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert_eq!(
+            family_openapi["paths"][family_path]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/ExperimentComparisonFamilyDto",
+        );
+        let family_request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"experiment_compare_family", "lane":"command", "arguments":{
+                "experiment_id":"saved", "baseline_variant":"baseline",
+                "challenger_variants":["challenger"], "metrics":["alive_agents"]
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            mcp_request_work_lane(&family_request),
+            ControlWorkLane::Work
+        );
         let retry = &tools
             .iter()
             .find(|tool| tool.name == "experiment_retry_failed")
@@ -16978,6 +17312,83 @@ mod tests {
             .body(valid.to_string());
         let plain_response = plain_request.send().await.unwrap();
         assert_eq!(plain_response.status().as_u16(), 415);
+        let family_url = format!("http://{address}/api/v1/experiments/not-created/compare-family");
+        let family = json!({
+            "baseline_variant":"baseline", "challenger_variants":["treatment"],
+            "metrics":["alive_agents", "total_food"]
+        });
+        assert_eq!(
+            client
+                .post(&family_url)
+                .json(&family)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+        for (field, value, expected) in [
+            ("challenger_variants", json!([]), StatusCode::BAD_REQUEST),
+            (
+                "challenger_variants",
+                json!(["baseline"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "challenger_variants",
+                json!(["treatment", "treatment"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("metrics", json!([]), StatusCode::BAD_REQUEST),
+            (
+                "metrics",
+                json!(["alive_agents", "alive_agents"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "metrics",
+                json!(["invented_fitness"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "metrics",
+                json!("alive_agents"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("after_tick", json!(1), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                "baseline_variant",
+                json!("b".repeat(4096)),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let mut body = family.clone();
+            body[field] = value;
+            assert_eq!(
+                client
+                    .post(&family_url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                expected,
+                "{body}",
+            );
+        }
+        let wrong_session = handle.session_id().get().wrapping_add(1);
+        assert_eq!(
+            client
+                .post(&family_url)
+                .header("X-ScriptBots-Session", wrong_session.to_string())
+                .json(&family)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT,
+            "family analysis must cross the same owner-session fence as other Lab reads",
+        );
         assert_eq!(
             handle.status().unwrap().tick,
             0,

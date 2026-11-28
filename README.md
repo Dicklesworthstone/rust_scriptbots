@@ -1892,6 +1892,9 @@ For an interactive run, ScriptBots parses the control environment and transactio
     A build without `brain-ft` refuses these arms before starting a worker or writing files.
   - `POST /api/v1/experiments/{id}/compare` → compare one canonical endpoint metric
     across two completed variant cohorts using verified bundles and exact matched seeds.
+  - `POST /api/v1/experiments/{id}/compare-family` → compare one to seven completed
+    challenger cohorts and one to eight endpoint metrics against a shared baseline,
+    with one joint correction across the complete requested matrix.
   - `GET /api/v1/experiments/{id}/runs/{run_id}/artifacts` → discover the manifest
     and all indexed files for one verified completed run. The response binds its
     plan, status generation, run identity and final digest, with immutable
@@ -2486,6 +2489,34 @@ multiplicity adjustment. A one-seed result has `descriptive_only: true` and
 null inferential fields. Zero-spread standardized effects and small cohorts
 retain their explicit undefined/underpowered reasons. Each request analyzes
 one metric and one variant pair; separate requests are separate analyses.
+
+To analyze an entire sweep as one family, use `compare-family`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8088/api/v1/experiments/food-sweep/compare-family \
+  -H 'content-type: application/json' \
+  -d '{"baseline_variant":"control","challenger_variants":["low-food","high-food"],"metrics":["alive_agents","total_food"]}'
+```
+
+MCP `experiment_compare_family` accepts the same fields plus `experiment_id`.
+The versioned response contains every challenger-by-metric cell in requested
+order, the exact shared seed cohort, endpoint tick, plan digest, observed status
+generation, analysis parameters and inference procedure. Each selected run is
+verified once, including the shared baseline. All requested p-values enter one
+Benjamini–Hochberg correction; separate pair requests are not combined after the
+fact. Confidence intervals remain individual 95% paired-bootstrap intervals,
+not simultaneous intervals for the family. The paired sign-flip test assumes
+independent seed differences symmetric about zero under its null; matching
+seeds alone does not establish that assumption. Shared-control dependence and
+post-hoc endpoint selection also limit interpretation of the nominal correction.
+
+The family accepts one to seven distinct non-baseline challengers and one to
+eight distinct canonical metrics, with a 4 KiB request and 256 KiB response
+limit. Every selected arm must contain all planned completed seeds at the same
+endpoint. Unavailable metrics or corrupt selected artifacts refuse the entire
+family; no partial table or zero-filled estimate is returned. A single seed
+returns descriptive cells and `inference: null`. The existing single-pair
+endpoint remains available for focused comparisons.
 
 Comparison work shares a single admission slot across terminal, REST and MCP
 callers. An occupied slot returns REST 503 or an actionable MCP tool result with
