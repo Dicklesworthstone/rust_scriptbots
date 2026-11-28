@@ -170,7 +170,9 @@ pub(super) fn project_ring(
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, projected);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, projected_colors);
-    mesh
+    // Retain the layout used by the wheels when projection replaces the
+    // template with new geometry. The marker keeps its authored band colors.
+    creature_vertex_layout(mesh)
 }
 
 fn clip_into(input: &[Vec2], normal: Vec2, constant: f32, output: &mut Vec<Vec2>) {

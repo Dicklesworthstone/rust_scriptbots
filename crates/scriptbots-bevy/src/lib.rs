@@ -28170,7 +28170,9 @@ mod terrain_tests {
         terrain.fertility = vec![0.0; 16];
         terrain.temperature = vec![0.0; 16];
         terrain.kinds = vec![TerrainKind::Grass; 16].into();
-        let template = selection_ring_mesh();
+        let template = creature_vertex_layout(selection_ring_mesh());
+        let mut layouts = bevy_mesh::MeshVertexBufferLayouts::default();
+        let expected_layout = template.get_mesh_vertex_buffer_layout(&mut layouts);
         let bounds = snapshot.world_size;
         let mut checked = 0;
         for radius in [5.0, 10.0, 20.0, 88.0] {
@@ -28178,6 +28180,10 @@ mod terrain_tests {
                 for z in [1.0, 65.0, 95.0, 105.0, 195.0, 205.0, 245.0, 399.0] {
                     let center = Vec2::new(x, z);
                     let ring = selection_marker::project_ring(&template, terrain, center, radius);
+                    assert_eq!(
+                        ring.get_mesh_vertex_buffer_layout(&mut layouts),
+                        expected_layout,
+                    );
                     let VertexAttributeValues::Float32x3(vertices) =
                         ring.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
                     else {
