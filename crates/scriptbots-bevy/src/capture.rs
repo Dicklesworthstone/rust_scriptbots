@@ -2254,6 +2254,7 @@ mod tests {
             .init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>();
         let mut previous_slot: Option<crate::appearance::AppearanceSlot> = None;
         let mut material = None;
+        let mut selection_material = None;
         let mut standard_materials = None;
         for _ in 0..3 {
             reset_capture_scene(app.world_mut());
@@ -2288,11 +2289,14 @@ mod tests {
             }
             previous_slot = Some(appearance.slot);
             material = Some(appearance.material.clone());
+            let marker = record.selection.appearance.as_ref().unwrap();
+            let shared_marker = selection_material.get_or_insert_with(|| marker.material.clone());
+            assert_eq!(marker.material, *shared_marker);
             assert_eq!(
                 app.world()
                     .resource::<Assets<crate::AppearanceMaterial>>()
                     .len(),
-                4
+                5
             );
             assert_eq!(
                 app.world()

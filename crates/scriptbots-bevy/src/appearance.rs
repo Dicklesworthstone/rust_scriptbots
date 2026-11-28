@@ -748,6 +748,7 @@ mod tests {
         assert!(table.error().is_none());
         let reference_materials = reference_world.resource::<Assets<StandardMaterial>>();
         let shared_materials = shared_world.resource::<Assets<AppearanceMaterial>>();
+        let mut selection_material = None;
         for (uid, expected_record) in &reference_world.resource::<AgentRegistry>().records {
             let actual_record = &shared_world.resource::<AgentRegistry>().records[uid];
             assert_eq!(
@@ -811,11 +812,17 @@ mod tests {
                     .get::<bevy::light::NotShadowCaster>(actual_record.selection.entity)
                     .is_some()
             );
+            let marker = actual_record.selection.appearance.as_ref().unwrap();
+            let shared_marker = selection_material.get_or_insert_with(|| marker.material.clone());
+            assert_eq!(marker.material, *shared_marker);
+            let base = &shared_materials.get(&marker.material).unwrap().base;
+            assert!(base.unlit);
+            assert_eq!(base.alpha_mode, AlphaMode::Opaque);
         }
         assert_eq!(
             shared_materials.len(),
-            4,
-            "only four current pipeline classes"
+            5,
+            "the unlit ground marker adds exactly one shared appearance material"
         );
         assert_eq!(shared_world.resource::<Assets<StandardMaterial>>().len(), 0);
     }
