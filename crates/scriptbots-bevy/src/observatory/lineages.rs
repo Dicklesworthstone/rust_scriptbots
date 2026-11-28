@@ -273,13 +273,14 @@ pub(super) struct WatchUi<'w, 's> {
 
 pub(super) fn refresh(
     state: Res<PanelState>,
-    mut sampled: Local<Option<(SnapshotRevision, usize, WatchSignal)>>,
+    mut sampled: Local<Option<(Option<SnapshotRevision>, usize, WatchSignal)>>,
     mut ui: WatchUi,
 ) {
     if !state.open || state.mode != PanelMode::Lineages {
         return;
     }
-    let Some(watch) = &state.watch else { return };
+    let empty = telemetry::PopulationWatch::default();
+    let watch = state.sampled.and(state.watch.as_ref()).unwrap_or(&empty);
     let signal = watch
         .signals
         .iter()
@@ -294,70 +295,126 @@ pub(super) fn refresh(
             .and_then(|row| row.drivers.get(index))
             .map(|row| &row.creature),
     };
-    let stamp = state
-        .sampled
-        .map(|revision| (revision, state.window, state.signal));
+    let stamp = Some((state.sampled, state.window, state.signal));
     if *sampled != stamp {
         *sampled = stamp;
         for (id, mut readout) in &mut ui.text {
             let value = match *id {
                 WatchText::Coverage => {
+                    if state.sampled.is_none() {
+                        **readout = if state.watch_notice.is_empty() {
+                            "Loading the selected history range".into()
+                        } else {
+                            String::new()
+                        };
+                        continue;
+                    }
                     let latest = watch.generation_history.last().map_or(0, |cut| cut.tick);
-                    let first = watch.generation_history.first().map_or(latest, |cut| cut.tick);
+                    let first = watch
+                        .generation_history
+                        .first()
+                        .map_or(latest, |cut| cut.tick);
                     if first == latest {
                         format!("Tick {latest} · live census · no earlier verified mix")
                     } else {
-                        format!("Ticks {first}–{latest} · stacked living counts · {} verified intervals", watch.lifecycle_ticks)
+                        format!(
+                            "Ticks {first}–{latest} · stacked living counts · {} verified intervals",
+                            watch.lifecycle_ticks
+                        )
                     }
                 }
                 WatchText::Founders => {
-                    if watch.traced == 0 {
-                        "A complete origin prefix is unavailable in the live buffer.".into()
+                    let census = watch
+                        .generation_history
+                        .last()
+                        .map_or(0, |cut| cut.living.iter().sum());
+                    if state.sampled.is_none() {
+                        String::new()
+                    } else if census == 0 {
+                        "No living creatures".into()
+                    } else if watch.traced == 0 {
+                        format!("No verified first-parent paths · {census} living creatures")
                     } else {
-                        format!("First-parent ancestry traced for {} living creatures · click a descendant", watch.traced)
+                        format!(
+                            "First-parent ancestry traced for {} of {census} · click a family member",
+                            watch.traced
+                        )
                     }
                 }
                 WatchText::Parents => match watch.first_lifecycle_tick {
                     Some(first) if !watch.parents.is_empty() => {
-                        let last = watch.generation_history.last().map_or(first, |cut| cut.tick);
+                        let last = watch
+                            .generation_history
+                            .last()
+                            .map_or(first, |cut| cut.tick);
                         format!("Offspring edges · ticks {first}–{last} · click to follow")
                     }
-                    _ => "No reproductive births in the verified interval.".into(),
+                    Some(_) => "No reproductive births in the verified interval.".into(),
+                    None if state.sampled.is_some() => "No verified lifecycle intervals.".into(),
+                    None => String::new(),
                 },
                 WatchText::Signal => signal.map_or_else(
                     || "Collecting consecutive samples".into(),
                     |signal| match signal.status {
                         "below" => "Below the historical range".into(),
                         "above" => "Above the historical range".into(),
-                        _ => "Within recent variation".into(),
+                        _ => "No anomaly flagged".into(),
                     },
                 ),
                 WatchText::Blocks => signal.map_or_else(
-                    || "Requires eight reference blocks plus eight current ticks.".into(),
-                    |signal| format!(
-                        "Newest {:.3} · reference median {:.3} · {} earlier 8-tick means",
-                        signal.recent, signal.reference_median, signal.reference.len()
-                    ),
+                    || "Needs 72 consecutive ticks with usable population means.".into(),
+                    |signal| {
+                        format!(
+                            "Newest {:.3} · reference median {:.3} · {} earlier 8-tick means",
+                            signal.recent,
+                            signal.reference_median,
+                            signal.reference.len()
+                        )
+                    },
                 ),
-                WatchText::Contributors => signal.map_or_else(
-                    || String::new(),
-                    |signal| format!(
-                        "Current census vs. reference · {} measured · health and energy bars · click to follow",
-                        signal.measured
-                    ),
-                ),
+                WatchText::Contributors => match signal {
+                    Some(signal) => match signal.current_mean {
+                        Some(mean) => format!(
+                            "Current mean {mean:.3} · {:+.3} vs. reference · {} measured",
+                            mean - signal.reference_median,
+                            signal.measured
+                        ),
+                        None => "No usable current census values".into(),
+                    },
+                    None => String::new(),
+                },
                 WatchText::Notice => continue,
-                WatchText::Creature(Group::Founder, index) => watch.founders.get(index).map_or_else(
-                    String::new, |row| format!("#{} · {} descendants · #{} ↗", row.uid, row.descendants, row.example.uid),
-                ),
-                WatchText::Creature(Group::Parent, index) => watch.parents.get(index).map_or_else(
-                    String::new, |row| format!("#{} · {} offspring{}", row.uid, row.births,
-                        row.example.as_ref().map_or_else(String::new, |example| format!(" · #{} ↗", example.uid))),
-                ),
+                WatchText::Creature(Group::Founder, index) => {
+                    watch.founders.get(index).map_or_else(String::new, |row| {
+                        format!(
+                            "#{} · {} descendants · #{} ↗",
+                            row.uid, row.descendants, row.example.uid
+                        )
+                    })
+                }
+                WatchText::Creature(Group::Parent, index) => {
+                    watch.parents.get(index).map_or_else(String::new, |row| {
+                        format!(
+                            "#{} · {} offspring{}",
+                            row.uid,
+                            row.births,
+                            row.example
+                                .as_ref()
+                                .map_or_else(String::new, |example| format!(
+                                    " · #{} ↗",
+                                    example.uid
+                                ))
+                        )
+                    })
+                }
                 WatchText::Creature(Group::Contributor, index) => signal
                     .and_then(|signal| signal.drivers.get(index))
-                    .map_or_else(String::new, |row| format!("#{} · gen {} · {:+.3} mean gap ↗",
-                        row.creature.uid, row.creature.generation, row.mean_contribution)),
+                    .map_or_else(String::new, |row| {
+                        format!(
+                            "#{} · gen {} · {:+.3} mean gap ↗",
+                            row.creature.uid, row.creature.generation, row.mean_contribution
+                        )
+                    }),
             };
             if **readout != value {
                 **readout = value;

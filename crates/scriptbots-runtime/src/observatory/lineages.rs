@@ -30,7 +30,7 @@ pub struct PopulationWatch {
     pub generation_history: Vec<GenerationCut>,
     /// Living agents with a traceable first-parent root.
     pub traced: usize,
-    /// Leading first-parent roots when the complete origin prefix is retained.
+    /// Leading first-parent roots among the lineages supported by retained evidence.
     pub founders: Vec<Founder>,
     /// Parents with the most recorded reproductive offspring in the retained intervals.
     pub parents: Vec<Parent>,
@@ -56,7 +56,7 @@ pub struct Founder {
     pub descendants: usize,
     /// Whether the founder also appears in the living census.
     pub founder_alive: bool,
-    /// A member of the oldest generation currently alive in this family.
+    /// A living family member from its highest observed generation.
     pub example: CreatureEvidence,
 }
 
@@ -119,11 +119,14 @@ pub struct Signal {
     pub reference_median: f64,
     /// Trailing eight-tick mean.
     pub recent: f64,
-    /// Below, within, or above the historical range, with a 0.02-unit floor.
+    /// Below or above the historical range with a 0.02-unit floor, or "within"
+    /// when no alert meets both criteria.
     pub status: &'static str,
+    /// Mean of the measured current census at the projection boundary.
+    pub current_mean: Option<f64>,
     /// Number of current living values used in the mean-gap decomposition.
     pub measured: usize,
-    /// Largest signed current contributors in the observed direction.
+    /// Largest contributors in the direction of the current census mean gap.
     pub drivers: Vec<Driver>,
 }
 
@@ -258,18 +261,16 @@ impl PopulationWatch {
             .collect();
 
         let genesis = events.genesis_origins();
-        let starts_at_origin = tick == 0
-            || (retained.first().is_some_and(|event| event.tick.0 == 1)
-                && retained.last().is_some_and(|event| event.tick.0 == tick)
-                && retained.len() as u64 == tick);
-        let origins = match genesis.as_ref() {
-            GenesisOrigins::Open { origins } if tick == 0 => origins,
-            GenesisOrigins::Sealed { origins } if starts_at_origin => origins,
-            _ => return,
-        };
         let mut roots = BTreeMap::new();
-        for record in origins.iter() {
-            register_root(&mut roots, record);
+        // Missing intervals can leave a root unknown, but do not invalidate
+        // an unbroken chain of recorded parent UIDs to a known origin.
+        match genesis.as_ref() {
+            GenesisOrigins::Open { origins } | GenesisOrigins::Sealed { origins } => {
+                for record in origins.iter() {
+                    register_root(&mut roots, record);
+                }
+            }
+            GenesisOrigins::Unavailable { .. } => {}
         }
         for event in &retained {
             for record in event.boundary.births() {
@@ -309,10 +310,25 @@ fn retained_events(events: &EventHub, tick: u64, window: usize) -> Vec<Arc<Scien
     let cut = hot
         .entries
         .partition_point(|entry| entry.event.tick.0 <= tick);
-    let Some(last) = cut.checked_sub(1).and_then(|index| hot.entries.get(index)) else {
+    let Some(front) = hot.entries.front() else {
         return Vec::new();
     };
-    let sequence = last.event.sequence.get();
+    // The owner publishes one scientific event per completed tick, including
+    // manual steps. Anchor older queries to an actual hot event instead of
+    // assuming the session started at tick zero.
+    let sequence = if let Some(last) = cut.checked_sub(1).and_then(|index| hot.entries.get(index)) {
+        last.event.sequence.get()
+    } else if let Some(sequence) = front
+        .event
+        .sequence
+        .get()
+        .checked_sub(front.event.tick.0 - tick)
+        .filter(|&sequence| sequence > 0)
+    {
+        sequence
+    } else {
+        return Vec::new();
+    };
     // Retain the complete origin stream for early runs. Once that would
     // exceed the work bound, only query the requested recent suffix.
     let wanted = if tick <= super::MAX_WINDOW as u64 {
@@ -322,14 +338,14 @@ fn retained_events(events: &EventHub, tick: u64, window: usize) -> Vec<Arc<Scien
             .saturating_sub(window.saturating_sub(1) as u64)
             .max(1)
     };
-    let tail_start = hot.entries[0].event.sequence.get();
+    let tail_start = front.event.sequence.get();
     let prefix = events.reader.as_ref().and_then(|reader| {
         if tail_start <= wanted {
             return None;
         }
         let available = reader.available_range()?;
         let first = EventSequence::new(wanted.max(available.first.get()));
-        let last = EventSequence::new(tail_start.saturating_sub(1));
+        let last = EventSequence::new(sequence.min(tail_start.saturating_sub(1)));
         let range = EventSequenceRange { first, last };
         if first > last || !available.contains_range(range) {
             return None;
@@ -345,7 +361,15 @@ fn retained_events(events: &EventHub, tick: u64, window: usize) -> Vec<Arc<Scien
             guarantee: reader.guarantee(),
         };
         match events.catch_up(locator, length).ok()? {
-            EventCatchUp::Contiguous(page) if page.events.len() == length => Some(page.events),
+            EventCatchUp::Contiguous(page)
+                if page.events.len() == length
+                    && page
+                        .events
+                        .last()
+                        .is_some_and(|last| last.event.tick.0 <= tick) =>
+            {
+                Some(page.events)
+            }
             _ => None,
         }
     });
@@ -385,40 +409,42 @@ fn register_root(roots: &mut BTreeMap<AgentUid, AgentUid>, birth: &BirthRecord) 
 }
 
 fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) -> Vec<Signal> {
-    let contiguous = history
-        .iter()
-        .rev()
-        .zip((0..=tick).rev())
-        .take((MAX_REFERENCE + 1) * BLOCK_TICKS)
-        .take_while(|(sample, expected)| sample.tick.0 == *expected)
-        .count();
-    let available = contiguous / BLOCK_TICKS;
-    if available <= MIN_REFERENCE {
-        return Vec::new();
-    }
-    let blocks = &history[history.len() - available * BLOCK_TICKS..];
     [("health", true), ("energy", false)]
         .into_iter()
         .filter_map(|(metric, health)| {
-            let means: Option<Vec<f64>> = blocks
+            let summary_value = |entry: &TickSummary| {
+                if health {
+                    entry.average_health
+                } else {
+                    entry.average_energy
+                }
+            };
+            let contiguous = history
+                .iter()
+                .rev()
+                .zip((0..=tick).rev())
+                .take((MAX_REFERENCE + 1) * BLOCK_TICKS)
+                .take_while(|(sample, expected)| {
+                    sample.tick.0 == *expected
+                        && sample.agent_count > 0
+                        && summary_value(sample).is_finite()
+                })
+                .count();
+            let available = contiguous / BLOCK_TICKS;
+            if available <= MIN_REFERENCE {
+                return None;
+            }
+            let blocks = &history[history.len() - available * BLOCK_TICKS..];
+            let mut reference: Vec<f64> = blocks
                 .chunks_exact(BLOCK_TICKS)
                 .map(|block| {
-                    let mut total = 0.0;
-                    for entry in block {
-                        let value = if health {
-                            entry.average_health
-                        } else {
-                            entry.average_energy
-                        };
-                        if entry.agent_count == 0 || !value.is_finite() {
-                            return None;
-                        }
-                        total += f64::from(value);
-                    }
-                    Some(total / BLOCK_TICKS as f64)
+                    block
+                        .iter()
+                        .map(|entry| f64::from(summary_value(entry)))
+                        .sum::<f64>()
+                        / BLOCK_TICKS as f64
                 })
                 .collect();
-            let mut reference = means?;
             let recent = reference.pop()?;
             let mut sorted = reference.clone();
             sorted.sort_unstable_by(f64::total_cmp);
@@ -430,23 +456,30 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
             } else {
                 "within"
             };
-            let direction = if recent < median { -1.0 } else { 1.0 };
-            let mut measured = 0;
-            let mut candidates: Vec<(f64, &DynamicAgentSnapshot)> = Vec::with_capacity(LEADERS + 1);
-            for agent in agents {
+            let values = agents.iter().filter_map(|agent| {
                 let value = if health { agent.health } else { agent.energy };
-                if value.is_finite() {
-                    measured += 1;
-                    let delta = f64::from(value) - median;
-                    if direction * delta > 0.0 {
-                        let score = (direction * delta, uid_priority(agent.uid.get()));
-                        let rank = candidates.partition_point(|(prior, creature)| {
-                            (direction * prior, uid_priority(creature.uid.get())) >= score
-                        });
-                        if rank < LEADERS {
-                            candidates.insert(rank, (delta, agent));
-                            candidates.truncate(LEADERS);
-                        }
+                value.is_finite().then_some((agent, f64::from(value)))
+            });
+            let (total, measured) = values
+                .clone()
+                .fold((0.0, 0), |(sum, n), (_, value)| (sum + value, n + 1));
+            let current_mean = (measured > 0).then(|| total / measured as f64);
+            let direction = match current_mean.map(|mean| mean.total_cmp(&median)) {
+                Some(std::cmp::Ordering::Greater) => 1.0,
+                Some(std::cmp::Ordering::Less) => -1.0,
+                _ => 0.0,
+            };
+            let mut candidates: Vec<(f64, &DynamicAgentSnapshot)> = Vec::with_capacity(LEADERS + 1);
+            for (agent, value) in values {
+                let delta = value - median;
+                if direction * delta > 0.0 {
+                    let score = (direction * delta, uid_priority(agent.uid.get()));
+                    let rank = candidates.partition_point(|(prior, creature)| {
+                        (direction * prior, uid_priority(creature.uid.get())) >= score
+                    });
+                    if rank < LEADERS {
+                        candidates.insert(rank, (delta, agent));
+                        candidates.truncate(LEADERS);
                     }
                 }
             }
@@ -466,6 +499,7 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
                 reference_median: median,
                 recent,
                 status,
+                current_mean,
                 measured,
                 drivers,
             })
@@ -476,7 +510,11 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scriptbots_core::Tick;
+    use crate::{
+        CommandEnvelope, CommandId, HostCommand, HostCore, HostCoreOptions, HostPort,
+        HostSessionId, ManualHostDriver, ManualInstant, PlaybackSnapshot,
+    };
+    use scriptbots_core::{AgentData, ScriptBotsConfig, Tick, WorldState};
 
     #[test]
     fn disjoint_reference_excludes_the_current_block_and_flags_only_a_material_break() {
@@ -505,5 +543,116 @@ mod tests {
         assert_eq!(signals(&history, 80, &[])[0].status, "within");
         history[51].tick = Tick(51);
         assert!(signals(&history, 80, &[]).is_empty());
+    }
+
+    #[test]
+    fn older_bad_samples_allow_new_blocks_and_current_drivers_use_the_current_gap() {
+        let history: Vec<_> = (1..=88)
+            .map(|tick| TickSummary {
+                tick: Tick(tick),
+                agent_count: if tick == 8 { 0 } else { 2 },
+                births: 0,
+                deaths: 0,
+                total_energy: 1.0,
+                average_energy: 0.5,
+                average_health: match tick {
+                    12 => f32::NAN,
+                    81..=88 => 0.8,
+                    _ => 1.0,
+                },
+                max_age: 0,
+                spike_hits: 0,
+            })
+            .collect();
+        let make_agent = |uid, health| DynamicAgentSnapshot {
+            id: uid,
+            uid: AgentUid(uid),
+            position: [0.0; 2],
+            velocity: [0.0; 2],
+            heading: 0.0,
+            health,
+            energy: 0.5,
+            color: [0.0; 3],
+            spike_length: 0.0,
+            boost: false,
+            age: 0,
+            generation: scriptbots_core::Generation(0),
+            herbivore_tendency: 0.5,
+            brain_key: None,
+        };
+        let watch = signals(&history, 88, &[make_agent(1, 0.7), make_agent(2, 1.6)]);
+        let [health, energy] = watch.as_slice() else {
+            panic!("each metric has enough usable observations");
+        };
+        assert_eq!((health.reference_start, energy.reference_start), (17, 9));
+        assert_eq!(health.status, "below");
+        assert!((health.current_mean.unwrap() - 1.15).abs() < 1e-6);
+        assert_eq!(health.drivers.len(), 1);
+        assert_eq!(health.drivers[0].creature.uid, "2");
+        assert!((health.drivers[0].mean_contribution - 0.30).abs() < 1e-6);
+        assert!(energy.drivers.is_empty());
+    }
+
+    #[test]
+    fn held_snapshot_reads_older_records_and_founders_survive_a_missing_prefix() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 200,
+            world_height: 200,
+            rng_seed: Some(7),
+            closed: true,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("world");
+        let founder = world
+            .try_spawn_agent(AgentData::default())
+            .expect("seed founder");
+        let founder_uid = world.agent_uid(founder).expect("founder UID").to_string();
+        let mut host = HostCore::new(
+            HostSessionId::new(29),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    ..PlaybackSnapshot::default()
+                },
+                scientific_event_capacity: 2,
+                volatile_event_history_capacity: 8,
+                ..HostCoreOptions::default()
+            },
+        )
+        .expect("host");
+        let events = host.event_hub();
+        let mut port = host.local_port();
+        let step = |host: &mut HostCore, port: &mut crate::LocalHostPort, tick| {
+            port.submit(CommandEnvelope::new(
+                CommandId::new(u128::from(tick)),
+                HostCommand::Step,
+            ))
+            .expect("step admission");
+            host.drive(ManualInstant::from_nanos(tick))
+                .expect("host step");
+            assert_eq!(host.latest_snapshot().world.tick, tick);
+        };
+        for tick in 1..=3 {
+            step(&mut host, &mut port, tick);
+        }
+        let held = host.latest_snapshot();
+        for tick in 4..=7 {
+            step(&mut host, &mut port, tick);
+        }
+        let old = super::super::Observatory::read_with_events(&held, 8, &events).watch;
+        assert_eq!(old.lifecycle_ticks, 3);
+        assert_eq!(old.generation_history[0].tick, 0);
+        for tick in 8..=14 {
+            step(&mut host, &mut port, tick);
+        }
+        let current =
+            super::super::Observatory::read_with_events(&host.latest_snapshot(), 8, &events).watch;
+        assert!(
+            current.first_lifecycle_tick.unwrap() > 1,
+            "journal prefix expired"
+        );
+        assert_eq!(current.traced, 1);
+        assert_eq!(current.founders[0].uid, founder_uid);
     }
 }

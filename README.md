@@ -2918,13 +2918,14 @@ digest evidence within its window.
     The `watch` report uses retained typed birth and death records to walk
     generation counts backward from the current census, reading older retained
     records from the journal when available. It stops at a gap or unaccounted
-    scientific edit. First-parent founder coverage requires the origin prefix
-    and is bounded to the first 2,048 ticks. Parent counts are offspring edges, so two-parent
-    offspring count for both parents. The anomaly comparison uses one recent
+    scientific edit. First-parent coverage counts living creatures with a recorded
+    path to a known founder. It can be partial when older birth records expire.
+    Parent counts are offspring edges, so offspring count for both recorded
+    parents. The anomaly comparison uses one recent
     eight-tick mean versus up to 24 earlier disjoint eight-tick means. A flag
     requires leaving the observed range and moving at least 0.02 from its median.
-    Driver rows decompose the current mean gap from that reference and report
-    the largest contributions in the signal's direction.
+    The trailing block and current census can move in different directions.
+    Driver rows decompose the current census mean gap from the same reference.
   - Creatures: `list_creatures` provides `uid`, `agent_id`, `session_id`, and `epoch`.
     `inspect_creature` uses the stable UID and its source identity to inspect state,
     brain activity, or a genome page. `update_selection` uses raw agent IDs. Read

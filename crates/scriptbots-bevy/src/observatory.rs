@@ -266,6 +266,7 @@ struct ProjectionWorker {
     submit: std::sync::mpsc::SyncSender<ProjectionJob>,
     results: std::sync::mpsc::Receiver<Projection>,
     busy: bool,
+    disconnected: bool,
 }
 
 impl ProjectionWorker {
@@ -298,13 +299,23 @@ impl ProjectionWorker {
             submit,
             results,
             busy: false,
+            disconnected: false,
         })
     }
 
     fn poll(&mut self) -> Option<Projection> {
-        let result = self.results.try_recv().ok()?;
-        self.busy = false;
-        Some(result)
+        match self.results.try_recv() {
+            Ok(result) => {
+                self.busy = false;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.busy = false;
+                self.disconnected = true;
+                None
+            }
+        }
     }
 }
 
@@ -1102,6 +1113,7 @@ pub(super) fn interact(
     }
     if open
         && state.mode == PanelMode::Lineages
+        && state.sampled.is_some()
         && let Some(uid) = creatures.iter().find_map(|(button, interaction)| {
             (*interaction == Interaction::Pressed)
                 .then_some(button.target)
@@ -1157,6 +1169,11 @@ fn refresh(
 ) {
     let result = worker.poll();
     if !state.open {
+        return;
+    }
+    if worker.disconnected {
+        state.sampled = None;
+        state.watch_notice = "Observatory history is unavailable.";
         return;
     }
     let is_lineages = state.mode == PanelMode::Lineages;
