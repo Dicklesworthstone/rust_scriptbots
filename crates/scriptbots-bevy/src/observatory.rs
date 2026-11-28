@@ -1,5 +1,6 @@
 //! Native whole-world monitoring over immutable owner publications.
 
+use bevy::ecs::system::SystemChangeTick;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -1160,12 +1161,14 @@ pub(super) fn interact(
 
 fn refresh(
     time: Res<Time<Real>>,
+    change_tick: SystemChangeTick,
     mut state: ResMut<PanelState>,
     mut worker: NonSendMut<ProjectionWorker>,
     mut readouts: Query<(&Readout, &mut Text)>,
     mut bars: Query<(&Bar, &mut Node)>,
     mut cells: Query<(&DensityCell, &mut BackgroundColor), Without<DistrictCell>>,
     mut districts: Query<(&DistrictCell, &mut BackgroundColor)>,
+    mut profile: Local<Option<bool>>,
 ) {
     let result = worker.poll();
     if !state.open {
@@ -1198,6 +1201,9 @@ fn refresh(
         }
     }
     let Some(mut view) = view.take() else { return };
+    let started = profile
+        .get_or_insert_with(|| std::env::var("SCRIPTBOTS_OBSERVATORY_PROFILE").as_deref() == Ok("1"))
+        .then(std::time::Instant::now);
     if is_lineages {
         state.watch = Some(std::mem::take(&mut view.watch));
     }
@@ -1348,6 +1354,21 @@ fn refresh(
         if background.0 != color {
             background.0 = color;
         }
+    }
+    if let Some(started) = started {
+        let refresh_us = started.elapsed().as_micros() as u64;
+        let tick = change_tick.this_run();
+        tracing::info!(
+            mode = ?state.mode,
+            snapshot = ?view.source.snapshot,
+            refresh_us,
+            changed_bars = bars.iter_mut().filter(|(_, node)| node.last_changed() == tick).count(),
+            changed_density_cells = cells
+                .iter_mut()
+                .filter(|(_, color)| color.last_changed() == tick)
+                .count(),
+            "Observatory chart refresh"
+        );
     }
 }
 

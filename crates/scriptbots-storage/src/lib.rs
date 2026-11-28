@@ -22462,6 +22462,10 @@ impl Storage {
         if !advanced {
             return Ok(());
         }
+        static TRACE_READ_CLOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let validation_started = TRACE_READ_CLOSE
+            .get_or_init(|| std::env::var("SCRIPTBOTS_JOURNAL_READ_PROFILE").as_deref() == Ok("1"))
+            .then(std::time::Instant::now);
         // Read back the committed rows after the write transaction has finished. Both complete
         // validators share one fresh snapshot, avoiding a committed-state reload per query.
         // Roll back only this read scope; the journal transition is already committed.
@@ -22483,7 +22487,20 @@ impl Storage {
                 command,
             )
         });
-        snapshot.rollback()?;
+        let close_started = validation_started.map(|_| std::time::Instant::now());
+        let closed = snapshot.rollback();
+        if let Some((validation_started, close_started)) = validation_started.zip(close_started) {
+            tracing::info!(
+                batch = batch_id.sequence(),
+                target = target.as_str(),
+                validation_us = close_started.duration_since(validation_started).as_micros() as u64,
+                close_us = close_started.elapsed().as_micros() as u64,
+                validated = validation.is_ok(),
+                closed = closed.is_ok(),
+                "Journal post-commit read scope"
+            );
+        }
+        closed?;
         validation
     }
 

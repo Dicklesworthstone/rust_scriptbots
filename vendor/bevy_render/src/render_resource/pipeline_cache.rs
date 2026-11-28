@@ -18,7 +18,10 @@ use bevy_shader::{
 use bevy_tasks::Task;
 use bevy_utils::default;
 use core::{future::Future, hash::Hash, mem};
-use std::sync::{Mutex, PoisonError};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::Instant,
+};
 use tracing::error;
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
@@ -231,6 +234,7 @@ pub struct PipelineCache {
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on wasm or without the `multi_threaded` feature.
     synchronous_pipeline_compilation: bool,
+    startup_trace: Option<Instant>,
     #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
     defer_initial_queue: bool,
 }
@@ -282,6 +286,9 @@ impl PipelineCache {
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
+            startup_trace: (cfg!(target_os = "macos")
+                && std::env::var("SCRIPTBOTS_METAL_PIPELINE_PROFILE").as_deref() == Ok("1"))
+            .then(Instant::now),
             #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
             defer_initial_queue: !synchronous_pipeline_compilation
                 && std::env::var("SCRIPTBOTS_METAL_DEFER_INITIAL_QUEUE").as_deref() == Ok("1")
@@ -375,6 +382,15 @@ impl PipelineCache {
         if self.pipelines.len() <= id.0 {
             self.register_new_pipelines();
         }
+        let trace = self.startup_trace.and_then(|origin| {
+            let state = match &self.pipelines[id.0].state {
+                CachedPipelineState::Queued => "queued",
+                CachedPipelineState::Creating(_) => "creating",
+                CachedPipelineState::Err(_) => "error",
+                CachedPipelineState::Ok(_) => return None,
+            };
+            Some((origin, Instant::now(), state))
+        });
         if self.waiting_pipelines.remove(&id.0) {
             // Presentation can depend on this pipeline during the first
             // frame. Give it a head start over the other queued pipelines.
@@ -389,6 +405,16 @@ impl PipelineCache {
                 Ok(p) => CachedPipelineState::Ok(p),
                 Err(e) => CachedPipelineState::Err(e),
             };
+        }
+        if let Some((origin, begin, before)) = trace {
+            tracing::info!(
+                id = id.0,
+                before,
+                begin_us = begin.duration_since(origin).as_micros() as u64,
+                wait_us = begin.elapsed().as_micros() as u64,
+                ready = matches!(state, CachedPipelineState::Ok(_)),
+                "Presentation pipeline wait"
+            );
         }
     }
 
@@ -494,10 +520,13 @@ impl PipelineCache {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
+        let timing = self.startup_trace.map(PipelineStartupTiming::dispatched);
 
         create_pipeline_task(
             async move {
+                let timing = timing.map(PipelineStartupTiming::started);
                 let mut shader_cache = shader_cache.lock().unwrap();
+                let timing = timing.map(PipelineStartupTiming::shader_lock_acquired);
                 let mut layout_cache = layout_cache.lock().unwrap();
 
                 let vertex_module = match shader_cache.get(
@@ -524,6 +553,7 @@ impl PipelineCache {
                     }
                     None => None,
                 };
+                let timing = timing.map(PipelineStartupTiming::modules_ready);
 
                 let layout =
                     if descriptor.layout.is_empty() && descriptor.push_constant_ranges.is_empty() {
@@ -589,9 +619,12 @@ impl PipelineCache {
                     cache: None,
                 };
 
-                Ok(Pipeline::RenderPipeline(
-                    device.create_render_pipeline(&descriptor),
-                ))
+                let gpu_started = timing.map(|_| Instant::now());
+                let pipeline = device.create_render_pipeline(&descriptor);
+                if let Some((timing, gpu_started)) = timing.zip(gpu_started) {
+                    timing.finished(id, descriptor.label, "render", gpu_started);
+                }
+                Ok(Pipeline::RenderPipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -605,10 +638,13 @@ impl PipelineCache {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
+        let timing = self.startup_trace.map(PipelineStartupTiming::dispatched);
 
         create_pipeline_task(
             async move {
+                let timing = timing.map(PipelineStartupTiming::started);
                 let mut shader_cache = shader_cache.lock().unwrap();
+                let timing = timing.map(PipelineStartupTiming::shader_lock_acquired);
                 let mut layout_cache = layout_cache.lock().unwrap();
 
                 let compute_module = match shader_cache.get(
@@ -620,6 +656,7 @@ impl PipelineCache {
                     Ok(module) => module,
                     Err(err) => return Err(err),
                 };
+                let timing = timing.map(PipelineStartupTiming::modules_ready);
 
                 let layout =
                     if descriptor.layout.is_empty() && descriptor.push_constant_ranges.is_empty() {
@@ -648,9 +685,12 @@ impl PipelineCache {
                     cache: None,
                 };
 
-                Ok(Pipeline::ComputePipeline(
-                    device.create_compute_pipeline(&descriptor),
-                ))
+                let gpu_started = timing.map(|_| Instant::now());
+                let pipeline = device.create_compute_pipeline(&descriptor);
+                if let Some((timing, gpu_started)) = timing.zip(gpu_started) {
+                    timing.finished(id, descriptor.label, "compute", gpu_started);
+                }
+                Ok(Pipeline::ComputePipeline(pipeline))
             },
             self.synchronous_pipeline_compilation,
         )
@@ -782,6 +822,59 @@ impl PipelineCache {
                 }
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PipelineStartupTiming {
+    origin: Instant,
+    dispatched: Instant,
+    started: Instant,
+    shader_lock: Instant,
+    modules_ready: Instant,
+}
+
+impl PipelineStartupTiming {
+    fn dispatched(origin: Instant) -> Self {
+        let now = Instant::now();
+        Self {
+            origin,
+            dispatched: now,
+            started: now,
+            shader_lock: now,
+            modules_ready: now,
+        }
+    }
+
+    fn started(mut self) -> Self {
+        self.started = Instant::now();
+        self
+    }
+
+    fn shader_lock_acquired(mut self) -> Self {
+        self.shader_lock = Instant::now();
+        self
+    }
+
+    fn modules_ready(mut self) -> Self {
+        self.modules_ready = Instant::now();
+        self
+    }
+
+    fn finished(self, id: CachedPipelineId, label: Option<&str>, kind: &str, gpu_started: Instant) {
+        let micros = |end: Instant, start: Instant| end.duration_since(start).as_micros() as u64;
+        tracing::info!(
+            id,
+            ?label,
+            kind,
+            dispatch_us = micros(self.dispatched, self.origin),
+            queue_us = micros(self.started, self.dispatched),
+            shader_lock_us = micros(self.shader_lock, self.started),
+            shader_us = micros(self.modules_ready, self.shader_lock),
+            setup_us = micros(gpu_started, self.modules_ready),
+            gpu_us = micros(Instant::now(), gpu_started),
+            "Pipeline startup timing"
+        );
     }
 }
 
