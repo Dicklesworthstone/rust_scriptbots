@@ -779,6 +779,50 @@ fn renderer_plugins(
     logging.configure_plugins(plugins)
 }
 
+#[cfg(target_os = "ios")]
+fn sync_ios_viewport(
+    _main_thread: bevy::ecs::system::NonSendMarker,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    mut resized: MessageWriter<bevy::window::WindowResized>,
+) {
+    let Ok((entity, mut window)) = windows.single_mut() else {
+        return;
+    };
+    let actual = bevy::winit::WINIT_WINDOWS.with_borrow(|windows| {
+        windows
+            .get_window(entity)
+            .map(|view| (view.inner_size(), view.scale_factor() as f32))
+    });
+    let Some((size, scale)) = actual else {
+        return;
+    };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    // UIKit can finish setting the landscape view before Bevy's window is
+    // registered to receive the initial resize. Use the actual safe area.
+    if window.resolution.base_scale_factor() != scale
+        || window.physical_width() != size.width
+        || window.physical_height() != size.height
+    {
+        window.resolution.set_scale_factor(scale);
+        window
+            .resolution
+            .set_physical_resolution(size.width, size.height);
+        resized.write(bevy::window::WindowResized {
+            window: entity,
+            width: window.width(),
+            height: window.height(),
+        });
+        info!(
+            width = size.width,
+            height = size.height,
+            scale,
+            "iOS viewport synchronized"
+        );
+    }
+}
+
 pub fn run_renderer(ctx: BevyRendererContext) -> Result<()> {
     run_renderer_with_view_control(ctx, None)
 }
@@ -1036,6 +1080,8 @@ pub fn run_renderer_with_view_control(
     if let Some(view_control) = view_control {
         native_view::install(&mut app, view_control);
     }
+    #[cfg(target_os = "ios")]
+    app.add_systems(PreUpdate, sync_ios_viewport);
 
     #[cfg(feature = "audio")]
     app.init_resource::<SoundscapePreferences>()
@@ -9120,6 +9166,7 @@ fn setup_scene(
                 });
 
                 rail.spawn((toolbar_row,)).with_children(|row| {
+                    #[cfg(not(target_os = "ios"))]
                     row.spawn((
                         Button,
                         toolbar_button.clone(),

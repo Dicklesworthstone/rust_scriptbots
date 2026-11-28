@@ -13,7 +13,8 @@ use tracing::{info, warn};
 
 use crate::SnapshotState;
 
-const BURST_FRAMES: u8 = 12;
+const DEFAULT_BURST_FRAMES: u16 = 12;
+const MAX_BURST_FRAMES: u16 = 240;
 
 #[derive(Component)]
 pub(super) struct ToolbarLabel;
@@ -21,7 +22,8 @@ pub(super) struct ToolbarLabel;
 #[derive(Resource)]
 struct Probe {
     sender: mpsc::SyncSender<(u32, Image)>,
-    remaining: u8,
+    burst_frames: u16,
+    remaining: u16,
     wait_for_click: bool,
     capture_at_tick: Option<u64>,
 }
@@ -29,7 +31,7 @@ struct Probe {
 pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> {
     let directory = directory.join(format!("toolbar-{}", std::process::id()));
     std::fs::create_dir(&directory)?;
-    let (sender, receiver) = mpsc::sync_channel::<(u32, Image)>(usize::from(BURST_FRAMES));
+    let (sender, receiver) = mpsc::sync_channel::<(u32, Image)>(usize::from(DEFAULT_BURST_FRAMES));
     let output = directory.clone();
     std::thread::Builder::new()
         .name("scriptbots-toolbar-capture".into())
@@ -51,9 +53,15 @@ pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> 
     let capture_at_tick = std::env::var("SB_DIAGNOSTICS_CAPTURE_TICK")
         .ok()
         .and_then(|tick| tick.parse().ok());
-    info!(path = %directory.display(), capture_at_tick, "Frame capture ready: F10 captures 12 frames, F11 captures from the next click");
+    let burst_frames = std::env::var("SB_DIAGNOSTICS_CAPTURE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_BURST_FRAMES)
+        .clamp(1, MAX_BURST_FRAMES);
+    info!(path = %directory.display(), capture_at_tick, burst_frames, "Frame capture ready: F10 captures now, F11 starts on the next click");
     app.insert_resource(Probe {
         sender,
+        burst_frames,
         remaining: 0,
         wait_for_click: false,
         capture_at_tick,
@@ -88,11 +96,13 @@ fn capture(
             info!("Frame capture armed for the next click");
         } else if keys.just_pressed(KeyCode::F10) {
             probe.wait_for_click = false;
-            probe.remaining = BURST_FRAMES;
+            probe.remaining = probe.burst_frames;
         }
-        if probe.wait_for_click && mouse.just_pressed(MouseButton::Left) {
+        if probe.wait_for_click
+            && mouse.any_just_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle])
+        {
             probe.wait_for_click = false;
-            probe.remaining = BURST_FRAMES;
+            probe.remaining = probe.burst_frames;
         }
         if probe
             .capture_at_tick
@@ -100,7 +110,7 @@ fn capture(
             .is_some_and(|(target, current)| current >= target)
         {
             probe.capture_at_tick = None;
-            probe.remaining = BURST_FRAMES;
+            probe.remaining = probe.burst_frames;
         }
         if probe.remaining == 0 {
             return;
