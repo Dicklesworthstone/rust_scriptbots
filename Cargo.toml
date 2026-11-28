@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/crossterm"]
+exclude = ["vendor/crossterm", "vendor/bevy_render"]
 resolver = "2"
 members = [
     "crates/scriptbots-core",
@@ -88,6 +88,7 @@ serde-wasm-bindgen = "0.6.5"
 wasm-bindgen = { version = "0.2.104", features = ["serde-serialize"] }
 
 [patch.crates-io]
+bevy_render = { path = "vendor/bevy_render" }
 crossterm = { path = "vendor/crossterm" }
 # GPUI's inactive screen-capture option still puts xcb 1.7.0 in Cargo.lock.
 # Keep broad lockfile audits clean with this exact upstream compatibility commit,

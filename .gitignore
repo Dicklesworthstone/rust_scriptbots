@@ -12,6 +12,7 @@ vendor/
 !/vendor/
 /vendor/*
 !/vendor/crossterm/
+!/vendor/bevy_render/
 *.backup
 scriptbots.db.wal
 scriptbots*.db

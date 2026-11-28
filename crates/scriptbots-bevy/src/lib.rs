@@ -771,6 +771,13 @@ fn renderer_plugins(
             ..Default::default()
         })
         .disable::<bevy::audio::AudioPlugin>();
+    #[cfg(target_os = "macos")]
+    if env::var("SCRIPTBOTS_METAL_SYNC_PIPELINES").as_deref() == Ok("1") {
+        plugins = plugins.set(bevy::render::RenderPlugin {
+            synchronous_pipeline_compilation: true,
+            ..default()
+        });
+    }
     if serial_render {
         plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
     }
@@ -22751,10 +22758,17 @@ fn submit_creature_selection(
 
 fn handle_selection_input(
     (mut mouse_buttons, keys): (MessageReader<MouseButtonInput>, Res<ButtonInput<KeyCode>>),
-    ordered: Option<Res<Messages<WindowEvent>>>,
+    (ordered, frame): (
+        Option<Res<Messages<WindowEvent>>>,
+        Option<Res<bevy::diagnostic::FrameCount>>,
+    ),
     mut events: Local<bevy::ecs::message::MessageCursor<WindowEvent>>,
     mut position: Local<Option<(Entity, Vec2)>>,
-    (mut press, mut touches): (Local<Option<ScenePress>>, Local<SceneTouches>),
+    (mut press, mut touches, mut trace_pan): (
+        Local<Option<ScenePress>>,
+        Local<SceneTouches>,
+        Local<Option<bool>>,
+    ),
     modifiers: Option<Res<observatory::OShortcutInput>>,
     (windows, primary_window): (Query<&Window>, Query<Entity, With<PrimaryWindow>>),
     camera_query: Query<(&Camera, &GlobalTransform, Option<&Projection>), With<PrimaryCamera>>,
@@ -22820,6 +22834,10 @@ fn handle_selection_input(
         }) || (Some(cursor) == final_cursor && pointer_over_hud)
     };
     let mut click = None;
+    let trace_pan = *trace_pan.get_or_insert_with(|| {
+        diagnostics_enabled() && env::var("SB_DIAGNOSTICS_FRAME_TRACE").as_deref() == Ok("1")
+    });
+    let mut right_pan = Vec2::ZERO;
     let button = |event: MouseButtonInput,
                   cursor: Option<Vec2>,
                   press: &mut Option<ScenePress>|
@@ -22869,6 +22887,7 @@ fn handle_selection_input(
                 {
                     *position = Some((moved.window, moved.position));
                     if let Some(held) = press.as_mut() {
+                        let before = rig.pointer_pan;
                         drag_scene(
                             held,
                             moved.position,
@@ -22877,6 +22896,11 @@ fn handle_selection_input(
                             precision,
                             &mut rig,
                         );
+                        if trace_pan
+                            && matches!(held.drag, Some(CameraDrag::Pan(MouseButton::Right)))
+                        {
+                            right_pan += rig.pointer_pan - before;
+                        }
                     }
                 }
                 WindowEvent::MouseButtonInput(event) if touches.fingers.is_empty() => {
@@ -22933,6 +22957,15 @@ fn handle_selection_input(
         {
             click = button(*event, final_cursor, &mut press).or(click);
         }
+    }
+    if right_pan != Vec2::ZERO {
+        info!(
+            frame = frame.map(|frame| frame.0),
+            tick = state.latest.as_ref().map(|snapshot| snapshot.tick),
+            x = right_pan.x,
+            y = right_pan.y,
+            "Native right-drag camera pan"
+        );
     }
     let Some(submitter) = submitter else {
         return;
