@@ -1,4 +1,4 @@
-//! Opt-in CPU-side frame timing for the native renderer.
+//! Native render handoff and opt-in CPU-side frame timing.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -12,6 +12,52 @@ use bevy::render::{
     renderer::{RenderContext, render_system},
     view::prepare_windows,
 };
+
+/// Bevy compiles pipelines synchronously on Metal. Keep getting window and
+/// camera input while the render world owns an expensive compilation or frame.
+#[cfg(target_os = "macos")]
+pub(super) fn avoid_blocking_for_render(app: &mut App) {
+    use bevy::ecs::schedule::MainThreadExecutor;
+    use bevy::render::pipelined_rendering::RenderAppChannels;
+    use bevy::winit::{UpdateMode, WinitSettings};
+    use std::task::{Context, Poll, Waker};
+
+    let Some(extract) = app.get_sub_app_mut(RenderExtractApp) else {
+        return;
+    };
+    extract.set_extract(|main, _| {
+        // Render systems that require the main thread can still make progress
+        // before the next attempt to receive the render world.
+        if let Some(ticker) = main.resource::<MainThreadExecutor>().0.ticker() {
+            for _ in 0..8 {
+                if !ticker.try_tick() {
+                    break;
+                }
+            }
+        }
+        main.resource_scope(|world, mut channels: Mut<RenderAppChannels>| {
+            let available =
+                std::pin::pin!(channels.recv()).poll(&mut Context::from_waker(Waker::noop()));
+            match available {
+                Poll::Ready(Some(mut render)) => {
+                    render.extract(world);
+                    channels.send_blocking(render);
+                }
+                Poll::Ready(None) => {
+                    world.write_message(AppExit::error());
+                }
+                Poll::Pending => {}
+            }
+        });
+    });
+    // The usual render wait also acts as a clock. Bound idle updates while
+    // retaining a wakeup for window, pointer and keyboard events.
+    app.insert_resource(WinitSettings {
+        focused_mode: UpdateMode::reactive(Duration::from_millis(8)),
+        ..WinitSettings::game()
+    });
+    info!("Native render handoff polls without blocking window input");
+}
 
 const SLOW_FRAME: Duration = Duration::from_millis(60);
 
@@ -28,6 +74,7 @@ struct MainTiming {
     began: Option<Instant>,
     handoff: Option<Instant>,
     previous_handoff_end: Option<Instant>,
+    previous_submitted: Option<u64>,
 }
 
 #[derive(Resource)]
@@ -91,7 +138,7 @@ pub(super) fn install(app: &mut App) {
                 if duration >= SLOW_FRAME {
                     info!(
                         frame = frame.sequence,
-                        awaiting_frame = frame.sequence.saturating_sub(1),
+                        awaiting_frame = timing.previous_submitted,
                         tick = frame.tick,
                         focused = frame.focused,
                         wait_ms = millis(duration),
@@ -101,6 +148,7 @@ pub(super) fn install(app: &mut App) {
             } else if let Some(began) = timing.began {
                 log_stage(frame, "main_update", start.duration_since(began));
             }
+            main.resource_mut::<MainTiming>().previous_submitted = Some(frame.sequence);
             extract(main, render);
             let extracted = Instant::now();
             log_stage(frame, "extract", extracted.duration_since(start));

@@ -8642,6 +8642,10 @@ impl ControlHandle {
         self.host.snapshot_hub()
     }
 
+    pub(crate) fn event_hub(&self) -> scriptbots_runtime::EventHub {
+        self.host.event_hub()
+    }
+
     /// Retrieve the current configuration snapshot.
     pub fn snapshot(&self) -> Result<ConfigSnapshot, ControlError> {
         let snapshot = self.read_snapshot()?;

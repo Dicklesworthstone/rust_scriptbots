@@ -5912,7 +5912,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_observatory",
-            "Read the live ecosystem from one publication. The analysis includes reserve histograms and tail counts by diet, binned Wasserstein distances, pooled district stress, a shuffled reference for spatial diet association, and rank comparisons of adjacent tick windows. Includes sample sizes and rounding bounds. Never advances the simulation.",
+            "Read the live ecosystem from one publication. The analysis includes reserve histograms and tail counts by diet, binned Wasserstein distances, pooled district stress, a shuffled reference for spatial diet association, and rank comparisons of adjacent tick windows. The watch includes retained generation trends, recorded parent and founder lines, block-based anomaly references, and inspectable current contributors. Includes sample sizes and rounding bounds. Never advances the simulation.",
             json!({"type":"object", "properties":{"window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW,"default":480}},"additionalProperties":false}),
             ControlToolKind::GetObservatory,
         ),
@@ -5928,7 +5928,8 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
-                "observatory_mode":{"enum":["analysis","history","evidence"]},
+                "observatory_mode":{"enum":["analysis","lineages","history","evidence"]},
+                "observatory_signal":{"enum":["health","energy"]},
                 "preset":{"enum":["overhead","isometric","low"]},
                 "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
                 "distance":{"type":"number","minimum":40,"maximum":6000},
@@ -8171,7 +8172,11 @@ impl ControlTool {
                     ));
                 }
                 let snapshot = handle.read_snapshot().map_err(map_control_error)?;
-                make_tool_result(Observatory::read(&snapshot, window))
+                make_tool_result(Observatory::read_with_events(
+                    &snapshot,
+                    window,
+                    &handle.event_hub(),
+                ))
             }
             ControlToolKind::ListCreatures => {
                 let args: CreatureListArgs = typed_tool_args(arguments)?;

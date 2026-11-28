@@ -7,6 +7,11 @@ use serde::Serialize;
 
 use crate::{ProjectionSourceKey, RenderSnapshot, projection_source_key};
 
+mod lineages;
+pub use lineages::{
+    CreatureEvidence, Driver, Founder, GenerationCut, Parent, PopulationWatch, Signal,
+};
+
 /// Width of the spatial population grid. Rows run from low to high world Y.
 pub const MAP_COLUMNS: usize = 20;
 /// Height of the spatial population grid.
@@ -253,6 +258,8 @@ pub struct Observatory {
     pub pulses: Vec<Pulse>,
     /// Distribution comparisons and spatial evidence from this same publication.
     pub analysis: EcosystemAnalysis,
+    /// Retained lifecycle and empirical anomaly evidence.
+    pub watch: PopulationWatch,
 }
 
 impl Observatory {
@@ -260,6 +267,24 @@ impl Observatory {
     /// never reads the owner directly or advances the simulation.
     #[must_use]
     pub fn read(snapshot: &RenderSnapshot, window: usize) -> Self {
+        Self::read_publication(snapshot, window, None)
+    }
+
+    /// Include the same session's retained lifecycle records without owner or journal I/O.
+    #[must_use]
+    pub fn read_with_events(
+        snapshot: &RenderSnapshot,
+        window: usize,
+        events: &crate::EventHub,
+    ) -> Self {
+        Self::read_publication(snapshot, window, Some(events))
+    }
+
+    fn read_publication(
+        snapshot: &RenderSnapshot,
+        window: usize,
+        events: Option<&crate::EventHub>,
+    ) -> Self {
         let world = &snapshot.world;
         let population = world.agents.len();
         let [width, height] = [world.world.width, world.world.height];
@@ -272,13 +297,7 @@ impl Observatory {
             let diet = agent.herbivore_tendency;
             let diet_bin = diet_index(diet);
             diets[diet_bin] += 1;
-            let generation_bin = match agent.generation.0 {
-                0 => 0,
-                1 => 1,
-                2..=3 => 2,
-                4..=7 => 3,
-                _ => 4,
-            };
+            let generation_bin = generation_band(agent.generation.0);
             generations[generation_bin] += 1;
             let [x, y] = agent.position;
             match (
@@ -348,7 +367,18 @@ impl Observatory {
             pulse_samples,
             pulses,
             analysis: analysis.finish(history, world.tick),
+            watch: PopulationWatch::read(snapshot, events, history, generations),
         }
+    }
+}
+
+fn generation_band(generation: u32) -> usize {
+    match generation {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=7 => 3,
+        _ => 4,
     }
 }
 

@@ -11,6 +11,9 @@ use winit::{
     keyboard::{KeyCode as WindowKeyCode, ModifiersState, PhysicalKey},
 };
 
+mod lineages;
+pub use lineages::WatchSignal;
+
 const BACKDROP: Color = Color::srgb(0.035, 0.057, 0.070);
 const SURFACE: Color = Color::srgb(0.062, 0.096, 0.110);
 const TRACK: Color = Color::srgb(0.111, 0.171, 0.179);
@@ -32,6 +35,10 @@ struct ObservatoryText;
 #[derive(Resource)]
 pub(super) struct PanelState {
     hub: SnapshotHub,
+    events: scriptbots_runtime::EventHub,
+    watch: Option<telemetry::PopulationWatch>,
+    watch_notice: &'static str,
+    signal: WatchSignal,
     open: bool,
     closed_this_frame: bool,
     window: usize,
@@ -55,7 +62,20 @@ impl PanelState {
     }
 
     pub(super) fn select_mode(&mut self, mode: PanelMode) {
-        self.mode = mode;
+        if self.mode != mode {
+            self.mode = mode;
+            self.sampled = None;
+            self.watch_notice = "";
+        }
+    }
+
+    pub(super) fn signal(&self) -> WatchSignal {
+        self.signal
+    }
+
+    pub(super) fn select_signal(&mut self, signal: WatchSignal) {
+        self.signal = signal;
+        self.watch_notice = "";
     }
 
     pub(super) fn request(&mut self, open: Option<bool>, window: Option<usize>) {
@@ -75,6 +95,7 @@ pub(super) enum PanelAction {
     Back,
     Window(usize),
     Mode(PanelMode),
+    Signal(WatchSignal),
 }
 
 /// Available views in the Observatory.
@@ -83,6 +104,8 @@ pub(super) enum PanelAction {
 pub enum PanelMode {
     /// Current distribution and spatial analysis.
     Analysis,
+    /// Retained lineage trends and anomalous population signals.
+    Lineages,
     /// Retained time series and whole-field density.
     History,
     /// Calculations and assumptions for the published analysis.
@@ -158,6 +181,12 @@ pub(super) struct OShortcutInput {
     pressed: Option<OShortcut>,
 }
 
+impl OShortcutInput {
+    pub(super) fn modifiers(&self) -> ModifiersState {
+        self.modifiers
+    }
+}
+
 fn route_o_shortcut(modifiers: ModifiersState) -> OShortcut {
     if modifiers.control_key() {
         OShortcut::FollowOldest
@@ -222,9 +251,13 @@ pub(super) fn o_shortcut(
     })
 }
 
-pub(super) fn install(app: &mut App, hub: SnapshotHub) {
+pub(super) fn install(app: &mut App, hub: SnapshotHub, events: scriptbots_runtime::EventHub) {
     app.insert_resource(PanelState {
         hub,
+        events,
+        watch: None,
+        watch_notice: "",
+        signal: WatchSignal::Health,
         open: false,
         closed_this_frame: false,
         window: 480,
@@ -247,6 +280,7 @@ pub(super) fn install(app: &mut App, hub: SnapshotHub) {
                 .before(super::handle_selection_input)
                 .before(super::close_on_esc),
             refresh.after(interact),
+            lineages::refresh.after(refresh),
             layout_pages.after(interact),
             reserve_dock_space.after(super::layout_hud_panels),
         ),
@@ -355,6 +389,7 @@ fn setup(mut commands: Commands) {
                     });
                     for (name, mode) in [
                         ("Analysis", PanelMode::Analysis),
+                        ("Lineages", PanelMode::Lineages),
                         ("History", PanelMode::History),
                         ("Evidence", PanelMode::Evidence),
                     ] {
@@ -382,6 +417,7 @@ fn setup(mut commands: Commands) {
                 }
             });
             analysis_page(panel);
+            lineages::page(panel);
             evidence_page(panel);
             panel
                 .spawn((
@@ -923,6 +959,11 @@ pub(super) fn interact(
     mut state: ResMut<PanelState>,
     cells: Query<(&DensityCell, &Interaction), Changed<Interaction>>,
     districts: Query<(&DistrictCell, &Interaction), Changed<Interaction>>,
+    creatures: Query<(&lineages::CreatureButton, &Interaction), Changed<Interaction>>,
+    drilldown: (
+        Res<super::SnapshotState>,
+        Option<Res<super::CommandSubmitter>>,
+    ),
     mut rig: ResMut<super::CameraRig>,
 ) {
     state.closed_this_frame = false;
@@ -948,11 +989,16 @@ pub(super) fn interact(
                     state.sampled = None;
                 }
                 PanelAction::Window(_) => {}
-                PanelAction::Mode(mode) => state.mode = mode,
+                PanelAction::Mode(mode) => state.select_mode(mode),
+                PanelAction::Signal(signal) if state.mode == PanelMode::Lineages => {
+                    state.select_signal(signal)
+                }
+                PanelAction::Signal(_) => {}
             }
         }
         let selected = matches!(action, PanelAction::Window(window) if window == state.window)
-            || matches!(action, PanelAction::Mode(mode) if mode == state.mode);
+            || matches!(action, PanelAction::Mode(mode) if mode == state.mode)
+            || matches!(action, PanelAction::Signal(signal) if signal == state.signal);
         let color = if selected || interaction != Interaction::None {
             Color::srgb(0.17, 0.31, 0.33)
         } else {
@@ -977,7 +1023,7 @@ pub(super) fn interact(
             .iter()
             .find(|(_, interaction)| **interaction == Interaction::Pressed)
             .map(|(cell, _)| (cell.0, telemetry::MAP_COLUMNS, telemetry::MAP_ROWS)),
-        PanelMode::Evidence => None,
+        PanelMode::Lineages | PanelMode::Evidence => None,
     };
     if open && let Some((index, columns, rows)) = target {
         let snapshot = state.hub.latest();
@@ -991,6 +1037,44 @@ pub(super) fn interact(
         rig.focus_at(focus);
         rig.distance = rig.distance.min(900.0);
         open = false;
+    }
+    if open
+        && state.mode == PanelMode::Lineages
+        && let Some(uid) = creatures.iter().find_map(|(button, interaction)| {
+            (*interaction == Interaction::Pressed)
+                .then_some(button.target)
+                .flatten()
+        })
+    {
+        let (world, submitter) = &drilldown;
+        let submitted =
+            world
+                .latest
+                .as_ref()
+                .zip(submitter.as_deref())
+                .is_some_and(|(snapshot, submitter)| {
+                    snapshot
+                        .agents
+                        .iter()
+                        .find(|agent| agent.uid == uid)
+                        .is_some_and(|agent| {
+                            super::submit_creature_selection(
+                                submitter,
+                                &mut rig,
+                                snapshot,
+                                super::encode_agent_id(agent.id),
+                                uid,
+                                super::SelectionMode::Replace,
+                                "Observatory creature",
+                                true,
+                            )
+                        })
+                });
+        if submitted {
+            open = false;
+        } else {
+            state.watch_notice = "This creature could not be followed. Choose a living row.";
+        }
     }
     if state.open != open {
         state.closed_this_frame = !open;
@@ -1017,7 +1101,14 @@ fn refresh(
     }
     state.sampled = Some(snapshot.revision);
     state.refresh_after = time.elapsed_secs_f64() + 0.25;
-    let view = telemetry::Observatory::read(&snapshot, state.window);
+    let mut view = if state.mode == PanelMode::Lineages {
+        telemetry::Observatory::read_with_events(&snapshot, state.window, &state.events)
+    } else {
+        telemetry::Observatory::read(&snapshot, state.window)
+    };
+    if state.mode == PanelMode::Lineages {
+        state.watch = Some(std::mem::take(&mut view.watch));
+    }
     let max_population = view
         .trend
         .iter()

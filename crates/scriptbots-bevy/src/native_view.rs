@@ -7,7 +7,7 @@ use scriptbots_core::{AccessibilityPalette, RenderQuality, RenderTonemapMode};
 use scriptbots_runtime::lab_workflows::{LabPanel, LabReplayReview};
 use serde::{Deserialize, Serialize};
 
-pub use super::observatory::PanelMode as ObservatoryMode;
+pub use super::observatory::{PanelMode as ObservatoryMode, WatchSignal as ObservatorySignal};
 
 use super::{CameraRig, CameraView, FitCommand, FollowMode};
 
@@ -71,6 +71,8 @@ pub struct NativeViewUpdate {
     pub history_window: Option<usize>,
     /// Observatory tab to show when its page is open.
     pub observatory_mode: Option<ObservatoryMode>,
+    /// Signal plotted and ranked on the Lineages tab.
+    pub observatory_signal: Option<ObservatorySignal>,
     /// Named camera pitch.
     pub preset: Option<ViewPreset>,
     /// Camera yaw in radians.
@@ -222,6 +224,8 @@ pub struct NativeViewState {
     pub history_window: usize,
     /// Current Observatory tab.
     pub observatory_mode: ObservatoryMode,
+    /// Signal plotted and ranked on the Lineages tab.
+    pub observatory_signal: ObservatorySignal,
     /// Current camera yaw in radians.
     pub yaw: f32,
     /// Current camera pitch in radians.
@@ -400,6 +404,7 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
     if update.page.is_none()
         && update.history_window.is_none()
         && update.observatory_mode.is_none()
+        && update.observatory_signal.is_none()
         && update.preset.is_none()
         && update.yaw.is_none()
         && update.pitch.is_none()
@@ -550,6 +555,9 @@ fn apply(
     if let Some(mode) = update.observatory_mode {
         dashboard.select_mode(mode);
     }
+    if let Some(signal) = update.observatory_signal {
+        dashboard.select_signal(signal);
+    }
     let follow = update.follow.map(|follow| match follow {
         ViewFollow::Off => FollowMode::Off,
         ViewFollow::Selected => FollowMode::Selected,
@@ -696,6 +704,7 @@ fn publish(
         tick: world.latest.as_ref().map(|world| world.tick),
         history_window: dashboard.window(),
         observatory_mode: dashboard.mode(),
+        observatory_signal: dashboard.signal(),
         yaw: rig.yaw,
         pitch: rig.pitch,
         distance: rig.distance_smoothed,

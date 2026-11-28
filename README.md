@@ -2871,10 +2871,16 @@ digest evidence within its window.
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.
 - Override bind address: `SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR=127.0.0.1:9090`.
 - Implemented with `fastmcp-rust`; the server shares the same `ControlHandle` as REST.
+- In the native field, left-drag around the point you grab, right-drag to pan,
+  and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
+  finer movement or Alt while right-dragging to dolly.
 - Open **Observatory** from the native World toolbar or press `O`. **Analysis**
   shows recent shifts, energy-reserve distributions by diet, and districts with
-  unusually low reserves. Click a district to visit it. **History** shows
-  the existing timelines and density map. **Evidence** shows the inputs,
+  unusually low reserves. Click a district to visit it. **Lineages** stacks
+  living generation counts through time, shows first-parent founder families and
+  recent reproductive parents, and charts unusually high or low health and
+  energy. Click a living row to open that creature's dashboard in the field.
+  **History** shows the timelines and density map. **Evidence** shows the inputs,
   calculations, and limits behind the analysis.
   **Back to field** or `Escape` returns to the running scene. Changing the displayed
   window does not change the underlying simulation.
@@ -2909,6 +2915,15 @@ digest evidence within its window.
     consecutive samples, flagging a population change of at least three creatures and
     25%, or at least three deaths in the most recent eight ticks at more than twice
     the rate in the previous 24 ticks.
+    The `watch` report uses retained typed birth and death records to walk
+    generation counts backward from the current census. It stops at a gap or
+    unaccounted scientific edit. First-parent founder coverage depends on the
+    retained origin prefix. Parent counts are offspring edges, so two-parent
+    offspring count for both parents. The anomaly comparison uses one recent
+    eight-tick mean versus up to 24 earlier disjoint eight-tick means. A flag
+    requires leaving the observed range and moving at least 0.02 from its median.
+    Driver rows decompose the current mean gap from that reference and report
+    the largest contributions in the signal's direction.
   - Creatures: `list_creatures` provides `uid`, `agent_id`, `session_id`, and `epoch`.
     `inspect_creature` uses the stable UID and its source identity to inspect state,
     brain activity, or a genome page. `update_selection` uses raw agent IDs. Read
@@ -2917,7 +2932,8 @@ digest evidence within its window.
   - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
     or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
     It also controls the Observatory range and the settings and diagnostics panels.
-    Use `observatory_mode` to select `analysis`, `history`, or `evidence`.
+    Use `observatory_mode` to select `analysis`, `lineages`, `history`, or `evidence`.
+    Use `observatory_signal` to switch between `health` and `energy`.
     Use `display` to set the manual quality tier, accessibility palette, tone curve,
     exposure compensation, auto exposure or World dashboard visibility. The observed
     `display.quality_locked` flag identifies a software renderer with a fixed tier.
