@@ -693,6 +693,8 @@ impl AdaptiveQualityGovernor {
 /// `apply_tier_to_sun_light`.
 fn drive_adaptive_quality(
     time: Res<Time>,
+    cadence: Option<Res<frame_pacing::RenderCadence>>,
+    mut observed: Local<Option<Instant>>,
     mut adaptive: ResMut<AdaptiveQualityGovernor>,
     mut effective: ResMut<EffectiveRenderSettings>,
 ) {
@@ -707,7 +709,16 @@ fn drive_adaptive_quality(
     // closest honest statistic the governor exposes.
     let window_p95_ms = governor.window_p95();
 
-    governor.observe(time.delta_secs() * 1_000.0);
+    let seconds = match cadence {
+        Some(cadence) => {
+            let Some(seconds) = cadence.next(&mut observed) else {
+                return;
+            };
+            seconds
+        }
+        None => time.delta_secs(),
+    };
+    governor.observe(seconds * 1_000.0);
 
     let decided = governor.current_tier();
     if decided == effective.tier {
@@ -3580,8 +3591,19 @@ fn report_frame_metrics(
     diagnostics: Res<DiagnosticsStore>,
     time: Res<Time<Real>>,
     state: Res<SnapshotState>,
+    cadence: Option<Res<frame_pacing::RenderCadence>>,
+    mut observed: Local<Option<Instant>>,
 ) {
-    let interval_ms = time.delta_secs() * 1000.0;
+    let seconds = match cadence.as_ref() {
+        Some(cadence) => {
+            let Some(seconds) = cadence.next(&mut observed) else {
+                return;
+            };
+            seconds
+        }
+        None => time.delta_secs(),
+    };
+    let interval_ms = seconds * 1_000.0;
     let tick = state.latest.as_ref().map(|snapshot| snapshot.tick);
     if interval_ms <= 0.0 || tick.is_none() {
         return;
@@ -3599,14 +3621,21 @@ fn report_frame_metrics(
     let p95_ms = ticker.frame_times_ms[(frames * 95).div_ceil(100) - 1];
     let over_33ms = frames - ticker.frame_times_ms.partition_point(|&ms| ms <= 33.333);
 
-    let fps = diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|diag| diag.smoothed())
-        .unwrap_or_default();
-    let frame_time_ms = diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
-        .and_then(|diag| diag.smoothed())
-        .unwrap_or_default();
+    let (fps, frame_time_ms) = if cadence.is_some() {
+        let average_ms = ticker.frame_times_ms.iter().sum::<f32>() / frames as f32;
+        (1000.0 / f64::from(average_ms), f64::from(average_ms))
+    } else {
+        (
+            diagnostics
+                .get(&FrameTimeDiagnosticsPlugin::FPS)
+                .and_then(|diag| diag.smoothed())
+                .unwrap_or_default(),
+            diagnostics
+                .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+                .and_then(|diag| diag.smoothed())
+                .unwrap_or_default(),
+        )
+    };
 
     info!(
         frames,
@@ -11728,7 +11757,7 @@ fn update_hud(
     mut state: ResMut<SnapshotState>,
     rig: Res<CameraRig>,
     hud: Option<Res<HudElements>>,
-    time: Res<Time>,
+    (time, cadence): (Res<Time>, Option<Res<frame_pacing::RenderCadence>>),
     controls: Res<SimulationControl>,
     command_feedback: Option<Res<NativeCommandFeedback>>,
     tonemap_state: Res<TonemappingState>,
@@ -11923,7 +11952,10 @@ fn update_hud(
             return;
         }
         if let Ok(mut text) = texts.get_mut(hud_elements.fps) {
-            let delta_seconds = time.delta_secs();
+            let delta_seconds = cadence.as_ref().map_or_else(
+                || time.delta_secs(),
+                |clock| clock.latest().unwrap_or_default(),
+            );
             let fps = if delta_seconds > f32::EPSILON {
                 1.0 / delta_seconds
             } else {

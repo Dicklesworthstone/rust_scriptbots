@@ -13,6 +13,35 @@ use bevy::render::{
     view::prepare_windows,
 };
 
+/// Render-world round trips, excluding main updates that ran without a frame.
+#[derive(Resource, Default)]
+pub(super) struct RenderCadence {
+    #[cfg(target_os = "macos")]
+    previous: Option<Instant>,
+    sample: Option<(Instant, f32)>,
+}
+
+impl RenderCadence {
+    #[cfg(target_os = "macos")]
+    fn record(&mut self, now: Instant) {
+        if let Some(previous) = self.previous.replace(now) {
+            self.sample = Some((now, now.duration_since(previous).as_secs_f32()));
+        }
+    }
+
+    pub(super) fn latest(&self) -> Option<f32> {
+        self.sample.map(|(_, seconds)| seconds)
+    }
+
+    pub(super) fn next(&self, observed: &mut Option<Instant>) -> Option<f32> {
+        let (time, seconds) = self.sample?;
+        if observed.replace(time) == Some(time) {
+            return None;
+        }
+        Some(seconds)
+    }
+}
+
 /// Bevy compiles pipelines synchronously on Metal. Keep getting window and
 /// camera input while the render world owns an expensive compilation or frame.
 #[cfg(target_os = "macos")]
@@ -40,6 +69,7 @@ pub(super) fn avoid_blocking_for_render(app: &mut App) {
                 std::pin::pin!(channels.recv()).poll(&mut Context::from_waker(Waker::noop()));
             match available {
                 Poll::Ready(Some(mut render)) => {
+                    world.resource_mut::<RenderCadence>().record(Instant::now());
                     render.extract(world);
                     channels.send_blocking(render);
                 }
@@ -52,6 +82,7 @@ pub(super) fn avoid_blocking_for_render(app: &mut App) {
     });
     // The usual render wait also acts as a clock. Bound idle updates while
     // retaining a wakeup for window, pointer and keyboard events.
+    app.init_resource::<RenderCadence>();
     app.insert_resource(WinitSettings {
         focused_mode: UpdateMode::reactive(Duration::from_millis(8)),
         ..WinitSettings::game()
