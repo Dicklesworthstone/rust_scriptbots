@@ -276,6 +276,16 @@ from another owner cannot settle or recover the retained request.
   file and shows its saved source without restoring or advancing a world.
   **Repeat saved comparison** explicitly reruns its two independent arms; the
   current canvas, intervention form, draft schedule and tick-count controls are not its inputs.
+  To check a repeat against an earlier run, open its `.sbstudy` file and choose
+  the exported JSON under **Compare with a previous result JSON**. The page
+  verifies the checkpoint fingerprint and ordered plan before enabling the
+  comparison. It counts differences across both arms and selects the earliest
+  sampled tick where a population, mean energy or mean health value differs.
+  A v3 result also records the core scientific digest at each arm's final tick.
+  This can reveal changes in brains, food or RNG state even when all sampled
+  means agree. Each arm reports its own digest comparison and any partial brain
+  coverage. Older v2 reports support the sampled comparison. If the owner
+  refuses a digest, the report retains its reason and the completed measurements.
   Repetition is available even when the current world cannot be captured.
   Cancellation and source replacement discard outstanding file/worker results.
   Portable files require Web Crypto on a secure connection; ordinary comparisons

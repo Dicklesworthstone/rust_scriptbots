@@ -1348,6 +1348,18 @@ impl InitOptions {
 
 #[wasm_bindgen]
 impl SimHandle {
+    /// Read the core scientific digest without driving or flushing the owner.
+    #[wasm_bindgen(js_name = scientificDigest)]
+    pub fn scientific_digest_js(&self) -> Result<JsValue, JsValue> {
+        let digest = self
+            .inner
+            .borrow()
+            .core
+            .scientific_digest_v1()
+            .map_err(js_error)?;
+        to_value(&digest).map_err(js_error)
+    }
+
     /// Export a canonical scientific cut for native checkpoint tools.
     ///
     /// This excludes the owner session, commands, history, schedule and journal.

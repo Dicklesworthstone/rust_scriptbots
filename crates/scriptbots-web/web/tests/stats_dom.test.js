@@ -278,7 +278,7 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
       const copy = wasm.restore_checkpoint(window.__continuationOwner.checkpoint());
       try {
         copy.tick(2);
-        return copy.snapshot().summary;
+        return { ...copy.snapshot().summary, digest: copy.scientificDigest().overall };
       } finally { copy.free(); }
     }, moduleFile);
     await page.evaluate(() => { document.querySelector("#intervention-toolbox").open = true; });
@@ -294,10 +294,13 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
     });
     if (!/^[0-9a-f]{64}$/.test(paired.checkpoint.sha256) || paired.checkpoint.bytes <= 0
         || paired.source.sessionId !== saved.identity.sessionId || paired.source.tick !== saved.identity.tick
+        || paired.control.terminalDigest?.overall !== expectedControl.digest
         || paired.control.end.population !== expectedControl.agentCount
         || paired.control.end.averageEnergy !== (expectedControl.agentCount ? expectedControl.averageEnergy : null)
         || paired.control.end.averageHealth !== (expectedControl.agentCount ? expectedControl.averageHealth : null)
-        || paired.action.kind !== "meteor" || paired.treatment.receipt.applicationState !== "applied"
+        || paired.schedule.length !== 1 || paired.schedule[0].delayTicks !== 0
+        || paired.schedule[0].action.kind !== "meteor" || paired.treatment.receipts.length !== 1
+        || paired.treatment.receipts[0].applicationState !== "applied"
         || paired.treatment.finalTick !== String(BigInt(saved.identity.tick) + 2n)
         || await snapshot() !== saved.snapshot) {
       throw new Error("Local paired study disagreed with the reference control or changed its live source");
@@ -313,6 +316,40 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
     if (!inspected.label.startsWith(`Scientific tick ${saved.identity.tick} · observation 1 of 3`)
         || inspected.rows.length !== 3 || inspected.rows.some(([, control, treatment]) => control !== treatment)
         || await snapshot() !== saved.snapshot) throw new Error("Changing the sampled tick lost the common source");
+
+    // Exercise the portable file, previous JSON and second WASM worker through
+    // the same download / file-picker / repeat path used after reopening a study.
+    const studyFiles = {};
+    for (const [name, selector] of [["study", "#local-study-file-export"], ["result", "#local-study-export"]]) {
+      const [download] = await Promise.all([page.waitForEvent("download"), page.click(selector)]);
+      studyFiles[name] = path.join(proof, download.suggestedFilename());
+      await download.saveAs(studyFiles[name]);
+    }
+    await page.setInputFiles("#local-study-import", studyFiles.study);
+    await page.waitForFunction(() => !document.querySelector("#local-study-reference").disabled);
+    await page.setInputFiles("#local-study-reference", studyFiles.result);
+    await page.waitForFunction(() => document.querySelector("#local-study-reference-status").textContent.startsWith("Reference loaded"));
+    await page.click("#local-study-replay");
+    await page.waitForFunction(() => !document.querySelector("#local-study-export").hidden
+      || /failed|unavailable/i.test(document.querySelector("#local-study-status").textContent));
+    const comparison = await page.textContent("#local-study-status");
+    if (!comparison.includes("All 18 sampled measurements match") || await snapshot() !== saved.snapshot) {
+      throw new Error(`Repeating the downloaded study failed to reproduce both sampled arms independently: ${comparison}`);
+    }
+    const repeated = await page.evaluate(async () => (await fetch(document.querySelector("#local-study-export").href)).json());
+    for (const arm of ["control", "treatment"]) {
+      const firstDigest = paired[arm].terminalDigest, nextDigest = repeated[arm].terminalDigest;
+      if (paired.schema !== "scriptbots.local-paired-study.v3" || repeated.schema !== paired.schema
+          || firstDigest?.status !== "observed" || nextDigest?.status !== "observed"
+          || firstDigest.tick !== paired[arm].finalTick || nextDigest.tick !== firstDigest.tick
+          || !/^[0-9a-f]{16}$/.test(firstDigest.overall) || firstDigest.overall !== nextDigest.overall
+          || firstDigest.schema !== nextDigest.schema || firstDigest.algorithm !== nextDigest.algorithm) {
+        throw new Error(`The repeated ${arm} terminal scientific digest was missing or inconsistent`);
+      }
+      if (JSON.stringify(repeated[arm].samples) !== JSON.stringify(paired[arm].samples)) {
+        throw new Error(`A matching repeat reported different ${arm} observations`);
+      }
+    }
     await page.evaluate(() => { document.querySelector("#intervention-toolbox").open = false; });
     const [download] = await Promise.all([page.waitForEvent("download"), page.click("#checkpoint-save")]);
     const artifact = path.join(proof, download.suggestedFilename());
@@ -519,7 +556,8 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
       continuedIdentity: continued.identity, savedTick: JSON.parse(saved.snapshot).tick,
       nextTick: JSON.parse(continued.snapshot).tick, rejected, oversizedBytes: limit + 1,
       oversizedReads: 0, staleReadPreservedReset: true, defaultOwner, legacyRefusal, familyContinuations,
-      browserStorage, downloads, errors, consoleLogs: logs };
+      browserStorage, pairedReplay: { files: studyFiles, comparison, checkpoint: paired.checkpoint },
+      downloads, errors, consoleLogs: logs };
     fs.writeFileSync(path.join(proof, "result.json"), JSON.stringify(result, null, 2), { flag: "wx" });
     return result;
   } finally {

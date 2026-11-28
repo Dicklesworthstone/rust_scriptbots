@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { webcrypto } from "node:crypto";
 import { captureLocalStudy, runLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
-  validateLocalStudyJob, validateLocalStudyResult, validateLocalStudySchedule,
+  compareTerminalDigest, validateLocalStudyJob, validateLocalStudyResult, validateLocalStudySchedule,
   MAX_LOCAL_STUDY_FILE_BYTES, MAX_STUDY_INTERVENTIONS } from "../local-study.js";
 import { attachLocalStudy } from "../local-study-view.js";
 
@@ -904,4 +904,54 @@ test("file cancellation permits the same selection again and malformed worker en
   assert.match(v.field("status").textContent, /Study failed/);
   assert.equal(v.field("replay").disabled, false);
   v.controller.reset();
+});
+
+test("terminal digests detect hidden drift even when every sampled measurement repeats", () => {
+  const f = fixture(), job = captureOne(f.live, action, 4, 1024);
+  let calls = 0;
+  const run = hash => runLocalStudy(job, () => {
+    const owner = f.owner();
+    owner.scientificDigest = () => {
+      calls++;
+      const tick = owner.frame().snapshot.tick;
+      assert.equal(tick, 75);
+      return { tick, schema: "scriptbots.world-digest.v1.7", algorithm: "fnv1a64-v0", overall: hash,
+        evaluator_state_covered: true, factory_state_covered: true };
+    };
+    return owner;
+  });
+  const before = validateLocalStudyResult(run("0".repeat(16)), job);
+  const after = validateLocalStudyResult(run("1".repeat(16)), job);
+  assert.equal(calls, 4);
+  assert.equal(after.schema, "scriptbots.local-paired-study.v3");
+  assert.deepEqual(before.control.samples, after.control.samples);
+  assert.deepEqual(before.treatment.samples, after.treatment.samples);
+  const digest = before.control.terminalDigest;
+  assert.equal(compareTerminalDigest(digest, after.control.terminalDigest), "differs");
+  assert.equal(compareTerminalDigest(digest, digest), "matches");
+  const partial = { ...digest, factoryStateCovered: false };
+  assert.equal(compareTerminalDigest(partial, partial), "matches (partial brain coverage)");
+  assert.equal(compareTerminalDigest(digest, { ...digest, schema: "scriptbots.world-digest.v1.8" }), "incomparable");
+  assert.equal(compareTerminalDigest(digest, undefined), "unavailable");
+
+  for (const change of [d => { d.tick = "74"; }, d => { d.overall = "short"; },
+    d => { d.factoryStateCovered = "yes"; }, d => { delete d.status; }]) {
+    const bad = structuredClone(after);
+    change(bad.treatment.terminalDigest);
+    assert.throws(() => validateLocalStudyResult(bad, job));
+  }
+});
+
+test("a refused terminal digest preserves completed observations and its reason", () => {
+  const f = fixture(), job = captureOne(f.live, action, 1, 1024);
+  const result = validateLocalStudyResult(runLocalStudy(job, () => {
+    const owner = f.owner();
+    owner.scientificDigest = () => { throw new Error("unsettled persistence"); };
+    return owner;
+  }), job);
+  assert.equal(result.control.finalTick, "72");
+  assert.deepEqual(result.control.terminalDigest, { status: "unavailable", reason: "unsettled persistence" });
+  const legacy = validateLocalStudyResult(runLocalStudy(job, f.owner), job);
+  assert.equal(legacy.schema, "scriptbots.local-paired-study.v2");
+  assert.equal(compareTerminalDigest(legacy.control.terminalDigest, result.control.terminalDigest), "unavailable");
 });

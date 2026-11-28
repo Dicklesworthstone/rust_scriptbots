@@ -1,5 +1,5 @@
 import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
-  compareLocalStudySamples, validateLocalStudyResult,
+  compareLocalStudySamples, compareTerminalDigest, validateLocalStudyResult,
   validateLocalStudySchedule, MAX_STUDY_INTERVENTIONS } from "./local-study.js";
 
 function describeAction(action) {
@@ -155,6 +155,17 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
       const diff = control[key] === null || treatment[key] === null ? null : treatment[key] - control[key];
       row("td", [label, format(control[key]), format(treatment[key]), format(diff)]);
     }
+    if (index === report.control.samples.length - 1 && report.control.terminalDigest) {
+      const describe = digest => {
+        if (digest.status === "unavailable") return "Unavailable: " + digest.reason;
+        const omissions = [];
+        if (!digest.evaluatorStateCovered) omissions.push("evaluator state");
+        if (!digest.factoryStateCovered) omissions.push("factory state");
+        return digest.overall + (omissions.length ? " (excludes some " + omissions.join(" and ") + ")" : "");
+      };
+      const left = report.control.terminalDigest, right = report.treatment.terminalDigest;
+      row("td", ["Terminal scientific digest", describe(left), describe(right), compareTerminalDigest(left, right)]);
+    }
   }
   samplePicker.addEventListener("input", showSample);
   function showResult(result, file) {
@@ -217,6 +228,10 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
                 showSample();
               } else {
                 status.textContent += ` All ${measurements} sampled measurements match the saved result across both arms.`;
+              }
+              if (result.control.terminalDigest || prior.control.terminalDigest) {
+                const outcome = arm => compareTerminalDigest(prior[arm].terminalDigest, result[arm].terminalDigest);
+                status.textContent += ` Terminal scientific digest compared with the saved run: control ${outcome("control")}, treatment ${outcome("treatment")}.`;
               }
             }
           } catch (error) {

@@ -182,6 +182,40 @@ function metrics(frame) {
     averageHealth: agentCount ? averageHealth : null };
 }
 
+// Hash the terminal world once per isolated arm. A refused observation must
+// leave the completed study available, with the digest failure visible.
+function terminalDigest(owner, tick) {
+  if (typeof owner.scientificDigest !== "function") return undefined;
+  let observation;
+  try { observation = owner.scientificDigest(); }
+  catch (error) {
+    return { status: "unavailable", reason: String(error?.message ?? error).slice(0, 256) || "Digest unavailable" };
+  }
+  if (String(observation.tick) !== tick) throw new Error("Scientific digest came from another tick");
+  const digest = { status: "observed", tick, schema: observation.schema, algorithm: observation.algorithm,
+    overall: observation.overall, evaluatorStateCovered: observation.evaluator_state_covered,
+    factoryStateCovered: observation.factory_state_covered };
+  validateTerminalDigest(digest, tick);
+  return digest;
+}
+
+function validateTerminalDigest(digest, tick) {
+  if (digest?.status === "unavailable") {
+    shape(digest, ["status", "reason"]);
+    if (typeof digest.reason !== "string" || !digest.reason.length || digest.reason.length > 256) {
+      throw new Error("Invalid terminal digest diagnostic");
+    }
+    return;
+  }
+  shape(digest, ["status", "tick", "schema", "algorithm", "overall", "evaluatorStateCovered", "factoryStateCovered"]);
+  if (digest.status !== "observed" || digest.tick !== tick || typeof digest.schema !== "string"
+      || !/^scriptbots\.world-digest\.v1\.\d{1,3}$/.test(digest.schema)
+      || digest.algorithm !== "fnv1a64-v0" || typeof digest.overall !== "string" || !/^[0-9a-f]{16}$/.test(digest.overall)
+      || typeof digest.evaluatorStateCovered !== "boolean" || typeof digest.factoryStateCovered !== "boolean") {
+    throw new Error("Invalid terminal scientific digest");
+  }
+}
+
 function sameCut(frame, source) {
   return frame.snapshot.epoch === source.epoch && revisions.every(key => frame.identity[key] === source[key]);
 }
@@ -298,7 +332,9 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
         samples.push({ tick: end.identity.tick, ...metrics(end) });
         onProgress(name, offsets[index], ticks);
       }
-      return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples };
+      const digest = terminalDigest(owner, end.identity.tick);
+      return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples,
+        ...(digest ? { terminalDigest: digest } : {}) };
     } finally {
       owner.free();
     }
@@ -318,14 +354,19 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
     difference[key] = treatment.end[key] === null || control.end[key] === null
       ? null : treatment.end[key] - control.end[key];
   }
-  return { schema: "scriptbots.local-paired-study.v2", source, ticks, schedule, control, treatment, difference };
+  if (Boolean(control.terminalDigest) !== Boolean(treatment.terminalDigest)) {
+    throw new Error("The study owners expose different scientific digest capabilities");
+  }
+  const schema = control.terminalDigest ? "scriptbots.local-paired-study.v3" : "scriptbots.local-paired-study.v2";
+  return { schema, source, ticks, schedule, control, treatment, difference };
 }
 
 /** Refuse a stale/malformed worker response before presenting it as the selected study. */
 export function validateLocalStudyResult(result, expected) {
   shape(result, ["schema", "source", "ticks", "schedule", "control", "treatment", "difference"]);
   const selected = plan(expected);
-  if (result.schema !== "scriptbots.local-paired-study.v2" || canonical(plan(result)) !== canonical(selected)) {
+  const hasDigest = result.schema === "scriptbots.local-paired-study.v3";
+  if ((!hasDigest && result.schema !== "scriptbots.local-paired-study.v2") || canonical(plan(result)) !== canonical(selected)) {
     throw new Error("Study result differs from the selected source or intervention");
   }
   const start = Number(selected.source.tick);
@@ -337,7 +378,8 @@ export function validateLocalStudyResult(result, expected) {
   };
   for (const name of ["control", "treatment"]) {
     const arm = result[name];
-    shape(arm, ["start", "end", "finalTick", "receipts", "samples"]);
+    shape(arm, ["start", "end", "finalTick", "receipts", "samples", ...(hasDigest ? ["terminalDigest"] : [])]);
+    if (hasDigest) validateTerminalDigest(arm.terminalDigest, arm.finalTick);
     for (const boundary of [arm.start, arm.end]) { shape(boundary, metricFields); validMetrics(boundary); }
     if (arm.finalTick !== String(start + selected.ticks) || !Array.isArray(arm.samples) || arm.samples.length !== ticks.length) {
       throw new Error("Study result does not contain the requested scientific horizon");
@@ -418,4 +460,14 @@ export function compareLocalStudySamples(reference, repeated) {
     }
   }
   return { measurements, differences, first };
+}
+
+/** Compare each arm with its own previous endpoint, independently of sampled means. */
+export function compareTerminalDigest(previous, repeated) {
+  if (previous?.status !== "observed" || repeated?.status !== "observed") return "unavailable";
+  if (previous.schema !== repeated.schema || previous.algorithm !== repeated.algorithm
+      || previous.tick !== repeated.tick) return "incomparable";
+  if (previous.overall !== repeated.overall || previous.evaluatorStateCovered !== repeated.evaluatorStateCovered
+      || previous.factoryStateCovered !== repeated.factoryStateCovered) return "differs";
+  return previous.evaluatorStateCovered && previous.factoryStateCovered ? "matches" : "matches (partial brain coverage)";
 }
