@@ -171,10 +171,10 @@ const mockWasmModule = `
     return createHandle("scientific", "", 73, owners.checkpointPreset || "mlp", "18446744073709551615");
   }
   export function decode_remote_frame_binary(bytes) {
-    if (!window.__remoteTransferTest?.frame || bytes.length !== 1 || bytes[0] !== 91) {
-      throw new Error("No remote frame in this lifecycle fixture");
-    }
-    return structuredClone(window.__remoteTransferTest.frame);
+    const fixture = window.__remoteTransferTest;
+    const value = bytes[0] === 91 ? fixture?.frame : fixture?.otherFrames?.[bytes[0]];
+    if (!value || bytes.length !== 1) throw new Error("No remote frame in this lifecycle fixture");
+    return structuredClone(value);
   }
 
   function createHandle(kind, link, initialTick = 0, preset = "mlp", seed = 1, population = 200) {
@@ -1497,7 +1497,7 @@ async function runOwnerLifecycleCases(page, context) {
   return observations;
 }
 
-async function runRemoteScientificTransferCase(page, context, baseUrl, localFault = false) {
+async function runRemoteScientificTransferCase(page, context, baseUrl, localFault = false, reviewEvents = false) {
   // Real page, remote client, bounded HTTP reads and SHA-256 verification. The
   // socket and WASM codec are explicit doubles, as in the local lifecycle cases.
   const sessionId = "18446744073709551610";
@@ -1585,6 +1585,7 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
     window.WebSocket = class extends EventTarget {
       constructor() {
         super();
+        fixture.socket = this;
         this.readyState = 1;
         this.bufferedAmount = 0;
         queueMicrotask(() => this.dispatchEvent(new Event("open")));
@@ -1610,6 +1611,10 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
   await context.clock.runFor(32);
   await waitOwnerStatus("healthy");
   await page.selectOption("#lab-checkpoint-select", checkpoint.checkpoint_id);
+  // Both automatic catalog reads share the transfer slot. Wait for the second
+  // read's actual result before checking whether a refused import frees it.
+  await context.clock.runFor(32);
+  await page.locator("#lab-history-detail").filter({ hasText: "0 retained studies" }).waitFor({ state: "attached" });
   const state = () => page.evaluate(() => ({
     records: window.__ownerTest.records, closes: window.__remoteTransferTest.closes,
     sent: window.__remoteTransferTest.sent, remote: document.getElementById("remote-status").dataset.state,
@@ -1632,6 +1637,7 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
         || retained.driveCalls !== faultedLocal.owner.driveCalls || retained.tick !== faultedLocal.owner.tick))) {
     throw new Error(`Remote transfer did not start from a usable observed host: ${JSON.stringify(connected)}`);
   }
+  if (reviewEvents) return runNarrativeReplayCase(page, context, sessionId, checkpoint);
   const transfer = async (failure) => {
     let timeout;
     try {
@@ -1670,7 +1676,9 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
     refusals.push({ failure, retainedOwner: retained.id, rejectedOwner: candidates[0]?.id ?? null });
   }
   ownerStatusHttp = 503;
-  await context.clock.runFor(1100);
+  // The first periodic wake can be less than one second after the initial
+  // on-connect GET and is then deliberately throttled. Cross the next wake.
+  await context.clock.runFor(2000);
   await waitOwnerStatus("unavailable");
   const unavailable = await state();
   if (unavailable.remote !== "connected" || !unavailable.remoteStepDisabled || unavailable.transferDisabled
@@ -1725,6 +1733,93 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
     sourceSession: sessionId, sourceTick: 91, savedTick: checkpoint.tick, retainedOwner: retained.id,
     importedOwner: live[0].id, refusals, requests, remoteCommands: imported.sent.map((request) => request.command),
     socketCloses: imported.closes, paused: live[0].speed === 0 };
+}
+
+async function runNarrativeReplayCase(page, context, sessionId, catalogCheckpoint) {
+  // The actual UI, HTTP client and Canvas render the observations. The socket,
+  // binary decoder and server responses are controlled inputs for this journey.
+  const checkpoint = { ...catalogCheckpoint, checkpoint_id: "event-source-outside-page", tick: 70 };
+  const requests = [];
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/v1/{replay/source,checkpoints/event-source-outside-page/replay}?*", async (route) => {
+    const request = route.request(), url = new URL(request.url()), target = url.searchParams.get("target_tick");
+    if (request.method() !== "GET" || url.searchParams.get("session_id") !== sessionId
+        || request.headers()["x-scriptbots-session"] !== sessionId) throw new Error("Event review lost its read-only host identity");
+    const lookup = url.pathname === "/api/v1/replay/source";
+    requests.push([lookup ? "lookup" : "replay", target]);
+    if (target === "82") return route.fulfill({ status: 409, json: { message: "controlled missing replay inputs" } });
+    if (lookup) return route.fulfill({ json: checkpoint });
+    if (target === "84") await pending;
+    return route.fulfill({ json: { schema: "scriptbots.checkpoint-replay.v1", sourceSessionId: sessionId,
+      checkpoint, targetTick: target, maxVerificationTicks: "1024", frameBase64: Buffer.from([target === "84" ? 94 : 93]).toString("base64"),
+      verification: { kind: "captured_interval", verifiedThroughTick: "91", capturedCurrentDigest: "e".repeat(16) } } });
+  });
+  await page.evaluate(() => {
+    document.getElementById("checkpoint-lab").open = false;
+    const f = window.__remoteTransferTest;
+    const events = ["80", "82", "84"].map((tick, i) => ({ sequence: String(i + 1), record: {
+      schemaVersion: 1, tick, kind: "extinction", humanText: "Observed cohort " + tick, metric: "population",
+      severity: 1, magnitude: -1, window: ["70", tick], before: 1, after: 0, score: 1, subject: null,
+    } }));
+    const historical = structuredClone(f.frame);
+    Object.assign(historical.identity, { tick: "80", scientificRevision: "80" });
+    historical.playback = { paused: true, speedMultiplier: 1 };
+    historical.payload.tick = 80;
+    historical.payload.world = { width: 100, height: 100, closed: true };
+    historical.environment = { width: 1, height: 1, sourceWidth: 1, sourceHeight: 1, cellSize: 100,
+      terrainRevision: "1", foodRevision: "1", hydrologyRevision: "1", foodMax: 1, hydrologyEnabled: false,
+      cells: [{ terrain: "Grass", elevation: 0, food: 1, waterDepth: 0 }] };
+    const late = structuredClone(historical);
+    Object.assign(late.identity, { tick: "84", scientificRevision: "84" });
+    late.payload.tick = 84;
+    f.otherFrames = { 92: { ...f.frame, kind: "events", payload: { afterEvent: "0", earliestRetained: "1",
+      latestEvent: "3", gap: null, events } }, 93: historical, 94: late };
+    f.socket.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([92]).buffer }));
+  });
+  const event = (tick) => page.getByRole("button", { name: new RegExp("Review event at tick " + tick + "\\.") });
+  const notice = (text) => page.locator("#lab-notice").filter({ hasText: text }).waitFor();
+  const paint = () => page.evaluate(() => ({
+    ...document.getElementById("renderer-status").dataset,
+    pixel: [...document.getElementById("sim-canvas").getContext("2d").getImageData(8, 8, 1, 1).data],
+  }));
+  const live = await paint();
+  await event(80).evaluate((button) => button.click());
+  await notice("Showing event #1 at tick 80");
+  await context.clock.runFor(32);
+  const reviewed = await paint();
+  if (live.snapshotTick !== "91" || reviewed.view !== "checkpoint" || reviewed.snapshotTick !== "80"
+      || reviewed.sourceTick !== "70" || reviewed.checkpointId !== checkpoint.checkpoint_id
+      || reviewed.verifiedThroughTick !== "91" || reviewed.worldDigestV1 !== ""
+      || reviewed.pixel[1] < 100 || reviewed.pixel[1] <= live.pixel[1] + 80) {
+    throw new Error(`Event review did not paint the exact historical interval: ${JSON.stringify({ live, reviewed })}`);
+  }
+  await event(82).evaluate((button) => button.click());
+  await notice("Historical replay unavailable");
+  if (JSON.stringify(await paint()) !== JSON.stringify(reviewed)) throw new Error("A refused event replaced the verified canvas");
+  await page.locator("#checkpoint-return-live").evaluate((button) => button.click());
+  await context.clock.runFor(32);
+  const returned = await paint();
+  if (returned.snapshotTick !== "91" || JSON.stringify(returned.pixel) !== JSON.stringify(live.pixel)) {
+    throw new Error("Return from event review lost the live publication");
+  }
+  const started = page.waitForRequest((r) => r.url().includes("/event-source-outside-page/replay?") && r.url().includes("target_tick=84"));
+  await event(84).evaluate((button) => button.click());
+  await started;
+  await page.evaluate(() => {
+    const socket = window.__remoteTransferTest.socket;
+    socket.readyState = 3;
+    socket.dispatchEvent(new CloseEvent("close", { code: 1000 }));
+  });
+  release();
+  await context.clock.runFor(64);
+  if (await page.getAttribute("#remote-status", "data-state") !== "disconnected"
+      || !await event(84).isDisabled() || (await paint()).view !== "live"
+      || JSON.stringify(requests) !== JSON.stringify([["lookup","80"],["replay","80"],["lookup","82"],["lookup","84"],["replay","84"]])
+      || await page.evaluate(() => window.__remoteTransferTest.sent.some((r) => !["subscribe", "stream_ack"].includes(r.command)))) {
+    throw new Error(`A disconnected replay retained authority or changed the host: ${JSON.stringify(requests)}`);
+  }
+  return { evidence: "production browser DOM and Canvas with controlled stream, decoder and HTTP", live, reviewed, requests };
 }
 
 async function runWorldNavigationCase(page, context, baseUrl) {
@@ -1942,7 +2037,7 @@ async function runTests() {
   });
 
   try {
-    let ownerLifecycle, remoteScientificTransfer, worldNavigation;
+    let ownerLifecycle, remoteScientificTransfer, narrativeReplay, worldNavigation;
     // =========================================================================
     // Test 1: Honest Build Mismatch Warning Banner & Simulation Execution
     // =========================================================================
@@ -2019,9 +2114,16 @@ async function runTests() {
         if (status === "unavailable" && (!banner.includes("equality is unknown") || banner.includes("Build Mismatch Warning"))) {
           throw new Error("Unavailable recorded identity was treated as failed reproduction");
         }
-        const tickBefore = BigInt(await page.textContent("#metric-tick"));
+        // The metric strip refreshes every 500 ms. Observe this replacement
+        // owner and its accepted paint directly in the 64 ms movement window.
+        const before = await page.evaluate(() => window.__ownerTest.records.find((owner) => !owner.freeCalls));
         await context.clock.runFor(64);
-        if (BigInt(await page.textContent("#metric-tick")) <= tickBefore) throw new Error(`${status} prevented a recipe from running`);
+        const painted = await page.locator("#renderer-status").evaluate((el) => ({ ...el.dataset }));
+        if (painted.sessionId !== String(2000 + before.id) || BigInt(painted.snapshotTick) <= BigInt(before.tick)) {
+          throw new Error(`${status} prevented the recipe owner from presenting a later tick`);
+        }
+        await context.clock.runFor(512);
+        if (BigInt(await page.textContent("#metric-tick")) <= BigInt(before.tick)) throw new Error(`${status} did not refresh the live tick metric`);
       }
 
       await page.fill("#permalink-input", "sbw1.gallery_reference");
@@ -2210,7 +2312,7 @@ async function runTests() {
     // Real remote-view handoff with healthy and faulted retained local owners,
     // including failures before and after allocation in both matrix cells.
     remoteScientificTransfer = [];
-    for (const localFault of [false, true]) {
+    for (const mode of ["healthy", "faulted", "event-replay"]) {
       const context = await browser.newContext();
       const epoch = Date.UTC(2026, 0, 1);
       await context.clock.install({ time: epoch });
@@ -2221,7 +2323,9 @@ async function runTests() {
       await page.route("**/pkg/scriptbots_web.js", (route) => route.fulfill({
         status: 200, contentType: "application/javascript; charset=utf-8", body: mockWasmModule,
       }));
-      remoteScientificTransfer.push(await runRemoteScientificTransferCase(page, context, baseUrl, localFault));
+      const observation = await runRemoteScientificTransferCase(page, context, baseUrl, mode === "faulted", mode === "event-replay");
+      if (mode === "event-replay") narrativeReplay = observation;
+      else remoteScientificTransfer.push(observation);
       if (pageErrors.length) throw new Error(`Unhandled remote handoff errors: ${pageErrors.join("; ")}`);
       await context.close();
     }
@@ -2243,9 +2347,9 @@ async function runTests() {
       schema: "scriptbots.browser-permalink-fork-dom.v1",
       timestamp: new Date().toISOString(),
       status: "pass",
-      cases_passed: 6,
+      cases_passed: 7,
       cases_failed: 0,
-      observations: { ownerLifecycle, remoteScientificTransfer, worldNavigation },
+      observations: { ownerLifecycle, remoteScientificTransfer, narrativeReplay, worldNavigation },
     };
 
     console.log(JSON.stringify(result));

@@ -98,7 +98,7 @@ function artifactPage(items = [artifact()], changes = {}) {
 
 async function harness({ listStudies, parseReport, parseTrajectories, sessionId = SESSION } = {}) {
   let time = 0, nextId = 0;
-  const queues = Object.fromEntries(["save", "review", "replay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
+  const queues = Object.fromEntries(["save", "review", "replay", "eventReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
   const services = Object.fromEntries(Object.keys(queues).map((kind) => [kind, (request, signal) => new Promise((resolve, reject) => {
     queues[kind].push({ request, signal, resolve, reject });
   })]));
@@ -335,6 +335,65 @@ test("replay target drafts and checked steps preserve exact decimal identities",
   h.queues.save[0].resolve(checkpoint({ tick: 120, checkpoint_id: "saved-new" }));
   await save;
   assert.equal(h.controller.replayTickText, "120", "saving also selects and initializes the new replay source");
+});
+
+test("event review selects a verified source atomically and keeps prior views on refusal", async () => {
+  const { controller, queues } = await harness();
+  const original = controller.selected;
+  const source = checkpoint({ checkpoint_id: "nearest", tick: 109 });
+  const event = { sessionId: SESSION, targetTick: "112", sequence: "9007199254740993" };
+  assert.equal(await controller.reviewEvent({ ...event, sessionId: "123" }), null);
+  assert.equal(await controller.reviewEvent({ ...event, targetTick: "9007199254740993" }), null);
+  const pending = controller.reviewEvent(event);
+  assert.equal(controller.selected, original);
+  assert.equal(controller.canvasPreview, null);
+  assert.equal(await controller.reviewEvent(event), null);
+  assert.equal(queues.eventReplay.length, 1);
+  assert.deepEqual(queues.eventReplay[0].request, { sessionId: SESSION, targetTick: "112" });
+  queues.eventReplay[0].resolve(replayCanvas(source, "112"));
+  const preview = await pending;
+  assert.equal(controller.canvasPreview, preview);
+  assert.deepEqual(controller.selected, source);
+  assert.equal(controller.replayTickText, "112");
+  assert.match(controller.notice, /#9007199254740993 at tick 112/);
+  const wrong = controller.reviewEvent(event);
+  queues.eventReplay[1].resolve(replayCanvas(checkpoint(), "113"));
+  assert.equal(await wrong, null);
+  assert.equal(controller.canvasPreview, preview);
+  assert.deepEqual(controller.selected, source);
+  const late = controller.reviewEvent(event);
+  controller.returnToLive();
+  assert.equal(queues.eventReplay[2].signal.aborted, true);
+  queues.eventReplay[2].resolve(replayCanvas(source, "112"));
+  assert.equal(await late, null);
+  assert.equal(controller.canvasPreview, null);
+});
+
+test("event transport pins source metadata across both read-only requests", async () => {
+  const previous = globalThis.fetch, reads = [];
+  const candidate = checkpoint(), response = replayCanvas(candidate);
+  const { frame, ...descriptor } = response;
+  const value = client();
+  value.decodeFrame = () => ({ schema: "scriptbots.remote-frame.v2", kind: "canvas",
+    identity: frame.identity, payload: frame.snapshot, playback: frame.playback,
+    environment: frame.environment, coalescedPublications: "0" });
+  globalThis.fetch = async (url, options) => {
+    const path = new URL(url).pathname;
+    assert.equal(options.method, "GET");
+    assert.equal(options.headers["X-ScriptBots-Session"], SESSION);
+    assert.equal(new URL(url).search, `?session_id=${SESSION}&target_tick=112`);
+    reads.push(path);
+    return new Response(JSON.stringify(path.endsWith("/source") ? candidate : { ...descriptor, frameBase64: "U0JXUw==" }));
+  };
+  try {
+    assert.deepEqual(await value.eventReplay("112", { sessionId: SESSION }), response);
+    assert.deepEqual(reads, ["/nested/api/v1/replay/source", "/nested/api/v1/checkpoints/ckpt-saved-t100/replay"]);
+    descriptor.checkpoint = checkpoint({ checksum_sha256: "f".repeat(64) });
+    await assert.rejects(value.eventReplay("112", { sessionId: SESSION }), /selected checkpoint/);
+    candidate.tick = 113;
+    await assert.rejects(value.eventReplay("112", { sessionId: SESSION }), /follows/);
+    assert.equal(reads.length, 5);
+  } finally { globalThis.fetch = previous; }
 });
 
 test("explicit historical seeks freeze source and target and share the occupied Lab slot", async () => {

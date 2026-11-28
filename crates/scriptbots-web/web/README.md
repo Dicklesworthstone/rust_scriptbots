@@ -240,6 +240,11 @@ from another owner cannot settle or recover the retained request.
   **Refresh history** explicitly retries an unavailable read. These observations
   come from retained memory or a saved continuation, and do not establish a
   durable event journal. Reading the timeline never ticks the simulation.
+  In a connected remote world, select an event to reconstruct its tick on the canvas.
+  The host finds its nearest acknowledged checkpoint at or before the event. The
+  browser then requests replay from that exact checkpoint. If the host has no suitable
+  checkpoint or cannot verify the intervening history, the previous view stays visible.
+  **Return to live** switches back to the current world.
 - **Local paired study**: Pause a local world and choose an action in the
   scientific intervention toolbox. **Run local comparison** restores two copies
   of the same complete continuation and advances both copies by the chosen

@@ -330,6 +330,9 @@
         #narrative-timeline p { margin: 0; font-size: 0.75rem; overflow-wrap: anywhere; }
         #narrative-gap { color: #fbbf24; }
         #remote-events li { margin: 0.5rem 0; overflow-wrap: anywhere; }
+        #narrative-event-actions { border: 0; padding: 0; margin: 0; min-width: 0; }
+        #remote-events button { text-align: left; width: 100%; }
+        #narrative-timeline:not([data-mode="remote"]) #narrative-replay-help { display: none; }
         #remote-batch-receipts { max-height: 16rem; overflow: auto; padding-left: 1.2rem; }
         #remote-batch-receipts li { margin: 0.5rem 0; }
 
@@ -759,7 +762,7 @@
             <details id="checkpoint-lab" class="controls">
                 <summary>Saved-world experiments</summary>
                 <p id="lab-source" role="status">Connect to a remote server to save and study an evolved world.</p>
-                <p id="lab-notice" role="status" aria-live="polite"></p>
+                <p id="lab-notice" role="status" aria-live="polite" tabindex="-1"></p>
                 <h3>Reopen a retained study</h3>
                 <p>Find studies retained by this host, including after a reconnect or restart. Opening a study reads its status and available results.</p>
                 <div class="inspector-actions">
@@ -932,7 +935,10 @@
                 <p id="narrative-retention"></p>
                 <p id="narrative-gap" role="status"></p>
                 <button id="narrative-refresh" type="button" disabled>Refresh local history</button>
-                <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
+                <p id="narrative-replay-help">Select an event to review its world at that tick. Replay requires an earlier or same-tick checkpoint saved by the connected host.</p>
+                <fieldset id="narrative-event-actions" aria-label="Scientific events" disabled>
+                    <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
+                </fieldset>
             </section>
             <details id="intervention-toolbox" class="controls">
                 <summary>Scientific intervention toolbox</summary>

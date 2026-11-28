@@ -198,7 +198,7 @@ export function renderNarrativeSource(panel, controller) {
 }
 
 /** Canonical prose is inserted only as text; empty history stays an empty list. */
-export function renderNarrative(panel, controller) {
+export function renderNarrative(panel, controller, onReviewEvent) {
   if (!panel) return;
   const state = controller.error ? "error" : controller.connection ? "disconnected"
     : controller.pending ? "reading" : controller.pageIdentity ? "ready" : "waiting";
@@ -240,7 +240,20 @@ export function renderNarrative(panel, controller) {
   for (const event of controller.rows) {
     const item = panel.ownerDocument.createElement("li");
     item.dataset.sequence = event.sequence;
-    item.textContent = `#${event.sequence} · tick ${event.record.tick}: ${event.record.humanText}`;
+    const label = `#${event.sequence} · tick ${event.record.tick}: ${event.record.humanText}`;
+    if (controller.mode === "remote" && onReviewEvent) {
+      const button = panel.ownerDocument.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.setAttribute("aria-label", `Review event at tick ${event.record.tick}. ${label}`);
+      const { token, sessionId } = controller;
+      button.addEventListener("click", () => {
+        if (controller.token === token && controller.rows.includes(event)) {
+          onReviewEvent({ sessionId, targetTick: event.record.tick, sequence: event.sequence });
+        }
+      });
+      item.append(button);
+    } else item.textContent = label;
     item.title = `${event.record.kind} · ${event.record.metric}: ${event.record.before} → ${event.record.after} · window ${event.record.window[0]}–${event.record.window[1]}`;
     list.append(item);
   }

@@ -4475,23 +4475,29 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn validate_stats_dom_report(stdout: &str) -> Result<()> {
+    fn single_dom_report(stdout: &str, schema: &str) -> Result<serde_json::Value> {
         let mut reports = stdout
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|value| value["schema"] == "scriptbots.browser-stats-dom.v1");
+            .filter(|value| value["schema"] == schema);
         let report = reports
             .next()
-            .context("browser emitted no stats DOM report")?;
+            .with_context(|| format!("browser emitted no {schema} report"))?;
         ensure!(
             reports.next().is_none(),
-            "browser emitted multiple stats DOM reports"
+            "browser emitted multiple {schema} reports"
         );
         ensure!(report["status"] == "pass", "browser report did not pass");
         ensure!(
             report["cases_failed"].as_u64() == Some(0),
             "browser failed-case count is missing, invalid, or nonzero"
         );
+        Ok(report)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_stats_dom_report(stdout: &str) -> Result<()> {
+        let report = single_dom_report(stdout, "scriptbots.browser-stats-dom.v1")?;
         let required_cases = [
             "camelCasePositive",
             "snakeCaseNegative",
@@ -4703,18 +4709,29 @@ mod tests {
             output.status.code()
         );
 
-        assert!(
-            stdout.contains("\"schema\":\"scriptbots.browser-permalink-fork-dom.v1\""),
-            "DOM test must emit structured scriptbots.browser-permalink-fork-dom.v1 evidence: {stdout}"
+        let report = single_dom_report(&stdout, "scriptbots.browser-permalink-fork-dom.v1")
+            .unwrap_or_else(|error| panic!("invalid permalink DOM report: {error:#}\n{stdout}"));
+        assert_eq!(report["cases_passed"].as_u64(), Some(7));
+        let observations = &report["observations"];
+        assert!(observations["ownerLifecycle"].is_object());
+        assert!(observations["worldNavigation"].is_object());
+        assert_eq!(
+            observations["remoteScientificTransfer"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
         );
-        assert!(
-            stdout.contains("\"status\":\"pass\""),
-            "DOM test must report passing status: {stdout}"
-        );
-        assert!(
-            stdout.contains("\"cases_passed\":4"),
-            "DOM test must pass all 4 cases (mismatch warning, parent-diff, fork, negative poison control): {stdout}"
-        );
+        let replay = &observations["narrativeReplay"];
+        let reviewed = &replay["reviewed"];
+        assert_eq!(replay["live"]["snapshotTick"], "91");
+        assert_eq!(reviewed["sourceSessionId"], "18446744073709551610");
+        assert_eq!(reviewed["sourceSessionId"], replay["live"]["sessionId"]);
+        assert_eq!(reviewed["checkpointId"], "event-source-outside-page");
+        assert_eq!(reviewed["sourceTick"], "70");
+        assert_eq!(reviewed["targetTick"], "80");
+        assert_eq!(reviewed["snapshotTick"], reviewed["targetTick"]);
+        assert_eq!(reviewed["verificationKind"], "captured_interval");
+        assert_eq!(reviewed["verifiedThroughTick"], "91");
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

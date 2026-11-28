@@ -310,10 +310,10 @@ function validateDownload(result, artifactId, expected, branchId) {
 
 /** One bounded request slot, with explicit retries for potentially admitted mutations. */
 export class CheckpointLabController {
-  constructor({ list, listStudies, save, review, replay, launch, status, cancel, artifacts, download, onChange = () => {},
+  constructor({ list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download, onChange = () => {},
     id = interventionRequestId, now = () => performance.now(), parseReport = parseSavedStudyReport,
     parseTrajectories = parseSavedStudyTrajectories }) {
-    this.services = { list, listStudies, save, review, replay, launch, status, cancel, artifacts, download };
+    this.services = { list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
@@ -413,13 +413,13 @@ export class CheckpointLabController {
     this.poll();
   }
 
-  setEnabled(value) {
+  setEnabled(value, poll = true) {
     const enabled = Boolean(value);
     if (enabled === this.enabled) return;
     this.enabled = enabled;
     if (!enabled) this.invalidate();
     this.emit();
-    if (enabled) this.poll();
+    if (enabled && poll) this.poll();
   }
 
   async run(kind, action, accept, failure) {
@@ -536,6 +536,24 @@ export class CheckpointLabController {
       this.notice = value.verification.kind === "saved_cut"
         ? `Saved cut verified at tick ${value.targetTick}. The live owner is unchanged.`
         : `Historical tick ${value.targetTick} ready; the complete interval was checked through captured current tick ${value.verification.verifiedThroughTick}, digest ${value.verification.capturedCurrentDigest}. This is not a separate target digest.`;
+      return this.canvasPreview;
+    });
+  }
+
+  /** Install the event's historical view only after its exact source and target have been verified. */
+  reviewEvent({ sessionId, targetTick, sequence }) {
+    if (!this.canOperate || sessionId !== this.source.sessionId || !this.services.eventReplay) return Promise.resolve(null);
+    try {
+      parseReplayTarget(targetTick);
+      exactIdentity(sequence);
+    } catch (error) { this.notice = errorText(error); this.emit(); return Promise.resolve(null); }
+    this.notice = `Finding a checkpoint for event #${sequence} at tick ${targetTick}…`;
+    return this.run("Historical replay unavailable", (signal) => this.services.eventReplay({ sessionId, targetTick }, signal), (value) => {
+      validateCheckpointReplay(value, { sessionId, targetTick, checkpoint: value.checkpoint });
+      this.selected = copy(value.checkpoint);
+      this.replayTickText = targetTick;
+      this.canvasPreview = freeze(value);
+      this.notice = `Showing event #${sequence} at tick ${targetTick} from checkpoint ${this.selected.checkpoint_id}.`;
       return this.canvasPreview;
     });
   }

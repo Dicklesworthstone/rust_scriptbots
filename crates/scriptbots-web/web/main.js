@@ -340,6 +340,7 @@ const checkpointLab = new CheckpointLabController({
   replay: (request, signal) => remoteClient.checkpointReplay(request.checkpoint.checkpoint_id, {
     sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal,
   }),
+  eventReplay: (request, signal) => remoteClient.eventReplay(request.targetTick, { sessionId: request.sessionId, signal }),
   launch: (request, signal) => remoteClient.launchCheckpointBranch(request, { signal }),
   status: (request, signal) => remoteClient.checkpointBranchStatus(request.branchId, { sessionId: request.sessionId, signal }),
   cancel: (request, signal) => remoteClient.cancelCheckpointBranch(request.branchId, { sessionId: request.sessionId, signal }),
@@ -349,6 +350,8 @@ const checkpointLab = new CheckpointLabController({
   }),
   onChange: (controller) => {
     renderCheckpointLab(checkpointLabPanel, controller);
+    const eventActions = document.getElementById("narrative-event-actions");
+    if (eventActions) eventActions.disabled = !canReviewNarrativeEvent(controller);
     updateLocalTransferControl(controller);
     renderStudyReport(labReportPanel, controller.reportModel);
     renderStudyTrajectories(labTrajectoryPanel, controller.trajectoryModel);
@@ -363,11 +366,22 @@ function updateLocalTransferControl(controller = checkpointLab) {
     || typeof wasm.import_world_checkpoint !== "function" || typeof wasm.world_checkpoint_byte_limit !== "function";
 }
 
-function updateCheckpointLabVisibility() {
-  checkpointLab.setOwnerWritable(remoteOwnerAllowsMutation());
-  const observed = remoteFrame && lastPaintedLiveFrame?.sessionId === remoteFrame.identity.sessionId
+function canReadCheckpointLab() {
+  return remoteMode && remoteConnected && !document.hidden && !!remoteFrame
+    && lastPaintedLiveFrame?.sessionId === remoteFrame.identity.sessionId
     && lastPaintedLiveFrame.simulationGeneration === simulationGeneration;
-  checkpointLab.setEnabled(remoteMode && remoteConnected && !!observed && !!checkpointLabPanel?.open && !document.hidden);
+}
+
+function canReviewNarrativeEvent(controller) {
+  return canReadCheckpointLab() && !controller.busy && controller.source?.sessionId === remoteFrame.identity.sessionId
+    && controller.source?.token === remoteClient?.url;
+}
+
+function updateCheckpointLabVisibility({ poll = true } = {}) {
+  checkpointLab.setOwnerWritable(remoteOwnerAllowsMutation());
+  checkpointLab.setEnabled(canReadCheckpointLab() && !!checkpointLabPanel?.open, poll);
+  const eventActions = document.getElementById("narrative-event-actions");
+  if (eventActions) eventActions.disabled = !canReviewNarrativeEvent(checkpointLab);
 }
 
 function observeCheckpointLab(frame) {
@@ -607,12 +621,20 @@ renderStudyTrajectories(labTrajectoryPanel, checkpointLab.trajectoryModel);
 startLabPolling();
 
 const narrativePanel = document.getElementById("narrative-timeline");
+function reviewNarrativeEvent(event) {
+  if (!canReviewNarrativeEvent(checkpointLab) || event.sessionId !== checkpointLab.source.sessionId) return;
+  checkpointLabPanel.open = true;
+  // Let the user's replay take the single read slot before automatic catalog polling.
+  updateCheckpointLabVisibility({ poll: false });
+  void checkpointLab.reviewEvent(event);
+  document.getElementById("lab-notice")?.focus();
+}
 const narrative = new NarrativeController({
   read: (afterEvent, sessionId) => {
     if (!simHandle?.narrativePage) throw new Error("This WASM package does not expose scientific narrative history; rebuild the browser package");
     return simHandle.narrativePage(afterEvent, sessionId);
   },
-  onChange: (controller) => renderNarrative(narrativePanel, controller),
+  onChange: (controller) => renderNarrative(narrativePanel, controller, reviewNarrativeEvent),
   onFrame: (controller) => renderNarrativeSource(narrativePanel, controller),
 });
 const updateNarrativeVisibility = () => narrative.setEnabled(!document.hidden);

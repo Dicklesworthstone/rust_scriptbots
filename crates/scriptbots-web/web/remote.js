@@ -1222,6 +1222,15 @@ export class RemoteStreamClient {
       { signal, query: labPageQuery(cursor, limit) });
   }
 
+  /** Find the acknowledged cut for this owner's event, then verify that exact cut. */
+  async eventReplay(targetTick, { sessionId, signal } = {}) {
+    const target = parseReplayTarget(targetTick);
+    const source = validateLabCheckpoint(await this.labJson("/api/v1/replay/source", sessionId, 16 * 1024,
+      { signal, query: { session_id: sessionId, target_tick: targetTick } }));
+    if (BigInt(source.tick) > target) throw new Error("The replay source follows the observed event tick");
+    return this.checkpointReplay(source.checkpoint_id, { sessionId, expected: source, targetTick, signal });
+  }
+
   /** Decode a bounded saved-world projection without admitting it to the live stream cursor. */
   async checkpointCanvas(checkpointId, { sessionId, expected, signal } = {}) {
     labIdentifier(checkpointId);

@@ -7915,7 +7915,7 @@ impl ControlHandle {
             .cloned()
             .ok_or_else(|| {
                 ControlError::NotFound(format!(
-                    "no source-bound checkpoint at or before event tick {target_tick}"
+                    "no source-bound checkpoint at or before event tick {target_tick} for this owner session"
                 ))
             })
     }
@@ -15361,6 +15361,15 @@ pub(crate) mod tests {
                     .unwrap()
                     .requests
                     .insert(key.clone(), changed);
+                if fault == "session" {
+                    assert!(
+                        matches!(
+                            handle.event_replay_source(checkpoint.tick),
+                            Err(ControlError::NotFound(_))
+                        ),
+                        "even a same-tick saved cut from a different owner must be excluded"
+                    );
+                }
                 let error = match handle.event_canvas(target_tick) {
                     Ok(_) => panic!("source cut fault {fault} was admitted"),
                     Err(error) => error,
