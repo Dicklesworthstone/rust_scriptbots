@@ -8176,6 +8176,14 @@ pub struct CheckpointRetentionUsage {
     pub bytes: u64,
 }
 
+/// Immutable checkpoint rows have a single leased writer. Keep both quota scopes
+/// together so every producer and capacity report observes the same committed totals.
+#[derive(Clone, Copy)]
+struct RetainedCheckpointTotals {
+    run: CheckpointRetentionUsage,
+    database: CheckpointRetentionUsage,
+}
+
 impl PersistedCheckpointRecord {
     /// Decode the science component of a validated world or host checkpoint.
     /// This view alone does not restore a host or resume its persistence session.
@@ -16832,6 +16840,7 @@ pub struct Storage {
     pending_barrier_analytics: BTreeMap<PersistenceBatchId, PendingAnalytics>,
     island_sparklines: BTreeMap<u32, VecDeque<f32>>,
     checkpoint_limits: CheckpointRetentionLimits,
+    checkpoint_totals: std::cell::Cell<Option<RetainedCheckpointTotals>>,
 }
 
 impl Storage {
@@ -16946,8 +16955,8 @@ impl Storage {
             context: "checkpoints.retained_bytes",
             reason: "checkpoint retained byte count overflowed".to_owned(),
         })?;
-        for (scope, run_id) in [("run", Some(self.run_id)), ("database", None)] {
-            let usage = Self::checkpoint_retention_usage_for(self.connection()?, run_id)?;
+        let totals = self.retained_checkpoint_totals()?;
+        for (scope, usage) in [("run", totals.run), ("database", totals.database)] {
             if usage.count >= self.checkpoint_limits.max_count
                 || usage
                     .bytes
@@ -16974,6 +16983,9 @@ impl Storage {
                 context: "checkpoints.checkpoint_ordinal",
                 reason: error.to_string(),
             })?;
+        // An error from the engine may have an ambiguous commit outcome. Measure
+        // the rows again on the next request unless it confirms exactly one insert.
+        self.checkpoint_totals.set(None);
         let inserted = self.connection()?.execute_with_params(
             "INSERT INTO checkpoints (run_id, checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -16994,6 +17006,15 @@ impl Storage {
                 reason: format!("checkpoint insert affected {inserted} rows instead of one"),
             });
         }
+        // Both additions were bounded by the two capacity checks above.
+        let after_insert = |usage: CheckpointRetentionUsage| CheckpointRetentionUsage {
+            count: usage.count + 1,
+            bytes: usage.bytes + requested_bytes,
+        };
+        self.checkpoint_totals.set(Some(RetainedCheckpointTotals {
+            run: after_insert(totals.run),
+            database: after_insert(totals.database),
+        }));
         Ok(())
     }
 
@@ -17270,9 +17291,22 @@ impl Storage {
         })
     }
 
-    /// Measure retained checkpoint count and bytes across this database.
+    fn retained_checkpoint_totals(&self) -> Result<RetainedCheckpointTotals, StorageError> {
+        let connection = self.connection()?;
+        if let Some(totals) = self.checkpoint_totals.get() {
+            return Ok(totals);
+        }
+        let totals = RetainedCheckpointTotals {
+            run: Self::checkpoint_retention_usage_for(connection, Some(self.run_id))?,
+            database: Self::checkpoint_retention_usage_for(connection, None)?,
+        };
+        self.checkpoint_totals.set(Some(totals));
+        Ok(totals)
+    }
+
+    /// Return committed checkpoint count and bytes across this database.
     pub fn checkpoint_retention_usage(&self) -> Result<CheckpointRetentionUsage, StorageError> {
-        Self::checkpoint_retention_usage_for(self.connection()?, None)
+        Ok(self.retained_checkpoint_totals()?.database)
     }
 
     /// Set limits applied to subsequent checkpoint retention checks.
@@ -17688,6 +17722,7 @@ impl Storage {
             pending_barrier_analytics: BTreeMap::new(),
             island_sparklines: BTreeMap::new(),
             checkpoint_limits: CheckpointRetentionLimits::default(),
+            checkpoint_totals: std::cell::Cell::new(None),
         };
         if initialize_schema && let Err(error) = storage.initialize_schema() {
             storage.terminally_failed = true;
@@ -45157,6 +45192,25 @@ mod tests {
             storage.record_next_checkpoint("cp-2", &checkpoint, &metadata),
             Err(StorageError::CheckpointCapacityExceeded { count: 1, .. })
         ));
+        // A different ID with the same (run, tick, ordinal) reaches SQL and fails.
+        // The writer must remeasure before admitting another checkpoint.
+        storage.set_checkpoint_retention_limits(CheckpointRetentionLimits {
+            max_count: 2,
+            max_bytes: expected_bytes * 2,
+        });
+        assert!(
+            storage
+                .record_checkpoint("cp-2", 0, &checkpoint, &metadata)
+                .is_err()
+        );
+        assert!(storage.checkpoint_totals.get().is_none());
+        assert_eq!(
+            storage.checkpoint_retention_usage()?,
+            CheckpointRetentionUsage {
+                count: 1,
+                bytes: expected_bytes
+            }
+        );
         storage.close()?;
 
         let mut appended =
@@ -45174,6 +45228,37 @@ mod tests {
             })
         ));
         assert_eq!(appended.checkpoint_retention_usage()?.bytes, expected_bytes);
+        appended.set_checkpoint_retention_limits(CheckpointRetentionLimits {
+            max_count: 2,
+            max_bytes: expected_bytes * 2,
+        });
+        assert_eq!(
+            appended.record_next_checkpoint("cp-2", &checkpoint, &metadata)?,
+            0
+        );
+        assert_eq!(
+            appended.record_next_checkpoint("cp-2", &checkpoint, &metadata)?,
+            0
+        );
+        let totals = appended.retained_checkpoint_totals()?;
+        assert_eq!(
+            totals.run,
+            CheckpointRetentionUsage {
+                count: 1,
+                bytes: expected_bytes
+            }
+        );
+        assert_eq!(
+            totals.database,
+            CheckpointRetentionUsage {
+                count: 2,
+                bytes: expected_bytes * 2
+            }
+        );
+        assert_eq!(
+            totals.database,
+            Storage::checkpoint_retention_usage_for(appended.connection()?, None)?
+        );
         appended.close()?;
         let reader = StorageReader::open_finished_for_run(&path_text, RunId::new(1))?;
         let retained = reader.load_checkpoints()?;
