@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { webcrypto } from "node:crypto";
 import { captureLocalStudy, runLocalStudy, createLocalStudyFile, readLocalStudyFile,
-  validateLocalStudyJob, validateLocalStudyResult, MAX_LOCAL_STUDY_FILE_BYTES } from "../local-study.js";
+  validateLocalStudyJob, validateLocalStudyResult, validateLocalStudySchedule,
+  MAX_LOCAL_STUDY_FILE_BYTES, MAX_STUDY_INTERVENTIONS } from "../local-study.js";
 import { attachLocalStudy } from "../local-study-view.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", { value: webcrypto });
 
 const action = { kind: "drought", region: { shape: "all" }, ticks: 5, growth_scale: 0.1 };
+const captureOne = (owner, action, ticks, limit, delayTicks = 0) =>
+  captureLocalStudy(owner, [{ delayTicks, action }], ticks, limit);
 
 function fixture(maxBatch = 16) {
   const bytes = Uint8Array.of(9, 2);
@@ -52,9 +55,172 @@ function fixture(maxBatch = 16) {
   return { bytes, live, owner, released, captures: () => checkpointCalls };
 }
 
+// A controlled owner with noncommuting actions makes execution order observable.
+// These simple measurement updates test scheduling, not native ecological physics.
+function scheduleFixture({ failAt = null } = {}) {
+  const bytes = Uint8Array.of(9, 2), released = [], submissions = [];
+  let captures = 0;
+  function owner() {
+    let tick = 71, control = 3, energy = 1, sequence = 0, committed = false, pending = [];
+    let current = null;
+    const identity = () => ({ sessionId: "340282366920938463463374607431768211455", tick: String(tick),
+      scientificRevision: String(tick), controlRevision: String(control), configRevision: "0",
+      publicationRevision: String(tick + control) });
+    const receipt = () => ({ schema: "scriptbots.browser-intervention-receipt.v1", commandId: sequence.toString(16).padStart(32, "0"),
+      applicationState: "applied", journalState: sequence === failAt ? "failed" : committed ? "committed_volatile" : "pending",
+      admissionSequence: String(control), applicationBoundary: current,
+      source: { ...identity(), epoch: "2", paused: true }, ownerError: null, message: null, messageTruncated: false });
+    return {
+      frame: () => ({ identity: identity(), playback: { paused: true }, snapshot: { epoch: "2", tick,
+        summary: { agentCount: 12, averageEnergy: energy, averageHealth: 0.5 } } }),
+      ownerStatus: () => ({ health: "healthy", lifecycle: "running", identity: identity() }),
+      checkpoint() { captures++; return bytes.slice(); },
+      intervene(request) {
+        assert.equal(request.expectedControlRevision, String(control), "each action must use the newly observed owner authority");
+        assert.equal(request.sessionId, identity().sessionId);
+        assert.ok(sequence === 0 || committed, "the previous receipt must settle before another action");
+        sequence++;
+        control++;
+        committed = false;
+        pending.push(structuredClone(request.intervention));
+        submissions.push({ tick, control, action: structuredClone(request.intervention) });
+        current = { tick: String(tick), scientificRevision: String(tick), controlRevision: String(control), configRevision: "0" };
+        return receipt();
+      },
+      drive(elapsed) { assert.equal(elapsed, 0); committed = true; },
+      interventionStatus(commandId) { assert.equal(commandId, receipt().commandId); return receipt(); },
+      tick(count) {
+        assert.ok(count > 0 && count <= 32);
+        assert.ok(!pending.length || committed);
+        for (const command of pending) {
+          if (command.kind === "bloom") energy += command.amount;
+          else if (command.kind === "meteor") energy *= 1 - command.scorch;
+        }
+        pending = [];
+        energy += count;
+        tick += count;
+        control += count;
+      },
+      free() { released.push(tick); },
+    };
+  }
+  return { bytes, live: owner(), owner, released, submissions, captures: () => captures };
+}
+
+const multiSchedule = () => [
+  { delayTicks: 2, action: { kind: "bloom", region: { shape: "all" }, amount: 10 } },
+  { delayTicks: 2, action: { kind: "meteor", region: { shape: "all" }, lethality: 0, scorch: 0.5 } },
+  { delayTicks: 7, action: { kind: "bloom", region: { shape: "all" }, amount: 2 } },
+];
+
+test("ordered multi-phase treatments use exact boundaries and fresh authority for same-tick actions", () => {
+  const f = scheduleFixture();
+  const job = captureLocalStudy(f.live, multiSchedule(), 10, 1024);
+  const result = runLocalStudy(job, f.owner);
+  assert.deepEqual(f.submissions.map(({ tick, control, action }) => [tick, control, action.kind]),
+    [[73, 6, "bloom"], [73, 7, "meteor"], [78, 13, "bloom"]]);
+  assert.deepEqual(result.treatment.receipts.map(receipt => receipt.applicationBoundary.tick), ["73", "73", "78"]);
+  assert.deepEqual(result.control.receipts, []);
+  assert.equal(result.control.end.averageEnergy, 11);
+  assert.equal(result.treatment.end.averageEnergy, 16.5);
+  assert.equal(result.difference.averageEnergy, 5.5);
+  assert.deepEqual(result.control.samples.slice(0, 3), result.treatment.samples.slice(0, 3));
+  assert.equal(result.control.samples[2].tick, "73", "the boundary observation precedes its queued actions");
+  assert.deepEqual(f.released, [81, 81]);
+  assert.equal(f.live.frame().identity.tick, "71");
+  assert.ok(Object.isFrozen(validateLocalStudyResult(result, job)));
+
+  const reversed = multiSchedule();
+  [reversed[0], reversed[1]] = [reversed[1], reversed[0]];
+  const other = scheduleFixture();
+  const changed = runLocalStudy(captureLocalStudy(other.live, reversed, 10, 1024), other.owner);
+  assert.equal(changed.treatment.end.averageEnergy, 21.5, "same-tick order is scientifically observable and cannot be sorted away");
+  assert.throws(() => validateLocalStudyResult(changed, job), /selected source or intervention/);
+});
+
+test("schedule admission bounds count, timing, exact shape and order before capturing or restoring", () => {
+  const f = fixture(), valid = multiSchedule();
+  for (const schedule of [null, {}, [], Array(17).fill(valid[0]),
+    [valid[2], valid[0]], [{ ...valid[0], delayTicks: -1 }], [{ ...valid[0], delayTicks: 10 }],
+    [{ ...valid[0], delayTicks: 1.5 }], [{ ...valid[0], delayTicks: "2" }],
+    [{ ...valid[0], extra: true }], [{ delayTicks: 0 }],
+    [{ delayTicks: 0, action: { kind: "bloom", region: { shape: "all" }, amount: Infinity } }]]) {
+    assert.throws(() => captureLocalStudy(f.live, schedule, 10, 1024));
+    const source = { ...f.live.frame().identity, epoch: "2" };
+    assert.throws(() => runLocalStudy({ bytes: f.bytes, source, ticks: 10, schedule },
+      () => assert.fail("invalid schedules must not restore an owner")));
+  }
+  assert.equal(f.captures(), 0);
+  const selected = validateLocalStudySchedule(valid, 10);
+  valid[0].action.amount = 99;
+  assert.equal(selected[0].action.amount, 10);
+  assert.ok(Object.isFrozen(selected[0].action.region));
+});
+
+test("the complete sixteen-action schedule retains every boundary within the trajectory bound", () => {
+  for (const delays of [Array.from({ length: MAX_STUDY_INTERVENTIONS }, (_, i) => 1 + 32 * i),
+    Array(MAX_STUDY_INTERVENTIONS).fill(511), Array(MAX_STUDY_INTERVENTIONS).fill(0)]) {
+    const f = scheduleFixture();
+    const schedule = delays.map(delayTicks => ({ delayTicks,
+      action: { kind: "bloom", region: { shape: "all" }, amount: 0.25 } }));
+    const job = captureLocalStudy(f.live, schedule, 512, 1024);
+    const result = runLocalStudy(job, f.owner);
+    assert.equal(result.treatment.receipts.length, MAX_STUDY_INTERVENTIONS);
+    assert.ok(result.control.samples.length <= 33);
+    const ticks = result.control.samples.map(row => row.tick);
+    assert.deepEqual(ticks, result.treatment.samples.map(row => row.tick));
+    assert.equal(ticks.at(-1), "583");
+    assert.ok(delays.every(delay => ticks.includes(String(71 + delay))));
+    assert.equal(result.difference.averageEnergy, 4);
+    validateLocalStudyResult(result, job);
+  }
+});
+
+test("a later uncommitted treatment stops all subsequent work and releases both independent owners", () => {
+  const f = scheduleFixture({ failAt: 2 });
+  const job = captureLocalStudy(f.live, multiSchedule(), 10, 1024);
+  assert.throws(() => runLocalStudy(job, f.owner), /requested scientific tick/);
+  assert.deepEqual(f.submissions.map(value => value.tick), [73, 73]);
+  assert.deepEqual(f.released, [81, 73]);
+  assert.equal(f.live.frame().identity.tick, "71");
+});
+
+test("a multi-action result requires the complete ordered distinct command receipts", () => {
+  const f = scheduleFixture(), job = captureLocalStudy(f.live, multiSchedule(), 10, 1024);
+  const result = runLocalStudy(job, f.owner);
+  for (const mutate of [
+    value => { value.treatment.receipts.pop(); },
+    value => { value.treatment.receipts[0].applicationBoundary.scientificRevision = "0"; },
+    value => { value.treatment.receipts[1] = value.treatment.receipts[0]; },
+    value => { [value.treatment.receipts[0], value.treatment.receipts[1]] = [value.treatment.receipts[1], value.treatment.receipts[0]]; },
+    value => { value.treatment.receipts[2].commandId = value.treatment.receipts[0].commandId; },
+    value => { value.treatment.receipts[2].admissionSequence = "1"; },
+    value => { value.treatment.receipts[2].journalState = "failed"; },
+    value => { value.treatment.receipts[2].applicationBoundary.tick = "77"; },
+    value => { value.treatment.receipts[2].source.tick = "79"; },
+    value => { value.treatment.receipts[2].source.epoch = "3"; },
+    value => { value.treatment.receipts[2].source.paused = false; },
+    value => { value.treatment.receipts[2].source.publicationRevision = "79"; },
+    value => { value.treatment.receipts[1].source.scientificRevision = "79"; },
+    value => { value.treatment.receipts[1].source.configRevision = "2"; value.treatment.receipts[2].source.configRevision = "1"; },
+    value => { value.treatment.receipts[1].source.controlRevision = "14"; },
+    value => { value.treatment.receipts[2].applicationBoundary.scientificRevision = "72"; },
+    value => {
+      value.treatment.receipts[1].source.configRevision = "2";
+      value.treatment.receipts[1].applicationBoundary.configRevision = "2";
+      value.treatment.receipts[2].source.configRevision = "3";
+      value.treatment.receipts[2].applicationBoundary.configRevision = "1";
+    },
+  ]) {
+    const changed = structuredClone(result);
+    mutate(changed);
+    assert.throws(() => validateLocalStudyResult(changed, job));
+  }
+});
+
 test("the same paused cut feeds independent arms and only the treatment receives a command", () => {
   const f = fixture(), progress = [];
-  const job = captureLocalStudy(f.live, action, 35, 65536);
+  const job = captureOne(f.live, action, 35, 65536);
   let arms = 0;
   const result = runLocalStudy(job, bytes => {
     assert.equal(bytes, f.bytes);
@@ -69,25 +235,25 @@ test("the same paused cut feeds independent arms and only the treatment receives
   assert.deepEqual(ticks, result.treatment.samples.map(row => row.tick));
   assert.deepEqual(ticks, ["71", ...Array.from({ length: 17 }, (_, i) => String(73 + 2 * i)), "106"]);
   assert.equal(result.treatment.samples[1].averageEnergy - result.control.samples[1].averageEnergy, -4);
-  assert.equal(result.control.receipt, null);
-  assert.equal(result.treatment.receipt.journalState, "committed_volatile");
+  assert.deepEqual(result.control.receipts, []);
+  assert.equal(result.treatment.receipts[0].journalState, "committed_volatile");
   assert.deepEqual(result.difference, { population: 0, averageEnergy: -70, averageHealth: 0 });
   assert.deepEqual(progress.at(-1), ["treatment", 35, 35]);
 });
 
 test("invalid horizon, active playback and oversized continuations cannot launch a study", () => {
   const f = fixture();
-  for (const n of [0, 1.5, 513]) assert.throws(() => captureLocalStudy(f.live, action, n, 10), /horizon/);
+  for (const n of [0, 1.5, 513]) assert.throws(() => captureOne(f.live, action, n, 10), /horizon/);
   const moving = { ...f.live, frame: () => ({ ...f.live.frame(), playback: { paused: false } }) };
-  assert.throws(() => captureLocalStudy(moving, action, 1, 10), /paused/);
+  assert.throws(() => captureOne(moving, action, 1, 10), /paused/);
   assert.equal(f.captures(), 0);
-  assert.throws(() => captureLocalStudy(f.live, action, 1, 1), /continuation/);
+  assert.throws(() => captureOne(f.live, action, 1, 1), /continuation/);
 });
 
 test("source mismatch, incomplete steps and unconfirmed treatments refuse a result and release owners", () => {
   for (const fault of ["source", "step", "receipt", "journal"]) {
     const f = fixture();
-    const job = captureLocalStudy(f.live, action, 1, 65536);
+    const job = captureOne(f.live, action, 1, 65536);
     let arm = 0;
     assert.throws(() => runLocalStudy(job, () => {
       const cloned = f.owner();
@@ -105,7 +271,7 @@ test("source mismatch, incomplete steps and unconfirmed treatments refuse a resu
 
 test("extinction retains a population endpoint and leaves means and their differences unavailable", () => {
   const f = fixture();
-  const job = captureLocalStudy(f.live, action, 1, 1024);
+  const job = captureOne(f.live, action, 1, 1024);
   const result = runLocalStudy(job, () => {
     const copy = f.owner(), originalFrame = copy.frame;
     if (f.released.length) copy.frame = () => {
@@ -122,7 +288,7 @@ test("extinction retains a population endpoint and leaves means and their differ
 test("long horizons include their endpoint and stay within thirty-three observations per arm", () => {
   for (const horizon of [1, 31, 32, 33, 511, 512]) {
     const f = fixture();
-    const result = runLocalStudy(captureLocalStudy(f.live, action, horizon, 1024), f.owner);
+    const result = runLocalStudy(captureOne(f.live, action, horizon, 1024), f.owner);
     const rows = result.control.samples;
     assert.ok(rows.length >= 2 && rows.length <= 33);
     assert.equal(rows.at(-1).tick, String(71 + horizon));
@@ -134,12 +300,12 @@ test("long horizons include their endpoint and stay within thirty-three observat
 test("delayed treatments split both arms at the same exact boundary, including the last possible tick", () => {
   for (const [ticks, delay] of [[35, 7], [512, 1], [512, 511]]) {
     const f = fixture(17);
-    const job = captureLocalStudy(f.live, action, ticks, 1024, delay);
+    const job = captureOne(f.live, action, ticks, 1024, delay);
     const result = runLocalStudy(job, f.owner);
     const boundary = String(71 + delay);
-    assert.equal(result.delayTicks, delay);
-    assert.equal(result.treatment.receipt.applicationBoundary.tick, boundary);
-    assert.equal(result.treatment.receipt.applicationBoundary.controlRevision, String(4 + delay));
+    assert.equal(result.schedule[0].delayTicks, delay);
+    assert.equal(result.treatment.receipts[0].applicationBoundary.tick, boundary);
+    assert.equal(result.treatment.receipts[0].applicationBoundary.controlRevision, String(4 + delay));
     const { control, treatment } = result;
     assert.deepEqual(control.samples.map(row => row.tick), treatment.samples.map(row => row.tick));
     const at = control.samples.findIndex(row => row.tick === boundary);
@@ -153,10 +319,10 @@ test("delayed treatments split both arms at the same exact boundary, including t
 });
 
 test("impossible delays are refused by both capture and worker before allocating an owner", () => {
-  const f = fixture(), job = captureLocalStudy(f.live, action, 4, 1024);
+  const f = fixture(), job = captureOne(f.live, action, 4, 1024);
   for (const delay of [-1, 0.5, 4, 5, NaN, "1", null]) {
-    assert.throws(() => captureLocalStudy(f.live, action, 4, 1024, delay), /delay/);
-    assert.throws(() => runLocalStudy({ ...job, delayTicks: delay }, () => assert.fail("unexpected restore")), /delay/);
+    assert.throws(() => captureOne(f.live, action, 4, 1024, delay), /delay/);
+    assert.throws(() => runLocalStudy({ ...job, schedule: [{ delayTicks: delay, action }] }, () => assert.fail("unexpected restore")), /delay/);
   }
   assert.equal(f.captures(), 1);
 });
@@ -164,7 +330,7 @@ test("impossible delays are refused by both capture and worker before allocating
 test("wrong queue timing and divergent pretreatment samples cannot produce a paired result", () => {
   for (const fault of ["early receipt", "divergent baseline"]) {
     const f = fixture();
-    const job = captureLocalStudy(f.live, action, 8, 1024, 4);
+    const job = captureOne(f.live, action, 8, 1024, 4);
     assert.throws(() => runLocalStudy(job, () => {
       const copy = f.owner();
       if (f.released.length && fault === "early receipt") {
@@ -199,23 +365,22 @@ async function sections(file) {
 async function wire(text, payload) {
   const metadata = typeof text === "string" ? new TextEncoder().encode(text) : text;
   const header = new Uint8Array(44);
-  header.set(new TextEncoder().encode("SBSTUDY1"));
+  header.set(new TextEncoder().encode("SBSTUDY2"));
   new DataView(header.buffer).setUint32(8, metadata.length, true);
   header.set(new Uint8Array(await webcrypto.subtle.digest("SHA-256", metadata)), 12);
   return new Blob([header, metadata, payload]);
 }
 
 test("portable studies retain the exact checkpoint, delayed treatment and full-width source for independent repeated science", async () => {
-  const f = fixture(), job = captureLocalStudy(f.live, action, 35, 1024, 7);
+  const f = fixture(), job = captureOne(f.live, action, 35, 1024, 7);
   const prepared = await createLocalStudyFile(job, 1024);
   const raw = await sections(prepared.file), metadata = JSON.parse(raw.text);
-  assert.equal(new TextDecoder().decode(raw.bytes.subarray(0, 8)), "SBSTUDY1");
+  assert.equal(new TextDecoder().decode(raw.bytes.subarray(0, 8)), "SBSTUDY2");
   assert.deepEqual(raw.payload, Uint8Array.of(9, 2));
-  assert.equal(metadata.schema, "scriptbots.local-paired-study-file.v1");
+  assert.equal(metadata.schema, "scriptbots.local-paired-study-file.v2");
   assert.equal(metadata.source.sessionId, "340282366920938463463374607431768211455");
-  assert.deepEqual(metadata.action, action);
+  assert.deepEqual(metadata.schedule, [{ delayTicks: 7, action }]);
   assert.equal(metadata.ticks, 35);
-  assert.equal(metadata.delayTicks, 7);
   const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", raw.payload)).toString("hex");
   assert.equal(metadata.checkpoint.sha256, digest);
   const loaded = await readLocalStudyFile(prepared.file, 1024);
@@ -230,27 +395,71 @@ test("portable studies retain the exact checkpoint, delayed treatment and full-w
   assert.equal(f.captures(), 1, "import and repetition never capture a different live owner");
 });
 
+test("portable schedules retain action order and exact times for repeated multi-phase studies", async () => {
+  const f = scheduleFixture(), job = captureLocalStudy(f.live, multiSchedule(), 10, 1024);
+  const prepared = await createLocalStudyFile(job, 1024);
+  const { bytes, text, payload } = await sections(prepared.file);
+  const metadata = JSON.parse(text);
+  assert.deepEqual(metadata.schedule, multiSchedule());
+  const loaded = await readLocalStudyFile(prepared.file, 1024);
+  assert.deepEqual(loaded.job.schedule, multiSchedule());
+  const actual = runLocalStudy(loaded.job, f.owner);
+  assert.equal(actual.treatment.end.averageEnergy, 16.5);
+  assert.equal(validateLocalStudyResult(actual, job).treatment.receipts.length, 3);
+  const repeated = runLocalStudy((await readLocalStudyFile(prepared.file, 1024)).job, f.owner);
+  assert.deepEqual(repeated.treatment.samples, actual.treatment.samples);
+
+  const swapped = [...metadata.schedule];
+  [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+  const reordered = text.replace(JSON.stringify(metadata.schedule), JSON.stringify(swapped));
+  assert.notEqual(reordered, text);
+  const header = bytes.slice(0, 44);
+  await assert.rejects(readLocalStudyFile(new Blob([header, reordered, payload]), 1024), /metadata checksum/);
+  // A valid checksum cannot authorize a schedule that moves back in time.
+  const backward = [metadata.schedule[2], metadata.schedule[0], metadata.schedule[1]];
+  await assert.rejects(readLocalStudyFile(await wire(text.replace(JSON.stringify(metadata.schedule), JSON.stringify(backward)), payload), 1024), /nondecreasing/);
+  const oldHeader = header.slice();
+  oldHeader.set(new TextEncoder().encode("SBSTUDY1"));
+  await assert.rejects(readLocalStudyFile(new Blob([oldHeader, text, payload]), 1024), /version/);
+  assert.equal(f.captures(), 1);
+  assert.equal(f.live.frame().identity.tick, "71");
+});
+
+test("the portable metadata bound accommodates all sixteen detailed intervention entries", async () => {
+  const f = scheduleFixture();
+  const schedule = Array.from({ length: MAX_STUDY_INTERVENTIONS }, (_, index) => ({
+    delayTicks: index, action: { kind: "meteor",
+      region: { shape: "rect", x: -1234.56789, y: 2345.67891, w: 145.678912, h: 298.765432 },
+      lethality: 0.123456789, scorch: 0.234567891 },
+  }));
+  const job = captureLocalStudy(f.live, schedule, 512, 1024);
+  const prepared = await createLocalStudyFile(job, 1024);
+  const raw = await sections(prepared.file);
+  assert.ok(new TextEncoder().encode(raw.text).length <= 8192);
+  assert.deepEqual((await readLocalStudyFile(prepared.file, 1024)).job.schedule, schedule);
+});
+
 test("async file preparation snapshots metadata and only the exact checkpoint view before hashing", async () => {
-  const f = fixture(), captured = captureLocalStudy(f.live, action, 4, 1024, 2);
+  const f = fixture(), captured = captureOne(f.live, action, 4, 1024, 2);
   const backing = Uint8Array.of(99, 9, 2, 88);
   const job = { ...structuredClone(captured), bytes: backing.subarray(1, 3) };
   const pending = createLocalStudyFile(job, 1024);
   job.source.tick = "72";
-  job.action.growth_scale = 0.9;
+  job.schedule[0].action.growth_scale = 0.9;
   job.ticks = 512;
-  job.delayTicks = 511;
+  job.schedule[0].delayTicks = 511;
   backing.fill(0);
   const prepared = await pending;
   assert.deepEqual(prepared.job.bytes, Uint8Array.of(9, 2));
   assert.equal(prepared.job.source.tick, "71");
-  assert.equal(prepared.job.action.growth_scale, 0.1);
+  assert.equal(prepared.job.schedule[0].action.growth_scale, 0.1);
   assert.equal(prepared.job.ticks, 4);
-  assert.equal(prepared.job.delayTicks, 2);
+  assert.equal(prepared.job.schedule[0].delayTicks, 2);
   assert.deepEqual((await readLocalStudyFile(prepared.file, 1024)).job, captured);
 });
 
 test("file size, header, metadata and payload corruption refuse without restoring any owner", async () => {
-  const f = fixture(), prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 1, 1024), 1024);
+  const f = fixture(), prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
   const { bytes } = await sections(prepared.file);
   const mutations = [
     [0, bytes[0] ^ 1, /version/],
@@ -262,7 +471,7 @@ test("file size, header, metadata and payload corruption refuse without restorin
     const changed = bytes.slice(); changed[offset] = value;
     await assert.rejects(readLocalStudyFile(new Blob([changed]), 1024), error);
   }
-  for (const length of [0, 4097, 0xffff_ffff]) {
+  for (const length of [0, 8193, 0xffff_ffff]) {
     const changed = bytes.slice(); new DataView(changed.buffer).setUint32(8, length, true);
     await assert.rejects(readLocalStudyFile(new Blob([changed]), 1024), /metadata length/);
   }
@@ -279,7 +488,7 @@ test("file size, header, metadata and payload corruption refuse without restorin
 });
 
 test("correct checksums cannot bless invalid plans, ambiguous JSON or unsupported file metadata", async () => {
-  const f = fixture(), prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 1, 1024), 1024);
+  const f = fixture(), prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
   const { text, payload } = await sections(prepared.file);
   for (const [changed, reason] of [
     [text.replace('"ticks":1}', '"ticks":0}'), /horizon/],
@@ -287,13 +496,13 @@ test("correct checksums cannot bless invalid plans, ambiguous JSON or unsupporte
     [text.replace('"delayTicks":0', '"delayTicks":1'), /delay/],
     [text.replace('"delayTicks":0', '"delayTicks":null'), /delay/],
     [text.replace('"delayTicks":0', '"delayTicks":"0"'), /delay/],
-    [text.replace('"delayTicks":0,', ''), /fields/],
+    [text.replace(',"delayTicks":0', ''), /fields/],
     [text.replace('"tick":"71"', '"tick":"9007199254740991"'), /exact browser tick/],
     [text.replace('"sessionId":"340282366920938463463374607431768211455"', '"sessionId":1'), /identities/],
     [text.replace('"growth_scale":0.1', '"growth_scale":2'), /Growth scale/],
     [text.replace('"ticks":1}', '"ticks":1,"ticks":1}'), /canonical|duplicate/],
     [text.replace('"ticks":1}', '"ticks":1,"ignored":true}'), /fields/],
-    [text.replace('"schema":"scriptbots.local-paired-study-file.v1"', '"schema":"unknown"'), /schema/],
+    [text.replace('"schema":"scriptbots.local-paired-study-file.v2"', '"schema":"unknown"'), /schema/],
     [text.replace('"bytes":2', '"bytes":3'), /size/],
     [text.replace('"ticks":1}', '"ticks":1.0}'), /canonical/],
   ]) {
@@ -304,7 +513,7 @@ test("correct checksums cannot bless invalid plans, ambiguous JSON or unsupporte
 });
 
 test("file metadata failures are rejected before reading the larger checkpoint section", async () => {
-  const f = fixture(), prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 1, 1024), 1024);
+  const f = fixture(), prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
   const { text, payload } = await sections(prepared.file);
   const invalid = await wire(text.replace('"bytes":2', '"bytes":100'), payload);
   let reads = 0;
@@ -316,42 +525,43 @@ test("file metadata failures are rejected before reading the larger checkpoint s
 });
 
 test("capture and worker admission refuse malformed jobs before restoring a world", () => {
-  const f = fixture(), job = captureLocalStudy(f.live, action, 1, 1024);
+  const f = fixture(), job = captureOne(f.live, action, 1, 1024);
   for (const mutate of [
     value => { value.bytes = new Uint8Array(); },
     value => { value.source.epoch = "01"; },
     value => { value.source.sessionId = "340282366920938463463374607431768211456"; },
     value => { value.source.extra = "unobserved"; },
     value => { value.ticks = 513; },
-    value => { value.delayTicks = 1; },
-    value => { value.action.region.radius = 12; },
+    value => { value.schedule[0].delayTicks = 1; },
+    value => { value.schedule[0].action.region.radius = 12; },
   ]) {
     const changed = structuredClone(job); mutate(changed);
     assert.throws(() => runLocalStudy(changed, () => assert.fail("invalid worker input must not restore")));
   }
   for (const limit of [0, -1, 1.5, NaN]) assert.throws(() => validateLocalStudyJob(job, limit), /limit/);
-  assert.ok(Object.isFrozen(job.action));
-  assert.ok(Object.isFrozen(job.action.region));
+  assert.ok(Object.isFrozen(job.schedule));
+  assert.ok(Object.isFrozen(job.schedule[0].action));
+  assert.ok(Object.isFrozen(job.schedule[0].action.region));
 });
 
 test("result admission binds exact inputs, ordered samples and independently observed endpoints", () => {
-  const f = fixture(), job = captureLocalStudy(f.live, action, 35, 1024, 7);
+  const f = fixture(), job = captureOne(f.live, action, 35, 1024, 7);
   const result = runLocalStudy(job, f.owner);
   assert.ok(Object.isFrozen(validateLocalStudyResult(result, job)));
   for (const mutate of [
     value => { value.source.tick = "72"; },
-    value => { value.action.growth_scale = 0.2; },
+    value => { value.schedule[0].action.growth_scale = 0.2; },
     value => { value.ticks = 34; },
-    value => { value.delayTicks = 8; },
+    value => { value.schedule[0].delayTicks = 8; },
     value => { value.treatment.samples[1].tick = "74"; },
     value => { value.control.samples.pop(); },
     value => { value.control.samples[0].population = 0; },
     value => { value.treatment.end.averageEnergy = Infinity; },
     value => { value.control.finalTick = "107"; },
     value => { value.difference.population = 1; },
-    value => { value.control.receipt = value.treatment.receipt; },
-    value => { value.treatment.receipt.journalState = "pending"; },
-    value => { value.treatment.receipt.applicationBoundary.tick = "77"; },
+    value => { value.control.receipts = value.treatment.receipts; },
+    value => { value.treatment.receipts[0].journalState = "pending"; },
+    value => { value.treatment.receipts[0].applicationBoundary.tick = "77"; },
     value => { value.treatment.samples[1].averageEnergy++; },
   ]) {
     const changed = structuredClone(result); mutate(changed);
@@ -359,7 +569,7 @@ test("result admission binds exact inputs, ordered samples and independently obs
   }
 });
 
-function viewFixture() {
+function viewFixture(f = fixture()) {
   class Element {
     constructor(document) { this.ownerDocument = document; this.events = {}; this.children = []; this.value = ""; this.textContent = ""; this.hidden = false; }
     get valueAsNumber() { return this.value.trim() === "" ? NaN : Number(this.value); }
@@ -381,10 +591,10 @@ function viewFixture() {
   field("ticks").value = "1";
   field("delay").value = "0";
   let ownerReads = 0, actionReads = 0;
-  const f = fixture();
+  let selectedAction = action;
   const controller = attachLocalStudy(panel, {
     getOwner() { ownerReads++; return f.live; },
-    getAction() { actionReads++; return action; }, getLimit: () => 1024,
+    getAction() { actionReads++; return selectedAction; }, getLimit: () => 1024,
     createWorker() {
       const worker = { terminated: false,
         terminate() { this.terminated = true; },
@@ -396,12 +606,89 @@ function viewFixture() {
     },
   });
   controller.setAvailable(true, true);
-  return { f, controller, field, workers, ownerReads: () => ownerReads, actionReads: () => actionReads };
+  return { f, controller, field, workers, ownerReads: () => ownerReads, actionReads: () => actionReads,
+    setAction(value) { selectedAction = value; } };
 }
+
+test("the live schedule editor snapshots actions and allows intentional same-tick order changes", async () => {
+  const v = viewFixture(scheduleFixture()), entries = multiSchedule();
+  v.field("ticks").value = "10";
+  await v.field("ticks").dispatch("input");
+  for (const entry of entries) {
+    v.setAction(entry.action);
+    v.field("delay").value = String(entry.delayTicks);
+    await v.field("add").dispatch("click");
+  }
+  assert.equal(v.field("schedule").children.length, 3);
+  assert.match(v.field("schedule-status").textContent, /3 of 16.*only this saved schedule/);
+  assert.equal(v.f.captures(), 0, "editing a schedule never captures or mutates the live world");
+  assert.deepEqual(v.f.submissions, []);
+  const second = v.field("schedule").children[1];
+  assert.equal(second.children[1].textContent, "Earlier at this tick");
+  assert.equal(second.children[1].disabled, false);
+  await second.children[1].dispatch("click");
+  assert.match(v.field("schedule").children[0].children[0].textContent, /Meteor/);
+  assert.equal(v.field("schedule").children[2].children[1].disabled, true, "a move cannot silently reorder distinct scientific ticks");
+  entries[0].action.amount = 999;
+  v.setAction(action);
+  v.field("delay").value = "9";
+  await v.field("run").dispatch("click");
+  const job = v.workers[0].job;
+  assert.deepEqual(job.schedule.map(entry => entry.action.kind), ["meteor", "bloom", "bloom"]);
+  assert.equal(job.schedule[1].action.amount, 10);
+  assert.equal(v.actionReads(), 3, "the current unsaved toolbox action does not become an extra treatment");
+  assert.equal(v.field("add").disabled, true);
+  assert.equal(v.field("clear").disabled, true);
+  await v.field("clear").dispatch("click");
+  assert.equal(v.field("schedule").children.length, 3);
+  v.workers[0].finish();
+  assert.match(v.field("status").textContent, /meteor queued at tick 73; bloom queued at tick 73; bloom queued at tick 78/);
+  const output = await (await fetch(v.field("export").href)).json();
+  assert.equal(output.treatment.end.averageEnergy, 21.5);
+  assert.equal(output.treatment.receipts.length, 3);
+  v.field("sample").value = "2";
+  await v.field("sample").dispatch("input");
+  assert.match(v.field("sample-label").textContent, /2 treatments queued here; observation precedes these actions/);
+  const exported = await (await fetch(v.field("file-export").href)).blob();
+  assert.deepEqual((await readLocalStudyFile(exported, 1024)).job.schedule, job.schedule);
+  v.controller.reset();
+});
+
+test("invalid draft timing preserves the schedule and cancellation retains it for an explicit retry", async () => {
+  const v = viewFixture(scheduleFixture()), entries = multiSchedule();
+  v.field("ticks").value = "10";
+  v.setAction(entries[2].action);
+  v.field("delay").value = "7";
+  await v.field("add").dispatch("click");
+  v.setAction(entries[0].action);
+  v.field("delay").value = "2";
+  await v.field("add").dispatch("click");
+  assert.match(v.field("schedule-status").textContent, /not added.*nondecreasing/);
+  assert.equal(v.field("schedule").children.length, 1);
+  v.field("ticks").value = "7";
+  await v.field("ticks").dispatch("input");
+  assert.match(v.field("schedule-status").textContent, /needs correction.*delay/);
+  await v.field("run").dispatch("click");
+  assert.equal(v.f.captures(), 0);
+  assert.equal(v.workers.length, 0);
+  v.field("ticks").value = "10";
+  await v.field("ticks").dispatch("input");
+  await v.field("run").dispatch("click");
+  await v.field("cancel").dispatch("click");
+  assert.equal(v.workers[0].terminated, true);
+  assert.equal(v.field("schedule").children.length, 1);
+  await v.field("run").dispatch("click");
+  assert.deepEqual(v.workers[1].job.schedule, [entries[2]]);
+  await v.field("cancel").dispatch("click");
+  await v.field("schedule").children[0].children[3].dispatch("click");
+  assert.equal(v.field("schedule").children.length, 0);
+  assert.match(v.field("schedule-status").textContent, /Run uses the selected intervention/);
+  v.controller.reset();
+});
 
 test("opening a portable study never restores or captures; explicit replay ignores live form inputs", async () => {
   const v = viewFixture(), f = fixture();
-  const prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 35, 1024, 7), 1024);
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 35, 1024, 7), 1024);
   v.controller.setAvailable(false, true); // Independent repetition works with no capture authority.
   v.field("import").files = [prepared.file];
   await v.field("import").dispatch("change");
@@ -415,11 +702,11 @@ test("opening a portable study never restores or captures; explicit replay ignor
   v.field("delay").value = "511";
   await v.field("replay").dispatch("click");
   assert.equal(v.workers[0].job.ticks, 35);
-  assert.equal(v.workers[0].job.delayTicks, 7);
-  assert.deepEqual(v.workers[0].job.action, action);
+  assert.equal(v.workers[0].job.schedule[0].delayTicks, 7);
+  assert.deepEqual(v.workers[0].job.schedule[0].action, action);
   v.workers[0].finish();
   assert.match(v.field("status").textContent, /queued at tick 78/);
-  assert.match(v.field("sample-label").textContent, /after treatment/);
+  assert.match(v.field("sample-label").textContent, /after 1 of 1 scheduled treatments/);
   v.field("sample").value = "0";
   await v.field("sample").dispatch("input");
   assert.match(v.field("sample-label").textContent, /before treatment/);
@@ -449,7 +736,7 @@ test("live capture retains the requested delay and refuses invalid timing before
   assert.equal(v.field("delay").max, "7");
   v.field("delay").value = "3";
   await v.field("run").dispatch("click");
-  assert.equal(v.workers[0].job.delayTicks, 3);
+  assert.equal(v.workers[0].job.schedule[0].delayTicks, 3);
   v.workers[0].finish();
   assert.match(v.field("status").textContent, /queued at tick 74/);
   for (const invalid of ["", "0.5", "8"]) {
@@ -464,7 +751,7 @@ test("live capture retains the requested delay and refuses invalid timing before
 
 test("cancellation and reset fence asynchronous import and export preparation", async () => {
   const v = viewFixture(), f = fixture();
-  const prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 1, 1024), 1024);
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
   let release;
   class Delayed extends Blob {
     slice(...args) {
@@ -508,7 +795,7 @@ test("cancelled worker messages and mismatched results cannot replace the select
 
 test("file cancellation permits the same selection again and malformed worker envelopes release the task", async () => {
   const v = viewFixture(), f = fixture();
-  const prepared = await createLocalStudyFile(captureLocalStudy(f.live, action, 1, 1024), 1024);
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
   let release;
   class Delayed extends Blob {
     slice(...args) {

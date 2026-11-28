@@ -2,11 +2,13 @@ import { makeInterventionRequest, validateInterventionAction, validateInterventi
 import { exactIdentity } from "./inspector.js";
 
 export const MAX_STUDY_TICKS = 512;
+export const MAX_STUDY_INTERVENTIONS = 16;
 const MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024;
-const FILE_SCHEMA = "scriptbots.local-paired-study-file.v1";
-const FILE_MAGIC = new TextEncoder().encode("SBSTUDY1");
+const FILE_SCHEMA = "scriptbots.local-paired-study-file.v2";
+const FILE_MAGIC = new TextEncoder().encode("SBSTUDY2");
 const FILE_HEADER_BYTES = 44;
-const MAX_METADATA_BYTES = 4096;
+const MAX_METADATA_BYTES = 8192;
+const MAX_SAMPLE_INTERVALS = 32;
 export const MAX_LOCAL_STUDY_FILE_BYTES = FILE_HEADER_BYTES + MAX_METADATA_BYTES + MAX_CHECKPOINT_BYTES;
 const revisions = ["sessionId", "tick", "scientificRevision", "configRevision", "controlRevision"];
 const sourceFields = [...revisions, "publicationRevision", "epoch"];
@@ -28,21 +30,42 @@ function freeze(value) {
 }
 
 function canonical(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
   if (value && typeof value === "object") {
     return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + canonical(value[key])).join(",") + "}";
   }
   return JSON.stringify(value);
 }
 
-function plan({ source, ticks, delayTicks, action }) {
-  checkTiming(ticks, delayTicks);
+/** Keep the submitted order, including ties; silently sorting would change the treatment. */
+export function validateLocalStudySchedule(schedule, ticks) {
+  if (!Number.isSafeInteger(ticks) || ticks < 1 || ticks > MAX_STUDY_TICKS) {
+    throw new Error(`Choose a study horizon of 1 to ${MAX_STUDY_TICKS} ticks`);
+  }
+  if (!Array.isArray(schedule) || schedule.length < 1 || schedule.length > MAX_STUDY_INTERVENTIONS) {
+    throw new Error(`Choose between 1 and ${MAX_STUDY_INTERVENTIONS} scheduled interventions`);
+  }
+  let previous = 0;
+  for (const entry of schedule) {
+    shape(entry, ["delayTicks", "action"]);
+    if (!Number.isSafeInteger(entry.delayTicks) || entry.delayTicks < 0 || entry.delayTicks >= ticks) {
+      throw new Error("Each intervention delay must be a whole number from zero to one less than the study horizon");
+    }
+    if (entry.delayTicks < previous) throw new Error("Schedule interventions in nondecreasing delay order; entries at the same tick run in their listed order");
+    validateInterventionAction(entry.action);
+    previous = entry.delayTicks;
+  }
+  return freeze(structuredClone(schedule));
+}
+
+function plan({ source, ticks, schedule }) {
+  const checked = validateLocalStudySchedule(schedule, ticks);
   shape(source, sourceFields);
   for (const key of sourceFields) exactIdentity(source[key], key === "sessionId" ? 128 : 64);
   if (BigInt(source.tick) + BigInt(ticks) > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error("Study would exceed the exact browser tick range");
   }
-  validateInterventionAction(action);
-  return freeze(structuredClone({ source, ticks, delayTicks, action }));
+  return freeze(structuredClone({ source, ticks, schedule: checked }));
 }
 
 function checkpointLimit(codecLimit) {
@@ -52,7 +75,7 @@ function checkpointLimit(codecLimit) {
 
 /** Shared capture, file and worker admission. Metadata is detached before any asynchronous work. */
 export function validateLocalStudyJob(job, codecLimit = MAX_CHECKPOINT_BYTES) {
-  shape(job, ["bytes", "source", "ticks", "delayTicks", "action"]);
+  shape(job, ["bytes", "source", "ticks", "schedule"]);
   const limit = checkpointLimit(codecLimit);
   if (!(job.bytes instanceof Uint8Array) || !job.bytes.byteLength || job.bytes.byteLength > limit) {
     throw new Error("The study needs a valid local continuation of at most 64 MiB");
@@ -85,7 +108,7 @@ export async function createLocalStudyFile(input, codecLimit, { signal } = {}) {
   const bytes = new Uint8Array(await payload.arrayBuffer());
   const checkpoint = freeze({ bytes: bytes.length, sha256: hex(await sha256(bytes, signal)) });
   const metadata = new TextEncoder().encode(canonical({ schema: FILE_SCHEMA,
-    source: job.source, ticks: job.ticks, delayTicks: job.delayTicks, action: job.action, checkpoint }));
+    source: job.source, ticks: job.ticks, schedule: job.schedule, checkpoint }));
   if (metadata.length > MAX_METADATA_BYTES) throw new Error("Study metadata exceeds the file limit");
   const header = new Uint8Array(FILE_HEADER_BYTES);
   header.set(FILE_MAGIC);
@@ -117,7 +140,7 @@ export async function readLocalStudyFile(file, codecLimit, { signal } = {}) {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(metadata);
     decoded = JSON.parse(text);
   } catch (_) { throw new Error("Study metadata is not valid UTF-8 JSON"); }
-  shape(decoded, ["schema", "source", "ticks", "delayTicks", "action", "checkpoint"]);
+  shape(decoded, ["schema", "source", "ticks", "schedule", "checkpoint"]);
   if (decoded.schema !== FILE_SCHEMA) throw new Error("Unsupported study metadata schema");
   const expected = plan(decoded);
   shape(decoded.checkpoint, ["bytes", "sha256"]);
@@ -135,15 +158,6 @@ export async function readLocalStudyFile(file, codecLimit, { signal } = {}) {
   const bytes = new Uint8Array(await file.slice(FILE_HEADER_BYTES + length).arrayBuffer());
   if (hex(await sha256(bytes, signal)) !== checkpoint.sha256) throw new Error("Study checkpoint checksum does not match");
   return { job: validateLocalStudyJob({ ...expected, bytes }, limit), checkpoint: freeze(checkpoint), file };
-}
-
-function checkTiming(ticks, delayTicks) {
-  if (!Number.isSafeInteger(ticks) || ticks < 1 || ticks > MAX_STUDY_TICKS) {
-    throw new Error(`Choose a study horizon of 1 to ${MAX_STUDY_TICKS} ticks`);
-  }
-  if (!Number.isSafeInteger(delayTicks) || delayTicks < 0 || delayTicks >= ticks) {
-    throw new Error("Intervention delay must be a whole number from zero to one less than the study horizon");
-  }
 }
 
 function observation(owner) {
@@ -173,9 +187,8 @@ function sameCut(frame, source) {
 }
 
 /** Capture once, before dispatch. Capturing can settle a deferred journal receipt. */
-export function captureLocalStudy(owner, action, ticks, codecLimit, delayTicks = 0) {
-  checkTiming(ticks, delayTicks);
-  validateInterventionAction(action);
+export function captureLocalStudy(owner, schedule, ticks, codecLimit) {
+  const selected = validateLocalStudySchedule(schedule, ticks);
   const before = observation(owner);
   if (!Number.isSafeInteger(before.snapshot.tick + ticks)) throw new Error("Study would exceed the exact browser tick range");
   const source = { ...before.identity, epoch: before.snapshot.epoch };
@@ -186,7 +199,7 @@ export function captureLocalStudy(owner, action, ticks, codecLimit, delayTicks =
   }
   const captured = observation(owner);
   if (!sameCut(captured, source)) throw new Error("The scientific source changed during capture");
-  return validateLocalStudyJob({ bytes, source: { ...captured.identity, epoch: captured.snapshot.epoch }, ticks, delayTicks, action }, codecLimit);
+  return validateLocalStudyJob({ bytes, source: { ...captured.identity, epoch: captured.snapshot.epoch }, ticks, schedule: selected }, codecLimit);
 }
 
 function queueTreatment(owner, frame, action) {
@@ -205,34 +218,87 @@ function queueTreatment(owner, frame, action) {
   return receipt;
 }
 
+function sampleOffsets(ticks, schedule) {
+  const boundaries = [...new Set(schedule.map(entry => entry.delayTicks).filter(tick => tick > 0)), ticks];
+  // Every split can add one interval. Reserve those slots before choosing the
+  // uniform stride, so all exact intervention boundaries fit in 33 samples.
+  const stride = Math.ceil(ticks / (MAX_SAMPLE_INTERVALS - boundaries.length + 1));
+  const offsets = [0];
+  let done = 0;
+  for (const boundary of boundaries) {
+    while (done < boundary) {
+      done += Math.min(stride, boundary - done);
+      offsets.push(done);
+    }
+  }
+  return offsets;
+}
+
+function checkReceiptOrder(receipt, previous, source, delayTicks) {
+  const checked = validateInterventionReceipt(receipt,
+    { sessionId: source.sessionId, epoch: source.epoch, identity: source });
+  const queueTick = (BigInt(source.tick) + BigInt(delayTicks)).toString();
+  if (checked.ownerError || checked.applicationState !== "applied" || checked.applicationBoundary.tick !== queueTick
+      || checked.source.tick !== queueTick || checked.source.epoch !== source.epoch || checked.source.paused !== true
+      || !["committed_volatile", "durable"].includes(checked.journalState)) {
+    throw new Error("The treatment was not confirmed at its requested scientific tick");
+  }
+  if (BigInt(checked.applicationBoundary.controlRevision) <= BigInt(previous?.applicationBoundary.controlRevision ?? source.controlRevision)
+      || ["scientificRevision", "configRevision"]
+        .some(key => BigInt(checked.applicationBoundary[key]) < BigInt(previous?.applicationBoundary[key] ?? source[key]))
+      || (previous && (checked.commandId === previous.commandId
+        || BigInt(checked.admissionSequence) <= BigInt(previous.admissionSequence)
+        || ["tick", "scientificRevision", "controlRevision", "configRevision", "publicationRevision"]
+          .some(key => BigInt(checked.source[key]) < BigInt(previous.source[key]))))) {
+    throw new Error("Treatment receipts do not preserve the scheduled command order");
+  }
+  return checked;
+}
+
 /** Called in a dedicated worker. Release the control owner before restoring the treatment. */
 export function runLocalStudy(input, restore, onProgress = () => {}) {
-  const { bytes, source, ticks, delayTicks, action } = validateLocalStudyJob(input);
+  const { bytes, source, ticks, schedule } = validateLocalStudyJob(input);
+  const offsets = sampleOffsets(ticks, schedule);
   function runArm(name) {
     const owner = restore(bytes);
     try {
       const start = observation(owner);
       if (!sameCut(start, source)) throw new Error("Restored owner does not match the captured source");
-      let receipt = null;
+      const receipts = [];
       const samples = [{ tick: start.identity.tick, ...metrics(start) }];
-      // A delayed treatment adds a sample at the shared pretreatment boundary.
-      // Reserving one interval keeps both trajectories within 33 observations.
-      const stride = Math.ceil(ticks / (delayTicks === 0 ? 32 : 31));
       let end = start;
-      for (let done = 0; done < ticks;) {
-        if (name === "treatment" && done === delayTicks) receipt = queueTreatment(owner, end, action);
-        const nextBoundary = done < delayTicks ? delayTicks : ticks;
-        const batch = Math.min(stride, nextBoundary - done);
-        owner.tick(batch);
-        done += batch;
+      let nextIntervention = 0;
+      for (let index = 1; index < offsets.length; index += 1) {
+        const done = offsets[index - 1];
+        if (name === "treatment") {
+          while (schedule[nextIntervention]?.delayTicks === done) {
+            const entry = schedule[nextIntervention];
+            // A preceding command at this same tick changes control authority.
+            // Read it again before constructing the next request, without a tick.
+            const boundary = observation(owner);
+            if (boundary.identity.tick !== String(Number(source.tick) + done)
+                || boundary.identity.sessionId !== source.sessionId || boundary.snapshot.epoch !== source.epoch) {
+              throw new Error("The treatment owner left its requested scientific boundary");
+            }
+            const receipt = queueTreatment(owner, boundary, entry.action);
+            checkReceiptOrder(receipt, receipts.at(-1), source, entry.delayTicks);
+            if (receipts.some(previous => previous.commandId === receipt.commandId)) {
+              throw new Error("Treatment receipts reused a command identity");
+            }
+            receipts.push(receipt);
+            nextIntervention += 1;
+          }
+        }
+        owner.tick(offsets[index] - done);
         end = observation(owner);
-        if (end.identity.sessionId !== source.sessionId || end.snapshot.tick !== start.snapshot.tick + done) {
+        if (end.identity.sessionId !== source.sessionId || end.snapshot.epoch !== source.epoch
+            || end.snapshot.tick !== start.snapshot.tick + offsets[index]) {
           throw new Error(`The ${name} arm did not reach its requested scientific tick`);
         }
         samples.push({ tick: end.identity.tick, ...metrics(end) });
-        onProgress(name, done, ticks);
+        onProgress(name, offsets[index], ticks);
       }
-      return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipt, samples };
+      return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples };
     } finally {
       owner.free();
     }
@@ -240,7 +306,7 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
   const control = runArm("control");
   const treatment = runArm("treatment");
   const keys = Object.keys(control.end);
-  const queueTick = BigInt(treatment.receipt.applicationBoundary.tick);
+  const queueTick = BigInt(source.tick) + BigInt(schedule[0].delayTicks);
   for (const [i, sample] of control.samples.entries()) {
     if (BigInt(sample.tick) > queueTick) break;
     if (keys.some(key => sample[key] !== treatment.samples[i][key])) {
@@ -252,23 +318,18 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
     difference[key] = treatment.end[key] === null || control.end[key] === null
       ? null : treatment.end[key] - control.end[key];
   }
-  return { schema: "scriptbots.local-paired-study.v1", source, ticks, delayTicks, action, control, treatment, difference };
+  return { schema: "scriptbots.local-paired-study.v2", source, ticks, schedule, control, treatment, difference };
 }
 
 /** Refuse a stale/malformed worker response before presenting it as the selected study. */
 export function validateLocalStudyResult(result, expected) {
-  shape(result, ["schema", "source", "ticks", "delayTicks", "action", "control", "treatment", "difference"]);
+  shape(result, ["schema", "source", "ticks", "schedule", "control", "treatment", "difference"]);
   const selected = plan(expected);
-  if (result.schema !== "scriptbots.local-paired-study.v1" || canonical(plan(result)) !== canonical(selected)) {
+  if (result.schema !== "scriptbots.local-paired-study.v2" || canonical(plan(result)) !== canonical(selected)) {
     throw new Error("Study result differs from the selected source or intervention");
   }
-  const start = Number(selected.source.tick), stride = Math.ceil(selected.ticks / (selected.delayTicks === 0 ? 32 : 31));
-  const ticks = [start];
-  for (let done = 0; done < selected.ticks;) {
-    const nextBoundary = done < selected.delayTicks ? selected.delayTicks : selected.ticks;
-    done += Math.min(stride, nextBoundary - done);
-    ticks.push(start + done);
-  }
+  const start = Number(selected.source.tick);
+  const ticks = sampleOffsets(selected.ticks, selected.schedule).map(offset => start + offset);
   const validMetrics = value => {
     if (!Number.isSafeInteger(value.population) || value.population < 0
         || metricFields.slice(1).some(key => value.population === 0 ? value[key] !== null
@@ -276,7 +337,7 @@ export function validateLocalStudyResult(result, expected) {
   };
   for (const name of ["control", "treatment"]) {
     const arm = result[name];
-    shape(arm, ["start", "end", "finalTick", "receipt", "samples"]);
+    shape(arm, ["start", "end", "finalTick", "receipts", "samples"]);
     for (const boundary of [arm.start, arm.end]) { shape(boundary, metricFields); validMetrics(boundary); }
     if (arm.finalTick !== String(start + selected.ticks) || !Array.isArray(arm.samples) || arm.samples.length !== ticks.length) {
       throw new Error("Study result does not contain the requested scientific horizon");
@@ -290,12 +351,20 @@ export function validateLocalStudyResult(result, expected) {
       throw new Error("Study endpoint measurements disagree with the sampled series");
     }
   }
-  if (result.control.receipt !== null) throw new Error("Control arm unexpectedly received an intervention");
-  const receipt = validateInterventionReceipt(result.treatment.receipt,
-    { sessionId: selected.source.sessionId, epoch: selected.source.epoch, identity: selected.source });
-  const queueTick = BigInt(selected.source.tick) + BigInt(selected.delayTicks);
-  if (receipt.ownerError || receipt.applicationState !== "applied" || receipt.applicationBoundary.tick !== String(queueTick)
-      || !["committed_volatile", "durable"].includes(receipt.journalState)) throw new Error("Treatment was not confirmed at its requested scientific tick");
+  if (!Array.isArray(result.control.receipts) || result.control.receipts.length !== 0) {
+    throw new Error("Control arm unexpectedly received an intervention");
+  }
+  const receipts = result.treatment.receipts;
+  if (!Array.isArray(receipts) || receipts.length !== selected.schedule.length) {
+    throw new Error("The treatment is missing its complete scheduled receipts");
+  }
+  const identities = new Set();
+  receipts.forEach((receipt, index) => {
+    checkReceiptOrder(receipt, receipts[index - 1], selected.source, selected.schedule[index].delayTicks);
+    if (identities.has(receipt.commandId)) throw new Error("Treatment receipts reused a command identity");
+    identities.add(receipt.commandId);
+  });
+  const queueTick = BigInt(selected.source.tick) + BigInt(selected.schedule[0].delayTicks);
   for (const [index, sample] of result.control.samples.entries()) {
     if (BigInt(sample.tick) > queueTick) break;
     if (metricFields.some(key => sample[key] !== result.treatment.samples[index][key])) {

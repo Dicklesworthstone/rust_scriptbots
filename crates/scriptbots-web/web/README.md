@@ -248,33 +248,43 @@ from another owner cannot settle or recover the retained request.
 - **Local paired study**: Pause a local world and choose an action in the
   scientific intervention toolbox. **Run local comparison** restores two copies
   of the same complete continuation and advances both copies by the chosen
-  1–512 scientific ticks. The treatment is queued after the selected delay;
-  zero queues it at the saved boundary, and the delay must leave at least one
-  transition after treatment. The table shows
+  1–512 scientific ticks. Run the selected action once, or use **Add selected
+  intervention to schedule** to build a sequence of up to 16 actions, such as
+  drought followed by a food bloom. Adding snapshots the action and its region;
+  subsequent toolbox edits do not change saved entries. Once the schedule has
+  entries, Run uses only that schedule. Entries must have nondecreasing delays;
+  actions at the same delay execute in the displayed order, which can be changed
+  with the earlier/later buttons. Remove entries or clear the schedule to return
+  to the single-action workflow. Each delay is relative to the saved tick; zero
+  queues at that boundary, and every delay must leave at least one transition
+  afterward. Each action waits for its applied and committed receipt before the
+  next is submitted; a failure stops the study without returning a partial
+  comparison. The table shows
   population, mean energy and mean health at the endpoint. Move the tick slider
   to compare earlier observations from the two arms. Both trajectories use the
-  same bounded sample schedule, including the source, the treatment boundary
+  same bounded sample schedule, including the source, every treatment boundary
   and the exact endpoint, with up to 33 observations per arm. Before-treatment
   observations must agree. The JSON retains both sampled series. An extinct arm has no
   population mean, and its mean differences are shown as unavailable. The JSON includes the
-  source identity, intervention receipt and both arms' starting and final
+  source identity, complete ordered schedule, each intervention receipt and both arms' starting and final
   measurements, plus the checkpoint byte count and SHA-256 when Web Crypto is
   available. A worker runs one arm at a time and can be cancelled. The live
   world receives no study commands. The comparison describes one saved world.
   **Download repeatable study with its saved world** exports a `.sbstudy` file
   containing the original owner continuation, exact source identities,
-  intervention, delay and horizon. **Open a saved comparison** validates the bounded
+  intervention schedule and horizon. **Open a saved comparison** validates the bounded
   file and shows its saved source without restoring or advancing a world.
   **Repeat saved comparison** explicitly reruns its two independent arms; the
-  current canvas, intervention form, delay and tick-count controls are not its inputs.
+  current canvas, intervention form, draft schedule and tick-count controls are not its inputs.
   Repetition is available even when the current world cannot be captured.
   Cancellation and source replacement discard outstanding file/worker results.
   Portable files require Web Crypto on a secure connection; ordinary comparisons
-  remain available without it. The 44-byte `SBSTUDY1` header stores a little-endian
-  metadata length and SHA-256 of at most 4 KiB of canonical UTF-8 JSON. That
+  remain available without it. The 44-byte `SBSTUDY2` header stores a little-endian
+  metadata length and SHA-256 of at most 8 KiB of canonical UTF-8 JSON. That
   metadata binds the plan and the length/SHA-256 of up to 64 MiB of unchanged
   checkpoint bytes. Import checks both hashes and exact lengths before owner
-  restoration. The owner codec still enforces compatibility; checksums do not
+  restoration. Earlier single-action `SBSTUDY1` files are refused as an unsupported
+  version. The owner codec still enforces compatibility; checksums do not
   certify cross-build scientific equality or durable-journal semantics. Repeated
   commands receive fresh identities, so receipts need not be byte-identical even
   when the scientific measurements match.

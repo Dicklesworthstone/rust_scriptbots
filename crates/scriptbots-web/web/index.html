@@ -992,12 +992,18 @@
                     <p id="intervention-form-error" role="status"></p>
                 </form>
                 <fieldset id="local-study">
-                    <legend>Compare this intervention on copies of the local world</legend>
-                    <p>Pause the local world and choose an intervention above. Both copies start from that checkpoint. Only the treatment receives the chosen intervention.</p>
+                    <legend>Compare ecological treatments on copies of the local world</legend>
+                    <p>Pause the local world and choose an intervention above. Both copies start from that checkpoint. Run a single action or build a schedule, such as a drought followed by a food bloom. Only the treatment receives these actions.</p>
                     <label for="local-study-ticks">Scientific ticks per arm</label>
                     <input id="local-study-ticks" type="number" min="1" max="512" step="1" value="64" />
                     <label for="local-study-delay">Ticks to run before queuing the intervention</label>
                     <input id="local-study-delay" type="number" min="0" max="63" step="1" value="0" required />
+                    <div class="inspector-actions">
+                      <button id="local-study-add" type="button" disabled>Add selected intervention to schedule</button>
+                      <button id="local-study-clear" type="button" disabled>Clear schedule</button>
+                    </div>
+                    <p id="local-study-schedule-status" role="status" aria-live="polite">No saved schedule entries. Run uses the selected intervention and delay above. Add entries to compare a sequence.</p>
+                    <ol id="local-study-schedule" aria-label="Ordered treatment schedule"></ol>
                     <button id="local-study-run" type="button" disabled>Run local comparison</button>
                     <button id="local-study-cancel" type="button" disabled>Cancel comparison</button>
                     <p id="local-study-status" role="status" aria-live="polite"></p>
@@ -1013,7 +1019,7 @@
                     <input id="local-study-import" type="file" accept=".sbstudy,application/octet-stream" disabled />
                     <p id="local-study-file-status" role="status">Choose a saved study to inspect its source and repeat it on independent copies.</p>
                     <button id="local-study-replay" type="button" disabled>Repeat saved comparison</button>
-                    <p>The study file includes the original continuation, intervention and tick count. Opening it checks integrity; repeating it runs two separate worlds without changing the canvas. A compatible browser build is required. Results describe one saved world; cross-build equality is not certified.</p>
+                    <p>The study file includes the original continuation, complete ordered schedule and tick count. Opening it checks integrity; repeating it runs two separate worlds without changing the canvas. A compatible browser build is required. Results describe one saved world; cross-build equality is not certified.</p>
                 </fieldset>
                 <p id="intervention-request">No intervention request in this owner session.</p>
                 <p id="intervention-receipt" role="status" aria-live="polite"></p>

@@ -1,24 +1,97 @@
-import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, validateLocalStudyResult } from "./local-study.js";
+import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, validateLocalStudyResult,
+  validateLocalStudySchedule, MAX_STUDY_INTERVENTIONS } from "./local-study.js";
+
+function describeAction(action) {
+  if (action.kind === "set_closed_world") return action.closed ? "Close automatic population injection" : "Allow configured population injection";
+  const region = action.region.shape === "all" ? "whole world"
+    : action.region.shape === "disc" ? `disc at (${action.region.x}, ${action.region.y}), radius ${action.region.radius}`
+    : `rectangle at (${action.region.x}, ${action.region.y}), ${action.region.w} × ${action.region.h}`;
+  const effect = {
+    drought: `Drought: ${action.growth_scale}× food growth for ${action.ticks} ticks`,
+    embargo: `Food embargo for ${action.ticks} ticks`,
+    bloom: `Food bloom: add ${action.amount} per cell`,
+    meteor: `Meteor: remove ${action.lethality} health and ${action.scorch} of food`,
+  }[action.kind];
+  return `${effect} · ${region}`;
+}
 
 export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createWorker }) {
   const field = name => panel.querySelector(`#local-study-${name}`);
   const run = field("run"), cancel = field("cancel"), status = field("status"), table = field("metrics");
   const horizon = field("ticks"), delay = field("delay");
+  const add = field("add"), clear = field("clear"), scheduleList = field("schedule"), scheduleStatus = field("schedule-status");
   horizon.addEventListener("input", () => {
     delay.max = horizon.validity.valid && Number.isInteger(horizon.valueAsNumber)
       ? String(horizon.valueAsNumber - 1) : "0";
+    showSchedule();
   });
   const exportLink = field("export");
   const fileExport = field("file-export"), fileInput = field("import"), replay = field("replay"), fileStatus = field("file-status");
   const samplePicker = field("sample"), sampleControls = field("samples"), sampleLabel = field("sample-label");
   let task = null, url = null, fileUrl = null, available = false, replayAvailable = false, report = null, imported = null;
+  let schedule = [], scheduleButtons = [];
 
   function controls() {
     run.disabled = !available || task !== null;
     cancel.disabled = task === null;
     fileInput.disabled = !replayAvailable || task !== null;
     replay.disabled = !replayAvailable || !imported || task !== null;
+    add.disabled = !available || task !== null || schedule.length >= MAX_STUDY_INTERVENTIONS;
+    clear.disabled = task !== null || schedule.length === 0;
+    for (const { button, allowed } of scheduleButtons) button.disabled = task !== null || !allowed;
   }
+
+  function showSchedule() {
+    scheduleList.replaceChildren();
+    scheduleButtons = [];
+    schedule.forEach((entry, index) => {
+      const item = panel.ownerDocument.createElement("li");
+      const description = panel.ownerDocument.createElement("span");
+      description.textContent = `${index + 1}. After ${entry.delayTicks} ticks: ${describeAction(entry.action)}. `;
+      item.append(description);
+      for (const [label, offset] of [["Earlier at this tick", -1], ["Later at this tick", 1], ["Remove", 0]]) {
+        const button = panel.ownerDocument.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        const allowed = offset === 0 || schedule[index + offset]?.delayTicks === entry.delayTicks;
+        scheduleButtons.push({ button, allowed });
+        button.addEventListener("click", () => {
+          if (task || !allowed || schedule[index] !== entry) return;
+          const next = [...schedule];
+          if (offset === 0) next.splice(index, 1);
+          else [next[index], next[index + offset]] = [next[index + offset], next[index]];
+          schedule = next;
+          showSchedule();
+        });
+        item.append(button);
+      }
+      scheduleList.append(item);
+    });
+    if (schedule.length === 0) {
+      scheduleStatus.textContent = "No saved schedule entries. Run uses the selected intervention and delay above. Add entries to compare a sequence.";
+    } else {
+      try {
+        validateLocalStudySchedule(schedule, horizon.valueAsNumber);
+        scheduleStatus.textContent = `${schedule.length} of ${MAX_STUDY_INTERVENTIONS} interventions. Run uses only this saved schedule. Actions at the same tick run from top to bottom before the next scientific tick.`;
+      } catch (error) { scheduleStatus.textContent = `Schedule needs correction: ${error.message}`; }
+    }
+    controls();
+  }
+
+  add.addEventListener("click", () => {
+    if (!available || task || schedule.length >= MAX_STUDY_INTERVENTIONS) return;
+    try {
+      const owner = getOwner();
+      schedule = validateLocalStudySchedule([...schedule,
+        { delayTicks: delay.valueAsNumber, action: getAction(owner.frame()) }], horizon.valueAsNumber);
+      showSchedule();
+    } catch (error) { scheduleStatus.textContent = `Intervention not added: ${error.message}`; }
+  });
+  clear.addEventListener("click", () => {
+    if (task) return;
+    schedule = [];
+    showSchedule();
+  });
 
   function clearReport() {
     report = null;
@@ -42,19 +115,24 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
   function reset() {
     stop();
     imported = null;
+    schedule = [];
     fileInput.value = "";
     fileStatus.textContent = "Choose a saved study to inspect its source and repeat it on independent copies.";
     clearReport();
     status.textContent = "";
-    controls();
+    showSchedule();
   }
   function showSample() {
     if (!report) return;
     const index = Number(samplePicker.value);
     if (!Number.isSafeInteger(index) || index < 0 || index >= report.control.samples.length) return;
     const control = report.control.samples[index], treatment = report.treatment.samples[index];
-    const tick = BigInt(control.tick), queueTick = BigInt(report.treatment.receipt.applicationBoundary.tick);
-    const phase = tick === queueTick ? "treatment queued here" : tick < queueTick ? "before treatment" : "after treatment";
+    const tick = BigInt(control.tick);
+    const queues = report.treatment.receipts.map(receipt => BigInt(receipt.applicationBoundary.tick));
+    const atBoundary = queues.filter(queueTick => queueTick === tick).length;
+    const earlier = queues.filter(queueTick => queueTick < tick).length;
+    const phase = atBoundary ? `${atBoundary} treatment${atBoundary === 1 ? "" : "s"} queued here; observation precedes these actions`
+      : earlier === 0 ? "before treatment" : `after ${earlier} of ${queues.length} scheduled treatments`;
     sampleLabel.textContent = `Scientific tick ${control.tick} · observation ${index + 1} of ${report.control.samples.length} · ${phase}`;
     table.replaceChildren();
     const row = (tag, values) => {
@@ -80,7 +158,8 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     samplePicker.value = String(last);
     sampleControls.hidden = false;
     showSample();
-    status.textContent = `One saved world · ${result.action.kind} queued at tick ${result.treatment.receipt.applicationBoundary.tick} · tick ${result.source.tick} to ${result.control.finalTick}. Differences describe this pair of runs.`;
+    const summary = result.schedule.map((entry, index) => `${entry.action.kind} queued at tick ${result.treatment.receipts[index].applicationBoundary.tick}`).join("; ");
+    status.textContent = `One saved world · ${summary} · tick ${result.source.tick} to ${result.control.finalTick}. Differences describe this pair of runs.`;
     url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: "application/json" }));
     exportLink.href = url;
     exportLink.download = `scriptbots-local-study-${result.source.tick}-${result.control.finalTick}.json`;
@@ -147,7 +226,8 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     if (!available || task) return;
     return launch(signal => {
       const owner = getOwner();
-      const job = captureLocalStudy(owner, getAction(owner.frame()), horizon.valueAsNumber, getLimit(), delay.valueAsNumber);
+      const selected = schedule.length ? schedule : [{ delayTicks: delay.valueAsNumber, action: getAction(owner.frame()) }];
+      const job = captureLocalStudy(owner, selected, horizon.valueAsNumber, getLimit());
       return globalThis.crypto?.subtle ? createLocalStudyFile(job, getLimit(), { signal })
         : { job, checkpoint: { bytes: job.bytes.byteLength, sha256: null }, file: null };
     });
@@ -170,8 +250,8 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
       if (task !== current) return;
       // Retain the immutable file, not a second long-lived copy of its checkpoint buffer.
       imported = file;
-      const queueTick = BigInt(loaded.job.source.tick) + BigInt(loaded.job.delayTicks);
-      fileStatus.textContent = `Saved ${loaded.job.action.kind} comparison · source tick ${loaded.job.source.tick} · ${loaded.job.ticks} ticks per arm · treatment queued at tick ${queueTick} after ${loaded.job.delayTicks} ticks · checkpoint SHA-256 ${loaded.checkpoint.sha256}. Ready to repeat; no world has been restored.`;
+      const summary = loaded.job.schedule.map(entry => `${entry.action.kind} queued at tick ${BigInt(loaded.job.source.tick) + BigInt(entry.delayTicks)} after ${entry.delayTicks} ticks`).join("; ");
+      fileStatus.textContent = `Saved comparison · source tick ${loaded.job.source.tick} · ${loaded.job.ticks} ticks per arm · ${summary} · checkpoint SHA-256 ${loaded.checkpoint.sha256}. Ready to repeat; no world has been restored.`;
       stop();
     } catch (error) {
       if (task !== current) return;
@@ -190,6 +270,7 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     stop();
     status.textContent = "Study cancelled.";
   });
+  showSchedule();
   return { reset, setAvailable(value, canReplay = value) {
     available = value;
     replayAvailable = canReplay;
