@@ -760,6 +760,12 @@ fn renderer_plugins(
             primary_window: Some(Window {
                 title: "ScriptBots".to_owned(),
                 present_mode: PresentMode::AutoVsync,
+                // Windowed mode passes Bevy's requested desktop size to
+                // UIKit. Let iOS create the view at the screen's own bounds.
+                #[cfg(target_os = "ios")]
+                mode: bevy::window::WindowMode::BorderlessFullscreen(
+                    bevy::window::MonitorSelection::Current,
+                ),
                 ..Default::default()
             }),
             ..Default::default()
@@ -4415,7 +4421,12 @@ fn layout_hud_panels(
             0.0
         };
     let available_height = (height - top - 12.0).max(1.0);
-    let stacked = width < 1000.0;
+    let stacked = width
+        < if cfg!(target_os = "ios") {
+            600.0
+        } else {
+            1000.0
+        };
     let scene_width = if diagnostics.is_some_and(|mode| mode.0) {
         480.0
     } else if state.is_some_and(|state| state.selection_center.is_some()) {
