@@ -7885,6 +7885,48 @@ impl ControlHandle {
         Ok(Some(retained.clone()))
     }
 
+    /// Select an acknowledged checkpoint from this owner without reading artifact bytes.
+    /// A client must still verify the chosen artifact and replay interval before display.
+    fn nearest_replay_source(&self, target_tick: u64) -> Result<RetainedCheckpoint, ControlError> {
+        let session = self.session_id();
+        self.data_services
+            .checkpoint_retention
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .requests
+            .values()
+            .filter(|entry| {
+                entry.acknowledged
+                    && entry.source_session == session
+                    && entry.metadata.tick <= target_tick
+            })
+            .max_by(|left, right| {
+                (
+                    left.metadata.tick,
+                    left.source_scientific_revision.get(),
+                    &left.metadata.checkpoint_id,
+                )
+                    .cmp(&(
+                        right.metadata.tick,
+                        right.source_scientific_revision.get(),
+                        &right.metadata.checkpoint_id,
+                    ))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::NotFound(format!(
+                    "no source-bound checkpoint at or before event tick {target_tick}"
+                ))
+            })
+    }
+
+    pub(crate) fn event_replay_source(
+        &self,
+        target_tick: u64,
+    ) -> Result<CheckpointMetadataDto, ControlError> {
+        Ok(self.nearest_replay_source(target_tick)?.metadata)
+    }
+
     /// Reconstruct an older event from ticks and complete observed input histories.
     /// Configuration schedules require their complete committed outcome history;
     /// scientific commands retain the configuration revision observed at application.
@@ -7894,21 +7936,7 @@ impl ControlHandle {
     /// Archive resurrection additionally requires a complete source checkpoint
     /// whose retained behavioral archive is replayed with the scientific inputs.
     pub(crate) fn event_canvas(&self, target_tick: u64) -> Result<EventCanvasReview, ControlError> {
-        let retained = self
-            .data_services
-            .checkpoint_retention
-            .lock()
-            .map_err(|_| ControlError::Lock)?
-            .requests
-            .values()
-            .filter(|entry| entry.acknowledged && entry.metadata.tick <= target_tick)
-            .max_by_key(|entry| (entry.metadata.tick, entry.source_scientific_revision.get()))
-            .cloned()
-            .ok_or_else(|| {
-                ControlError::NotFound(format!(
-                    "no source-bound checkpoint at or before event tick {target_tick}"
-                ))
-            })?;
+        let retained = self.nearest_replay_source(target_tick)?;
         let checkpoint_id = retained.metadata.checkpoint_id.clone();
         let checkpoint = self.verified_canvas_source(&checkpoint_id)?;
         let base_tick = checkpoint.science().tick().0;

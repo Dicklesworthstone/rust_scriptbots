@@ -1770,6 +1770,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_checkpoint_by_id,
         get_v1_checkpoint_canvas,
         get_v1_checkpoint_replay,
+        get_v1_replay_source,
         post_v1_checkpoint_branches,
         get_v1_checkpoint_branches,
         get_v1_checkpoint_branch,
@@ -5084,6 +5085,53 @@ struct CheckpointReplayQuery {
     target_tick: String,
 }
 
+impl CheckpointReplayQuery {
+    fn target_for(
+        &self,
+        handle: &ControlHandle,
+    ) -> Result<(scriptbots_runtime::HostSessionId, u64), AppError> {
+        let session = scriptbots_runtime::HostSessionId::new(checkpoint_query_decimal(
+            &self.session_id,
+            "checkpoint replay session_id",
+        )?);
+        let tick = checkpoint_query_decimal(&self.target_tick, "checkpoint replay target_tick")?;
+        if handle.session_id() != session {
+            return Err(AppError::conflict(
+                "checkpoint replay host session changed; reconnect before reviewing history",
+            ));
+        }
+        Ok((session, tick))
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/replay/source",
+    tag = "checkpoints",
+    params(
+        ("session_id" = String, Query, description = "Exact decimal session of the connected owner"),
+        ("target_tick" = String, Query, description = "Exact decimal historical tick"),
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Session negotiated by the remote stream")
+    ),
+    responses(
+        (status = 200, description = "Nearest acknowledged checkpoint at or before the target; replay still verifies the artifact and interval", body = CheckpointMetadataDto),
+        (status = 400, description = "Invalid session or target tick"),
+        (status = 404, description = "No acknowledged source at or before that tick"),
+        (status = 409, description = "The owner session changed")
+    )
+)]
+async fn get_v1_replay_source(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointReplayQuery>,
+) -> Result<Json<CheckpointMetadataDto>, AppError> {
+    let (_, target_tick) = query.target_for(&state.handle)?;
+    let source = run_control(ControlWorkLane::Work, move || {
+        state.handle.event_replay_source(target_tick)
+    })
+    .await?;
+    Ok(Json(source))
+}
+
 fn checkpoint_query_decimal(value: &str, field: &str) -> Result<u64, AppError> {
     value
         .parse::<u64>()
@@ -5303,17 +5351,7 @@ async fn get_v1_checkpoint_replay(
     axum::extract::Path(checkpoint_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<CheckpointReplayQuery>,
 ) -> Result<Response, AppError> {
-    let expected_session = scriptbots_runtime::HostSessionId::new(checkpoint_query_decimal(
-        &query.session_id,
-        "checkpoint replay session_id",
-    )?);
-    let target_tick =
-        checkpoint_query_decimal(&query.target_tick, "checkpoint replay target_tick")?;
-    if state.handle.session_id() != expected_session {
-        return Err(AppError::conflict(
-            "checkpoint replay host session changed; reconnect before reviewing history",
-        ));
-    }
+    let (expected_session, target_tick) = query.target_for(&state.handle)?;
     reconstruct_checkpoint_canvas(move || {
         checkpoint_replay_response(&state.handle, &checkpoint_id, expected_session, target_tick)
     })
@@ -5660,6 +5698,7 @@ fn prepare_rest_server(
             "/api/v1/checkpoints/{checkpoint_id}/replay",
             get(get_v1_checkpoint_replay),
         )
+        .route("/api/v1/replay/source", get(get_v1_replay_source))
         .route(
             "/api/v1/checkpoints/branches",
             post(post_v1_checkpoint_branches)
@@ -8755,6 +8794,16 @@ mod tests {
                 target_tick: tick.to_string(),
             })
         };
+        for (tick, expected) in [(saved.tick, &saved), (target.world.tick, &newer)] {
+            let Json(source) = get_v1_replay_source(State(state.clone()), query(tick))
+                .await
+                .expect("resolve the nearest owner-acknowledged cut");
+            assert_eq!(&source, expected);
+        }
+        let missing = get_v1_replay_source(State(state.clone()), query(saved.tick - 1))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
         let response = get_v1_checkpoint_replay(
             State(state.clone()),
             axum::extract::Path(saved.checkpoint_id.clone()),
@@ -9007,6 +9056,10 @@ mod tests {
                 "/api/v1/checkpoints/missing/replay?session_id=0&target_tick=0",
             ),
             (reqwest::Method::POST, "/api/v1/checkpoints/branches"),
+            (
+                reqwest::Method::GET,
+                "/api/v1/replay/source?session_id=0&target_tick=0",
+            ),
             (reqwest::Method::GET, "/api/v1/checkpoints/branches"),
             (reqwest::Method::GET, "/api/v1/checkpoints/branches/missing"),
             (
