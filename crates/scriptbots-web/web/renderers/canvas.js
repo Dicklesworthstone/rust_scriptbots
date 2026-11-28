@@ -1,5 +1,5 @@
 import { EnvironmentRaster } from "./environment.js";
-import { agentRadius, agentUid } from "../inspector.js";
+import { agentPose, agentRadius, agentUid } from "../inspector.js";
 import { worldProjection, visitWorldCopies, visitWorldTiles } from "../world-view.js";
 
 export class CanvasRenderer {
@@ -44,12 +44,27 @@ export class CanvasRenderer {
 
     for (const agent of snapshot.agents) {
       const radius = agentRadius(agent) * projection.zoom;
+      const pose = agentPose(agent, projection, radius);
       const selected = typeof presentation.selectedUid === "string" && agentUid(agent) === presentation.selectedUid;
-      visitWorldCopies(agent.position, projection, radius + 5.5, (px, py) => {
+      visitWorldCopies(agent.position, projection, Math.max(radius + 5.5, pose?.tip ?? 0), (px, py) => {
         ctx.beginPath();
         ctx.fillStyle = `rgba(${Math.round(agent.color[0] * 255)}, ${Math.round(agent.color[1] * 255)}, ${Math.round(agent.color[2] * 255)}, 0.9)`;
         ctx.arc(px, py, radius, 0, Math.PI * 2);
         ctx.fill();
+
+        if (pose) {
+          const { dx, dy, tip } = pose;
+          const bx = px + dx * radius * 0.25, by = py + dy * radius * 0.25;
+          const halfWidth = radius * 0.3;
+          const [red, green, blue] = agent.color;
+          ctx.beginPath();
+          ctx.moveTo(bx - dy * halfWidth, by + dx * halfWidth);
+          ctx.lineTo(px + dx * tip, py + dy * tip);
+          ctx.lineTo(bx + dy * halfWidth, by - dx * halfWidth);
+          ctx.fillStyle = red * 0.2126 + green * 0.7152 + blue * 0.0722 > 0.5
+            ? "#24313b" : "#faecd4";
+          ctx.fill();
+        }
 
         if (agent.boost) {
           ctx.beginPath();

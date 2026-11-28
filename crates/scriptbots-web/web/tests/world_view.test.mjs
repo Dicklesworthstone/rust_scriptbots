@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { FIT_WORLD_VIEW, MAX_WORLD_ZOOM, WorldViewport, WorldDrag,
   worldProjection, visitWorldCopies, visitWorldTiles } from "../world-view.js";
-import { agentRadius, pickAgent } from "../inspector.js";
+import { agentPose, agentRadius, pickAgent } from "../inspector.js";
 import { CanvasRenderer } from "../renderers/canvas.js";
 import { WebGpuRenderer } from "../renderers/webgpu.js";
 
@@ -258,14 +258,14 @@ test("Canvas and WebGPU consume the same seam-aware projection and cull offscree
   assert.equal(renderers.painted.length, 2);
   assert.deepEqual(renderers.draws, [[6, 2, 0, 0]]);
   renderers.painted.forEach((circle, index) => {
-    close(renderers.gpu.agentArray[index * 8], circle.x, 1e-5);
-    close(renderers.gpu.agentArray[index * 8 + 1], circle.y, 1e-5);
-    close(renderers.gpu.agentArray[index * 8 + 2], circle.radius, 1e-5);
+    close(renderers.gpu.agentArray[index * 12], circle.x, 1e-5);
+    close(renderers.gpu.agentArray[index * 12 + 1], circle.y, 1e-5);
+    close(renderers.gpu.agentArray[index * 12 + 2], circle.radius, 1e-5);
   });
   close(renderers.painted[0].x, 92); close(renderers.painted[1].x, 108);
   close(renderers.painted[0].radius, agentRadius(snapshot.agents[0]) * 4);
   assert.equal(renderers.gpu.agentArray[3], 1);
-  assert.equal(renderers.gpu.agentArray[11], 0);
+  assert.equal(renderers.gpu.agentArray[15], 0);
   assert.equal(renderers.gpu.render(snapshot, { view: FIT_WORLD_VIEW }), false,
     "a busy GPU does not silently accept another camera or build a frame queue");
   assert.equal(renderers.draws.length, 1);
@@ -282,11 +282,47 @@ test("seam copies can grow the retained GPU buffer without dropping earlier crea
   assert.ok(gpu.agentCapacity >= 1040);
   for (const index of [0, 127, 128, 255, 259]) {
     for (let copy = 0; copy < 4; copy += 1) {
-      const offset = (index * 4 + copy) * 8;
+      const offset = (index * 4 + copy) * 12;
       close(gpu.agentArray[offset + 4], index / 300, 1e-6);
       close(gpu.agentArray[offset + 6], 0.5);
     }
   }
+});
+
+test("measured spike extension and heading project in world units on nonsquare views", () => {
+  const creature = { ...agent(), heading: Math.PI / 4, spikeLength: 7 };
+  const p = worldProjection({ width: 100, height: 200 }, 400, 100, { centerX: 0, centerY: 0, zoom: 2 });
+  const radius = agentRadius(creature) * 2;
+  const pose = agentPose(creature, p, radius);
+  close(pose.dx * (pose.tip - radius), 7 * 8 / Math.sqrt(2));
+  close(pose.dy * (pose.tip - radius), 7 / Math.sqrt(2));
+  assert.equal(agentPose({ ...creature, spikeLength: 0 }, p, radius).tip, radius);
+  assert.equal(agentPose(agent(), p, radius), null, "older position-only data has no invented heading");
+});
+
+test("a spike crossing the seam can be picked in CSS coordinates beyond the body", () => {
+  const creature = { ...agent(UID, [98, 50]), heading: 0, spikeLength: 20 };
+  const source = frame([creature]);
+  const viewport = { width: 200, height: 100, canvasWidth: 400, canvasHeight: 200 };
+  assert.equal(pickAgent(source.snapshot, 16, 50, viewport), UID);
+  assert.equal(pickAgent(source.snapshot, 16, 56, viewport), null);
+  assert.equal(pickAgent(frame([{ ...creature, heading: Math.PI }]).snapshot, 16, 50, viewport), null);
+  assert.equal(pickAgent(frame([{ ...creature, spikeLength: 0 }]).snapshot, 16, 50, viewport), null);
+});
+
+test("only visible copies consume GPU capacity, including a spike reaching in from offscreen", (t) => {
+  const { gpu, draws } = rendererPair(t);
+  gpu.device.limits.maxStorageBufferBindingSize = 48; // One actual glyph.
+  const creature = { ...agent(UID, [30, 50]), heading: 0, spikeLength: 12 };
+  const hidden = Array.from({ length: 40 }, (_, index) => agent(String(index), [0, 0]));
+  const snapshot = frame([...hidden, creature]).snapshot;
+  const view = { centerX: 0.5, centerY: 0.5, zoom: 4 };
+  assert.equal(gpu.render(snapshot, { view }), true);
+  assert.deepEqual(draws, [[6, 1, 0, 0]]);
+  close(gpu.agentArray[0], -60);
+  close(gpu.agentArray[8], 1);
+  close(gpu.agentArray[9], 0);
+  close(gpu.agentArray[10], agentRadius(creature) * 4 + 96, 1e-5);
 });
 
 test("camera-only movement resamples the same environment texture and wraps Canvas tiles", async (t) => {

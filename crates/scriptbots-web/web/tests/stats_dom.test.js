@@ -853,6 +853,24 @@ async function runRendererTests(browser, baseUrl) {
             || unselected.some(gold)) {
           throw new Error(`${backend} selected UID highlight was stale or rounded: ${JSON.stringify({ selected, selectedOther, unselected })}`);
         }
+        // Zoom four projects ten world units into twenty pixels. The first
+        // two probes lie inside the health glyph, the last two beyond its rim.
+        const poseView = { view: { centerX: 0.5, centerY: 0.5, zoom: 4 } };
+        const posePoints = [[647, 360], [640, 367], [662, 360], [640, 382]];
+        const posePixels = async (heading, spikeLength) => {
+          const creature = { ...snapshot.agents[1], heading, spikeLength };
+          return read({ ...snapshot, agents: [creature] }, posePoints, poseView);
+        };
+        const bright = (samples) => samples.map(([r, g, b]) => r > 200 && g > 190 && b > 160);
+        const poses = [
+          bright(await posePixels(0, 0)),
+          bright(await posePixels(0, 10)),
+          bright(await posePixels(Math.PI / 2, 10)),
+        ];
+        if (JSON.stringify(poses) !== JSON.stringify([[true, false, false, false],
+          [true, false, true, false], [false, true, false, true]])) {
+          throw new Error(`${backend} heading or measured spike differs from projected pose: ${JSON.stringify(poses)}`);
+        }
         const empty = await read({ ...snapshot, agents: [] }, [[320, 180]]);
         if (empty[0][0] > 15 || empty[0][1] > 22 || empty[0][2] > 38 || empty[0][3] !== 255) {
           throw new Error(`${backend} did not clear an empty frame: ${empty}`);
@@ -972,7 +990,7 @@ async function runRendererTests(browser, baseUrl) {
             queue.writeBuffer = writeBuffer;
           }
         }
-        results[backend] = { pixels, capturedPixels, empty, resized, selected, selectedOther, unselected, growthAgents: 513, capacityError, admission,
+        results[backend] = { pixels, capturedPixels, empty, resized, selected, selectedOther, unselected, poses, growthAgents: 513, capacityError, admission,
           environment: { foodCells, waterCells, changedCells, sessionCells, replacementCells, absentCells } };
       } finally {
         renderer.destroy();

@@ -1,5 +1,5 @@
 import { EnvironmentRaster } from "./environment.js";
-import { agentRadius, agentUid } from "../inspector.js";
+import { agentPose, agentRadius, agentUid } from "../inspector.js";
 import { worldProjection, visitWorldCopies } from "../world-view.js";
 
 const ENVIRONMENT_WGSL = /* wgsl */ `
@@ -42,6 +42,7 @@ struct Agent {
     radius : f32,
     selected : f32,
     color : vec4<f32>,
+    pose : vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -57,6 +58,7 @@ struct VertexOutput {
     @location(2) @interpolate(flat) radius : f32,
     @location(3) @interpolate(flat) boost : f32,
     @location(4) @interpolate(flat) selected : f32,
+    @location(5) @interpolate(flat) pose : vec3<f32>,
 }
 
 @vertex
@@ -74,7 +76,8 @@ fn vs(@builtin(vertex_index) vertexIndex : u32,
     let agent = agents[instanceIndex];
     let corner = positions[vertexIndex];
     let extent = agent.radius + select(select(0.0, 2.6, agent.color.a > 0.5), 5.5, agent.selected > 0.5);
-    let offset = corner * extent;
+    let tip = agent.pose.xy * agent.pose.z;
+    let offset = select(min(vec2<f32>(-extent), tip), max(vec2<f32>(extent), tip), corner > vec2<f32>(0.0));
     let world = agent.position + offset;
     let clip_x = (world.x / view.canvas.x) * 2.0 - 1.0;
     let clip_y = 1.0 - (world.y / view.canvas.y) * 2.0;
@@ -86,20 +89,31 @@ fn vs(@builtin(vertex_index) vertexIndex : u32,
     output.radius = agent.radius;
     output.boost = agent.color.a;
     output.selected = agent.selected;
+    output.pose = agent.pose.xyz;
     return output;
 }
 
 @fragment
 fn fs(input : VertexOutput) -> @location(0) vec4<f32> {
     let distance = length(input.offset);
-    if (distance <= input.radius) {
-        return vec4<f32>(input.color, 0.9);
-    }
     if (input.selected > 0.5 && abs(distance - input.radius - 4.5) <= 1.0) {
         return vec4<f32>(251.0 / 255.0, 191.0 / 255.0, 36.0 / 255.0, 1.0);
     }
+    let along = dot(input.offset, input.pose.xy);
+    let across = abs(dot(input.offset, vec2<f32>(-input.pose.y, input.pose.x)));
+    let base = input.radius * 0.25;
+    let in_pose = input.pose.z > 0.0 && along >= base && along <= input.pose.z
+        && across * (input.pose.z - base) <= input.radius * 0.3 * (input.pose.z - along);
+    let mark = select(vec3<f32>(250.0, 236.0, 212.0), vec3<f32>(36.0, 49.0, 59.0),
+        dot(input.color, vec3<f32>(0.2126, 0.7152, 0.0722)) > 0.5) / 255.0;
     if (input.boost > 0.5 && abs(distance - input.radius - 2.0) <= 0.6) {
-        return vec4<f32>(30.0 / 255.0, 144.0 / 255.0, 1.0, 0.65);
+        let ring = vec3<f32>(30.0 / 255.0, 144.0 / 255.0, 1.0);
+        if (in_pose) { return vec4<f32>(mix(mark, ring, 0.65), 1.0); }
+        return vec4<f32>(ring, 0.65);
+    }
+    if (in_pose) { return vec4<f32>(mark, 1.0); }
+    if (distance <= input.radius) {
+        return vec4<f32>(input.color, 0.9);
     }
     discard;
     return vec4<f32>(0.0);
@@ -107,7 +121,7 @@ fn fs(input : VertexOutput) -> @location(0) vec4<f32> {
 `;
 
 const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
-const AGENT_STRIDE_FLOATS = 8; // vec4 position/radius + vec4 color
+const AGENT_STRIDE_FLOATS = 12; // position/radius/selection, color/boost, projected pose
 const AGENT_STRIDE_BYTES = AGENT_STRIDE_FLOATS * FLOAT_BYTES;
 const AGENT_STRIDE_ALIGNED = Math.ceil(AGENT_STRIDE_BYTES / 16) * 16;
 
@@ -321,14 +335,13 @@ export class WebGpuRenderer {
 
     this.updateViewUniform();
     const agents = snapshot.agents;
-    this.ensureAgentCapacity(Math.max(agents.length, 1));
-
     const floatsPerAgent = AGENT_STRIDE_ALIGNED / FLOAT_BYTES;
     let visibleCount = 0;
     for (const agent of agents) {
       const radius = agentRadius(agent) * projection.zoom;
+      const pose = agentPose(agent, projection, radius);
       const selected = typeof presentation.selectedUid === "string" && agentUid(agent) === presentation.selectedUid;
-      visitWorldCopies(agent.position, projection, radius + 5.5, (x, y) => {
+      visitWorldCopies(agent.position, projection, Math.max(radius + 5.5, pose?.tip ?? 0), (x, y) => {
         if (visibleCount >= this.agentCapacity) this.ensureAgentCapacity(visibleCount + 1);
         const base = visibleCount * floatsPerAgent;
         this.agentArray[base + 0] = x;
@@ -339,6 +352,9 @@ export class WebGpuRenderer {
         this.agentArray[base + 5] = agent.color[1];
         this.agentArray[base + 6] = agent.color[2];
         this.agentArray[base + 7] = agent.boost ? 1.0 : 0.0;
+        this.agentArray[base + 8] = pose?.dx ?? 0;
+        this.agentArray[base + 9] = pose?.dy ?? 0;
+        this.agentArray[base + 10] = pose?.tip ?? 0;
         visibleCount += 1;
       });
     }

@@ -337,12 +337,12 @@ test("WebGPU uploads exact UID selection in the existing bounded instance buffer
     const snapshot = frame(1, [agent(HUGE_UID), agent("9007199254740993")]).snapshot;
     renderer.render(snapshot, { selectedUid: "9007199254740993" });
     assert.equal(renderer.agentArray[3], 0);
-    assert.equal(renderer.agentArray[11], 1);
+    assert.equal(renderer.agentArray[15], 1);
     assert.deepEqual(draws, [[6, 2, 0, 0]]);
     await flush();
     renderer.render(snapshot, { selectedUid: null });
     assert.equal(renderer.agentArray[3], 0);
-    assert.equal(renderer.agentArray[11], 0);
+    assert.equal(renderer.agentArray[15], 0);
     renderer.destroy();
   } finally { globalThis.GPUBufferUsage = original; }
 });

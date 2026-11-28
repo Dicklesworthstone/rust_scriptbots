@@ -18,21 +18,43 @@ export function agentRadius(agent) {
   return Math.max(1.5, 3.5 * Math.sqrt(Math.max(0, agent.health + 0.15)));
 }
 
+// The body is a health-sized screen glyph. Only the protruding spike adds
+// world-space length. Project both axes before normalizing the heading since
+// world units per pixel can differ between axes.
+export function agentPose(agent, projection, radius) {
+  if (agent.heading == null) return null;
+  const extension = agent.spikeLength ?? 0;
+  if (!Number.isFinite(agent.heading) || !Number.isFinite(extension)) {
+    throw new Error("Creature heading and spike extension must be finite");
+  }
+  const dx = Math.cos(agent.heading) * projection.periodX / projection.worldWidth;
+  const dy = Math.sin(agent.heading) * projection.periodY / projection.worldHeight;
+  const scale = Math.hypot(dx, dy);
+  return { dx: dx / scale, dy: dy / scale, tip: radius + Math.max(0, extension) * scale };
+}
+
 /** Pick in CSS pixels using the same projection/radius as both renderers. */
 export function pickAgent(snapshot, x, y, { width, height, canvasWidth, canvasHeight, view }) {
   if (!snapshot || !(width > 0 && height > 0 && canvasWidth > 0 && canvasHeight > 0)
       || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > width || y > height) return null;
-  const scale = Math.max(width / canvasWidth, height / canvasHeight);
-  const projection = worldProjection(snapshot.world, width, height, view);
+  const scaleX = width / canvasWidth, scaleY = height / canvasHeight;
+  const projection = worldProjection(snapshot.world, canvasWidth, canvasHeight, view);
   let picked = null;
   let nearest = Infinity;
   for (const agent of snapshot.agents) {
     const uid = agentUid(agent);
     if (uid === null) continue;
-    const radius = Math.max(8, (agentRadius(agent) * projection.zoom + 5) * scale);
-    visitWorldCopies(agent.position, projection, radius, (px, py) => {
-      const distance = (x - px) ** 2 + (y - py) ** 2;
-      if (distance <= radius * radius && (distance < nearest
+    const radius = agentRadius(agent) * projection.zoom;
+    const pose = agentPose(agent, projection, radius);
+    const padding = Math.max(radius + 5, 8 / Math.min(scaleX, scaleY), pose?.tip ?? 0);
+    visitWorldCopies(agent.position, projection, padding, (px, py) => {
+      const dx = x / scaleX - px, dy = y / scaleY - py;
+      const distance = (dx * scaleX) ** 2 + (dy * scaleY) ** 2;
+      const along = pose && dx * pose.dx + dy * pose.dy;
+      const across = pose && Math.abs(dy * pose.dx - dx * pose.dy);
+      const hitsSpike = pose && along >= radius && along <= pose.tip
+        && across <= radius * 0.3 * (pose.tip - along) / (pose.tip - radius * 0.25);
+      if ((distance <= 64 || dx * dx + dy * dy <= (radius + 5) ** 2 || hitsSpike) && (distance < nearest
           || (distance === nearest && (picked === null || BigInt(uid) < BigInt(picked))))) {
         nearest = distance;
         picked = uid;
