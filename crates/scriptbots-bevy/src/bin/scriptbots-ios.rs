@@ -27,6 +27,11 @@ fn main() -> anyhow::Result<()> {
         .spawn(move || -> anyhow::Result<()> {
             let mut world = WorldState::new(ScriptBotsConfig {
                 persistence_interval: 0,
+                population_minimum: 20,
+                // In the mobile meadow, foraging funds births. The legacy
+                // time-driven policy can overwhelm a phone in a few minutes.
+                reproduction_rate_herbivore: 0.0,
+                reproduction_rate_carnivore: 0.0,
                 render: RenderSettings {
                     quality: Some(RenderQuality::Medium),
                     ..RenderSettings::default()

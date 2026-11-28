@@ -786,27 +786,44 @@ fn renderer_plugins(
 }
 
 #[cfg(target_os = "ios")]
+#[derive(Default, Resource)]
+struct IosSafeInsets {
+    horizontal: f32,
+    bottom: f32,
+}
+
+#[cfg(target_os = "ios")]
 fn sync_ios_viewport(
     _main_thread: bevy::ecs::system::NonSendMarker,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     mut resized: MessageWriter<bevy::window::WindowResized>,
+    mut insets: ResMut<IosSafeInsets>,
 ) {
     let Ok((entity, mut window)) = windows.single_mut() else {
         return;
     };
     let actual = bevy::winit::WINIT_WINDOWS.with_borrow(|windows| {
-        windows
-            .get_window(entity)
-            .map(|view| (view.inner_size(), view.scale_factor() as f32))
+        windows.get_window(entity).map(|view| {
+            (
+                view.outer_size(),
+                view.inner_size(),
+                view.scale_factor() as f32,
+            )
+        })
     });
-    let Some((size, scale)) = actual else {
+    let Some((size, safe_size, scale)) = actual else {
         return;
     };
-    if size.width == 0 || size.height == 0 {
+    if size.width == 0 || size.height == 0 || !scale.is_finite() || scale <= 0.0 {
         return;
     }
-    // UIKit can finish setting the landscape view before Bevy's window is
-    // registered to receive the initial resize. Use the actual safe area.
+    // Winit places touches in the full UIKit view. The camera and surface
+    // use the same dimensions. The HUD separately avoids the cutout.
+    let horizontal = size.width.saturating_sub(safe_size.width) as f32 / (2.0 * scale);
+    let bottom = size.height.saturating_sub(safe_size.height) as f32 / scale;
+    if insets.horizontal != horizontal || insets.bottom != bottom {
+        *insets = IosSafeInsets { horizontal, bottom };
+    }
     if window.resolution.base_scale_factor() != scale
         || window.physical_width() != size.width
         || window.physical_height() != size.height
@@ -1087,7 +1104,8 @@ pub fn run_renderer_with_view_control(
         native_view::install(&mut app, view_control);
     }
     #[cfg(target_os = "ios")]
-    app.add_systems(PreUpdate, sync_ios_viewport);
+    app.init_resource::<IosSafeInsets>()
+        .add_systems(PreUpdate, sync_ios_viewport);
 
     #[cfg(feature = "audio")]
     app.init_resource::<SoundscapePreferences>()
@@ -4389,6 +4407,7 @@ type HudScrollQuery<'w, 's> = Query<
 fn layout_hud_panels(
     windows: Query<&Window, With<PrimaryWindow>>,
     scale: Option<Res<UiScale>>,
+    #[cfg(target_os = "ios")] insets: Res<IosSafeInsets>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     state: Option<Res<SnapshotState>>,
     diagnostics: Option<Res<HudDiagnostics>>,
@@ -4405,7 +4424,14 @@ fn layout_hud_panels(
     }
     let width = window.width() / scale;
     let height = window.height() / scale;
-    let available_width = (width - 24.0).max(1.0);
+    #[cfg(target_os = "ios")]
+    let (edge, bottom) = (
+        12.0 + insets.horizontal / scale,
+        12.0 + insets.bottom / scale,
+    );
+    #[cfg(not(target_os = "ios"))]
+    let (edge, bottom) = (12.0, 12.0);
+    let available_width = (width - 2.0 * edge).max(1.0);
     let mut notice_height = 0.0_f32;
     for (computed, mut node) in &mut watermarks {
         let desired = Val::Px(available_width);
@@ -4420,7 +4446,7 @@ fn layout_hud_panels(
         } else {
             0.0
         };
-    let available_height = (height - top - 12.0).max(1.0);
+    let available_height = (height - top - bottom).max(1.0);
     let stacked = width
         < if cfg!(target_os = "ios") {
             600.0
@@ -4479,6 +4505,10 @@ fn layout_hud_panels(
             node.max_height = max_height;
         }
         if scene.is_some() {
+            #[cfg(target_os = "ios")]
+            if node.left != Val::Px(edge) {
+                node.left = Val::Px(edge);
+            }
             if node.top != Val::Px(top) {
                 node.top = Val::Px(top);
             }
@@ -4488,6 +4518,15 @@ fn layout_hud_panels(
                 } else {
                     Visibility::Hidden
                 };
+            }
+        }
+        #[cfg(target_os = "ios")]
+        if !is_scene {
+            if node.right != Val::Px(edge) {
+                node.right = Val::Px(edge);
+            }
+            if node.bottom != Val::Px(bottom) {
+                node.bottom = Val::Px(bottom);
             }
         }
     }

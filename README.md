@@ -31,8 +31,8 @@ not establish a general effect. Full native journey acceptance under
 ### Native iPhone and iPad build
 
 The iOS app runs the 3D Bevy field, creature inspector and Observatory on
-device in landscape. It uses the Rust simulation with the MLP brain family
-and keeps the run in memory. Tap a creature to inspect and follow it. Drag
+device in landscape. It uses the Rust simulation with the MLP brain family,
+food-funded reproduction, and an in-memory run. Tap a creature to inspect and follow it. Drag
 with one finger to orbit. Move two fingers together to pan or pinch to zoom.
 
 Build on an Apple Silicon Mac with Xcode and the repository's pinned Rust
