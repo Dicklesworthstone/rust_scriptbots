@@ -4,7 +4,7 @@
 // exercises reload and checkpoint validation through actual browser storage.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BrowserContinuationStore, BrowserRecoveryController, ContinuationStoreError, RemoteCommandRecoveryStore } from "../continuation-store.js";
+import { BrowserContinuationStore, BrowserRecoveryController, ContinuationStoreError, RemoteCommandRecoveryStore, pauseStoredContinuation } from "../continuation-store.js";
 import { RemoteStreamClient, REMOTE_CONTROL_RECOVERY_LIMITS } from "../remote.js";
 
 const SAVED_AT = "2026-11-06T00:00:00.000Z";
@@ -500,6 +500,46 @@ test("storage version refusal requests reload and upgrades preserve existing rec
 
 const source = (overrides = {}) => ({ sessionId: "340282366920938463463374607431768211455",
   scientificRevision: "9007199254740993", controlRevision: "21", configRevision: "5", tick: "9007199254740993", ...overrides });
+
+test("new manual saves retain the exact owner cut while old manual records remain readable", async () => {
+  const factory = new IndexedDbEvents(record()), store = new BrowserContinuationStore(8, factory);
+  const previous = await finishRead(store, factory);
+  assert.equal(Object.hasOwn(previous, "source"), false);
+  const identity = { ...source(), publicationRevision: "100" };
+  const save = store.save(new Blob(["cut"]), identity, SAVED_AT);
+  identity.controlRevision = "22";
+  const tx = await factory.nextTransaction();
+  tx.succeed();
+  tx.complete();
+  await save;
+  assert.deepEqual((await finishRead(store, factory)).source, source());
+  for (const bad of [null, source({ tick: "8" }), source({ sessionId: "01" })]) {
+    factory.stored = record({ tick: source().tick, source: bad });
+    await assert.rejects(finishRead(store, factory), codeIs("source"));
+  }
+});
+
+test("a restored checkpoint must match the saved cut before any pause command", () => {
+  const cut = source({ tick: "37" });
+  let paused = 0;
+  const owner = {
+    frame() { return { schema: "scriptbots.browser-frame.v1", snapshot: { tick: 37 }, identity: { ...cut } }; },
+    setSpeed(speed) { assert.equal(speed, 0); paused++; }
+  };
+  for (const schema of ["scriptbots.browser-continuation.v1", "scriptbots.browser-recovery.v1"]) {
+    for (const field of ["sessionId", "scientificRevision", "controlRevision", "configRevision"]) {
+      assert.throws(() => pauseStoredContinuation(owner, { schema, tick: "37", source: { ...cut,
+        [field]: String(BigInt(cut[field]) - 1n) } }), codeIs("source"));
+    }
+    assert.throws(() => pauseStoredContinuation(owner, { schema, tick: "38", source: cut }), codeIs("source"));
+  }
+  assert.equal(paused, 0, "rejected candidates received no command");
+  assert.throws(() => pauseStoredContinuation(owner, { schema: "scriptbots.browser-recovery.v1", tick: "37" }), codeIs("source"));
+  pauseStoredContinuation(owner, record({ tick: "37", source: cut }));
+  pauseStoredContinuation(owner, { schema: "scriptbots.browser-recovery.v1", tick: "37", source: cut });
+  pauseStoredContinuation(owner, record({ tick: "37" }));
+  assert.equal(paused, 3);
+});
 
 async function finishRecoveryRead(store, factory, options) {
   const read = store.readRecovery(options);

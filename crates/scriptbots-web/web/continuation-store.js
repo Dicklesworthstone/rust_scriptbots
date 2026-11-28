@@ -165,6 +165,21 @@ function sameSource(left, right) {
   return SOURCE_FIELDS.every((field) => left[field] === right[field]);
 }
 
+/** Pause only after checking the source restored from the bytes. The pause
+ * itself is an owner command and can advance the control revision. */
+export function pauseStoredContinuation(owner, record) {
+  const frame = owner.frame();
+  if (frame?.schema !== "scriptbots.browser-frame.v1" || !Number.isSafeInteger(frame.snapshot?.tick)
+      || frame.identity?.tick !== record.tick || String(frame.snapshot.tick) !== record.tick) {
+    throw new ContinuationStoreError("source", "Saved continuation tick does not match its checkpoint bytes.");
+  }
+  if ((record.schema === RECOVERY_SCHEMA || Object.hasOwn(record, "source"))
+      && !sameSource(recoverySource(record.source), recoverySource(frame.identity))) {
+    throw new ContinuationStoreError("source", "Saved continuation owner or revisions do not match its checkpoint bytes.");
+  }
+  owner.setSpeed(0);
+}
+
 export class ContinuationStoreError extends Error {
   constructor(code, message) {
     super(message);
@@ -246,6 +261,11 @@ export class BrowserContinuationStore {
     if (record.blob.size > this.#maxBytes) {
       throw new ContinuationStoreError("oversized", "The saved continuation exceeds the browser size limit.");
     }
+    if (schema === RECOVERY_SCHEMA || Object.hasOwn(record, "source")) {
+      if (recoverySource(record.source).tick !== record.tick) {
+        throw new ContinuationStoreError("source", "The saved tick differs from its owner observation.");
+      }
+    }
     return record;
   }
 
@@ -254,18 +274,19 @@ export class BrowserContinuationStore {
     return record === undefined ? null : this.#validate(record);
   }
 
-  async save(blob, tick, savedAt = new Date().toISOString()) {
-    const record = this.#validate({ schema: SCHEMA, tick, savedAt, blob });
+  async save(blob, tickOrIdentity, savedAt = new Date().toISOString()) {
+    // Earlier callers and saved slots carry only a tick. New browser saves
+    // retain the same exact source fields as automatic recovery.
+    const boundary = typeof tickOrIdentity === "object" && tickOrIdentity !== null
+      ? { tick: tickOrIdentity.tick, source: recoverySource(tickOrIdentity) }
+      : { tick: tickOrIdentity };
+    const record = this.#validate({ schema: SCHEMA, ...boundary, savedAt, blob });
     await this.#transaction("readwrite", (store, request) => request(store.put(record, SLOT)));
     return { tick: record.tick, savedAt: record.savedAt, byteLength: record.blob.size };
   }
 
   #validateRecovery(record) {
     this.#validate(record, RECOVERY_SCHEMA);
-    const source = recoverySource(record.source);
-    if (source.tick !== record.tick) {
-      throw new ContinuationStoreError("source", "The recovery tick differs from its owner observation.");
-    }
     if (Object.hasOwn(record, "writeToken")
         && (typeof record.writeToken !== "string" || !WRITE_TOKEN.test(record.writeToken))) {
       throw new ContinuationStoreError("metadata", "The saved recovery has an invalid write identity.");

@@ -161,9 +161,11 @@ const mockWasmModule = `
 
   export function checkpoint_byte_limit() { return 1024; }
   export function restore_checkpoint(bytes) {
-    if (![1, 9].includes(bytes.length) || bytes[0] !== 42) throw new Error("intentional checkpoint refusal");
-    const tick = bytes.length === 1 ? 37 : Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(1, true));
-    return createHandle("checkpoint", "sbw1.continuation", tick, owners.checkpointPreset || "mlp");
+    if (![1, 9, 17].includes(bytes.length) || bytes[0] !== 42) throw new Error("intentional checkpoint refusal");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const tick = bytes.length === 1 ? 37 : Number(view.getBigUint64(1, true));
+    const sessionId = bytes.length === 17 ? String(view.getBigUint64(9, true)) : null;
+    return createHandle("checkpoint", "sbw1.continuation", tick, owners.checkpointPreset || "mlp", 1, 200, sessionId);
   }
   export function world_checkpoint_byte_limit() { return 1024; }
   export function import_world_checkpoint(bytes) {
@@ -177,7 +179,7 @@ const mockWasmModule = `
     return structuredClone(value);
   }
 
-  function createHandle(kind, link, initialTick = 0, preset = "mlp", seed = 1, population = 200) {
+  function createHandle(kind, link, initialTick = 0, preset = "mlp", seed = 1, population = 200, restoredSessionId = null) {
     const failure = owners.nextFailure;
     owners.nextFailure = null;
     if (failure === "create") throw new Error("intentional create failure");
@@ -188,6 +190,7 @@ const mockWasmModule = `
     const record = { id: owners.records.length + 1, kind, preset, seed: String(seed), population, tick: initialTick,
       freeCalls: 0, driveCalls: 0, frameCalls: 0, narrativeReads: 0, permalinkCalls: 0, elapsed: 0, speed: 1,
       speedCalls: 0, stepCalls: 0, checkpointCalls: 0, fault: null, drainRemaining: 0, journalSettled: false };
+    record.sessionId = restoredSessionId ?? String(2000 + record.id);
     owners.records.push(record);
     let credit = 0;
     function check(stage) {
@@ -205,7 +208,7 @@ const mockWasmModule = `
       ownerStatus: failure === "owner_status_missing" ? undefined : function () {
         check("owner_status");
         return { schema: failure === "owner_status_schema" ? "unsupported" : "scriptbots.browser-owner-status.v1",
-          identity: { sessionId: String(2000 + record.id + (failure === "owner_status_foreign" ? 1 : 0)),
+          identity: { sessionId: failure === "owner_status_foreign" ? String(BigInt(record.sessionId) + 1n) : record.sessionId,
             publicationRevision: String(record.tick + 400), scientificRevision: String(record.tick + 100),
             controlRevision: "20", configRevision: "10", tick: String(record.tick) },
           lifecycle: "running", health: record.fault ? "faulted" : "healthy", blocker: null,
@@ -234,7 +237,7 @@ const mockWasmModule = `
       narrativePage(afterEvent, expectedSessionId) {
         check("narrative");
         record.narrativeReads += 1;
-        if (expectedSessionId !== String(2000 + record.id) || !["0", "1"].includes(afterEvent)) {
+        if (expectedSessionId !== record.sessionId || !["0", "1"].includes(afterEvent)) {
           throw new Error("narrative fixture refused a foreign session or cursor");
         }
         return { schema: "scriptbots.remote-frame.v2", kind: "events", identity: {
@@ -250,9 +253,11 @@ const mockWasmModule = `
         check("checkpoint");
         record.checkpointCalls += 1;
         if (record.fault) throw new Error("faulted fixture cannot checkpoint");
-        const bytes = new Uint8Array(9);
+        const bytes = new Uint8Array(17);
         bytes[0] = 42;
-        new DataView(bytes.buffer).setBigUint64(1, BigInt(record.tick), true);
+        const view = new DataView(bytes.buffer);
+        view.setBigUint64(1, BigInt(record.tick), true);
+        view.setBigUint64(9, BigInt(record.sessionId), true);
         return bytes;
       },
       worldCheckpoint() {
@@ -304,7 +309,7 @@ const mockWasmModule = `
         }
         const snapshot = this.snapshot();
         return { schema: "scriptbots.browser-frame.v1", snapshot, identity: {
-          sessionId: String(2000 + record.id), publicationRevision: String(snapshot.tick + 400),
+          sessionId: record.sessionId, publicationRevision: String(snapshot.tick + 400),
           scientificRevision: String(snapshot.tick + 100), controlRevision: "20",
           configRevision: "10", tick: String(snapshot.tick + (failure === "identity" ? 1 : 0))
         } };
@@ -367,7 +372,7 @@ async function runOwnerLifecycleCases(page, context) {
   const activeOwner = (value) => {
     const live = value.records.filter((owner) => owner.freeCalls === 0);
     if (live.length !== 1 || value.records.some((owner) => owner.freeCalls > 1)
-        || value.session !== String(2000 + live[0].id)
+        || value.session !== live[0].sessionId
         || value.pendingFrames !== 1 || value.maximumFrames !== 1) {
       throw new Error(`Expected one live, presented owner: ${JSON.stringify(value)}`);
     }
@@ -1046,10 +1051,18 @@ async function runOwnerLifecycleCases(page, context) {
   });
 
   const storedRefusals = [];
-  for (const defect of ["tick", "corrupt", "oversized", "version"]) {
+  for (const defect of ["tick", "same-tick swap", "corrupt", "oversized", "version"]) {
     await page.evaluate(async (defect) => {
       const record = { ...window.__storedGoodRecord };
-      if (defect === "tick") record.tick = String(BigInt(record.tick) + 1n);
+      if (defect === "tick") {
+        delete record.source; // Legacy tick-only saves still verify their bytes.
+        record.tick = String(BigInt(record.tick) + 1n);
+      }
+      if (defect === "same-tick swap") {
+        const bytes = await record.blob.arrayBuffer();
+        new DataView(bytes).setBigUint64(9, BigInt(record.source.sessionId) + 1n, true);
+        record.blob = new Blob([bytes]);
+      }
       if (defect === "corrupt") record.blob = new Blob([new Uint8Array([0])]);
       if (defect === "oversized") record.blob = new Blob([new Uint8Array(1025)]);
       if (defect === "version") record.schema = "scriptbots.browser-continuation.v999";
@@ -1066,9 +1079,10 @@ async function runOwnerLifecycleCases(page, context) {
     const reads = await page.evaluate(() => { window.__restoreBlobRead(); return window.__storedReadCount; });
     const candidates = after.records.slice(before.records.length);
     if (activeOwner(after).id !== activeOwner(before).id || activeOwner(after).tick !== activeOwner(before).tick
-        || candidates.length !== (defect === "tick" ? 1 : 0) || candidates.some((owner) => owner.freeCalls !== 1)
+        || candidates.length !== (["tick", "same-tick swap"].includes(defect) ? 1 : 0)
+        || candidates.some((owner) => owner.freeCalls !== 1 || owner.speedCalls !== 0)
         || after.pendingTimers !== 1 || after.maximumTimers !== 1
-        || reads !== (["tick", "corrupt"].includes(defect) ? 1 : 0)) {
+        || reads !== (["tick", "same-tick swap", "corrupt"].includes(defect) ? 1 : 0)) {
       throw new Error(`Stored ${defect} did not preserve the owner or byte-allocation boundary`);
     }
     storedRefusals.push({ defect, reads, candidates: candidates.length, message });
@@ -1186,7 +1200,7 @@ async function runOwnerLifecycleCases(page, context) {
       byteTick: String(new DataView(bytes.buffer).getBigUint64(1, true)), byteTag: bytes[0] };
   });
   if (firstRecovery.tick !== String(recoveryOwner.tick) || firstRecovery.byteTick !== firstRecovery.tick
-      || firstRecovery.byteTag !== 42 || firstRecovery.source.sessionId !== String(2000 + recoveryOwner.id)
+      || firstRecovery.byteTag !== 42 || firstRecovery.source.sessionId !== recoveryOwner.sessionId
       || firstRecovery.manualTick !== "37" || activeOwner(await state()).tick !== recoveryOwner.tick) {
     throw new Error("Recovery saved a different owner cut, changed the manual slot, or advanced paused science");
   }
@@ -1237,9 +1251,11 @@ async function runOwnerLifecycleCases(page, context) {
     });
     const competingSave = (tick, observe = true) => competingPage.evaluate(async ({ tick, observe }) => {
       if (observe) await window.__competingStore.readRecovery();
-      const bytes = new Uint8Array(9);
+      const bytes = new Uint8Array(17);
       bytes[0] = 42;
-      new DataView(bytes.buffer).setBigUint64(1, BigInt(tick), true);
+      const view = new DataView(bytes.buffer);
+      view.setBigUint64(1, BigInt(tick), true);
+      view.setBigUint64(9, 9001n, true);
       try {
         await window.__competingStore.saveRecovery(new Blob([bytes]), { sessionId: "9001", tick,
           scientificRevision: String(BigInt(tick) + 100n), controlRevision: "20", configRevision: "10" });
@@ -1348,7 +1364,7 @@ async function runOwnerLifecycleCases(page, context) {
     await enableRecovery(true);
     await context.clock.runFor(32);
     await waitRecovery({ state: "enabled", tick: changedRecoveryTick });
-    if ((await sharedRecovery()).source.sessionId !== String(2000 + replacement.id)) {
+    if ((await sharedRecovery()).source.sessionId !== replacement.sessionId) {
       throw new Error("Fresh opt-in did not save the replacement owner");
     }
   } finally {
@@ -1444,7 +1460,7 @@ async function runOwnerLifecycleCases(page, context) {
   const narrativeText = await page.locator("#remote-events li").allTextContents();
   if (narrativeText.length !== 1 || narrativeText[0] !== `#1 · tick 0: <em>owner ${narrativeBefore.id} narrative fixture</em>`
       || await page.locator("#remote-events em").count() !== 0
-      || await page.getAttribute("#narrative-timeline", "data-session-id") !== String(2000 + narrativeBefore.id)) {
+      || await page.getAttribute("#narrative-timeline", "data-session-id") !== narrativeBefore.sessionId) {
     throw new Error("Local timeline did not consume exact canonical fixture prose as text for the active owner");
   }
   await context.clock.runFor(1_000);
@@ -1463,7 +1479,7 @@ async function runOwnerLifecycleCases(page, context) {
   const narrativeReplaced = activeOwner(await state());
   const replacementText = await page.locator("#remote-events li").allTextContents();
   if (replacementText.length !== 1 || replacementText[0] !== `#1 · tick 0: <em>owner ${narrativeReplaced.id} narrative fixture</em>`
-      || await page.getAttribute("#narrative-timeline", "data-session-id") !== String(2000 + narrativeReplaced.id)) {
+      || await page.getAttribute("#narrative-timeline", "data-session-id") !== narrativeReplaced.sessionId) {
     throw new Error("Timeline retained old-owner prose when a replacement reused event ordinal one");
   }
   observations.narrative = { evidence: "production DOM and JavaScript with explicit WASM double",
@@ -1719,7 +1735,7 @@ async function runRemoteScientificTransferCase(page, context, baseUrl, localFaul
       || live[0].tick !== checkpoint.tick || live[0].speed !== 0 || imported.speed !== "0"
       || imported.records[retained.id - 1].freeCalls !== 1
       || imported.records[retained.id - 1].driveCalls !== retained.driveCalls
-      || imported.closes !== 1 || imported.remote !== "local" || imported.session !== String(2000 + live[0].id)
+      || imported.closes !== 1 || imported.remote !== "local" || imported.session !== live[0].sessionId
       || imported.launchKind !== "scientific_checkpoint" || imported.timers !== 1 || imported.maximumTimers !== 1
       || !imported.localNoticeHidden
       || imported.sent.some((request) => !["subscribe", "stream_ack"].includes(request.command))
@@ -2119,7 +2135,7 @@ async function runTests() {
         const before = await page.evaluate(() => window.__ownerTest.records.find((owner) => !owner.freeCalls));
         await context.clock.runFor(64);
         const painted = await page.locator("#renderer-status").evaluate((el) => ({ ...el.dataset }));
-        if (painted.sessionId !== String(2000 + before.id) || BigInt(painted.snapshotTick) <= BigInt(before.tick)) {
+        if (painted.sessionId !== before.sessionId || BigInt(painted.snapshotTick) <= BigInt(before.tick)) {
           throw new Error(`${status} prevented the recipe owner from presenting a later tick`);
         }
         await context.clock.runFor(512);

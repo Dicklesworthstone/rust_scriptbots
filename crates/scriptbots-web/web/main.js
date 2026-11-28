@@ -3,7 +3,7 @@ import { CanvasRenderer } from "./renderers/canvas.js";
 import { WebGpuRenderer } from "./renderers/webgpu.js";
 import { environmentDescription } from "./renderers/environment.js";
 import { RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
-import { BrowserContinuationStore, BrowserRecoveryController, RemoteCommandRecoveryStore } from "./continuation-store.js";
+import { BrowserContinuationStore, BrowserRecoveryController, RemoteCommandRecoveryStore, pauseStoredContinuation } from "./continuation-store.js";
 import { InspectionController, pickAgent, renderInspector, renderInspectorSource,
   validateBrainInspection, renderBrainInspector, renderBrainSource } from "./inspector.js";
 import { GenomeInspectionController, renderGenomeInspector, renderGenomeSource } from "./genome.js";
@@ -540,7 +540,7 @@ document.getElementById("lab-checkpoint-local")?.addEventListener("click", async
     }
     // Restore and validate every candidate read before releasing the old local
     // owner or disconnecting the server. Rejection leaves both sources usable.
-    const installed = installContinuation(result.bytes, String(result.checkpoint.tick), true);
+    const installed = installContinuation(result.bytes, { expectedTick: String(result.checkpoint.tick), scientificCheckpoint: true });
     returnToLocalSimulation();
     worldCheckpointStatus.textContent = `Imported server checkpoint ${result.checkpoint.checkpoint_id} at tick ${installed.frame.identity.tick}; this new browser session is paused. The server continues independently; its commands, schedule and durable history are not transferred.`;
     document.getElementById("world-checkpoint-transfer").open = true;
@@ -2121,7 +2121,7 @@ function releaseSimulation(handle) {
   }
 }
 
-function replaceSimulation(next, { continuation = false, permalink = null, expectedTick = null, expectedBrainPreset = null, expectedLaunchKind = null } = {}) {
+function replaceSimulation(next, { continuation = false, permalink = null, expectedTick = null, storedRecord = null, expectedBrainPreset = null, expectedLaunchKind = null } = {}) {
   const nextSpeed = continuation ? 0 : speedMultiplier;
   let frame;
   let ownerStatus;
@@ -2131,7 +2131,8 @@ function replaceSimulation(next, { continuation = false, permalink = null, expec
   try {
     // All fallible owner reads happen before the active world, clock, or UI is
     // changed. Refusing a candidate must leave the previous owner usable.
-    next.setSpeed(document.hidden ? 0 : nextSpeed);
+    if (storedRecord) pauseStoredContinuation(next, storedRecord);
+    else next.setSpeed(document.hidden ? 0 : nextSpeed);
     frame = next.frame();
     validateFrameIdentity(frame);
     ownerStatus = readOwnerStatus(next, frame.identity.sessionId);
@@ -2557,9 +2558,9 @@ checkpointSaveButton?.addEventListener("click", () => {
   }
 });
 
-function installContinuation(bytes, expectedTick = null, scientificCheckpoint = false) {
+function installContinuation(bytes, { expectedTick = null, scientificCheckpoint = false, storedRecord = null } = {}) {
   const next = scientificCheckpoint ? wasm.import_world_checkpoint(bytes) : wasm.restore_checkpoint(bytes);
-  const installed = replaceSimulation(next, { continuation: true, expectedTick,
+  const installed = replaceSimulation(next, { continuation: true, expectedTick: storedRecord?.tick ?? expectedTick, storedRecord,
     expectedLaunchKind: scientificCheckpoint ? "scientific_checkpoint" : null });
   currentPermalink = null;
   if (permalinkInput) permalinkInput.value = "";
@@ -2619,7 +2620,7 @@ worldCheckpointImport?.addEventListener("change", async () => {
       worldCheckpointStatus.textContent = "Scientific import cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, null, true);
+    const installed = installContinuation(bytes, { scientificCheckpoint: true });
     worldCheckpointStatus.textContent = `Imported scientific state at tick ${installed.frame.identity.tick}; the new browser session is paused. Original host commands, scheduled changes and durable history are not continued.`;
   } catch (error) {
     worldCheckpointStatus.textContent = `Scientific import failed: ${error.message || error}`;
@@ -2736,7 +2737,7 @@ recoveryRestoreButton?.addEventListener("click", async () => {
       recoveryReadStatus = "Recovery restore cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, record.tick);
+    const installed = installContinuation(bytes, { storedRecord: record });
     recoveryReadStatus = `Restored recovery at tick ${installed.frame.identity.tick}; paused. Enable recovery explicitly for this restored world.`;
   } catch (error) {
     recoveryReadStatus = `Recovery restore failed: ${error.message || error}`;
@@ -2759,7 +2760,7 @@ browserSaveButton?.addEventListener("click", async () => {
     const frame = simHandle.frame();
     validateFrameIdentity(frame);
     const record = await browserContinuationStore.save(
-      new Blob([bytes], { type: "application/octet-stream" }), frame.identity.tick,
+      new Blob([bytes], { type: "application/octet-stream" }), frame.identity,
     );
     browserCheckpointStatus.textContent = `Saved continuation in this browser: ${storedContinuationDescription(record)}.`
       + (generation !== simulationGeneration || remoteMode ? " The displayed world has since changed." : "");
@@ -2796,7 +2797,7 @@ browserRestoreButton?.addEventListener("click", async () => {
       browserCheckpointStatus.textContent = "Browser restore cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, record.tick);
+    const installed = installContinuation(bytes, { storedRecord: record });
     browserCheckpointStatus.textContent = `Restored browser continuation at tick ${installed.frame.identity.tick}; paused.`;
   } catch (error) {
     browserCheckpointStatus.textContent = `Browser restore failed: ${error.message || error}`;
