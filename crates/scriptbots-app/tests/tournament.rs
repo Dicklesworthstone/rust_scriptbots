@@ -5,9 +5,10 @@
 //! qualifier that can never be lost, and the null-tournament bias probe.
 
 use scriptbots_app::tournament::{
-    EloRating, FamilyScore, MatchOutcome, MatchResult, OrderPolicy, RatingAxis, RatingError,
-    RatingOptions, TournamentError, TournamentHarness, TournamentSpec, enforce_no_config_drift,
-    plan, rate_reports, run_match, run_tournament, run_tournament_with_jobs,
+    EloRating, FamilyScore, MatchOutcome, MatchResult, OrderPolicy, PreparedTournament, RatingAxis,
+    RatingError, RatingOptions, TournamentError, TournamentHarness, TournamentSpec,
+    enforce_no_config_drift, plan, rate_reports, run_match, run_tournament,
+    run_tournament_with_jobs,
 };
 use scriptbots_brain::BrainKind;
 use scriptbots_core::ScriptBotsConfig;
@@ -156,6 +157,159 @@ fn run_tournament_reproduces_identical_report_sets() {
             .all(|report| report.config_digest == first[0].config_digest),
         "every arm ran the same effective config"
     );
+}
+
+#[test]
+fn prepared_tournament_freezes_layer_contents_and_real_match_outcomes() {
+    let directory = tempfile::tempdir().expect("configuration directory");
+    let layer = directory.path().join("ecology.toml");
+    std::fs::write(&layer, "reproduction_energy_threshold = 0.0\n")
+        .expect("initial reproduction-disabled layer");
+    let mut spec = two_family_spec(1);
+    spec.seeds = vec![42, 137];
+    spec.config_layers.push(layer.clone());
+    let base = ScriptBotsConfig {
+        reproduction_cooldown: 1,
+        reproduction_attempt_interval: 0,
+        reproduction_attempt_chance: 1.0,
+        reproduction_energy_cost: 0.0,
+        reproduction_partner_chance: 0.0,
+        ..small_world()
+    };
+    let prepared = PreparedTournament::new(&spec, &base).expect("freeze original inputs");
+    assert_eq!(
+        prepared.config().reproduction_energy_threshold.to_bits(),
+        0.0_f32.to_bits()
+    );
+    let serial = prepared.run(1).expect("original independent worlds");
+    assert_eq!(serial.len(), 4, "two seeds by two order assignments");
+    assert!(serial.iter().all(|report| {
+        report
+            .outcome
+            .per_family
+            .values()
+            .all(|family| family.max_lineage_depth == 0)
+    }));
+
+    // A real file edit must affect only a new admission, not the second
+    // independent execution of an already prepared scientific protocol.
+    std::fs::write(&layer, "reproduction_energy_threshold = 0.1\n")
+        .expect("replace layer with reproduction-enabled ecology");
+    let parallel = prepared.run(2).expect("frozen inputs with two workers");
+    assert_eq!(serial.len(), parallel.len());
+    for ((first, repeated), expected_plan) in serial
+        .iter()
+        .zip(&parallel)
+        .zip(plan(&spec).expect("original match order"))
+    {
+        assert_eq!(first.plan, expected_plan);
+        assert_eq!(first.plan, repeated.plan);
+        assert_eq!(first.outcome, repeated.outcome);
+        assert_eq!(first.config_digest, repeated.config_digest);
+        assert_eq!(first.agents_final, repeated.agents_final);
+        assert_eq!(
+            first.initial_brain_source_scalars,
+            repeated.initial_brain_source_scalars
+        );
+        assert_eq!(
+            first.initial_genome_digests,
+            repeated.initial_genome_digests
+        );
+        assert_eq!(
+            first.initial_mutation_rates,
+            repeated.initial_mutation_rates
+        );
+    }
+
+    let fresh = PreparedTournament::new(&spec, &base).expect("admit changed ecology");
+    assert_eq!(
+        fresh.config().reproduction_energy_threshold.to_bits(),
+        0.1_f32.to_bits()
+    );
+    let changed = fresh.run(2).expect("new worlds consume the changed layer");
+    assert_eq!(changed.len(), serial.len());
+    for (original, changed) in serial.iter().zip(&changed) {
+        assert_eq!(original.plan, changed.plan);
+        assert_ne!(original.config_digest, changed.config_digest);
+        assert!(
+            changed
+                .outcome
+                .per_family
+                .values()
+                .any(|family| family.max_lineage_depth > 0),
+            "the changed layer must cause actual offspring, not merely a new label"
+        );
+    }
+}
+
+#[test]
+fn prepared_tournament_refuses_malformed_inputs_before_execution() {
+    let base = small_world();
+    let mut spec = two_family_spec(1);
+    spec.families[1] = MLP_A;
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::DuplicateFamilies { .. })
+    ));
+
+    let directory = tempfile::tempdir().expect("configuration directory");
+    let layer = directory.path().join("invalid.toml");
+    let mut spec = two_family_spec(1);
+    spec.config_layers.push(layer.clone());
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::ConfigLayer { .. })
+    ));
+    std::fs::write(&layer, "world_width = [").expect("malformed TOML");
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::ConfigLayer { .. })
+    ));
+    std::fs::write(&layer, "world_width = 0\n").expect("invalid world configuration");
+    let error = PreparedTournament::new(&spec, &base)
+        .expect_err("reject an invalid effective configuration at preparation");
+    assert!(matches!(
+        error,
+        TournamentError::UnbalancedOrders { ref reason }
+            if reason.contains("invalid tournament configuration")
+    ));
+}
+
+#[test]
+fn prepared_tournament_refuses_unavailable_families_before_execution() {
+    let base = small_world();
+    let mut spec = two_family_spec(1);
+    spec.families[1] = BrainKind::new("missing-adapter");
+    let error = PreparedTournament::new(&spec, &base)
+        .expect_err("an unknown family cannot enter an admitted tournament");
+    assert!(matches!(
+        error,
+        TournamentError::UnbalancedOrders { ref reason }
+            if reason.contains("missing-adapter") && reason.contains("no built-in adapter")
+    ));
+
+    #[cfg(not(feature = "brain-ft"))]
+    {
+        spec.families[1] = BrainKind::new("ft");
+        let error = PreparedTournament::new(&spec, &base)
+            .expect_err("Ft needs its compiled feature before admission");
+        assert!(matches!(
+            error,
+            TournamentError::UnavailableBrainFamily { ref family, ref reason }
+                if family == "ft" && reason.contains("brain-ft")
+        ));
+    }
+    #[cfg(not(feature = "neuro"))]
+    {
+        spec.families[1] = BrainKind::new("neuro");
+        let error = PreparedTournament::new(&spec, &base)
+            .expect_err("NeuroFlow needs its compiled feature before admission");
+        assert!(matches!(
+            error,
+            TournamentError::UnavailableBrainFamily { ref family, ref reason }
+                if family == "neuro" && reason.contains("neuro feature")
+        ));
+    }
 }
 
 #[test]

@@ -13,7 +13,8 @@ use std::{
 };
 
 pub use execution::{
-    MatchRunReport, enforce_no_config_drift, run_match, run_tournament, run_tournament_with_jobs,
+    MatchRunReport, PreparedTournament, enforce_no_config_drift, run_match, run_tournament,
+    run_tournament_with_jobs,
 };
 pub use leaderboard::{
     ExcludedRunRecord, ExclusionReason, LeaderboardCheckError, LeaderboardPipelineOutcome,
@@ -818,6 +819,109 @@ pub mod execution {
         pub initial_mutation_rates: BTreeMap<BrainKind, Vec<scriptbots_core::MutationRates>>,
     }
 
+    /// One admitted tournament with its plan and configuration files resolved once.
+    ///
+    /// Repeated executions start independent worlds from these same inputs. Editing
+    /// a configuration file after admission cannot change a later match or the
+    /// independent reproducibility pass.
+    #[derive(Debug, Clone)]
+    pub struct PreparedTournament {
+        pub(super) plans: Vec<MatchPlan>,
+        pub(super) config: ScriptBotsConfig,
+        pub(super) ticks: u64,
+        pub(super) closed: bool,
+    }
+
+    impl PreparedTournament {
+        /// Validate the plan and available families, and freeze the effective configuration.
+        pub fn new(
+            spec: &super::TournamentSpec,
+            base_config: &ScriptBotsConfig,
+        ) -> Result<Self, TournamentError> {
+            let plans = super::plan(spec)?;
+            let config = resolve_spec_config(spec, base_config)?;
+            config
+                .validate()
+                .map_err(|error| TournamentError::UnbalancedOrders {
+                    reason: format!("invalid tournament configuration: {error}"),
+                })?;
+            for family in &spec.families {
+                adapter_for(family.as_str(), &config)?;
+            }
+            Ok(Self {
+                plans,
+                config,
+                ticks: spec.ticks,
+                closed: spec.closed,
+            })
+        }
+
+        /// The resolved shared configuration, before each match's seed and closure policy.
+        #[must_use]
+        pub const fn config(&self) -> &ScriptBotsConfig {
+            &self.config
+        }
+
+        /// Execute fresh worlds from the frozen inputs and return results in plan order.
+        pub fn run(&self, jobs: usize) -> Result<Vec<MatchRunReport>, TournamentError> {
+            let worker_count = jobs
+                .max(1)
+                .min(self.plans.len())
+                .min(MAX_PARALLEL_MATCH_WORKERS);
+            let run = |match_plan: &MatchPlan| {
+                run_match(match_plan, self.ticks, self.closed, &self.config)
+            };
+            let reports = if worker_count == 1 {
+                self.plans.iter().map(run).collect::<Result<Vec<_>, _>>()?
+            } else {
+                let chunk_size = self.plans.len().div_ceil(worker_count);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for (worker_index, chunk) in self.plans.chunks(chunk_size).enumerate() {
+                        let run = &run;
+                        let handle = std::thread::Builder::new()
+                            .name(format!("scriptbots-tournament-{worker_index}"))
+                            .spawn_scoped(scope, move || {
+                                chunk
+                                    .iter()
+                                    .map(run)
+                                    .collect::<Result<Vec<_>, TournamentError>>()
+                            })
+                            .map_err(|error| TournamentError::UnbalancedOrders {
+                                reason: format!(
+                                    "spawning tournament worker {worker_index} failed: {error}"
+                                ),
+                            })?;
+                        handles.push(handle);
+                    }
+
+                    let mut ordered = Vec::with_capacity(self.plans.len());
+                    for handle in handles {
+                        let chunk =
+                            handle
+                                .join()
+                                .map_err(|_| TournamentError::UnbalancedOrders {
+                                    reason: "tournament worker panicked".to_owned(),
+                                })??;
+                        ordered.extend(chunk);
+                    }
+                    Ok::<Vec<MatchRunReport>, TournamentError>(ordered)
+                })?
+            };
+            enforce_no_config_drift(&reports)?;
+            if let Some(report) = reports.first() {
+                tracing::info!(
+                    target: "scriptbots::tournament",
+                    config_digest = report.config_digest,
+                    matches = reports.len(),
+                    jobs = worker_count,
+                    "tournament effective config verified across all arms"
+                );
+            }
+            Ok(reports)
+        }
+    }
+
     fn config_layer_error(path: &Path, reason: impl std::fmt::Display) -> TournamentError {
         TournamentError::ConfigLayer {
             path: path.to_path_buf(),
@@ -1508,65 +1612,7 @@ pub mod execution {
         base_config: &ScriptBotsConfig,
         jobs: usize,
     ) -> Result<Vec<MatchRunReport>, TournamentError> {
-        let plans = super::plan(spec)?;
-        let effective_config = resolve_spec_config(spec, base_config)?;
-        for family in &spec.families {
-            adapter_for(family.as_str(), &effective_config)?;
-        }
-        let worker_count = jobs.max(1).min(plans.len()).min(MAX_PARALLEL_MATCH_WORKERS);
-        let reports = if worker_count == 1 {
-            plans
-                .iter()
-                .map(|match_plan| run_match(match_plan, spec.ticks, spec.closed, &effective_config))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let chunk_size = plans.len().div_ceil(worker_count);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for (worker_index, chunk) in plans.chunks(chunk_size).enumerate() {
-                    let config = &effective_config;
-                    let handle = std::thread::Builder::new()
-                        .name(format!("scriptbots-tournament-{worker_index}"))
-                        .spawn_scoped(scope, move || {
-                            chunk
-                                .iter()
-                                .map(|match_plan| {
-                                    run_match(match_plan, spec.ticks, spec.closed, config)
-                                })
-                                .collect::<Result<Vec<_>, TournamentError>>()
-                        })
-                        .map_err(|error| TournamentError::UnbalancedOrders {
-                            reason: format!(
-                                "spawning tournament worker {worker_index} failed: {error}"
-                            ),
-                        })?;
-                    handles.push(handle);
-                }
-
-                let mut ordered = Vec::with_capacity(plans.len());
-                for handle in handles {
-                    let chunk =
-                        handle
-                            .join()
-                            .map_err(|_| TournamentError::UnbalancedOrders {
-                                reason: "tournament worker panicked".to_owned(),
-                            })??;
-                    ordered.extend(chunk);
-                }
-                Ok::<Vec<MatchRunReport>, TournamentError>(ordered)
-            })?
-        };
-        enforce_no_config_drift(&reports)?;
-        if let Some(report) = reports.first() {
-            tracing::info!(
-                target: "scriptbots::tournament",
-                config_digest = report.config_digest,
-                matches = reports.len(),
-                jobs = worker_count,
-                "tournament effective config verified across all arms"
-            );
-        }
-        Ok(reports)
+        PreparedTournament::new(spec, base_config)?.run(jobs)
     }
 
     /// Reject any cross-arm effective-config drift.
@@ -3104,7 +3150,7 @@ pub mod leaderboard {
     use super::{
         FamilyOutcome, MatchId, MatchOutcome, MatchRunReport, OrderPolicy, RatingAxis,
         RatingOptions, RatingTable, TournamentError, TournamentSpec,
-        execution::run_tournament_with_jobs,
+        execution::PreparedTournament,
         rating::{format_interval, rate_tournament},
     };
     use crate::BuildProvenanceV0;
@@ -4414,8 +4460,8 @@ pub mod leaderboard {
             effective_base_config.reproduction_partner_chance = 0.0;
         }
 
-        let mut digest_config =
-            super::execution::resolve_spec_config(&runtime_spec, &effective_base_config)?;
+        let prepared = PreparedTournament::new(&runtime_spec, &effective_base_config)?;
+        let mut digest_config = prepared.config().clone();
         digest_config.rng_seed = None;
         digest_config.closed = runtime_spec.closed;
         let expected_config_digest = blake3::hash(
@@ -4452,7 +4498,7 @@ pub mod leaderboard {
             "starting tournament leaderboard execution"
         );
 
-        let reports = run_tournament_with_jobs(&runtime_spec, &effective_base_config, jobs)?;
+        let reports = prepared.run(jobs)?;
         super::enforce_no_config_drift(&reports)?;
 
         let config_digest = reports
@@ -4554,8 +4600,7 @@ pub mod leaderboard {
                 target: "scriptbots::tournament::leaderboard",
                 "running second pass to verify byte-level reproducibility gate"
             );
-            let reports_rerun =
-                run_tournament_with_jobs(&runtime_spec, &effective_base_config, jobs)?;
+            let reports_rerun = prepared.run(jobs)?;
             super::enforce_no_config_drift(&reports_rerun)?;
             let rows_rerun = reports_to_result_rows(
                 &reports_rerun,
