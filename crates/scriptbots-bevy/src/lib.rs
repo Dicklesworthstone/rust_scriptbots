@@ -48,7 +48,7 @@ use bevy::shader::ShaderRef;
 use bevy::ui::{
     BorderColor, BorderRadius, FocusPolicy, ScrollPosition, UiGlobalTransform, UiScale,
 };
-use bevy::window::{PresentMode, PrimaryWindow, WindowPlugin, WindowRef};
+use bevy::window::{PresentMode, PrimaryWindow, WindowEvent, WindowPlugin, WindowRef};
 use bevy_mesh::{Indices, Mesh};
 use bevy_post_process::auto_exposure::{AutoExposure, AutoExposurePlugin};
 use bevy_post_process::bloom::Bloom;
@@ -3734,6 +3734,8 @@ struct CameraRig {
     distance_smoothed: f32,
     pan: Vec2,
     pan_velocity: Vec2,
+    pointer_pan: Vec2,
+    pointer_dolly: f64,
     // World-space anchor for manual panning; never refreshed by agent motion.
     free_focus: Option<Vec2>,
     focus_smoothed: Vec2,
@@ -3761,6 +3763,8 @@ impl Default for CameraRig {
             distance_smoothed: 2200.0,
             pan: Vec2::ZERO,
             pan_velocity: Vec2::ZERO,
+            pointer_pan: Vec2::ZERO,
+            pointer_dolly: 0.0,
             free_focus: None,
             focus_smoothed: Vec2::ZERO,
             framing_offset: Vec2::ZERO,
@@ -16027,19 +16031,41 @@ mod quality_tier_consumer_tests {
             "a foreign press cannot release here"
         );
 
-        button(&mut app, window_id, ButtonState::Pressed);
-        app.world_mut()
-            .get_mut::<Window>(window_id)
-            .unwrap()
-            .set_cursor_position(Some(center + Vec2::new(82.0, 43.0)));
+        app.init_resource::<Messages<WindowEvent>>();
+        let moved = |position| {
+            WindowEvent::CursorMoved(bevy::window::CursorMoved {
+                window: window_id,
+                position,
+                delta: None,
+            })
+        };
+        let press_state = |state| {
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                window: window_id,
+                button: MouseButton::Left,
+                state,
+            })
+        };
+        for event in [
+            moved(center),
+            press_state(ButtonState::Pressed),
+            moved(center + Vec2::new(82.0, 43.0)),
+            press_state(ButtonState::Released),
+            moved(center),
+        ] {
+            app.world_mut().write_message(event);
+        }
         app.update();
-        button(&mut app, window_id, ButtonState::Released);
         assert!(app.world().resource::<CameraRig>().yaw < -0.6);
         assert!(calls.lock().unwrap().is_empty(), "a drag cannot select");
 
-        button(&mut app, window_id, ButtonState::Pressed);
+        app.world_mut()
+            .write_message(press_state(ButtonState::Pressed));
+        app.update();
         assert!(calls.lock().unwrap().is_empty());
-        button(&mut app, window_id, ButtonState::Released);
+        app.world_mut()
+            .write_message(press_state(ButtonState::Released));
+        app.update();
         assert_eq!(
             calls.lock().unwrap().len(),
             1,
@@ -22218,6 +22244,7 @@ fn camera_target_window(target: &RenderTarget, primary: Option<Entity>) -> Optio
 
 struct ScenePress {
     window: Entity,
+    drag: Option<CameraDrag>,
     start: Vec2,
     last: Vec2,
     pivot: Option<Vec3>,
@@ -22298,18 +22325,37 @@ fn orbit_about(rig: &mut CameraRig, snapshot: &WorldSnapshot, pivot: Vec3, delta
 fn drag_scene(
     held: &mut ScenePress,
     cursor: Vec2,
-    camera: Option<(&Camera, &GlobalTransform)>,
+    camera: Option<(&Camera, &GlobalTransform, Option<&Projection>)>,
     snapshot: Option<&WorldSnapshot>,
     precision: f32,
     rig: &mut CameraRig,
 ) {
+    if !held.dragged && (cursor - held.start).length_squared() < ORBIT_DRAG_PIXELS.powi(2) {
+        return;
+    }
     held.dragged = true;
     let delta = cursor - held.last;
     held.last = cursor;
     if delta == Vec2::ZERO || !delta.is_finite() {
         return;
     }
-    let (Some((camera, transform)), Some(snapshot)) = (camera, snapshot) else {
+    match held.drag {
+        Some(CameraDrag::Dolly) => {
+            rig.pointer_dolly -= f64::from(delta.y * precision) * 0.008;
+            return;
+        }
+        Some(CameraDrag::Pan(_)) => {
+            if let Some((camera, _, Some(Projection::Perspective(projection)))) = camera
+                && let Some(size) = camera.logical_viewport_size()
+            {
+                let translation = drag_pan(rig, projection, size.y, delta * precision);
+                rig.pointer_pan += translation;
+            }
+            return;
+        }
+        None => {}
+    }
+    let (Some((camera, transform, _)), Some(snapshot)) = (camera, snapshot) else {
         return;
     };
     let pivot = if let Some(pivot) = held.pivot {
@@ -22322,6 +22368,16 @@ fn drag_scene(
         return;
     };
     orbit_about(rig, snapshot, pivot, delta * precision);
+}
+
+fn drag_pan(rig: &CameraRig, projection: &PerspectiveProjection, height: f32, delta: Vec2) -> Vec2 {
+    let units = 2.0 * rig.distance_smoothed * (projection.fov * 0.5).tan() / height.max(1.0);
+    let (sin, cos) = rig.yaw.sin_cos();
+    let right = Vec2::new(sin, cos);
+    let toward_camera = Vec2::new(cos, -sin);
+    // Limit the ground projection close to the horizon.
+    let rise = rig.pitch.sin().abs().max(0.25);
+    -(right * delta.x + toward_camera * delta.y / rise) * units
 }
 
 fn pointer_precision(control: bool) -> f32 {
@@ -22377,10 +22433,13 @@ fn submit_creature_selection(
 
 fn handle_selection_input(
     (mut mouse_buttons, keys): (MessageReader<MouseButtonInput>, Res<ButtonInput<KeyCode>>),
+    ordered: Option<Res<Messages<WindowEvent>>>,
+    mut events: Local<bevy::ecs::message::MessageCursor<WindowEvent>>,
+    mut position: Local<Option<(Entity, Vec2)>>,
     mut press: Local<Option<ScenePress>>,
     modifiers: Option<Res<observatory::OShortcutInput>>,
     (windows, primary_window): (Query<&Window>, Query<Entity, With<PrimaryWindow>>),
-    camera_query: Query<(&Camera, &GlobalTransform), With<PrimaryCamera>>,
+    camera_query: Query<(&Camera, &GlobalTransform, Option<&Projection>), With<PrimaryCamera>>,
     (state, registry, display_poses): (
         Res<SnapshotState>,
         Option<Res<AgentRegistry>>,
@@ -22395,28 +22454,30 @@ fn handle_selection_input(
         Query<&Interaction, With<Node>>,
         Option<Res<HudPointerCapture>>,
     ),
+    hud_panels: Query<(&ComputedNode, &UiGlobalTransform, &Visibility), HudPanelFilter>,
     mut rig: ResMut<CameraRig>,
 ) {
     let camera_state = camera_query.single().ok();
-    let target_window = camera_state
-        .and_then(|(camera, _)| camera_target_window(&camera.target, primary_window.single().ok()));
-    // Drain button events even when a modal is open.
+    let target_window = camera_state.and_then(|(camera, _, _)| {
+        camera_target_window(&camera.target, primary_window.single().ok())
+    });
+    let window = target_window
+        .and_then(|id| windows.get(id).ok())
+        .filter(|window| window.focused);
     if !lab_workflows::world_controls_allowed(lab) || !observatory::world_input_allowed(observatory)
     {
         mouse_buttons.clear();
+        if let Some(ordered) = &ordered {
+            events.clear(ordered);
+        }
         *press = None;
+        *position = None;
         return;
     }
-    let on_hud = hud_pointer_captured(ui_interactions.iter())
-        || hud_capture.is_some_and(|capture| capture.0);
-    let cursor = target_window
-        .and_then(|id| windows.get(id).ok())
-        .filter(|window| window.focused)
-        .and_then(Window::cursor_position);
-    if press
-        .as_ref()
-        .is_some_and(|held| Some(held.window) != target_window)
-        || cursor.is_none()
+    if window.is_none()
+        || press
+            .as_ref()
+            .is_some_and(|held| Some(held.window) != target_window)
     {
         *press = None;
     }
@@ -22424,24 +22485,97 @@ fn handle_selection_input(
         || keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
         |raw| raw.modifiers().control_key(),
     );
+    let alt = modifiers.as_ref().map_or_else(
+        || keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]),
+        |raw| raw.modifiers().alt_key(),
+    );
     let precision = pointer_precision(control);
+    let final_cursor = window.and_then(Window::cursor_position);
+    let pointer_over_hud = hud_pointer_captured(ui_interactions.iter())
+        || hud_capture.is_some_and(|capture| capture.0);
+    let is_hud_at = |cursor: Vec2| {
+        let physical = cursor * window.map_or(1.0, Window::scale_factor);
+        hud_panels.iter().any(|(node, transform, visible)| {
+            *visible != Visibility::Hidden && node.contains_point(*transform, physical)
+        }) || (Some(cursor) == final_cursor && pointer_over_hud)
+    };
     let mut click = None;
-    for event in mouse_buttons.read() {
-        if Some(event.window) != target_window || event.button != MouseButton::Left {
-            continue;
+    let mut button =
+        |event: MouseButtonInput, cursor: Option<Vec2>, press: &mut Option<ScenePress>| {
+            if window.is_none() || Some(event.window) != target_window {
+                return;
+            }
+            let drag = match event.button {
+                MouseButton::Left => None,
+                MouseButton::Right if alt => Some(CameraDrag::Dolly),
+                MouseButton::Right | MouseButton::Middle => Some(CameraDrag::Pan(event.button)),
+                _ => return,
+            };
+            if event.state == ButtonState::Pressed && press.is_none() {
+                *press = cursor
+                    .filter(|cursor| !is_hud_at(*cursor))
+                    .map(|start| ScenePress {
+                        window: event.window,
+                        drag,
+                        start,
+                        last: start,
+                        pivot: None,
+                        dragged: false,
+                    });
+            }
+            if event.state == ButtonState::Released
+                && press.as_ref().is_some_and(|held| {
+                    event.button == held.drag.map_or(MouseButton::Left, CameraDrag::button)
+                })
+                && let Some(held) = press.take()
+                && held.drag.is_none()
+                && !held.dragged
+                && cursor.is_some_and(|cursor| !is_hud_at(cursor))
+            {
+                click = Some(held.start);
+            }
+        };
+    if let Some(ordered) = ordered {
+        // Separate button and motion readers lose the order within a single
+        // update. A fast drag must still move the camera before it releases.
+        mouse_buttons.clear();
+        for event in events.read(&ordered) {
+            match event {
+                WindowEvent::CursorMoved(moved) if Some(moved.window) == target_window => {
+                    *position = Some((moved.window, moved.position));
+                    if let Some(held) = press.as_mut() {
+                        drag_scene(
+                            held,
+                            moved.position,
+                            camera_state,
+                            state.latest.as_ref(),
+                            precision,
+                            &mut rig,
+                        );
+                    }
+                }
+                WindowEvent::MouseButtonInput(event) => {
+                    let cursor = position
+                        .as_ref()
+                        .filter(|(id, _)| *id == event.window)
+                        .map(|(_, cursor)| *cursor)
+                        .or(final_cursor);
+                    button(*event, cursor, &mut press);
+                }
+                WindowEvent::CursorLeft(left) if Some(left.window) == target_window => {
+                    *position = None;
+                }
+                WindowEvent::WindowFocused(focus)
+                    if Some(focus.window) == target_window && !focus.focused =>
+                {
+                    *position = None;
+                    *press = None;
+                }
+                _ => {}
+            }
         }
-        if event.state == ButtonState::Pressed {
-            *press = cursor.filter(|_| !on_hud).map(|start| ScenePress {
-                window: event.window,
-                start,
-                last: start,
-                pivot: None,
-                dragged: false,
-            });
-        }
-        if let (Some(held), Some(cursor)) = (press.as_mut(), cursor)
-            && (held.dragged || (cursor - held.start).length_squared() >= ORBIT_DRAG_PIXELS.powi(2))
-        {
+    } else {
+        if let (Some(held), Some(cursor)) = (press.as_mut(), final_cursor) {
             drag_scene(
                 held,
                 cursor,
@@ -22451,25 +22585,12 @@ fn handle_selection_input(
                 &mut rig,
             );
         }
-        if event.state == ButtonState::Released
-            && let Some(held) = press.take()
-            && !held.dragged
-            && !on_hud
+        for event in mouse_buttons
+            .read()
+            .filter(|event| event.button == MouseButton::Left)
         {
-            click = Some(held.start);
+            button(*event, final_cursor, &mut press);
         }
-    }
-    if let (Some(held), Some(cursor)) = (press.as_mut(), cursor)
-        && (held.dragged || (cursor - held.start).length_squared() >= ORBIT_DRAG_PIXELS.powi(2))
-    {
-        drag_scene(
-            held,
-            cursor,
-            camera_state,
-            state.latest.as_ref(),
-            precision,
-            &mut rig,
-        );
     }
     let Some(submitter) = submitter else {
         return;
@@ -22491,7 +22612,7 @@ fn handle_selection_input(
         return;
     }
 
-    let (Some(cursor_pos), Some(snapshot), Some((camera, transform))) =
+    let (Some(cursor_pos), Some(snapshot), Some((camera, transform, _))) =
         (click, state.latest.as_ref(), camera_state)
     else {
         return;
@@ -23540,7 +23661,10 @@ fn control_camera(
         Option<Res<observatory::PanelState>>,
         Option<Res<observatory::OShortcutInput>>,
     ),
-    buttons: Res<ButtonInput<MouseButton>>,
+    (buttons, ordered_pointer): (
+        Res<ButtonInput<MouseButton>>,
+        Option<Res<Messages<WindowEvent>>>,
+    ),
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse_motion: MessageReader<MouseMotion>,
     mut mouse_wheel: MessageReader<MouseWheel>,
@@ -23616,10 +23740,11 @@ fn control_camera(
             MouseScrollUnit::Pixel => f64::from(wheel.y) / pixels_per_line,
         })
         .sum();
-    if scroll_lines != 0.0 {
+    let pointer_dolly = std::mem::take(&mut rig.pointer_dolly);
+    if scroll_lines != 0.0 || pointer_dolly != 0.0 {
         zoom_camera(
             &mut rig,
-            scroll_lines * CAMERA_ZOOM_LOG_STEP * f64::from(precision),
+            scroll_lines * CAMERA_ZOOM_LOG_STEP * f64::from(precision) + pointer_dolly,
             min_distance,
         );
     }
@@ -23663,7 +23788,7 @@ fn control_camera(
     if !accepts_pointer || pointer_drag.is_some_and(|drag| !buttons.pressed(drag.button())) {
         *pointer_drag = None;
     }
-    if accepts_pointer && pointer_drag.is_none() && !pointer_over_hud {
+    if ordered_pointer.is_none() && accepts_pointer && pointer_drag.is_none() && !pointer_over_hud {
         *pointer_drag = if buttons.just_pressed(MouseButton::Middle) {
             Some(CameraDrag::Pan(MouseButton::Middle))
         } else if buttons.just_pressed(MouseButton::Right) {
@@ -23676,7 +23801,7 @@ fn control_camera(
             None
         };
     }
-    let mut pointer_pan = Vec2::ZERO;
+    let mut pointer_pan = std::mem::take(&mut rig.pointer_pan);
     if let Some(drag) = *pointer_drag {
         let delta: Vec2 = mouse_motion
             .read()
@@ -23692,15 +23817,7 @@ fn control_camera(
                 CameraDrag::Pan(_) => {
                     let height = window.map_or(1.0, |(_, window)| window.height().max(1.0));
                     if let Some(Projection::Perspective(projection)) = projection {
-                        let units =
-                            2.0 * rig.distance_smoothed * (projection.fov * 0.5).tan() / height;
-                        let (sin, cos) = rig.yaw.sin_cos();
-                        let right = Vec2::new(sin, cos);
-                        let toward_camera = Vec2::new(cos, -sin);
-                        // Drag the field with the cursor, limiting the ground
-                        // projection as the camera approaches the horizon.
-                        let rise = rig.pitch.sin().abs().max(0.25);
-                        pointer_pan = -(right * delta.x + toward_camera * delta.y / rise) * units;
+                        pointer_pan = drag_pan(&rig, projection, height, delta);
                     }
                 }
             }

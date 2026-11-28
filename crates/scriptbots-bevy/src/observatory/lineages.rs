@@ -108,6 +108,7 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                                     flex_grow: 1.0,
                                     flex_basis: Val::Px(0.0),
                                     flex_direction: FlexDirection::ColumnReverse,
+                                    height: Val::Percent(100.0),
                                     ..default()
                                 })
                                 .with_children(|stack| {
