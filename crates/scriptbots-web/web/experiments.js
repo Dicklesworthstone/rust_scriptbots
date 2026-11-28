@@ -15,6 +15,122 @@ const ZIP_CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
   return value >>> 0;
 });
 const errorText = (error) => String(error?.message || error || "Unknown experiment failure").slice(0, 1024);
+const MAX_PENDING_EXPERIMENT_OWNERS = 16;
+
+// One unresolved creation per observed owner. Full-width seeds in the saved
+// request are decimal strings; the original serializer restores their JSON
+// integer tokens (and the original key) before an explicit retry.
+class ExperimentAdmissions {
+  constructor(tabStorage) {
+    this.tabStorage = tabStorage;
+    this.pending = new Map();
+  }
+
+  select({ token, sessionId }) {
+    this.identity = JSON.stringify([token, sessionId]);
+    this.slot = null;
+    if (typeof token === "string" && token.length <= 2048 && !/[?#]/.test(token)) {
+      try {
+        const url = new URL(token);
+        if (["ws:", "wss:"].includes(url.protocol) && !url.username && !url.password && url.href === token) {
+          this.slot = "scriptbots.experiment-admission.v1:" + this.identity;
+        }
+      } catch { /* A source can still use an in-memory reference. */ }
+    }
+    return this.read();
+  }
+
+  read() {
+    const memory = this.pending.get(this.identity)?.prepared;
+    this.warning = "";
+    this.blocked = false;
+    this.observedRaw = undefined;
+    if (!this.tabStorage || !this.slot) {
+      if (memory && this.tabStorage) this.warning = "This endpoint's request is held in memory only.";
+      return memory;
+    }
+    let raw;
+    try { raw = this.tabStorage().getItem(this.slot); }
+    catch {
+      this.warning = "Tab storage is unavailable. Keep this page open to retain an unconfirmed request.";
+      return memory;
+    }
+    this.observedRaw = raw;
+    if (raw === null) return memory;
+    try {
+      // A canonical request is at most 64 KiB, plus the quoted seed tokens
+      // and source identity. Never parse an unbounded value from tab storage.
+      if (raw.length > EXPERIMENT_LIMITS.maxRequestBytes + 4096) throw new Error();
+      const [identity, request] = JSON.parse(raw);
+      const prepared = prepareExperimentRequest(request);
+      if (identity !== this.identity || this.encode(prepared) !== raw
+          || (memory && memory.body !== prepared.body)) throw new Error();
+      if (!this.capacityReached) this.pending.set(this.identity, { prepared, possiblySaved: true });
+      return prepared;
+    } catch {
+      this.blocked = true;
+      this.warning = "The saved experiment request is invalid or conflicts with the in-memory request. Inspect the host catalog before forgetting the reference.";
+      return memory;
+    }
+  }
+
+  encode(prepared) { return JSON.stringify([this.identity, prepared.request]); }
+
+  get capacityReached() {
+    return this.pending.size >= MAX_PENDING_EXPERIMENT_OWNERS && !this.pending.has(this.identity);
+  }
+
+  retain(prepared) {
+    const prior = this.read();
+    if (this.blocked || this.capacityReached || (prior && prior.body !== prepared.body)) return false;
+    const reference = this.pending.get(this.identity) ?? { prepared, possiblySaved: false };
+    this.pending.set(this.identity, reference);
+    if (this.tabStorage && this.slot && !this.warning) {
+      try {
+        const raw = this.encode(prepared);
+        reference.possiblySaved = true;
+        this.tabStorage().setItem(this.slot, raw);
+        this.observedRaw = raw;
+      } catch { this.warning = "This tab could not save the experiment request. Keep this page open to retry it."; }
+    } else if (this.tabStorage && !this.slot) this.warning = "This endpoint's request is held in memory only.";
+    return true;
+  }
+
+  release(prepared, forget = false) {
+    // A response can settle only its own original. Preserve a conflicting
+    // saved record until the operator explicitly forgets it.
+    if (this.tabStorage && this.slot) {
+      try {
+        const storage = this.tabStorage();
+        const raw = storage.getItem(this.slot);
+        if (forget && raw !== null && raw !== this.observedRaw) {
+          this.read();
+          this.blocked = true;
+          this.warning = "The saved request changed before it could be forgotten. Review the current reference first.";
+          return false;
+        }
+        if (raw !== null && !forget && this.encode(prepared) !== raw) {
+          this.pending.delete(this.identity);
+          this.read();
+          return;
+        }
+        if (raw !== null) storage.removeItem(this.slot);
+      } catch {
+        this.warning = "The tab could not confirm clearing the experiment reference. It may reappear after reload.";
+        // Only a freshly generated original for which no write was attempted
+        // can be explicitly forgotten while the storage API itself is failing.
+        if (forget && (this.blocked || this.pending.get(this.identity)?.possiblySaved !== false)) return false;
+        this.pending.delete(this.identity);
+        this.blocked = false;
+        return true;
+      }
+    }
+    this.pending.delete(this.identity);
+    this.blocked = false;
+    this.warning = "";
+    return true;
+  }
+}
 
 function freeze(value) {
   if (value && typeof value === "object") {
@@ -122,11 +238,12 @@ function verifyBundleIndex(files, inventory) {
 /** One in-flight operation and one exact uncertain creation request per observed source. */
 export class ExperimentController {
   constructor({ list, create, status, cancel, resume, retryFailed, compare, artifacts, download, onChange = () => {},
-    id = interventionRequestId, now = () => performance.now() }) {
+    id = interventionRequestId, now = () => performance.now(), tabStorage }) {
     this.services = { list, create, status, cancel, resume, retryFailed, compare, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
+    this.admissions = new ExperimentAdmissions(tabStorage);
     this.enabled = false;
     this.source = null;
     this.generation = 0;
@@ -153,9 +270,16 @@ export class ExperimentController {
   get busy() { return this.operation !== null; }
   get canOperate() { return this.enabled && this.source !== null && !this.busy; }
   get canSelect() { return this.canOperate && this.creation?.state !== "unconfirmed"; }
-  get canLaunch() { return this.canSelect; }
+  get canLaunch() { return this.canSelect && !this.admissions.blocked && !this.admissions.capacityReached; }
   get canRetry() { return this.canOperate && this.creation?.state === "unconfirmed"
-    && this.creation.sessionId === this.source.sessionId; }
+    && !this.admissions.blocked && !this.admissions.capacityReached && this.creation.sessionId === this.source.sessionId; }
+  get canForget() { return this.canOperate && (this.admissions.blocked || this.creation?.state === "unconfirmed"); }
+  get recoveryWarning() {
+    if (!this.source) return "";
+    return this.admissions.capacityReached
+      ? "This page is tracking 16 unresolved experiment requests. Reconnect to one of those owners to resolve or explicitly forget its request."
+      : this.admissions.warning;
+  }
   get canCancel() { return this.canOperate && ACTIVE.has(this.selected?.status); }
   get canResume() { return this.canOperate && this.selected !== null && experimentCanResume(this.selected); }
   get canRetryFailed() { return this.canOperate
@@ -206,6 +330,11 @@ export class ExperimentController {
       this.clear();
       this.source = { sessionId, token: sourceToken };
       if (replaced) this.notice = "The remote source changed. Prior experiments may still run on the previous host; its observations were cleared.";
+      const prepared = this.admissions.select(this.source);
+      if (prepared) {
+        this.creation = { prepared, sessionId, state: "unconfirmed" };
+        this.notice = "An experiment request for this owner is unconfirmed. Retry the original request to observe its admission.";
+      }
       this.emit();
     }
     this.poll();
@@ -305,9 +434,25 @@ export class ExperimentController {
     return this.submitCreation();
   }
 
+  forgetLaunch() {
+    if (!this.canForget) return;
+    if (this.admissions.release(this.creation?.prepared, true)) {
+      this.creation = null;
+      this.notice = "Experiment request forgotten in this tab. Check the host catalog for any batch it admitted.";
+    }
+    this.emit();
+  }
+
   submitCreation() {
     if (!this.canOperate || !this.creation) return Promise.resolve(null);
     const creation = this.creation;
+    if (!this.admissions.retain(creation.prepared)) {
+      const original = this.admissions.read();
+      this.creation = original ? { prepared: original, sessionId: creation.sessionId, state: "unconfirmed" } : null;
+      this.notice = "A different or invalid experiment reference was found before submission. The new request was not sent.";
+      this.emit();
+      return Promise.resolve(null);
+    }
     const priorUncertainty = creation.state === "unconfirmed";
     const request = copy({ sessionId: creation.sessionId, request: creation.prepared.request, body: creation.prepared.body });
     creation.state = "pending";
@@ -318,11 +463,13 @@ export class ExperimentController {
         this.acceptStatus(checked, checked.experiment_id, creation.prepared.request);
         creation.state = "observed";
         creation.experimentId = checked.experiment_id;
+        this.admissions.release(creation.prepared);
         this.page = null;
         this.cursor = null;
         this.runPageIndex = 0;
       }, (error) => {
         creation.state = !priorUncertainty && error?.admission === "not_admitted" ? "refused" : "unconfirmed";
+        if (creation.state === "refused") this.admissions.release(creation.prepared);
         return creation.state === "refused" ? "Experiment refused; correct the inputs before submitting again"
           : "Experiment admission unconfirmed; retry the unchanged request";
       });

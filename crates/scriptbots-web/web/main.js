@@ -214,6 +214,7 @@ if (experimentForm) initializeExperimentArmEditor(experimentForm);
 let experimentExportUrl = null;
 let experimentDownloadUrl = null;
 const experiments = new ExperimentController({
+  tabStorage: () => window.sessionStorage,
   list: (request, signal) => remoteClient.listExperiments({ ...request, signal }),
   create: (request, signal) => remoteClient.createExperiment(request, { signal }),
   status: (request, signal) => remoteClient.experimentStatus(request.experimentId, { sessionId: request.sessionId, signal }),
@@ -281,6 +282,7 @@ for (const [id, action] of [
   ["catalog-first", () => experiments.firstPage()],
   ["catalog-next", () => experiments.nextPage()],
   ["retry", () => experiments.retryLaunch()],
+  ["forget", () => experiments.forgetLaunch()],
   ["refresh", () => experiments.refreshStatus(true)],
   ["cancel", () => experiments.cancel()],
   ["resume", () => experiments.resume()],

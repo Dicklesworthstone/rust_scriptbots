@@ -416,7 +416,8 @@ export function renderExperimentLab(panel, controller) {
     refused: "The host refused admission. Review the reported reason before creating another request.",
     observed: "The host admission was observed" + (creation?.experimentId ? " for " + creation.experimentId : "") + ".",
   };
-  setText(panel, "admission", creation ? (admissionText[creation.state] || "Admission state unavailable.") : "No request has been submitted from this browser session.");
+  const admission = creation ? (admissionText[creation.state] || "Admission state unavailable.") : "No current request for this owner.";
+  setText(panel, "admission", [admission, controller.recoveryWarning].filter(Boolean).join(" "));
   setText(panel, "status", selected
     ? selected.experiment_id + " · " + selected.status + " · " + selected.completed_runs + "/" + selected.total_runs + " complete · " + selected.failed_runs + " failed · generation " + selected.generation + "."
     : "Choose or create an experiment to observe its runs.");
@@ -427,7 +428,7 @@ export function renderExperimentLab(panel, controller) {
   for (const [id, allowed] of [
     ["catalog-refresh", controller.canOperate], ["catalog-first", controller.canOperate && !!page && page.offset > 0],
     ["catalog-next", controller.canOperate && !!page?.has_more], ["launch", controller.canLaunch],
-    ["retry", controller.canRetry], ["refresh", controller.canOperate && !!selected],
+    ["retry", controller.canRetry], ["forget", controller.canForget], ["refresh", controller.canOperate && !!selected],
     ["cancel", controller.canCancel], ["resume", controller.canResume], ["compare", controller.canCompare],
     ["retry-failed", controller.canRetryFailed],
     ["artifact-run", controller.canOperate && controller.completedRuns.length > 0],

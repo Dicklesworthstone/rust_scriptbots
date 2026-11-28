@@ -94,7 +94,7 @@ function comparison(observed) {
   };
 }
 
-async function harness(page = catalog()) {
+async function harness(page = catalog(), { tabStorage, sessionId = SESSION, source = SOURCE } = {}) {
   const calls = { list: [], create: [], status: [], cancel: [], resume: [], retryFailed: [], compare: [], artifacts: [], download: [] };
   let clock = 0, sequence = 0;
   const services = {};
@@ -108,9 +108,9 @@ async function harness(page = catalog()) {
     return clone(page);
   };
   const controller = new ExperimentController({
-    ...services, id: () => "request-" + (++sequence), now: () => clock,
+    ...services, id: () => "request-" + (++sequence), now: () => clock, tabStorage,
   });
-  controller.observe({ identity: { sessionId: SESSION } }, SOURCE);
+  controller.observe({ identity: { sessionId } }, source);
   controller.setEnabled(true);
   await flush();
   return { controller, calls, advance: (milliseconds) => { clock += milliseconds; } };
@@ -124,6 +124,197 @@ async function launch(h, observed = status(), input = request()) {
 }
 
 const pair = { baselineVariant: "control", challengerVariant: "treatment", metric: "alive_agents" };
+
+function tabFixture() {
+  const data = new Map();
+  return { data, tabStorage: () => ({
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: (key) => data.delete(key),
+  }) };
+}
+
+test("a reload recovers the exact original request before a lost admission response", async () => {
+  const tab = tabFixture();
+  const before = await harness(catalog(), tab);
+  const form = request();
+  form.experiment_id = null; // Only the admitting server can determine the actual ID.
+  form.variants[1].interventions = [{ tick: 8, set: { food_growth_rate: 0.003 } }];
+  const submitting = before.controller.launch(form);
+  const first = before.calls.create[0];
+  assert.equal(tab.data.size, 1, "reference exists when the first POST is in flight");
+  form.seeds[0] = "4";
+  form.variants[1].interventions[0].set.food_growth_rate = 0.5;
+  first.reject(new Error("disconnected after the request was delivered"));
+  await submitting;
+
+  const reloaded = await harness(catalog(), tab);
+  assert.equal(reloaded.calls.create.length, 0);
+  assert.equal(reloaded.controller.selected, null, "a saved request cannot assert admission");
+  assert.equal(reloaded.controller.canLaunch, false);
+  assert.equal(reloaded.controller.canRetry, true);
+  const retry = reloaded.controller.retryLaunch();
+  const second = reloaded.calls.create[0];
+  assert.deepEqual(second.request, first.request, "body, full-width seeds, treatment and original key survive");
+  second.reject(new RemoteOwnerHttpError(409, "prior admission outcome unknown"));
+  assert.equal(await retry, null);
+  assert.equal(tab.data.size, 1, "a later refusal cannot settle the original admission");
+  const observed = reloaded.controller.retryLaunch();
+  reloaded.calls.create[1].resolve(status({ id: "owner-generated" }));
+  assert.ok(await observed);
+  assert.equal(reloaded.controller.selected.experiment_id, "owner-generated");
+  assert.equal(tab.data.size, 0, "verified admission retires the saved request");
+  const after = await harness(catalog(), tab);
+  assert.equal(after.controller.canRetry, false);
+  assert.equal(after.controller.canLaunch, true);
+});
+
+test("recovery is bound to both endpoint and owner session, including same-page reconnection", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  h.controller.reset("Endpoint changed");
+  original.resolve(status());
+  assert.equal(await pending, null);
+  const saved = [...tab.data.values()][0];
+  for (const [source, sessionId] of [[SOURCE, "42"], ["wss://another.example/ws", SESSION]]) {
+    const foreign = await harness(catalog(), { ...tab, source, sessionId });
+    assert.equal(foreign.controller.canRetry, false);
+    assert.equal(foreign.controller.creation, null);
+    assert.equal(await foreign.controller.retryLaunch(), null);
+    assert.equal(foreign.calls.create.length, 0);
+  }
+  h.controller.observe({ identity: { sessionId: SESSION } }, SOURCE);
+  h.controller.setEnabled(true);
+  await flush();
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.deepEqual([...tab.data.values()], [saved]);
+  h.controller.forgetLaunch();
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.calls.create.length, 1);
+  assert.equal(h.calls.cancel.length, 0);
+});
+
+test("malformed, swapped and oversized saved admissions refuse new work until explicitly forgotten", async () => {
+  const tab = tabFixture();
+  const original = await harness(catalog(), tab);
+  const submitting = original.controller.launch(request());
+  original.calls.create[0].reject(new Error("response lost"));
+  await submitting;
+  const [slot, valid] = [...tab.data][0];
+  for (const damaged of ["{", valid.replace(SOURCE, "wss://wrong.example/ws"),
+    valid.replace('"request-1"', '"request-1","extra":true'), "x".repeat(70000)]) {
+    tab.data.set(slot, damaged);
+    const h = await harness(catalog(), tab);
+    assert.equal(h.controller.canRetry, false);
+    assert.equal(h.controller.canLaunch, false);
+    assert.equal(h.controller.canForget, true);
+    assert.match(h.controller.recoveryWarning, /invalid or conflicts/);
+    assert.equal(await h.controller.launch(request()), null);
+    assert.equal(tab.data.get(slot), damaged);
+    h.controller.forgetLaunch();
+    assert.equal(tab.data.size, 0);
+    assert.equal(h.controller.canLaunch, true);
+    assert.equal(h.calls.create.length, 0);
+  }
+});
+
+test("a later controller cannot overwrite a new original that appeared after its last observation", async () => {
+  const tab = tabFixture();
+  const first = await harness(catalog(), tab);
+  const stale = await harness(catalog(), tab);
+  const pending = first.controller.launch(request());
+  const original = first.calls.create[0];
+  const saved = [...tab.data.values()][0];
+  assert.equal(await stale.controller.launch({ ...request(), description: "Different study" }), null);
+  assert.equal(stale.calls.create.length, 0);
+  assert.equal(stale.controller.creation.prepared.body, original.request.body);
+  assert.deepEqual([...tab.data.values()], [saved]);
+  original.reject(new RemoteOwnerHttpError(400, "definitively refused before admission"));
+  await pending;
+  assert.equal(tab.data.size, 0, "first definite refusal retires the reference");
+});
+
+test("restricted storage and private endpoints retain same-page retries without persisting private URLs", async () => {
+  const tab = tabFixture();
+  for (const options of [{ tabStorage: () => { throw new Error("denied"); }, source: SOURCE },
+    { ...tab, source: SOURCE + "?access=private" }, { ...tab, source: SOURCE + "#private" }]) {
+    const h = await harness(catalog(), options);
+    const pending = h.controller.launch(request());
+    const original = h.calls.create[0];
+    assert.match(h.controller.recoveryWarning, /memory only|storage is unavailable/);
+    h.controller.reset("Reconnecting");
+    original.reject(new Error("lost"));
+    await pending;
+    h.controller.observe({ identity: { sessionId: SESSION } }, options.source);
+    h.controller.setEnabled(true);
+    await flush();
+    assert.equal(h.controller.canRetry, true);
+    assert.equal(h.controller.creation.prepared.body, original.request.body);
+    assert.equal(tab.data.size, 0);
+    h.controller.forgetLaunch();
+    assert.equal(h.controller.canLaunch, true, "an explicit local forget still works with restricted storage");
+    assert.equal(h.calls.cancel.length, 0);
+  }
+});
+
+test("a failed explicit removal retains the original retry when its bytes may still be saved", async () => {
+  const tab = tabFixture();
+  let removable = false;
+  const tabStorage = () => {
+    const storage = tab.tabStorage();
+    return { ...storage, removeItem: (key) => {
+      if (!removable) throw new Error("storage permissions changed");
+      storage.removeItem(key);
+    } };
+  };
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("admission unknown"));
+  await pending;
+  const before = [...tab.data.values()];
+  h.controller.forgetLaunch();
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(h.controller.canRetry, true);
+  assert.match(h.controller.recoveryWarning, /could not confirm clearing/);
+  assert.deepEqual([...tab.data.values()], before);
+  removable = true;
+  h.controller.forgetLaunch();
+  assert.equal(h.controller.creation, null);
+  assert.equal(tab.data.size, 0);
+});
+
+test("the page refuses a seventeenth unresolved owner before POST and preserves the oldest request", async () => {
+  const h = await harness(catalog(), { source: SOURCE + "?private" });
+  const first = h.controller.source;
+  for (let i = 0; i < 16; i += 1) {
+    if (i) {
+      h.controller.observe({ identity: { sessionId: String(i) } }, first.token);
+      await flush();
+    }
+    const pending = h.controller.launch(request());
+    h.calls.create[i].reject(new Error("response lost"));
+    await pending;
+  }
+  h.controller.observe({ identity: { sessionId: "17" } }, first.token);
+  await flush();
+  assert.equal(h.controller.canLaunch, false);
+  assert.match(h.controller.recoveryWarning, /16 unresolved/);
+  assert.equal(await h.controller.launch(request()), null);
+  assert.equal(h.calls.create.length, 16);
+  h.controller.observe({ identity: { sessionId: first.sessionId } }, first.token);
+  await flush();
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, h.calls.create[0].request.body);
+  h.controller.forgetLaunch();
+  h.controller.observe({ identity: { sessionId: "17" } }, first.token);
+  await flush();
+  assert.equal(h.controller.canLaunch, true);
+});
 
 test("experiment observations preserve u128 sessions and refuse malformed replacements", async () => {
   const h = await harness();

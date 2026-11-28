@@ -375,14 +375,18 @@ initial overrides; it does not start from the current canvas or a checkpoint.
    an eligible stopped batch. Closing the panel stops browser reads and leaves
    the host's experiment lifecycle under its existing owner.
 
-If admission is uncertain, **Retry exact request** retains the original seed
-tokens, configuration, schedule and idempotency key. Editing the form does not
-alter that retry. Network actions require the same observed host session;
-the server refuses an old `X-ScriptBots-Session` before admitting or changing
-work. An endpoint or session change clears its observations rather than
-resubmitting the request to another host. After a reload or reconnect, page
-through **Retained experiments** and choose a batch to read its current status.
-Historical selection never launches or resumes scientific work.
+Before submitting, the tab saves the original seed tokens, configuration,
+schedule and idempotency key for the connected endpoint and owner session.
+After a reload, reconnect to that endpoint and session and select **Retry exact
+request** to resolve an unconfirmed admission. Form edits leave the saved
+request intact. A reload or a reconnect alone never submits a request.
+Restricted tab storage and endpoints with credentials, query strings or
+fragments support in-memory recovery for the current page only.
+
+Page through **Retained experiments** to inspect batches already admitted. A
+verified admission or definite first refusal clears its saved request. **Forget
+unconfirmed request in this tab** discards the local retry reference. A batch
+already admitted keeps running on its host.
 
 The panel shows at most 16 run records at once. A running world's displayed
 progress comes from its last observed published or recovered checkpoint and
