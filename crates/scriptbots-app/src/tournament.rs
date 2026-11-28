@@ -12,6 +12,8 @@ use std::{
     path::PathBuf,
 };
 
+mod resume;
+
 pub use execution::{
     MatchRunReport, PreparedTournament, enforce_no_config_drift, run_match, run_tournament,
     run_tournament_with_jobs,
@@ -71,7 +73,7 @@ pub enum OrderPolicy {
 pub struct MatchId(pub u64);
 
 /// One deterministic, auditable match assignment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchPlan {
     pub match_id: MatchId,
     /// Root spec seed this match derives from.
@@ -179,6 +181,8 @@ pub enum TournamentError {
     },
     #[error("tournament publication refused: {reason}")]
     Publication { reason: String },
+    #[error("tournament recovery refused at {path}: {reason}")]
+    Resume { path: PathBuf, reason: String },
     #[error("{reason}")]
     UnbalancedOrders { reason: String },
 }
@@ -808,12 +812,14 @@ pub mod execution {
     };
 
     /// A completed match plus the effective shared-config digest it ran under.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     pub struct MatchRunReport {
         pub outcome: MatchOutcome,
         pub config_digest: String,
         pub plan: super::MatchPlan,
         pub agents_final: BTreeMap<BrainKind, usize>,
+        /// All live agents, including open-world newcomers not attributed to an arm.
+        pub total_agents_final: usize,
         pub initial_brain_source_scalars: BTreeMap<BrainKind, usize>,
         pub initial_genome_digests: BTreeMap<BrainKind, String>,
         pub initial_mutation_rates: BTreeMap<BrainKind, Vec<scriptbots_core::MutationRates>>,
@@ -864,13 +870,23 @@ pub mod execution {
 
         /// Execute fresh worlds from the frozen inputs and return results in plan order.
         pub fn run(&self, jobs: usize) -> Result<Vec<MatchRunReport>, TournamentError> {
+            self.run_with(jobs, &|match_plan| {
+                run_match(match_plan, self.ticks, self.closed, &self.config)
+            })
+        }
+
+        pub(super) fn run_with<F>(
+            &self,
+            jobs: usize,
+            run: &F,
+        ) -> Result<Vec<MatchRunReport>, TournamentError>
+        where
+            F: Fn(&MatchPlan) -> Result<MatchRunReport, TournamentError> + Sync,
+        {
             let worker_count = jobs
                 .max(1)
                 .min(self.plans.len())
                 .min(MAX_PARALLEL_MATCH_WORKERS);
-            let run = |match_plan: &MatchPlan| {
-                run_match(match_plan, self.ticks, self.closed, &self.config)
-            };
             let reports = if worker_count == 1 {
                 self.plans.iter().map(run).collect::<Result<Vec<_>, _>>()?
             } else {
@@ -878,7 +894,6 @@ pub mod execution {
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(worker_count);
                     for (worker_index, chunk) in self.plans.chunks(chunk_size).enumerate() {
-                        let run = &run;
                         let handle = std::thread::Builder::new()
                             .name(format!("scriptbots-tournament-{worker_index}"))
                             .spawn_scoped(scope, move || {
@@ -1558,6 +1573,7 @@ pub mod execution {
             config_digest,
             plan: plan.clone(),
             agents_final: family_live,
+            total_agents_final: total_live,
             initial_brain_source_scalars,
             initial_genome_digests,
             initial_mutation_rates,
@@ -4412,6 +4428,7 @@ pub mod leaderboard {
         check_target: Option<&Path>,
         check_reproducibility: bool,
         jobs: usize,
+        resume_dir: Option<&Path>,
     ) -> Result<LeaderboardPipelineOutcome, TournamentError> {
         let runtime_spec = if is_smoke {
             spec_file.to_smoke_spec()?
@@ -4482,6 +4499,21 @@ pub mod leaderboard {
             reason: format!("executed protocol serialization failed: {error}"),
         })?;
         let protocol_digest = blake3::hash(&protocol_bytes).to_hex().to_string();
+        let journal = resume_dir
+            .map(|directory| {
+                super::resume::Journal::open(
+                    directory,
+                    &prepared,
+                    spec_file,
+                    &runtime_spec,
+                    build_provenance,
+                    &protocol_digest,
+                    &expected_config_digest,
+                    is_smoke,
+                    require_identical_rerun,
+                )
+            })
+            .transpose()?;
 
         tracing::info!(
             target: "scriptbots::tournament::leaderboard",
@@ -4498,7 +4530,10 @@ pub mod leaderboard {
             "starting tournament leaderboard execution"
         );
 
-        let reports = prepared.run(jobs)?;
+        let reports = match &journal {
+            Some(journal) => journal.run(&prepared, super::resume::Pass::Primary, jobs)?,
+            None => prepared.run(jobs)?,
+        };
         super::enforce_no_config_drift(&reports)?;
 
         let config_digest = reports
@@ -4600,7 +4635,12 @@ pub mod leaderboard {
                 target: "scriptbots::tournament::leaderboard",
                 "running second pass to verify byte-level reproducibility gate"
             );
-            let reports_rerun = prepared.run(jobs)?;
+            let reports_rerun = match &journal {
+                Some(journal) => {
+                    journal.run(&prepared, super::resume::Pass::Verification, jobs)?
+                }
+                None => prepared.run(jobs)?,
+            };
             super::enforce_no_config_drift(&reports_rerun)?;
             let rows_rerun = reports_to_result_rows(
                 &reports_rerun,
@@ -4776,6 +4816,12 @@ pub mod leaderboard {
         #[arg(long = "out")]
         pub out: Option<PathBuf>,
 
+        /// Keep completed matches and resume missing work with the same inputs and binary.
+        /// Primary and independent verification passes are retained separately;
+        /// an interrupted unfinished match restarts from its initial seed.
+        #[arg(long = "resume-dir")]
+        pub resume_dir: Option<PathBuf>,
+
         /// Check target markdown file (e.g. docs/leaderboard.md) to detect drift against committed table.
         #[arg(long = "check")]
         pub check: Option<PathBuf>,
@@ -4845,6 +4891,7 @@ pub mod leaderboard {
             args.check.as_deref(),
             args.check_reproducibility,
             args.jobs,
+            args.resume_dir.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -6424,6 +6471,7 @@ mod tests {
             None, // check_target
             true, // check_reproducibility
             2,    // jobs
+            None, // resume_dir
         )
         .expect("smoke leaderboard execution");
 
@@ -6528,6 +6576,7 @@ mod tests {
                 None,
                 false,
                 2,
+                None,
             ),
             Err(TournamentError::Publication { .. })
         ));
@@ -6692,6 +6741,7 @@ mod tests {
             None,
             true,
             1,
+            None,
         )
         .expect("3-family tournament with reproduction barrier must succeed");
 

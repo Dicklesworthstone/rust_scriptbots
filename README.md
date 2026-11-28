@@ -3187,6 +3187,45 @@ Unprovisioned controllers leave execution pending; workflow wiring does not prov
 that CI ran. The original wire-level control probe remains a separate CI job.
 This matrix covers bounded tournament smoke, not the full publication protocol.
 
+### Resuming an interrupted tournament
+
+Pass `--resume-dir` to retain each completed match before its worker starts the
+next one. For example, with an already built application:
+
+```bash
+target/release/scriptbots-app tournament \
+  --spec tournament/spec.toml --smoke --jobs 4 \
+  --resume-dir runs/tournament-smoke/progress \
+  --out runs/tournament-smoke
+```
+
+Run the same command again after an interruption. Completed matches are reused;
+each unfinished match restarts from its original seed. The primary execution
+and the independent reproducibility pass have separate records, so primary
+results cannot stand in for verification. Missing work may be completed with a
+different `--jobs` count while the result order remains the planned order.
+
+Recovery requires the original specification, resolved configuration, build
+identity and executable bytes. Changed inputs, an incompatible binary, malformed
+records or conflicting writer access produce an explicit recovery error before
+matches start. Use a new resume directory when intentionally changing the
+experiment. The existing full-publication provenance and reproducibility gates
+still apply.
+
+Progress records include their planned inputs and checksums and are published
+with synchronized temporary files and atomic renames. Interrupted temporary
+files are preserved but never used as completed results. Existing committed
+records are validated before reuse; recovery does not resume an in-progress
+simulation tick. Open-world survival shares retain the complete live population,
+including newcomers outside the named competition arms.
+
+The final output location may change between invocations. It may also share the
+resume directory or be a subdirectory: ordinary result artifacts are not
+progress records. The journal reserves `manifest.json`, `writer.lock`,
+`primary-*`, `verification-*` and `pending-*.json`; do not place other data under
+those names. Final JSONL, ratings and Markdown are regenerated from the complete
+ordered reports after the pipeline's existing checks.
+
 ### Comparing FtBrain with MLP
 
 The tournament runner accepts the versioned FtBrain family when the application

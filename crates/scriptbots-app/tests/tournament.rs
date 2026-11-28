@@ -39,6 +39,426 @@ fn two_family_spec(ticks: u64) -> TournamentSpec {
     }
 }
 
+mod recovery {
+    use super::small_world;
+    use scriptbots_app::{
+        BuildProvenanceV0,
+        tournament::{
+            LeaderboardPipelineOutcome, MatchRunReport, PreparedTournament, TournamentError,
+            TournamentSpecFile, execute_leaderboard_tournament, plan,
+        },
+    };
+    use scriptbots_brain::BrainKind;
+    use scriptbots_core::ScriptBotsConfig;
+    use std::{collections::BTreeMap, fs, path::Path, time::SystemTime};
+
+    type JournalSnapshot = BTreeMap<String, (Vec<u8>, SystemTime)>;
+
+    fn specification() -> TournamentSpecFile {
+        let mut spec =
+            TournamentSpecFile::from_toml_str(include_str!("../../../tournament/spec.toml"))
+                .expect("shipped tournament specification");
+        spec.apply_cli_overrides(Some("mlp,dwraon"), Some("17,29"), Some(2), Some(8))
+            .expect("bounded real two-family tournament");
+        spec.parameters = None;
+        spec
+    }
+
+    fn execute(
+        spec: &TournamentSpecFile,
+        config: &ScriptBotsConfig,
+        build: &BuildProvenanceV0,
+        jobs: usize,
+        journal: Option<&Path>,
+        output: Option<&Path>,
+    ) -> Result<LeaderboardPipelineOutcome, TournamentError> {
+        execute_leaderboard_tournament(
+            spec, None, true, config, build, output, None, true, jobs, journal,
+        )
+    }
+
+    fn assert_same_artifacts(
+        expected: &LeaderboardPipelineOutcome,
+        actual: &LeaderboardPipelineOutcome,
+    ) {
+        assert_eq!(actual.results_jsonl, expected.results_jsonl);
+        assert_eq!(actual.ratings_json, expected.ratings_json);
+        assert_eq!(actual.leaderboard_md, expected.leaderboard_md);
+        assert_eq!(actual.results_digest, expected.results_digest);
+        assert_eq!(actual.ratings_digest, expected.ratings_digest);
+        assert_eq!(actual.config_digest, expected.config_digest);
+        assert_eq!(actual.spec_digest, expected.spec_digest);
+        assert_eq!(actual.total_matches, expected.total_matches);
+        assert_eq!(actual.total_rows, expected.total_rows);
+        assert_eq!(actual.eligible_rows, expected.eligible_rows);
+        assert_eq!(actual.excluded_rows, expected.excluded_rows);
+    }
+
+    fn snapshot(directory: &Path) -> JournalSnapshot {
+        fs::read_dir(directory)
+            .expect("journal directory")
+            .filter_map(|entry| {
+                let entry = entry.expect("journal entry");
+                let name = entry.file_name().into_string().expect("UTF-8 journal name");
+                if name != "manifest.json"
+                    && !name.starts_with("primary-")
+                    && !name.starts_with("verification-")
+                {
+                    return None;
+                }
+                let bytes = fs::read(entry.path()).expect("committed journal bytes");
+                let modified = entry
+                    .metadata()
+                    .expect("committed record metadata")
+                    .modified()
+                    .expect("committed record modification time");
+                Some((name, (bytes, modified)))
+            })
+            .collect()
+    }
+
+    fn copy_selected(
+        records: &JournalSnapshot,
+        directory: &Path,
+        keep: impl Fn(&str) -> bool,
+    ) {
+        fs::create_dir(directory).expect("new recovery fixture directory");
+        for (name, (bytes, _)) in records {
+            if keep(name) {
+                fs::write(directory.join(name), bytes).expect("copy retained record");
+            }
+        }
+    }
+
+    fn assert_retained_records_unchanged(before: &JournalSnapshot, after: &JournalSnapshot) {
+        for (name, record) in before {
+            assert_eq!(
+                after.get(name),
+                Some(record),
+                "retained bytes and modification time changed for {name}"
+            );
+        }
+    }
+
+    fn assert_refused_before_output(
+        result: Result<LeaderboardPipelineOutcome, TournamentError>,
+        output: &Path,
+    ) -> TournamentError {
+        let error = result.expect_err("invalid retained state must stop the tournament");
+        assert!(matches!(&error, TournamentError::Resume { .. }), "{error}");
+        assert!(
+            !output.exists(),
+            "refused recovery published final artifacts"
+        );
+        error
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct RecordFixture {
+        schema: String,
+        journal_digest: String,
+        pass: String,
+        report: MatchRunReport,
+        checksum: String,
+    }
+
+    fn rewrite_report(path: &Path, mutate: impl FnOnce(&mut MatchRunReport)) {
+        let mut record: RecordFixture =
+            serde_json::from_slice(&fs::read(path).expect("original record"))
+                .expect("typed completed match");
+        mutate(&mut record.report);
+        let checksummed = serde_json::to_vec(&(
+            &record.schema,
+            &record.journal_digest,
+            &record.pass,
+            &record.report,
+        ))
+        .expect("canonical checksum input");
+        record.checksum = blake3::hash(&checksummed).to_hex().to_string();
+        fs::write(path, serde_json::to_vec(&record).expect("canonical record"))
+            .expect("write semantically invalid but checksummed fixture");
+    }
+
+    #[test]
+    fn complete_and_partial_journals_preserve_all_artifacts_across_worker_counts() {
+        let directory = tempfile::tempdir().expect("recovery fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let clean = execute(&spec, &config, &build, 1, None, None).expect("clean execution");
+        assert_eq!(clean.total_matches, 4);
+        let journal = directory.path().join("complete");
+        fs::create_dir(&journal).expect("journal sharing an existing output directory");
+        let notes = journal.join("notes.txt");
+        fs::write(&notes, b"Retain these experiment notes.\n").expect("unrelated output file");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), Some(&journal))
+            .expect("journal every real primary and verification match");
+        assert_same_artifacts(&clean, &first);
+        for (name, expected) in [
+            ("tournament_results.jsonl", clean.results_jsonl.as_bytes()),
+            ("ratings.json", clean.ratings_json.as_bytes()),
+            ("leaderboard.md", clean.leaderboard_md.as_bytes()),
+        ] {
+            assert_eq!(
+                fs::read(journal.join(name)).expect("published artifact"),
+                expected
+            );
+        }
+
+        let complete = snapshot(&journal);
+        assert_eq!(
+            complete.len(),
+            9,
+            "one manifest and two independent sets of four matches"
+        );
+        let nested_output = journal.join("artifacts");
+        let repeated = execute(
+            &spec,
+            &config,
+            &build,
+            1,
+            Some(&journal),
+            Some(&nested_output),
+        )
+        .expect("already complete journal with a different worker count");
+        assert_same_artifacts(&clean, &repeated);
+        let after_nested_output = execute(&spec, &config, &build, 3, Some(&journal), None)
+            .expect("a nested artifact directory must not become an unplanned match");
+        assert_same_artifacts(&clean, &after_nested_output);
+        assert_eq!(
+            fs::read(&notes).expect("preserved notes"),
+            b"Retain these experiment notes.\n"
+        );
+        assert_eq!(complete, snapshot(&journal));
+
+        let plans = plan(&spec.to_smoke_spec().expect("runtime smoke spec")).expect("match plan");
+        let last = plans.last().expect("last planned match").match_id.0;
+        let retained_primary = format!("primary-{last:016x}.json");
+        let retained_verification = format!("verification-{last:016x}.json");
+        for verification_started in [false, true] {
+            let partial = directory.path().join(if verification_started {
+                "partial-verification"
+            } else {
+                "partial-primary"
+            });
+            copy_selected(&complete, &partial, |name| {
+                name == "manifest.json"
+                    || name == retained_primary
+                    || (verification_started
+                        && (name.starts_with("primary-") || name == retained_verification))
+            });
+            // An interrupted writer's bytes are retained but can never stand in for
+            // a completed match, even when the pending JSON is truncated.
+            let pending = partial.join("pending-00000000000000000000000000000001.json");
+            fs::write(&pending, b"{\"report\":").expect("interrupted unpublished bytes");
+            let retained = snapshot(&partial);
+            let resumed = execute(&spec, &config, &build, 3, Some(&partial), None)
+                .expect("recover missing matches from a non-prefix subset");
+            assert_same_artifacts(&clean, &resumed);
+            let completed = snapshot(&partial);
+            assert_retained_records_unchanged(&retained, &completed);
+            assert_eq!(completed.len(), complete.len());
+            for (name, (bytes, _)) in &complete {
+                assert_eq!(&completed.get(name).expect("completed record").0, bytes);
+            }
+            assert_eq!(
+                fs::read(&pending).expect("preserved interrupted bytes"),
+                b"{\"report\":"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_or_misbound_records_are_refused_before_publication() {
+        let directory = tempfile::tempdir().expect("corruption fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 2, Some(&source), None).expect("valid source journal");
+        let complete = snapshot(&source);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        let verification = primary.replacen("primary-", "verification-", 1);
+
+        for corruption in [
+            "truncated",
+            "checksum",
+            "wrong-pass",
+            "missing-family",
+            "missing-manifest",
+            "unplanned",
+        ] {
+            let journal = directory.path().join(corruption);
+            copy_selected(&complete, &journal, |name| {
+                corruption != "missing-manifest" || name != "manifest.json"
+            });
+            match corruption {
+                "truncated" => {
+                    let bytes = &complete[primary].0;
+                    fs::write(journal.join(primary), &bytes[..bytes.len() / 2])
+                        .expect("truncated committed record");
+                }
+                "checksum" => {
+                    let mut record: RecordFixture =
+                        serde_json::from_slice(&complete[primary].0)
+                            .expect("valid typed completed match");
+                    let first_digit = if record.checksum.starts_with('0') {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    record.checksum.replace_range(..1, first_digit);
+                    fs::write(
+                        journal.join(primary),
+                        serde_json::to_vec(&record).expect("canonical record"),
+                    )
+                    .expect("well-formed record with the wrong checksum");
+                }
+                "wrong-pass" => {
+                    fs::write(journal.join(&verification), &complete[primary].0)
+                        .expect("primary record cannot satisfy independent verification");
+                }
+                "missing-family" => {
+                    rewrite_report(&journal.join(primary), |report| {
+                        let _ = report.initial_mutation_rates.remove(&BrainKind::new("mlp"));
+                    });
+                }
+                "unplanned" => {
+                    fs::write(journal.join("primary-unplanned.json"), &complete[primary].0)
+                        .expect("unplanned record");
+                }
+                "missing-manifest" => {}
+                _ => unreachable!(),
+            }
+            let output = directory.path().join(format!("output-{corruption}"));
+            let error = assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&journal), Some(&output)),
+                &output,
+            );
+            if corruption == "missing-family" {
+                assert!(error.to_string().contains("family matrix"), "{error}");
+            }
+            if corruption == "checksum" {
+                assert!(error.to_string().contains("checksum"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_protocol_configuration_and_build_cannot_reuse_completed_matches() {
+        let directory = tempfile::tempdir().expect("identity fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 1, Some(&source), None).expect("valid source journal");
+        let complete = snapshot(&source);
+        let mut changed_config = config.clone();
+        changed_config.world_width += changed_config.food_cell_size;
+        let mut changed_spec = spec.clone();
+        changed_spec
+            .apply_cli_overrides(None, None, Some(3), None)
+            .expect("different tick budget");
+        let mut changed_build = build.clone();
+        changed_build.lockfile_digest = "different-compiled-dependencies".to_owned();
+        for (name, next_spec, next_config, next_build) in [
+            ("config", &spec, &changed_config, &build),
+            ("protocol", &changed_spec, &config, &build),
+            ("build", &spec, &config, &changed_build),
+        ] {
+            let journal = directory.path().join(name);
+            copy_selected(&complete, &journal, |_| true);
+            let retained = snapshot(&journal);
+            let output = directory.path().join(format!("output-{name}"));
+            assert_refused_before_output(
+                execute(
+                    next_spec,
+                    next_config,
+                    next_build,
+                    2,
+                    Some(&journal),
+                    Some(&output),
+                ),
+                &output,
+            );
+            assert_eq!(retained, snapshot(&journal));
+        }
+    }
+
+    #[test]
+    fn open_world_recovery_keeps_unattributed_newcomers_in_population_denominators() {
+        let directory = tempfile::tempdir().expect("open-world recovery fixtures");
+        let mut spec = specification();
+        spec.apply_cli_overrides(Some("mlp-a,mlp-b"), None, None, None)
+            .expect("distinct arms sharing one registered brain family");
+        spec.tournament.closed = false;
+        spec.smoke.as_mut().expect("smoke settings").closed = false;
+        let config = ScriptBotsConfig {
+            population_minimum: 0,
+            population_spawn_interval: 1,
+            population_spawn_count: 2,
+            population_crossover_chance: 0.0,
+            reproduction_energy_threshold: 0.0,
+            reproduction_partner_chance: 0.0,
+            ..small_world()
+        };
+        let build = BuildProvenanceV0::current();
+        let runtime = spec.to_smoke_spec().expect("open-world runtime spec");
+        let reports = PreparedTournament::new(&runtime, &config)
+            .expect("admit open-world arms")
+            .run(1)
+            .expect("real injected newcomers");
+        for report in &reports {
+            let attributed = report.agents_final.values().sum::<usize>();
+            assert!(
+                attributed > 0 && attributed < report.total_agents_final,
+                "the fixture needs live founders and unattributed newcomers"
+            );
+            for family in &report.plan.spawn_order {
+                let live = report.agents_final.get(family).copied().unwrap_or(0);
+                let expected = live as f64 / report.total_agents_final as f64;
+                assert_eq!(
+                    report.outcome.per_family[family.as_str()].survival_share.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+        let clean = execute(&spec, &config, &build, 1, None, None).expect("open-world baseline");
+        let journal = directory.path().join("complete");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("open-world journal accepts its actual survival denominators");
+        assert_same_artifacts(&clean, &first);
+        let resumed = execute(&spec, &config, &build, 1, Some(&journal), None)
+            .expect("open-world completed matches resume");
+        assert_same_artifacts(&clean, &resumed);
+
+        let complete = snapshot(&journal);
+        let corrupted = directory.path().join("impossible-population");
+        copy_selected(&complete, &corrupted, |_| true);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        rewrite_report(&corrupted.join(primary), |report| {
+            report.total_agents_final = report
+                .agents_final
+                .values()
+                .sum::<usize>()
+                .checked_sub(1)
+                .expect("attributed founders remain alive");
+        });
+        let output = directory.path().join("refused-artifacts");
+        let error = assert_refused_before_output(
+            execute(&spec, &config, &build, 2, Some(&corrupted), Some(&output)),
+            &output,
+        );
+        assert!(error.to_string().contains("population"), "{error}");
+    }
+}
+
 #[test]
 fn matches_reproduce_byte_identical_outcomes() {
     let spec = two_family_spec(150);
@@ -207,6 +627,7 @@ fn prepared_tournament_freezes_layer_contents_and_real_match_outcomes() {
         assert_eq!(first.outcome, repeated.outcome);
         assert_eq!(first.config_digest, repeated.config_digest);
         assert_eq!(first.agents_final, repeated.agents_final);
+        assert_eq!(first.total_agents_final, repeated.total_agents_final);
         assert_eq!(
             first.initial_brain_source_scalars,
             repeated.initial_brain_source_scalars
@@ -650,11 +1071,10 @@ fn neuroflow_leaderboard_retains_configured_topology_and_equal_parameter_refusal
         .expect("explicit NeuroFlow CLI entry");
     let config = configured_neuro_world();
     let build = BuildProvenanceV0::current();
-    let constrained =
-        execute_leaderboard_tournament(&spec, None, true, &config, &build, None, None, true, 1)
-            .expect_err(
-                "the 200-cell profile cannot certify the configured NeuroFlow architecture",
-            );
+    let constrained = execute_leaderboard_tournament(
+        &spec, None, true, &config, &build, None, None, true, 1, None,
+    )
+    .expect_err("the 200-cell profile cannot certify the configured NeuroFlow architecture");
     assert!(matches!(
         constrained,
         TournamentError::Publication { reason }
@@ -664,9 +1084,10 @@ fn neuroflow_leaderboard_retains_configured_topology_and_equal_parameter_refusal
     // Explicitly compare different architectures without retaining an equal-cell-count claim.
     spec.parameters = None;
     spec.tournament.title = "Configured NeuroFlow architecture comparison".to_owned();
-    let outcome =
-        execute_leaderboard_tournament(&spec, None, true, &config, &build, None, None, true, 2)
-            .expect("configured NeuroFlow leaderboard with an independent identical rerun");
+    let outcome = execute_leaderboard_tournament(
+        &spec, None, true, &config, &build, None, None, true, 2, None,
+    )
+    .expect("configured NeuroFlow leaderboard with an independent identical rerun");
     assert_eq!(outcome.total_matches, 4);
     assert_eq!(outcome.eligible_rows, 8);
     assert_eq!(outcome.excluded_rows, 0);
@@ -844,6 +1265,7 @@ fn ft_leaderboard_carries_topology_provenance_and_keeps_profile_constraints() {
         None,
         true,
         1,
+        None,
     )
     .expect_err("the pinned 200-cell profile is not a dense Ft architecture");
     assert!(matches!(
@@ -868,6 +1290,7 @@ fn ft_leaderboard_carries_topology_provenance_and_keeps_profile_constraints() {
         None,
         true,
         2,
+        None,
     )
     .expect("complete real Ft leaderboard and repeated-execution check");
     assert_eq!(outcome.total_matches, 4);
