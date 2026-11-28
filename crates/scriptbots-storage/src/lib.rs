@@ -16717,43 +16717,58 @@ fn read_host_journal_events(
         let mut next = range.first;
         while events.len() < limit && range.contains(next) {
             let event = encode_journal_u64(next.get());
-            let metadata = connection.query_with_params(
-                "SELECT archive.journal_sequence, archive.payload_version,
-                        archive.payload_digest, length(CAST(archive.payload_json AS BLOB))
-                 FROM host_journal_batch_ledger AS ledger
-                 JOIN host_journal_archive AS archive
-                   ON archive.run_id = ledger.run_id
-                  AND archive.host_session_id = ledger.host_session_id
-                  AND archive.journal_sequence = ledger.journal_sequence
-                 WHERE ledger.run_id = ?1 AND ledger.host_session_id = ?2
-                   AND ledger.scientific_event_sequence = ?3 AND ledger.state = 'durable'",
+            // Point-seek the event index, then the archive primary key. On the pinned
+            // engine the ledger/archive join can scan the growing archive for every event.
+            let ledger = connection.query_with_params(
+                "SELECT journal_sequence FROM host_journal_batch_ledger
+                 WHERE run_id = ?1 AND host_session_id = ?2
+                   AND scientific_event_sequence = ?3 AND state = 'durable'",
                 &[
                     sqlite_run_id(run_id),
                     session.as_str().into(),
                     event.as_str().into(),
                 ],
             )?;
-            let [metadata] = metadata.as_slice() else {
+            let [row] = ledger.as_slice() else {
                 return Err(StorageError::InvalidData {
                     context: "host_journal_batch_ledger.scientific_event_sequence",
                     reason: format!(
                         "durable event {} has {} ledger rows",
                         next.get(),
-                        metadata.len()
+                        ledger.len()
                     ),
                 });
             };
-            let journal: String = decode(metadata, 0, "host_journal_archive.journal_sequence")?;
-            let payload_version: i64 = decode(metadata, 1, "host_journal_archive.payload_version")?;
+            let journal: String = decode(row, 0, "host_journal_batch_ledger.journal_sequence")?;
+            // Return the bytes only when they fit. Length and payload come from
+            // the same archive row, including for multibyte UTF-8 text.
+            let budget =
+                i64::try_from(remaining_bytes).map_err(|error| StorageError::InvalidData {
+                    context: "host_journal_reader.maximum_bytes",
+                    reason: error.to_string(),
+                })?;
+            let record = connection.query_row_with_params(
+                "SELECT payload_version, payload_digest, length(CAST(payload_json AS BLOB)),
+                        CASE WHEN length(CAST(payload_json AS BLOB)) <= ?4 THEN payload_json END
+                 FROM host_journal_archive
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+                &[
+                    sqlite_run_id(run_id),
+                    session.as_str().into(),
+                    journal.as_str().into(),
+                    budget.into(),
+                ],
+            )?;
+            let payload_version: i64 = decode(&record, 0, "host_journal_archive.payload_version")?;
             if payload_version != i64::from(HOST_JOURNAL_ARCHIVE_VERSION) {
                 return Err(StorageError::InvalidData {
                     context: "host_journal_archive.payload_version",
                     reason: unsupported_archive_version_reason(payload_version),
                 });
             }
-            let digest: String = decode(metadata, 2, "host_journal_archive.payload_digest")?;
+            let digest: String = decode(&record, 1, "host_journal_archive.payload_digest")?;
             let payload_bytes: i64 =
-                decode(metadata, 3, "host_journal_archive.payload_json.length")?;
+                decode(&record, 2, "host_journal_archive.payload_json.length")?;
             let payload_bytes =
                 usize::try_from(payload_bytes).map_err(|error| StorageError::InvalidData {
                     context: "host_journal_archive.payload_json",
@@ -16771,24 +16786,7 @@ fn read_host_journal_events(
                 }
                 break;
             }
-            let payload_row = connection.query_row_with_params(
-                "SELECT payload_json FROM host_journal_archive
-                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
-                   AND length(CAST(payload_json AS BLOB)) = ?4",
-                &[
-                    sqlite_run_id(run_id),
-                    session.as_str().into(),
-                    journal.as_str().into(),
-                    i64::try_from(payload_bytes)
-                        .map_err(|error| StorageError::InvalidData {
-                            context: "host_journal_archive.payload_json",
-                            reason: error.to_string(),
-                        })?
-                        .into(),
-                ],
-            )?;
-            let payload_json: String =
-                decode(&payload_row, 0, "host_journal_archive.payload_json")?;
+            let payload_json: String = decode(&record, 3, "host_journal_archive.payload_json")?;
             let batch_id = JournalBatchId::new(
                 session_id,
                 decode_journal_u64("host_journal_archive.journal_sequence", &journal)?,
@@ -31390,6 +31388,76 @@ mod tests {
         let recovered = journal_database_snapshot(&path);
         assert_complete_journal_prefix(&recovered, 1, 1);
         assert_eq!(recovered.tick_count, 1);
+    }
+
+    #[test]
+    fn durable_event_replay_honors_exact_archive_byte_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("durable-event-byte-budget");
+        let path = path.to_string_lossy();
+        let session = HostSessionId::new(0x705);
+        let (mut pipeline, mut core, mut frontend) = fault_test_host(&path, session);
+        let run_id = pipeline.run_id();
+        let mut clock = 0;
+        for command in [
+            HostCommand::SetSpeed(2.0),
+            HostCommand::Step,
+            HostCommand::Step,
+        ] {
+            let submitted = submit_fault_command(&mut frontend, &mut core, command, &mut clock);
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                submitted.command_id(),
+                &mut clock,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+        }
+        drop(frontend);
+        drop(core);
+        pipeline.shutdown()?;
+
+        let conn = Connection::open(&*path)?;
+        let encoded_session = encode_journal_u64(session.get());
+        let journal = conn
+            .query_row_with_params(
+                "SELECT journal_sequence FROM host_journal_batch_ledger
+             WHERE run_id = ?1 AND host_session_id = ?2
+               AND scientific_event_sequence = ?3 AND state = 'durable'",
+                &[
+                    sqlite_run_id(run_id),
+                    encoded_session.as_str().into(),
+                    encode_journal_u64(1).into(),
+                ],
+            )?
+            .get_typed::<String>(0)?;
+        assert!(decode_journal_u64("test.journal_sequence", &journal)? > 1);
+        let first = conn.query_row_with_params(
+            "SELECT length(CAST(payload_json AS BLOB)) FROM host_journal_archive
+             WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+            &[
+                sqlite_run_id(run_id),
+                encoded_session.as_str().into(),
+                journal.into(),
+            ],
+        )?;
+        let first_bytes = usize::try_from(first.get_typed::<i64>(0)?)?;
+        conn.close_without_checkpoint()?;
+        let lease = ExistingStorageLease::open(&path)?;
+        let range = EventSequenceRange {
+            first: EventSequence::new(1),
+            last: EventSequence::new(2),
+        };
+        let read =
+            |budget| read_host_journal_events(&path, &lease, run_id, session, range, 2, budget);
+        assert!(read(first_bytes - 1).is_err());
+        let first_page = read(first_bytes)?;
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].event.sequence, range.first);
+        let all = read(MAX_HOST_JOURNAL_ARCHIVE_BYTES)?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].event.sequence, range.last);
+        Ok(())
     }
 
     #[test]
