@@ -11220,6 +11220,7 @@ dependencies = [
  "blake3",
  "image",
  "naga 26.0.0",
+ "scriptbots-brain",
  "scriptbots-core",
  "scriptbots-runtime",
  "serde",

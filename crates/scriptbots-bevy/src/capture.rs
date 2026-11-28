@@ -31,7 +31,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::camera::prelude::*;
 use bevy::ecs::system::RunSystemOnce;
-use bevy::math::primitives::{Cone, Rectangle, Sphere};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{
@@ -2062,21 +2061,7 @@ fn setup_capture_resources(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    commands.insert_resource(AgentMeshes {
-        base_radius: 1.0,
-        body: meshes.add(crate::creature_body_mesh()),
-        stripe: meshes.add(crate::creature_stripe_mesh()),
-        mouth: meshes.add(crate::creature_mouth_mesh()),
-        wheel: meshes.add(crate::creature_wheel_mesh()),
-        joint: meshes.add(crate::creature_joint_mesh()),
-        spike: meshes.add(Mesh::from(Cone {
-            radius: 0.45,
-            height: 1.0,
-        })),
-        sphere: meshes.add(Mesh::from(Sphere::new(0.5))),
-        quad: meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))),
-        ring: meshes.add(crate::selection_ring_mesh()),
-    });
+    commands.insert_resource(AgentMeshes::build(&mut meshes));
     commands.insert_resource(TerrainChunkRegistry {
         chunk_size: crate::TERRAIN_CHUNK_SIZE,
         height_scale: crate::TERRAIN_HEIGHT_SCALE,

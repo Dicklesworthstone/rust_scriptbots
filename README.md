@@ -28,6 +28,27 @@ cut and its verified two-arm report. Its outcome describes one seed and does
 not establish a general effect. Full native journey acceptance under
 `bd-2z0.10.4` remains open.
 
+### Native iPhone and iPad build
+
+The iOS app runs the 3D Bevy field, creature inspector and Observatory on
+device in landscape. It uses the Rust simulation with the MLP brain family
+and keeps the run in memory. Tap a creature to inspect and follow it. Drag
+with one finger to orbit. Move two fingers together to pan or pinch to zoom.
+
+Build on an Apple Silicon Mac with Xcode and the repository's pinned Rust
+toolchain. Add the Apple targets with `rustup target add aarch64-apple-ios-sim
+aarch64-apple-ios`, then run the packaging script through the local DSR check
+with a fresh output path.
+
+```sh
+bash scripts/build_ios_app.sh simulator /absolute/output/ScriptBots.app
+```
+
+The `simulator` build is signed for local testing. Use `device` for the
+iPhone or iPad binary. Physical device installation requires signing and a
+provisioning profile from your Apple development team. Desktop Lab services,
+network control servers and durable run storage are outside this iOS build.
+
 ### Philosophy & purpose
 - **Why this exists**: ScriptBots is a minimalist artificial life laboratory. By rebuilding the original simulator with rigorously deterministic Rust systems, we can observe, measure, and reproduce emergent behavior at scale—without undefined behavior or global state muddying results.
 - **What we learn**: How simple sensory channels and local rules produce complex population dynamics—cooperation vs. predation, resource gradients shaping migration, lineage divergence under different mutation schedules, and the role of perception in survival.

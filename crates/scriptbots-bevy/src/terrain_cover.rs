@@ -27,7 +27,7 @@ pub(super) fn install(app: &mut App) {
 pub(super) struct Cover {
     input: Option<CoverInput>,
     revision: Option<u64>,
-    chunks: Vec<(Entity, Handle<Mesh>)>,
+    chunks: HashMap<UVec2, (Entity, Handle<Mesh>)>,
     material: Option<Handle<StandardMaterial>>,
     landscape: Option<Landscape>,
     landscape_cover: Option<(Entity, Handle<Mesh>)>,
@@ -78,7 +78,7 @@ impl Cover {
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
     ) {
-        for (_, mesh) in &self.chunks {
+        for (_, mesh) in self.chunks.values() {
             meshes.remove(mesh);
         }
         if let Some((_, mesh)) = self.landscape_cover.take() {
@@ -150,6 +150,20 @@ impl CoverInput {
             .map(|&d| flooded(d))
             .eq(terrain.water_depth.iter().map(|&d| flooded(d)))
     }
+
+    fn chunk_flood_changed(
+        &self,
+        terrain: &TerrainHeightSnapshot,
+        origin: UVec2,
+        end: UVec2,
+    ) -> bool {
+        (origin.y..end.y).any(|y| {
+            (origin.x..end.x).any(|x| {
+                let index = y as usize * terrain.dims.x as usize + x as usize;
+                flooded(self.terrain.water_depth[index]) != flooded(terrain.water_depth[index])
+            })
+        })
+    }
 }
 
 fn flooded(depth: f32) -> bool {
@@ -197,12 +211,12 @@ fn sync(
         palette,
         terrain: snapshot.terrain_height.clone(),
     };
-    for (entity, mesh) in cover.chunks.drain(..) {
-        commands.entity(entity).despawn();
-        meshes.remove(&mesh);
-    }
     // Flood-driven ground-cover changes should never resubmit the whole vista.
     if !same_landscape {
+        for (_, (entity, mesh)) in cover.chunks.drain() {
+            commands.entity(entity).despawn();
+            meshes.remove(&mesh);
+        }
         if let Some(landscape) = cover.landscape.take() {
             commands.entity(landscape.entity).despawn();
             meshes.remove(&landscape.mesh);
@@ -262,18 +276,48 @@ fn sync(
         for x in (0..dims.x).step_by(CHUNK_SIDE as usize) {
             let origin = UVec2::new(x, y);
             let end = (origin + UVec2::splat(CHUNK_SIDE)).min(dims);
-            let Some(mesh) = build_chunk(&input, origin, end) else {
+            if same_landscape
+                && cover
+                    .input
+                    .as_ref()
+                    .is_some_and(|old| !old.chunk_flood_changed(&input.terrain, origin, end))
+            {
                 continue;
-            };
-            let mesh = meshes.add(mesh);
-            let entity = commands
-                .spawn((
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(cover.material(&mut materials)),
-                    bevy::light::NotShadowCaster,
-                ))
-                .id();
-            cover.chunks.push((entity, mesh));
+            }
+            let previous = cover.chunks.get(&origin).cloned();
+            match (build_chunk(&input, origin, end), previous) {
+                (Some(mesh), Some((entity, handle))) => {
+                    // Keep the material pipeline and visibility identity while
+                    // a wet cell changes just this patch of the meadow.
+                    if let Some(aabb) = bevy::camera::primitives::MeshAabb::compute_aabb(&mesh) {
+                        commands.entity(entity).insert(aabb);
+                    }
+                    if let Some(asset) = meshes.get_mut(&handle) {
+                        *asset = mesh;
+                    } else {
+                        let handle = meshes.add(mesh);
+                        commands.entity(entity).insert(Mesh3d(handle.clone()));
+                        cover.chunks.insert(origin, (entity, handle));
+                    }
+                }
+                (Some(mesh), None) => {
+                    let mesh = meshes.add(mesh);
+                    let entity = commands
+                        .spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(cover.material(&mut materials)),
+                            bevy::light::NotShadowCaster,
+                        ))
+                        .id();
+                    cover.chunks.insert(origin, (entity, mesh));
+                }
+                (None, Some((entity, mesh))) => {
+                    commands.entity(entity).despawn();
+                    meshes.remove(&mesh);
+                    cover.chunks.remove(&origin);
+                }
+                (None, None) => {}
+            }
         }
     }
     cover.input = Some(input);
@@ -907,11 +951,15 @@ mod tests {
     use scriptbots_core::{TerrainLayer, TerrainTile};
 
     fn hillside() -> CoverInput {
-        let size = UVec2::new(12, 8);
+        hillside_size(UVec2::new(12, 8))
+    }
+
+    fn hillside_size(size: UVec2) -> CoverInput {
         let tiles = (0..size.x * size.y)
             .map(|index| TerrainTile {
                 kind: TerrainKind::Grass,
-                elevation: (index % size.x) as f32 * 0.055 + (index / size.x) as f32 * 0.03,
+                elevation: ((index % size.x) as f32 * 0.055 + (index / size.x) as f32 * 0.03)
+                    .min(1.0),
                 moisture: 0.64,
                 accent: 0.0,
                 fertility_bias: 0.0,
@@ -1264,7 +1312,7 @@ mod tests {
 
     #[test]
     fn flood_updates_cover_without_replacing_landscape() {
-        let input = hillside();
+        let input = hillside_size(UVec2::new(2 * CHUNK_SIDE, 8));
         let mut snapshot = super::terrain_tests::sample_world_snapshot();
         snapshot.world_size = input.size;
         snapshot.world_seed = Some(input.seed);
@@ -1282,9 +1330,40 @@ mod tests {
         app.update();
         let cover = app.world().resource::<Cover>();
         assert!(!cover.chunks.is_empty());
+        let left = cover.chunks[&UVec2::ZERO].clone();
+        let right = cover.chunks[&UVec2::new(CHUNK_SIDE, 0)].clone();
+        let left_vertices = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(&left.1)
+            .unwrap()
+            .count_vertices();
         let landscape = cover.landscape.as_ref().unwrap().entity;
         let decoration = cover.landscape_cover.as_ref().unwrap().clone();
         let material = cover.landscape_material().unwrap().clone();
+        {
+            let mut state = app.world_mut().resource_mut::<SnapshotState>();
+            let snapshot = state.latest.as_mut().unwrap();
+            snapshot.revision += 1;
+            for row in snapshot
+                .terrain_height
+                .water_depth
+                .chunks_exact_mut((2 * CHUNK_SIDE) as usize)
+            {
+                row[..(CHUNK_SIDE / 2) as usize].fill(1.0);
+            }
+        }
+        app.update();
+        let cover = app.world().resource::<Cover>();
+        assert_eq!(cover.chunks[&UVec2::ZERO], left);
+        assert_eq!(cover.chunks[&UVec2::new(CHUNK_SIDE, 0)], right);
+        let wet_vertices = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(&left.1)
+            .unwrap()
+            .count_vertices();
+        assert!(wet_vertices < left_vertices);
         let mut state = app.world_mut().resource_mut::<SnapshotState>();
         let snapshot = state.latest.as_mut().unwrap();
         snapshot.revision += 1;

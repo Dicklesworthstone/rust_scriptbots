@@ -32,6 +32,7 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::system::NonSendMut;
 use bevy::input::ButtonState;
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::light::{
     CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
     EnvironmentMapLight, LightProbe,
@@ -1965,6 +1966,39 @@ pub(crate) struct AgentMeshes {
     sphere: Handle<Mesh>,
     quad: Handle<Mesh>,
     ring: Handle<Mesh>,
+}
+
+impl AgentMeshes {
+    fn build(meshes: &mut Assets<Mesh>) -> Self {
+        Self {
+            base_radius: 1.0,
+            body: meshes.add(creature_vertex_layout(creature_body_mesh())),
+            stripe: meshes.add(creature_vertex_layout(creature_stripe_mesh())),
+            mouth: meshes.add(creature_vertex_layout(creature_mouth_mesh())),
+            wheel: meshes.add(creature_vertex_layout(creature_wheel_mesh())),
+            joint: meshes.add(creature_vertex_layout(creature_joint_mesh())),
+            spike: meshes.add(creature_vertex_layout(Mesh::from(Cone {
+                radius: 0.45,
+                height: 1.0,
+            }))),
+            sphere: meshes.add(creature_vertex_layout(Mesh::from(Sphere::new(0.5)))),
+            quad: meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))),
+            ring: meshes.add(creature_vertex_layout(selection_ring_mesh())),
+        }
+    }
+}
+
+/// Creature parts share the same PBR vertex layout so a UV or color slot
+/// does not request another Metal pipeline. Preserve authored attributes.
+fn creature_vertex_layout(mut mesh: Mesh) -> Mesh {
+    let vertices = mesh.count_vertices();
+    if !mesh.contains_attribute(Mesh::ATTRIBUTE_UV_0) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0; 2]; vertices]);
+    }
+    if !mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0; 4]; vertices]);
+    }
+    mesh
 }
 
 pub(crate) const AGENT_BODY_CAPSULE: Capsule3d = Capsule3d::new(0.5, 1.6);
@@ -7208,30 +7242,7 @@ fn setup_scene(
         TierDrivenSunLight,
     ));
 
-    let body_mesh = meshes.add(creature_body_mesh());
-    let stripe_mesh = meshes.add(creature_stripe_mesh());
-    let mouth_mesh = meshes.add(creature_mouth_mesh());
-    let wheel_mesh = meshes.add(creature_wheel_mesh());
-    let joint_mesh = meshes.add(creature_joint_mesh());
-    let spike_mesh = meshes.add(Mesh::from(Cone {
-        radius: 0.45,
-        height: 1.0,
-    }));
-    let sphere_mesh = meshes.add(Mesh::from(Sphere::new(0.5)));
-    let quad_mesh = meshes.add(Mesh::from(Rectangle::new(1.0, 1.0)));
-    let ring_mesh = meshes.add(selection_ring_mesh());
-    commands.insert_resource(AgentMeshes {
-        base_radius: 1.0,
-        body: body_mesh,
-        stripe: stripe_mesh,
-        mouth: mouth_mesh,
-        wheel: wheel_mesh,
-        joint: joint_mesh,
-        spike: spike_mesh,
-        sphere: sphere_mesh,
-        quad: quad_mesh,
-        ring: ring_mesh,
-    });
+    commands.insert_resource(AgentMeshes::build(&mut meshes));
     commands.insert_resource(TerrainChunkRegistry {
         chunk_size: TERRAIN_CHUNK_SIZE,
         height_scale: TERRAIN_HEIGHT_SCALE,
@@ -7475,7 +7486,11 @@ fn setup_scene(
             .with_children(|trend| {
                 trend.spawn((
                     Text::new(
-                        "Left-drag orbit · Right-drag pan · Scroll zoom\nCtrl for precision · Alt+right-drag to dolly",
+                        if cfg!(target_os = "ios") {
+                            "Tap creature to follow · One finger to orbit\nTwo fingers to pan · Pinch to zoom"
+                        } else {
+                            "Left-drag orbit · Right-drag pan · Scroll zoom\nCtrl for precision · Alt+right-drag to dolly"
+                        },
                     ),
                     panel_text_layout,
                     ui_font(11.0),
@@ -12090,6 +12105,79 @@ mod renderer_plugins_tests {
                 logging == LoggingOwnership::Renderer
             );
         }
+    }
+
+    #[test]
+    fn creature_parts_share_the_live_pipeline_vertex_layout() {
+        let mut meshes = Assets::default();
+        let parts = AgentMeshes::build(&mut meshes);
+        let mut layouts = bevy_mesh::MeshVertexBufferLayouts::default();
+        let body = meshes.get(&parts.body).unwrap();
+        let expected = body.get_mesh_vertex_buffer_layout(&mut layouts);
+        for part in [
+            parts.stripe,
+            parts.mouth,
+            parts.wheel,
+            parts.joint,
+            parts.spike,
+            parts.sphere,
+            parts.ring,
+        ] {
+            assert_eq!(
+                meshes
+                    .get(&part)
+                    .unwrap()
+                    .get_mesh_vertex_buffer_layout(&mut layouts),
+                expected
+            );
+        }
+        assert_eq!(
+            body.attribute(Mesh::ATTRIBUTE_COLOR),
+            creature_body_mesh().attribute(Mesh::ATTRIBUTE_COLOR)
+        );
+        assert_eq!(
+            meshes
+                .get(&parts.body)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_UV_0),
+            creature_body_mesh().attribute(Mesh::ATTRIBUTE_UV_0),
+        );
+    }
+
+    #[test]
+    fn touch_pinch_never_releases_as_a_creature_tap() {
+        let mut state = SceneTouches::default();
+        let mut rig = CameraRig::startup();
+        let mut press = None;
+        let mut send = |id, phase, x, y| {
+            state.handle(
+                &TouchInput {
+                    id,
+                    phase,
+                    position: Vec2::new(x, y),
+                    window: Entity::PLACEHOLDER,
+                    force: None,
+                },
+                |point| point.y > 200.0,
+                &mut press,
+                None,
+                None,
+                &mut rig,
+            )
+        };
+        assert_eq!(send(1, TouchPhase::Started, 30.0, 30.0), None);
+        assert_eq!(send(2, TouchPhase::Started, 90.0, 30.0), None);
+        assert_eq!(send(2, TouchPhase::Moved, 130.0, 30.0), None);
+        assert_eq!(send(1, TouchPhase::Ended, 30.0, 30.0), None);
+        assert_eq!(send(2, TouchPhase::Ended, 130.0, 30.0), None);
+        assert_eq!(send(3, TouchPhase::Started, 30.0, 230.0), None);
+        assert_eq!(send(3, TouchPhase::Ended, 30.0, 30.0), None);
+        assert_eq!(send(4, TouchPhase::Started, 40.0, 40.0), None);
+        assert_eq!(
+            send(4, TouchPhase::Ended, 41.0, 40.0),
+            Some(Vec2::splat(40.0))
+        );
+        assert!((rig.pointer_dolly - f64::from((100_f32 / 60.0).ln())).abs() < 1e-6);
     }
 }
 
@@ -22297,6 +22385,93 @@ struct ScenePress {
     dragged: bool,
 }
 
+#[derive(Default)]
+struct SceneTouches {
+    fingers: Vec<(u64, Vec2)>,
+    blocked: bool,
+}
+
+impl SceneTouches {
+    fn handle(
+        &mut self,
+        event: &TouchInput,
+        is_hud_at: impl Fn(Vec2) -> bool,
+        press: &mut Option<ScenePress>,
+        camera: Option<(&Camera, &GlobalTransform, Option<&Projection>)>,
+        snapshot: Option<&WorldSnapshot>,
+        rig: &mut CameraRig,
+    ) -> Option<Vec2> {
+        match event.phase {
+            TouchPhase::Started => {
+                if self.fingers.iter().any(|(id, _)| *id == event.id) {
+                    return None;
+                }
+                self.fingers.push((event.id, event.position));
+                self.blocked |= is_hud_at(event.position) || self.fingers.len() > 2;
+                *press = match (self.blocked, self.fingers.as_slice()) {
+                    (false, [(_, start)]) => Some(Self::press(event.window, *start, None)),
+                    (false, [(_, a), (_, b)]) => Some(Self::press(
+                        event.window,
+                        a.midpoint(*b),
+                        Some(CameraDrag::Pan(MouseButton::Right)),
+                    )),
+                    _ => None,
+                };
+            }
+            TouchPhase::Moved => {
+                let before = self.pair();
+                let (_, position) = self.fingers.iter_mut().find(|(id, _)| *id == event.id)?;
+                *position = event.position;
+                let held = press.as_mut()?;
+                if let (Some((_, old_span)), Some((midpoint, new_span))) = (before, self.pair()) {
+                    // A very small span is too noisy to use as a zoom reference.
+                    if old_span >= 8.0 && new_span >= 8.0 {
+                        rig.pointer_dolly += f64::from((new_span / old_span).ln());
+                    }
+                    drag_scene(held, midpoint, camera, snapshot, 1.0, rig);
+                } else {
+                    drag_scene(held, event.position, camera, snapshot, 1.0, rig);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Canceled => {
+                let index = self.fingers.iter().position(|(id, _)| *id == event.id)?;
+                self.fingers.swap_remove(index);
+                // Release after a multi-touch gesture never selects a creature.
+                // Wait until all fingers lift before starting a new gesture.
+                self.blocked = !self.fingers.is_empty();
+                if let Some(held) = press.take()
+                    && event.phase == TouchPhase::Ended
+                    && held.drag.is_none()
+                    && !held.dragged
+                    && !is_hud_at(event.position)
+                    && (event.position - held.start).length_squared() < ORBIT_DRAG_PIXELS.powi(2)
+                {
+                    return Some(held.start);
+                }
+            }
+        }
+        None
+    }
+
+    fn pair(&self) -> Option<(Vec2, f32)> {
+        let [(_, a), (_, b)] = self.fingers.as_slice() else {
+            return None;
+        };
+        Some((a.midpoint(*b), a.distance(*b)))
+    }
+
+    fn press(window: Entity, start: Vec2, drag: Option<CameraDrag>) -> ScenePress {
+        ScenePress {
+            window,
+            drag,
+            start,
+            last: start,
+            pivot: None,
+            dragged: false,
+        }
+    }
+}
+
 const ORBIT_DRAG_PIXELS: f32 = 4.0;
 
 fn terrain_orbit_pivot(ray: Ray3d, snapshot: &WorldSnapshot, distance: f32) -> Vec3 {
@@ -22482,7 +22657,7 @@ fn handle_selection_input(
     ordered: Option<Res<Messages<WindowEvent>>>,
     mut events: Local<bevy::ecs::message::MessageCursor<WindowEvent>>,
     mut position: Local<Option<(Entity, Vec2)>>,
-    mut press: Local<Option<ScenePress>>,
+    (mut press, mut touches): (Local<Option<ScenePress>>, Local<SceneTouches>),
     modifiers: Option<Res<observatory::OShortcutInput>>,
     (windows, primary_window): (Query<&Window>, Query<Entity, With<PrimaryWindow>>),
     camera_query: Query<(&Camera, &GlobalTransform, Option<&Projection>), With<PrimaryCamera>>,
@@ -22517,6 +22692,7 @@ fn handle_selection_input(
             events.clear(ordered);
         }
         *press = None;
+        *touches = SceneTouches::default();
         *position = None;
         return;
     }
@@ -22526,6 +22702,7 @@ fn handle_selection_input(
             .is_some_and(|held| Some(held.window) != target_window)
     {
         *press = None;
+        *touches = SceneTouches::default();
     }
     let control = modifiers.as_ref().map_or_else(
         || keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
@@ -22546,48 +22723,53 @@ fn handle_selection_input(
         }) || (Some(cursor) == final_cursor && pointer_over_hud)
     };
     let mut click = None;
-    let mut button =
-        |event: MouseButtonInput, cursor: Option<Vec2>, press: &mut Option<ScenePress>| {
-            if window.is_none() || Some(event.window) != target_window {
-                return;
-            }
-            let drag = match event.button {
-                MouseButton::Left => None,
-                MouseButton::Right if alt => Some(CameraDrag::Dolly),
-                MouseButton::Right | MouseButton::Middle => Some(CameraDrag::Pan(event.button)),
-                _ => return,
-            };
-            if event.state == ButtonState::Pressed && press.is_none() {
-                *press = cursor
-                    .filter(|cursor| !is_hud_at(*cursor))
-                    .map(|start| ScenePress {
-                        window: event.window,
-                        drag,
-                        start,
-                        last: start,
-                        pivot: None,
-                        dragged: false,
-                    });
-            }
-            if event.state == ButtonState::Released
-                && press.as_ref().is_some_and(|held| {
-                    event.button == held.drag.map_or(MouseButton::Left, CameraDrag::button)
-                })
-                && let Some(held) = press.take()
-                && held.drag.is_none()
-                && !held.dragged
-                && cursor.is_some_and(|cursor| !is_hud_at(cursor))
-            {
-                click = Some(held.start);
-            }
+    let button = |event: MouseButtonInput,
+                  cursor: Option<Vec2>,
+                  press: &mut Option<ScenePress>|
+     -> Option<Vec2> {
+        if window.is_none() || Some(event.window) != target_window {
+            return None;
+        }
+        let drag = match event.button {
+            MouseButton::Left => None,
+            MouseButton::Right if alt => Some(CameraDrag::Dolly),
+            MouseButton::Right | MouseButton::Middle => Some(CameraDrag::Pan(event.button)),
+            _ => return None,
         };
+        if event.state == ButtonState::Pressed && press.is_none() {
+            *press = cursor
+                .filter(|cursor| !is_hud_at(*cursor))
+                .map(|start| ScenePress {
+                    window: event.window,
+                    drag,
+                    start,
+                    last: start,
+                    pivot: None,
+                    dragged: false,
+                });
+        }
+        if event.state == ButtonState::Released
+            && press.as_ref().is_some_and(|held| {
+                event.button == held.drag.map_or(MouseButton::Left, CameraDrag::button)
+            })
+            && let Some(held) = press.take()
+            && held.drag.is_none()
+            && !held.dragged
+            && cursor.is_some_and(|cursor| !is_hud_at(cursor))
+        {
+            return Some(held.start);
+        }
+        None
+    };
     if let Some(ordered) = ordered {
         // Separate button and motion readers lose the order within a single
         // update. A fast drag must still move the camera before it releases.
         mouse_buttons.clear();
         for event in events.read(&ordered) {
             match event {
-                WindowEvent::CursorMoved(moved) if Some(moved.window) == target_window => {
+                WindowEvent::CursorMoved(moved)
+                    if Some(moved.window) == target_window && touches.fingers.is_empty() =>
+                {
                     *position = Some((moved.window, moved.position));
                     if let Some(held) = press.as_mut() {
                         drag_scene(
@@ -22600,13 +22782,29 @@ fn handle_selection_input(
                         );
                     }
                 }
-                WindowEvent::MouseButtonInput(event) => {
+                WindowEvent::MouseButtonInput(event) if touches.fingers.is_empty() => {
                     let cursor = position
                         .as_ref()
                         .filter(|(id, _)| *id == event.window)
                         .map(|(_, cursor)| *cursor)
                         .or(final_cursor);
-                    button(*event, cursor, &mut press);
+                    click = button(*event, cursor, &mut press).or(click);
+                }
+                WindowEvent::TouchInput(event)
+                    if window.is_some()
+                        && Some(event.window) == target_window
+                        && event.position.is_finite() =>
+                {
+                    click = touches
+                        .handle(
+                            event,
+                            is_hud_at,
+                            &mut press,
+                            camera_state,
+                            state.latest.as_ref(),
+                            &mut rig,
+                        )
+                        .or(click);
                 }
                 WindowEvent::CursorLeft(left) if Some(left.window) == target_window => {
                     *position = None;
@@ -22616,6 +22814,7 @@ fn handle_selection_input(
                 {
                     *position = None;
                     *press = None;
+                    *touches = SceneTouches::default();
                 }
                 _ => {}
             }
@@ -22635,7 +22834,7 @@ fn handle_selection_input(
             .read()
             .filter(|event| event.button == MouseButton::Left)
         {
-            button(*event, final_cursor, &mut press);
+            click = button(*event, final_cursor, &mut press).or(click);
         }
     }
     let Some(submitter) = submitter else {
