@@ -231,6 +231,8 @@ pub struct PipelineCache {
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on wasm or without the `multi_threaded` feature.
     synchronous_pipeline_compilation: bool,
+    #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
+    defer_initial_queue: bool,
 }
 
 impl PipelineCache {
@@ -280,6 +282,10 @@ impl PipelineCache {
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
+            #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
+            defer_initial_queue: !synchronous_pipeline_compilation
+                && std::env::var("SCRIPTBOTS_METAL_DEFER_INITIAL_QUEUE").as_deref() == Ok("1")
+                && render_adapter.get_info().backend == wgpu::Backend::Metal,
         }
     }
 
@@ -360,6 +366,12 @@ impl PipelineCache {
     /// Wait for a render pipeline to finish compiling.
     #[inline]
     pub fn block_on_render_pipeline(&mut self, id: CachedRenderPipelineId) {
+        #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
+        {
+            // Once presentation has requested a pipeline, let the regular
+            // queue advance any retries in this same frame.
+            self.defer_initial_queue = false;
+        }
         if self.pipelines.len() <= id.0 {
             self.register_new_pipelines();
         }
@@ -727,6 +739,19 @@ impl PipelineCache {
     }
 
     pub(crate) fn process_pipeline_queue_system(mut cache: ResMut<Self>) {
+        #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
+        if mem::take(&mut cache.defer_initial_queue) && cache.pipelines.is_empty() {
+            // Some cold frames queue world pipelines before a drawable has
+            // reached a presentation view. Let the next mandatory blit start
+            // before those jobs occupy the compiler. Register descriptors now
+            // and defer work for only this pass, even without a window.
+            cache.register_new_pipelines();
+            tracing::debug!(
+                queued = cache.waiting_pipelines.len(),
+                "deferred initial Metal pipeline queue dispatch"
+            );
+            return;
+        }
         cache.process_queue();
     }
 
