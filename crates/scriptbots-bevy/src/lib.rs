@@ -2106,42 +2106,34 @@ pub(crate) fn creature_body_mesh() -> Mesh {
     mesh
 }
 
-/// Four two-tone arcs leave the surface visible around the wheels.
+/// A continuous ground marker with dark rims around its colored stripe.
 pub(crate) fn selection_ring_mesh() -> Mesh {
-    const SEGMENTS: u32 = 7;
+    const SEGMENTS: u32 = 40;
     const STRIDE: u32 = 6;
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
-    for quadrant in 0..4 {
-        let base = positions.len() as u32;
-        let middle = (quadrant as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
-        for i in 0..=SEGMENTS {
-            let angle = middle + (i as f32 / SEGMENTS as f32 - 0.5) * 0.57;
-            let (sin, cos) = angle.sin_cos();
-            // Duplicate vertices at band boundaries to keep the outline crisp.
-            for (radius, value) in [
-                (0.86, 0.0),
-                (0.90, 0.0),
-                (0.90, 1.0),
-                (0.96, 1.0),
-                (0.96, 0.0),
-                (1.0, 0.0),
-            ] {
-                positions.push([radius * cos, 0.0, radius * sin]);
-                normals.push([0.0, 1.0, 0.0]);
-                colors.push([value, value, value, 1.0]);
-            }
+    let vertices = (SEGMENTS * STRIDE) as usize;
+    let mut positions = Vec::with_capacity(vertices);
+    let mut colors = Vec::with_capacity(vertices);
+    let mut indices = Vec::with_capacity((SEGMENTS * 18) as usize);
+    for i in 0..SEGMENTS {
+        let (sin, cos) = (i as f32 * std::f32::consts::TAU / SEGMENTS as f32).sin_cos();
+        // Duplicate vertices at band boundaries to keep the outline crisp.
+        for (radius, value) in [
+            (0.86, 0.0),
+            (0.90, 0.0),
+            (0.90, 1.0),
+            (0.96, 1.0),
+            (0.96, 0.0),
+            (1.0, 0.0),
+        ] {
+            positions.push([radius * cos, 0.0, radius * sin]);
+            colors.push([value, value, value, 1.0]);
         }
-        for i in 0..SEGMENTS {
-            for band in [0, 2, 4] {
-                let a = base + i * STRIDE + band;
-                let b = a + 1;
-                let c = a + STRIDE;
-                let d = c + 1;
-                indices.extend_from_slice(&[a, c, b, b, c, d]);
-            }
+        for band in [0, 2, 4] {
+            let a = i * STRIDE + band;
+            let b = a + 1;
+            let c = ((i + 1) % SEGMENTS) * STRIDE + band;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
     let mut mesh = Mesh::new(
@@ -2149,7 +2141,7 @@ pub(crate) fn selection_ring_mesh() -> Mesh {
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; vertices]);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(indices));
     mesh
@@ -28122,7 +28114,7 @@ mod terrain_tests {
         else {
             panic!("selection marker colors missing");
         };
-        assert_eq!(colors.len(), 192);
+        assert_eq!(colors.len(), 240);
         for band in colors.as_chunks::<6>().0 {
             assert_eq!(
                 band,
@@ -28136,6 +28128,15 @@ mod terrain_tests {
                 ]
             );
         }
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!("selection marker indices missing");
+        };
+        // The last segment joins back to the first, without a gap that looks
+        // like a clipped selection when the camera is low.
+        assert_eq!(
+            &indices[indices.len() - 18..][..6],
+            &[234, 0, 235, 235, 0, 1]
+        );
         let mut app = eye_geometry_test_app();
         let handle = app.world().resource::<AgentRegistry>().records[&AgentUid(1)]
             .selection
@@ -28151,7 +28152,7 @@ mod terrain_tests {
             .get(&handle)
             .unwrap();
         assert_eq!(selected.alpha_mode, AlphaMode::Opaque);
-        assert!(!selected.unlit && !selected.double_sided);
+        assert!(selected.unlit && !selected.double_sided);
         assert_eq!(selected.emissive, LinearRgba::BLACK);
         assert_eq!(selected.base_color.to_srgba().alpha, 1.0);
         {
@@ -28265,7 +28266,8 @@ mod terrain_tests {
             for x in [1.0, 65.0, 95.0, 105.0, 195.0, 205.0, 245.0, 399.0] {
                 for z in [1.0, 65.0, 95.0, 105.0, 195.0, 205.0, 245.0, 399.0] {
                     let center = Vec2::new(x, z);
-                    let ring = selection_marker::project_ring(&template, terrain, center, radius);
+                    let ring =
+                        selection_marker::project_ring(&template, terrain, None, center, radius);
                     assert_eq!(
                         ring.get_mesh_vertex_buffer_layout(&mut layouts),
                         expected_layout,
@@ -32479,11 +32481,11 @@ fn spawn_agent_entity(
         &meshes.ring,
         materials,
         Color::srgb(0.24, 0.52, 1.0),
-        Color::linear_rgb(0.22, 0.58, 1.2),
-        // Use the wheel material class and vertex layout. The first visible
-        // marker can then draw through a pipeline already used by the wheels.
+        Color::BLACK,
+        // Keep the opaque vertex layout shared with the wheels. Lighting is
+        // a material uniform, so the stripe reads consistently in shadows.
         AlphaMode::Opaque,
-        false,
+        true,
         false,
         Transform::IDENTITY,
     )?;

@@ -1110,6 +1110,87 @@ mod tests {
     }
 
     #[test]
+    fn selection_ring_retains_area_and_clearance_across_the_perimeter() {
+        let input = hillside();
+        let (_, _, surface) = surrounding_landscape(&input, false).unwrap();
+        let cover = Cover {
+            landscape: Some(Landscape {
+                entity: Entity::PLACEHOLDER,
+                mesh: Handle::default(),
+                material: Handle::default(),
+                surface,
+            }),
+            ..default()
+        };
+        let template = creature_vertex_layout(selection_ring_mesh());
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            template.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing ring template");
+        };
+        let Some(Indices::U32(indices)) = template.indices() else {
+            panic!("missing ring template indices");
+        };
+        let projected_area = |[a, b, c]: [Vec3; 3]| {
+            let u = b - a;
+            let v = c - a;
+            (u.x * v.z - u.z * v.x).abs() * 0.5
+        };
+        let radius = 24.0;
+        let expected_area = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|ids| projected_area(ids.map(|index| Vec3::from_array(positions[index as usize]))))
+            .sum::<f32>()
+            * radius
+            * radius;
+        for center in [
+            Vec2::new(1.0, 1.0),
+            Vec2::new(input.size.x - 1.0, 1.0),
+            Vec2::new(1.0, input.size.y - 1.0),
+            input.size - Vec2::ONE,
+            Vec2::new(1.0, input.size.y * 0.5),
+            Vec2::new(input.size.x - 1.0, input.size.y * 0.5),
+            Vec2::new(input.size.x * 0.5, 1.0),
+            Vec2::new(input.size.x * 0.5, input.size.y - 1.0),
+        ] {
+            let ring = selection_marker::project_ring(
+                &template,
+                &input.terrain,
+                Some(&cover),
+                center,
+                radius,
+            );
+            let Some(VertexAttributeValues::Float32x3(positions)) =
+                ring.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("missing projected ring positions");
+            };
+            let mut area = 0.0;
+            for face in positions.as_chunks::<3>().0 {
+                let [a, b, c] = face.map(Vec3::from_array);
+                area += projected_area([a, b, c]);
+                for point in [a, b, c, (a + b + c) / 3.0] {
+                    let position = center + Vec2::new(point.x, -point.z);
+                    let height = cover.outside_height(position).unwrap_or_else(|| {
+                        sample_height_world(&input.terrain, position, TERRAIN_HEIGHT_SCALE)
+                    });
+                    let clearance = point.y - height;
+                    assert!(
+                        (clearance - selection_marker::GROUND_LIFT).abs() < 0.003,
+                        "marker leaves the ground at {position:?}: {clearance}"
+                    );
+                }
+            }
+            assert!(
+                (area - expected_area).abs() < expected_area * 0.0005,
+                "ring clipped or overlapped at {center:?}: {area} vs {expected_area}"
+            );
+        }
+    }
+
+    #[test]
     fn displayed_wheels_meet_rendered_ground_across_the_perimeter() {
         let input = hillside();
         let mut snapshot = super::terrain_tests::sample_world_snapshot();

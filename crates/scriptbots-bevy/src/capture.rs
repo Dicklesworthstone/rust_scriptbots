@@ -2226,7 +2226,7 @@ mod tests {
         else {
             panic!("selection ring positions missing")
         };
-        assert_eq!(points.len(), 192);
+        assert_eq!(points.len(), 240);
     }
 
     #[test]
