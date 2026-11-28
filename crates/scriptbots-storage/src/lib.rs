@@ -8691,6 +8691,82 @@ struct StorageBuffer {
     archive_cells: Vec<ArchiveCellRow>,
 }
 
+/// Immutable science rows for a transaction. An apply can retry against the same
+/// owner-held rows until its commit succeeds and the owner drains that prefix.
+#[derive(Clone, Copy)]
+struct StorageBufferRows<'a> {
+    ticks: &'a [TickRow],
+    metrics: &'a [MetricRow],
+    events: &'a [EventRow],
+    agents: &'a [AgentRow],
+    births: &'a [BirthRow],
+    deaths: &'a [DeathRow],
+    replay_events: &'a [ReplayEventRow],
+    run_events: &'a [RunEventRow],
+    genomes: &'a [GenomeRow],
+    migrations: &'a [MigrationRow],
+    archive_spaces: &'a [ArchiveSpaceRow],
+    archive_cells: &'a [ArchiveCellRow],
+}
+
+impl<'a> From<&'a StorageBuffer> for StorageBufferRows<'a> {
+    fn from(buffer: &'a StorageBuffer) -> Self {
+        Self {
+            ticks: &buffer.ticks,
+            metrics: &buffer.metrics,
+            events: &buffer.events,
+            agents: &buffer.agents,
+            births: &buffer.births,
+            deaths: &buffer.deaths,
+            replay_events: &buffer.replay_events,
+            run_events: &buffer.run_events,
+            genomes: &buffer.genomes,
+            migrations: &buffer.migrations,
+            archive_spaces: &buffer.archive_spaces,
+            archive_cells: &buffer.archive_cells,
+        }
+    }
+}
+
+impl StorageBufferRows<'_> {
+    fn prefix(self, span: BufferedBatchSpan) -> Self {
+        Self {
+            ticks: &self.ticks[..span.ticks],
+            metrics: &self.metrics[..span.metrics],
+            events: &self.events[..span.events],
+            agents: &self.agents[..span.agents],
+            births: &self.births[..span.births],
+            deaths: &self.deaths[..span.deaths],
+            replay_events: &self.replay_events[..span.replay_events],
+            run_events: &self.run_events[..span.run_events],
+            genomes: &self.genomes[..span.genomes],
+            migrations: &self.migrations[..span.migrations],
+            archive_spaces: &self.archive_spaces[..span.archive_spaces],
+            archive_cells: &self.archive_cells[..span.archive_cells],
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        self.ticks.len()
+            + self.metrics.len()
+            + self.events.len()
+            + self.agents.len()
+            + self.births.len()
+            + self.deaths.len()
+            + self.replay_events.len()
+            + self
+                .replay_events
+                .iter()
+                .filter(|event| event.agent_uid.is_some() && event.counterpart.is_some())
+                .count()
+            + self.run_events.len()
+            + self.genomes.len()
+            + self.migrations.len()
+            + self.archive_spaces.len()
+            + self.archive_cells.len()
+    }
+}
+
 /// Per-batch row counts inside [`StorageBuffer`], enabling one-batch
 /// application (bd-w1oi): the oldest buffered batch commits in its own
 /// transaction, so a Persist command's admission acknowledgement waits behind
@@ -9459,23 +9535,7 @@ impl StorageBuffer {
 
     /// Total buffered rows across every table, for degraded-close reporting.
     fn row_count(&self) -> usize {
-        self.ticks.len()
-            + self.metrics.len()
-            + self.events.len()
-            + self.agents.len()
-            + self.births.len()
-            + self.deaths.len()
-            + self.replay_events.len()
-            + self
-                .replay_events
-                .iter()
-                .filter(|event| event.agent_uid.is_some() && event.counterpart.is_some())
-                .count()
-            + self.run_events.len()
-            + self.genomes.len()
-            + self.migrations.len()
-            + self.archive_spaces.len()
-            + self.archive_cells.len()
+        StorageBufferRows::from(self).row_count()
     }
 
     fn clear(&mut self) {
@@ -24159,13 +24219,14 @@ impl Storage {
     /// `FrankenError::ForeignKeyViolation` the engine raised. Enforcement is restored after the
     /// transaction on every path; a connection whose enforcement could not be restored is
     /// reported as a failed attempt rather than left silently unenforced.
-    fn flush_attempt(
+    fn flush_attempt<'a>(
         connection: &Connection,
         path: &str,
         run_id: RunId,
-        buffer: &StorageBuffer,
+        buffer: impl Into<StorageBufferRows<'a>>,
         outbox_ids: &[PersistenceBatchId],
     ) -> Result<(), FlushAttemptError> {
+        let buffer = buffer.into();
         let not_applied = |source| FlushAttemptError {
             source,
             commit_state: FailureCommitState::RolledBack,
@@ -24208,7 +24269,7 @@ impl Storage {
         connection: &Connection,
         path: &str,
         run_id: RunId,
-        buffer: &StorageBuffer,
+        buffer: StorageBufferRows<'_>,
         outbox_ids: &[PersistenceBatchId],
     ) -> Result<(), FlushAttemptError> {
         #[cfg(not(test))]
@@ -24237,51 +24298,51 @@ impl Storage {
             if run_rows != 1 {
                 return Err(FrankenError::ForeignKeyViolation);
             }
-            Self::insert_ticks(&tx, run_id, &buffer.ticks)?;
+            Self::insert_ticks(&tx, run_id, buffer.ticks)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterTicks,
             )?;
-            Self::insert_metrics(&tx, run_id, &buffer.metrics)?;
+            Self::insert_metrics(&tx, run_id, buffer.metrics)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterMetrics,
             )?;
-            Self::insert_events(&tx, run_id, &buffer.events)?;
+            Self::insert_events(&tx, run_id, buffer.events)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterEvents,
             )?;
-            Self::insert_agents(&tx, run_id, &buffer.agents)?;
+            Self::insert_agents(&tx, run_id, buffer.agents)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterAgents,
             )?;
-            Self::insert_births(&tx, run_id, &buffer.births)?;
+            Self::insert_births(&tx, run_id, buffer.births)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterBirths,
             )?;
-            Self::insert_deaths(&tx, run_id, &buffer.deaths)?;
+            Self::insert_deaths(&tx, run_id, buffer.deaths)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterDeaths,
             )?;
-            Self::insert_replay_events(&tx, run_id, &buffer.replay_events)?;
+            Self::insert_replay_events(&tx, run_id, buffer.replay_events)?;
             // Same transaction and same source slice as the replay rows above, so an edge can
             // never be committed without the event it was derived from, nor the reverse.
-            interaction_rows = Self::insert_interactions(&tx, run_id, &buffer.replay_events)?;
-            Self::insert_run_events(&tx, run_id, &buffer.run_events)?;
-            Self::insert_genomes(&tx, run_id, &buffer.genomes)?;
-            Self::insert_migrations(&tx, run_id, &buffer.migrations)?;
-            Self::insert_archive_space(&tx, run_id, &buffer.archive_spaces)?;
-            Self::insert_archive_cells(&tx, run_id, &buffer.archive_cells)?;
+            interaction_rows = Self::insert_interactions(&tx, run_id, buffer.replay_events)?;
+            Self::insert_run_events(&tx, run_id, buffer.run_events)?;
+            Self::insert_genomes(&tx, run_id, buffer.genomes)?;
+            Self::insert_migrations(&tx, run_id, buffer.migrations)?;
+            Self::insert_archive_space(&tx, run_id, buffer.archive_spaces)?;
+            Self::insert_archive_cells(&tx, run_id, buffer.archive_cells)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
@@ -24446,52 +24507,42 @@ impl Storage {
         if self.terminally_failed {
             return Err(StorageError::TerminallyFailed);
         }
-        // Defensive fallback: batches appended without a span (none remain
-        // today — recovery records spans too) keep the historical whole-buffer
-        // transaction semantics instead of being silently skipped.
-        let span = match self.buffered_batch_spans.first().copied() {
-            Some(span) => span,
-            None if self.buffer.is_empty() => return Ok(false),
-            None => BufferedBatchSpan {
-                batch_id: match self.buffered_outbox_ids.last().copied() {
-                    Some(batch_id) => batch_id,
-                    None => return Ok(false),
-                },
-                ticks: self.buffer.ticks.len(),
-                metrics: self.buffer.metrics.len(),
-                events: self.buffer.events.len(),
-                agents: self.buffer.agents.len(),
-                births: self.buffer.births.len(),
-                deaths: self.buffer.deaths.len(),
-                replay_events: self.buffer.replay_events.len(),
-                run_events: self.buffer.run_events.len(),
-                genomes: self.buffer.genomes.len(),
-                migrations: self.buffer.migrations.len(),
-                archive_spaces: self.buffer.archive_spaces.len(),
-                archive_cells: self.buffer.archive_cells.len(),
-            },
-        };
         if self.buffer.is_empty() {
-            self.buffered_batch_spans.clear();
-            self.buffered_outbox_ids.clear();
-            return Ok(false);
+            if self.buffered_outbox_ids.is_empty() && self.buffered_batch_spans.is_empty() {
+                return Ok(false);
+            }
+            return Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                reason: "buffered batch identities or spans have no scientific rows".to_owned(),
+            });
         }
+        let Some(&last_id) = self.buffered_outbox_ids.last() else {
+            return Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                reason: "buffered scientific rows have no admitted batch identity".to_owned(),
+            });
+        };
+        let tracked = self.buffered_batch_spans.first().copied();
+        let (span, batch_count) = match tracked {
+            Some(span) => {
+                if self.buffered_outbox_ids.first() != Some(&span.batch_id) {
+                    return Err(StorageError::InvalidData {
+                        context: "storage.flush_prefix",
+                        reason: "oldest row span does not match the oldest admitted batch".to_owned(),
+                    });
+                }
+                (span, 1)
+            }
+            // Without per-batch boundaries the entire buffer is one transaction. Its
+            // proof must advance every corresponding ledger identity in that transaction.
+            None => (
+                BufferedBatchSpan::record(last_id, &self.buffer),
+                self.buffered_outbox_ids.len(),
+            ),
+        };
         // The first span always starts at index zero: applied prefixes are
         // drained below, so relative counts address the live buffer directly.
-        let batch = StorageBuffer {
-            ticks: self.buffer.ticks[..span.ticks].to_vec(),
-            metrics: self.buffer.metrics[..span.metrics].to_vec(),
-            events: self.buffer.events[..span.events].to_vec(),
-            agents: self.buffer.agents[..span.agents].to_vec(),
-            births: self.buffer.births[..span.births].to_vec(),
-            deaths: self.buffer.deaths[..span.deaths].to_vec(),
-            replay_events: self.buffer.replay_events[..span.replay_events].to_vec(),
-            run_events: self.buffer.run_events[..span.run_events].to_vec(),
-            genomes: self.buffer.genomes[..span.genomes].to_vec(),
-            migrations: self.buffer.migrations[..span.migrations].to_vec(),
-            archive_spaces: self.buffer.archive_spaces[..span.archive_spaces].to_vec(),
-            archive_cells: self.buffer.archive_cells[..span.archive_cells].to_vec(),
-        };
+        let batch = StorageBufferRows::from(&self.buffer).prefix(span);
         let connection = self.connection()?;
         let mut attempt = 1_u8;
         loop {
@@ -24499,11 +24550,11 @@ impl Storage {
                 connection,
                 &self.path,
                 self.run_id,
-                &batch,
-                &[span.batch_id],
+                batch,
+                &self.buffered_outbox_ids[..batch_count],
             ) {
                 Ok(()) => {
-                    for event in &batch.run_events {
+                    for event in batch.run_events {
                         let identity = format!(
                             "v2/{}/{}/{}/{}:{}",
                             event.island_id,
@@ -24536,7 +24587,7 @@ impl Storage {
                         path = %self.path,
                         attempt,
                         rows = batch.row_count(),
-                        batches = 1,
+                        batches = batch_count,
                         batch_id = span.batch_id.get(),
                         "FrankenSQLite storage transaction committed"
                     );
@@ -24552,8 +24603,10 @@ impl Storage {
                     self.buffer.migrations.drain(..span.migrations);
                     self.buffer.archive_spaces.drain(..span.archive_spaces);
                     self.buffer.archive_cells.drain(..span.archive_cells);
-                    self.buffered_outbox_ids.remove(0);
-                    self.buffered_batch_spans.remove(0);
+                    self.buffered_outbox_ids.drain(..batch_count);
+                    if tracked.is_some() {
+                        self.buffered_batch_spans.remove(0);
+                    }
                     self.publish_applied_barrier_analytics()?;
                     return Ok(true);
                 }
@@ -32708,6 +32761,68 @@ mod tests {
             );
         }
         Ok(tables)
+    }
+
+    #[test]
+    fn oldest_batch_borrows_its_rows_and_leaves_the_next_batch_unapplied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory_with_thresholds(4096, 4096, 4096, 4096)?;
+        storage.persist(&sample_narrative_batch(1, 10.0, 0, 64))?;
+        storage.persist(&sample_narrative_batch(2, 20.0, 0, 64))?;
+        let span = storage.buffered_batch_spans[0];
+        let first = StorageBufferRows::from(&storage.buffer).prefix(span);
+        assert_eq!(first.replay_events.len(), 1);
+        assert!(std::ptr::eq(&first.replay_events[0], &storage.buffer.replay_events[0]));
+        assert_eq!(storage.buffer.replay_events.len(), 2);
+
+        for expected in [1_i64, 2] {
+            assert!(storage.flush_one()?);
+            assert_eq!(
+                storage.persistence_watermarks()?.applied.map(PersistenceBatchId::get),
+                Some(u64::try_from(expected)?)
+            );
+            for table in ["ticks", "agents", "replay_events"] {
+                let row = storage.connection()?.query_row_with_params(
+                    &format!("SELECT COUNT(*), MAX(tick) FROM {table} WHERE run_id = ?1"),
+                    &[sqlite_run_id(storage.run_id)],
+                )?;
+                assert_eq!(row.get_typed::<i64>(0)?, expected, "{table}");
+                assert_eq!(row.get_typed::<i64>(1)?, expected, "{table}");
+            }
+        }
+        assert!(!storage.flush_one()?);
+        Ok(())
+    }
+
+    #[test]
+    fn spanless_buffer_requires_and_commits_the_complete_outbox_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory_with_thresholds(4096, 4096, 4096, 4096)?;
+        storage.persist(&sample_narrative_batch(1, 10.0, 0, 64))?;
+        storage.persist(&sample_narrative_batch(2, 20.0, 0, 64))?;
+        storage.buffered_batch_spans.clear();
+        let ids = std::mem::take(&mut storage.buffered_outbox_ids);
+        assert_eq!(ids.len(), 2);
+        assert!(matches!(
+            storage.flush_one(),
+            Err(StorageError::InvalidData { context: "storage.flush_prefix", .. })
+        ));
+        assert_eq!(storage.persistence_watermarks()?.applied, None);
+        storage.buffered_outbox_ids = ids.clone();
+        assert!(storage.flush_one()?);
+        assert!(!storage.flush_one()?);
+        assert_eq!(storage.persistence_watermarks()?.applied, ids.last().copied());
+        for id in ids {
+            let status = storage.batch_status(id)?.expect("applied ledger entry");
+            assert_eq!(status.state, BatchPersistenceState::Applied);
+            assert_eq!(status.tick, id.get());
+        }
+        let count = storage.connection()?.query_row_with_params(
+            "SELECT COUNT(*) FROM replay_events WHERE run_id = ?1",
+            &[sqlite_run_id(storage.run_id)],
+        )?;
+        assert_eq!(count.get_typed::<i64>(0)?, 2);
+        Ok(())
     }
 
     #[test]
