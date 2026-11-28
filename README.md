@@ -3187,7 +3187,20 @@ Unprovisioned controllers leave execution pending; workflow wiring does not prov
 that CI ran. The original wire-level control probe remains a separate CI job.
 This matrix covers bounded tournament smoke, not the full publication protocol.
 
-### Resuming an interrupted tournament
+### Tournament reproducibility and recovery
+
+Every newly executed match captures its canonical `WorldDigestV1` at the requested
+terminal tick. The result rows and completed-match records retain the full digest,
+including brain genomes and evaluator state, food, terrain, RNG streams, registry
+semantics and allocation counters. Publication requires complete evaluator and
+factory coverage, a valid digest contract, and one consistent terminal world
+across all family rows of a match. Historical aggregate-only JSONL remains
+readable, but cannot supply this evidence for a new publication.
+
+The independent reproducibility pass compares these terminal states before
+checking result, rating and document bytes. A mismatch identifies the match and
+the differing scientific lanes, even when all reported scores agree. This checks
+the terminal state; it does not establish identical intermediate trajectories.
 
 Pass `--resume-dir` to retain each completed match before its worker starts the
 next one. For example, with an already built application:
@@ -3212,8 +3225,8 @@ matches start. Use a new resume directory when intentionally changing the
 experiment. The existing full-publication provenance and reproducibility gates
 still apply.
 
-Progress records include their planned inputs and checksums and are published
-with synchronized temporary files and atomic renames. Interrupted temporary
+Progress records include their planned inputs, terminal science digests and
+checksums and are published with synchronized temporary files and atomic renames. Interrupted temporary
 files are preserved but never used as completed results. Existing committed
 records are validated before reuse; recovery does not resume an in-progress
 simulation tick. Open-world survival shares retain the complete live population,

@@ -117,11 +117,7 @@ mod recovery {
             .collect()
     }
 
-    fn copy_selected(
-        records: &JournalSnapshot,
-        directory: &Path,
-        keep: impl Fn(&str) -> bool,
-    ) {
+    fn copy_selected(records: &JournalSnapshot, directory: &Path, keep: impl Fn(&str) -> bool) {
         fs::create_dir(directory).expect("new recovery fixture directory");
         for (name, (bytes, _)) in records {
             if keep(name) {
@@ -302,9 +298,8 @@ mod recovery {
                         .expect("truncated committed record");
                 }
                 "checksum" => {
-                    let mut record: RecordFixture =
-                        serde_json::from_slice(&complete[primary].0)
-                            .expect("valid typed completed match");
+                    let mut record: RecordFixture = serde_json::from_slice(&complete[primary].0)
+                        .expect("valid typed completed match");
                     let first_digit = if record.checksum.starts_with('0') {
                         "1"
                     } else {
@@ -389,6 +384,231 @@ mod recovery {
     }
 
     #[test]
+    fn retained_terminal_evidence_is_required_valid_complete_and_at_the_planned_tick() {
+        let directory = tempfile::tempdir().expect("terminal evidence fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 1, Some(&source), None)
+            .expect("real completed matches with terminal science evidence");
+        let complete = snapshot(&source);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        let original: RecordFixture = serde_json::from_slice(&complete[primary].0)
+            .expect("completed match with a typed terminal digest");
+        let ticks = original.report.outcome.ticks_run;
+        original
+            .report
+            .final_world_digest
+            .validate_contract()
+            .unwrap();
+        assert_eq!(original.report.final_world_digest.tick.0, ticks);
+        assert!(original.report.final_world_digest.evaluator_state_covered);
+        assert!(original.report.final_world_digest.factory_state_covered);
+
+        // Produce real, self-consistent evidence that the tournament must still refuse:
+        // a different completed tick, and an explicitly opaque legacy factory.
+        let wrong_tick =
+            scriptbots_app::tournament::run_match(&original.report.plan, ticks + 1, true, &config)
+                .expect("actual match completed at a different tick")
+                .final_world_digest;
+        wrong_tick.validate_contract().unwrap();
+        let mut opaque_world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            closed: true,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            rng_seed: Some(41),
+            ..config.clone()
+        })
+        .expect("world with a real legacy MLP factory");
+        opaque_world
+            .brain_registry_mut()
+            .expect("mutable genesis registry")
+            .register("opaque-mlp", |rng| {
+                Ok(scriptbots_brain::mlp::MlpBrain::runner(rng))
+            });
+        for _ in 0..ticks {
+            opaque_world.step().expect("empty closed-world tick");
+        }
+        let opaque = opaque_world
+            .world_digest_v1()
+            .expect("honest partial coverage");
+        opaque.validate_contract().unwrap();
+        assert_eq!(opaque.tick.0, ticks);
+        assert!(!opaque.factory_state_covered);
+        assert_eq!(
+            opaque.uncovered_factory_families,
+            vec!["opaque-mlp".to_owned()]
+        );
+
+        for corruption in ["missing", "inner-hash", "wrong-tick", "uncovered-factory"] {
+            let journal = directory.path().join(corruption);
+            copy_selected(&complete, &journal, |_| true);
+            let path = journal.join(primary);
+            match corruption {
+                "missing" => {
+                    let mut record: serde_json::Value =
+                        serde_json::from_slice(&complete[primary].0).expect("record JSON");
+                    record["report"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("final_world_digest");
+                    fs::write(&path, serde_json::to_vec(&record).unwrap())
+                        .expect("missing required science evidence");
+                }
+                "inner-hash" => rewrite_report(&path, |report| {
+                    let replacement = if report.final_world_digest.brains.starts_with('0') {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    report
+                        .final_world_digest
+                        .brains
+                        .replace_range(..1, replacement);
+                    assert!(report.final_world_digest.validate_contract().is_err());
+                }),
+                "wrong-tick" => rewrite_report(&path, |report| {
+                    report.final_world_digest = wrong_tick.clone();
+                }),
+                "uncovered-factory" => rewrite_report(&path, |report| {
+                    report.final_world_digest = opaque.clone();
+                }),
+                _ => unreachable!(),
+            }
+            let retained = snapshot(&journal);
+            let output = directory.path().join(format!("output-{corruption}"));
+            assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&journal), Some(&output)),
+                &output,
+            );
+            assert_eq!(
+                snapshot(&journal),
+                retained,
+                "refusal must preserve retained evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_pass_refuses_different_terminal_worlds_with_identical_scorecards() {
+        let directory = tempfile::tempdir().expect("independent terminal-state comparison");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let journal = directory.path().join("journal");
+        execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("two actual independent executions");
+        let complete = snapshot(&journal);
+        let mut primaries = complete.keys().filter(|name| name.starts_with("primary-"));
+        let primary = primaries.next().expect("first primary match");
+        let other = primaries.next().expect("another independent match");
+        let original: RecordFixture = serde_json::from_slice(&complete[primary].0).unwrap();
+        let alternative: RecordFixture = serde_json::from_slice(&complete[other].0).unwrap();
+        let verification = primary.replacen("primary-", "verification-", 1);
+        let before: RecordFixture = serde_json::from_slice(&complete[&verification].0).unwrap();
+        assert_eq!(
+            before.report.final_world_digest,
+            original.report.final_world_digest
+        );
+        assert_ne!(
+            before.report.final_world_digest,
+            alternative.report.final_world_digest
+        );
+        assert_eq!(
+            before.report.final_world_digest.tick,
+            alternative.report.final_world_digest.tick
+        );
+        alternative
+            .report
+            .final_world_digest
+            .validate_contract()
+            .unwrap();
+
+        // Keep every score, founder observation and input identity unchanged. Supply a
+        // different valid terminal world and a fresh outer checksum, so neither row
+        // equality without this field nor a malformed-record check can catch the fault.
+        rewrite_report(&journal.join(&verification), |report| {
+            report.final_world_digest = alternative.report.final_world_digest;
+        });
+        let altered: RecordFixture =
+            serde_json::from_slice(&fs::read(journal.join(&verification)).unwrap()).unwrap();
+        assert_eq!(altered.report.outcome, before.report.outcome);
+        assert_eq!(altered.report.plan, before.report.plan);
+        assert_eq!(altered.report.config_digest, before.report.config_digest);
+        assert_eq!(
+            altered.report.initial_genome_digests,
+            before.report.initial_genome_digests
+        );
+        assert_eq!(altered.report.agents_final, before.report.agents_final);
+        let retained = snapshot(&journal);
+        let output = directory.path().join("refused-publication");
+        let error = execute(&spec, &config, &build, 1, Some(&journal), Some(&output))
+            .expect_err("equal aggregate scores must not hide a divergent terminal world");
+        assert!(
+            matches!(
+                &error,
+                TournamentError::TerminalReproducibility { match_id, differing_lanes, primary_digest, verification_digest }
+                    if *match_id == original.report.plan.match_id.0
+                        && !differing_lanes.is_empty()
+                        && primary_digest == &original.report.final_world_digest.overall
+                        && verification_digest == &altered.report.final_world_digest.overall
+            ),
+            "{error}"
+        );
+        assert!(
+            !output.exists(),
+            "divergent independent pass published artifacts"
+        );
+        assert_eq!(snapshot(&journal), retained);
+    }
+
+    #[test]
+    fn historical_rows_remain_readable_but_cannot_supply_terminal_science_evidence() {
+        use scriptbots_app::tournament::leaderboard::{
+            TournamentResultRow, validate_result_matrix,
+        };
+
+        let spec = specification();
+        let build = BuildProvenanceV0::current();
+        let outcome = execute(&spec, &small_world(), &build, 1, None, None)
+            .expect("current tournament publication");
+        let rows = TournamentResultRow::deserialize_jsonl(&outcome.results_jsonl).unwrap();
+        assert!(rows.iter().all(|row| row.final_world_digest.is_some()));
+        let runtime = spec.to_smoke_spec().unwrap();
+        let protocol = &rows[0].protocol_digest;
+        validate_result_matrix(&rows, &runtime, protocol, &build)
+            .expect("current complete terminal evidence");
+
+        let mut historical_rows = rows.clone();
+        for row in &mut historical_rows {
+            row.final_world_digest = None;
+            // Match the historical manifest contract: hash the canonical row with
+            // an empty manifest field, without inventing missing terminal evidence.
+            row.manifest_digest.clear();
+            row.manifest_digest = blake3::hash(&serde_json::to_vec(row).unwrap())
+                .to_hex()
+                .to_string();
+        }
+        let historical = TournamentResultRow::serialize_jsonl(&historical_rows).unwrap();
+        assert!(!historical.contains("final_world_digest"));
+        let decoded = TournamentResultRow::deserialize_jsonl(&historical)
+            .expect("historical aggregate-only rows remain inspectable");
+        assert!(decoded.iter().all(|row| row.final_world_digest.is_none()));
+        assert!(
+            !TournamentResultRow::serialize_jsonl(&decoded)
+                .unwrap()
+                .contains("final_world_digest")
+        );
+        let error = validate_result_matrix(&decoded, &runtime, protocol, &build)
+            .expect_err("historical scorecards cannot be promoted to terminal-state verification");
+        assert!(error.to_string().contains("terminal"), "{error}");
+    }
+
+    #[test]
     fn open_world_recovery_keeps_unattributed_newcomers_in_population_denominators() {
         let directory = tempfile::tempdir().expect("open-world recovery fixtures");
         let mut spec = specification();
@@ -421,7 +641,9 @@ mod recovery {
                 let live = report.agents_final.get(family).copied().unwrap_or(0);
                 let expected = live as f64 / report.total_agents_final as f64;
                 assert_eq!(
-                    report.outcome.per_family[family.as_str()].survival_share.to_bits(),
+                    report.outcome.per_family[family.as_str()]
+                        .survival_share
+                        .to_bits(),
                     expected.to_bits()
                 );
             }
@@ -477,6 +699,11 @@ fn matches_reproduce_byte_identical_outcomes() {
             first.config_digest, second.config_digest,
             "the config digest must be stable across invocations"
         );
+        assert_eq!(first.final_world_digest, second.final_world_digest);
+        first.final_world_digest.validate_contract().unwrap();
+        assert_eq!(first.final_world_digest.tick.0, spec.ticks);
+        assert!(first.final_world_digest.evaluator_state_covered);
+        assert!(first.final_world_digest.factory_state_covered);
     }
 }
 
@@ -570,6 +797,10 @@ fn run_tournament_reproduces_identical_report_sets() {
     for (a, b) in first.iter().zip(second.iter()) {
         assert_eq!(a.outcome, b.outcome, "report sets are byte-identical");
         assert_eq!(a.config_digest, b.config_digest);
+        assert_eq!(
+            a.final_world_digest, b.final_world_digest,
+            "parallel execution changed terminal science"
+        );
     }
     assert!(
         first

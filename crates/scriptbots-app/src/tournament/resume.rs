@@ -18,6 +18,8 @@ const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PENDING_FILES: usize = 1_024;
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = "writer.lock";
+const MANIFEST_SCHEMA: &str = "scriptbots.tournament-resume.v2";
+const COMPLETED_MATCH_SCHEMA: &str = "scriptbots.tournament-completed-match.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,13 +67,9 @@ struct CompletedMatch {
 
 impl CompletedMatch {
     fn checksum(&self, path: &Path) -> Result<String, TournamentError> {
-        let bytes = serde_json::to_vec(&(
-            &self.schema,
-            &self.journal_digest,
-            self.pass,
-            &self.report,
-        ))
-        .map_err(|error| refusal(path, error))?;
+        let bytes =
+            serde_json::to_vec(&(&self.schema, &self.journal_digest, self.pass, &self.report))
+                .map_err(|error| refusal(path, error))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 }
@@ -99,9 +97,13 @@ impl Journal {
         independent_verification: bool,
     ) -> Result<Self, TournamentError> {
         fs::create_dir_all(directory).map_err(|error| refusal(directory, error))?;
-        let metadata = fs::symlink_metadata(directory).map_err(|error| refusal(directory, error))?;
+        let metadata =
+            fs::symlink_metadata(directory).map_err(|error| refusal(directory, error))?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(refusal(directory, "resume directory must be a real directory"));
+            return Err(refusal(
+                directory,
+                "resume directory must be a real directory",
+            ));
         }
         let directory = directory
             .canonicalize()
@@ -123,7 +125,7 @@ impl Journal {
         // prevents differently compiled unknown-source binaries from sharing results.
         // Full publication keeps its separate clean-build gate.
         let identity = Identity {
-            schema: "scriptbots.tournament-resume.v1",
+            schema: MANIFEST_SCHEMA,
             specification,
             executed_specification,
             resolved_config: prepared.config(),
@@ -136,7 +138,10 @@ impl Journal {
         };
         let manifest = serde_json::to_vec(&identity).map_err(|error| refusal(&directory, error))?;
         if manifest.len() as u64 > MAX_RECORD_BYTES {
-            return Err(refusal(&directory, "resume manifest exceeds its byte limit"));
+            return Err(refusal(
+                &directory,
+                "resume manifest exceeds its byte limit",
+            ));
         }
         let journal = Self {
             directory,
@@ -154,7 +159,7 @@ impl Journal {
         if manifest_exists && read_bounded(&manifest_path)? != manifest {
             return Err(refusal(
                 &manifest_path,
-                "saved tournament inputs or executable differ; use the original specification, configuration and binary or a new resume directory",
+                "saved tournament recovery schema, inputs or executable differ; use the original specification, configuration and binary or a new resume directory",
             ));
         }
 
@@ -240,11 +245,12 @@ impl Journal {
             if self.retained.contains(&(pass, plan.match_id.0)) {
                 return self.read(pass, plan, prepared.ticks);
             }
-            let report = super::run_match(plan, prepared.ticks, prepared.closed, prepared.config())?;
+            let report =
+                super::run_match(plan, prepared.ticks, prepared.closed, prepared.config())?;
             let path = self.directory.join(pass.filename(plan.match_id.0));
             validate_report(&report, plan, prepared.ticks, &self.config_digest, &path)?;
             let mut record = CompletedMatch {
-                schema: "scriptbots.tournament-completed-match.v1".to_owned(),
+                schema: COMPLETED_MATCH_SCHEMA.to_owned(),
                 journal_digest: self.digest.clone(),
                 pass,
                 report,
@@ -268,12 +274,17 @@ impl Journal {
         })
     }
 
-    fn read(&self, pass: Pass, plan: &MatchPlan, ticks: u64) -> Result<MatchRunReport, TournamentError> {
+    fn read(
+        &self,
+        pass: Pass,
+        plan: &MatchPlan,
+        ticks: u64,
+    ) -> Result<MatchRunReport, TournamentError> {
         let path = self.directory.join(pass.filename(plan.match_id.0));
         let bytes = read_bounded(&path)?;
         let record: CompletedMatch =
             serde_json::from_slice(&bytes).map_err(|error| refusal(&path, error))?;
-        if record.schema != "scriptbots.tournament-completed-match.v1"
+        if record.schema != COMPLETED_MATCH_SCHEMA
             || record.journal_digest != self.digest
             || record.pass != pass
             || record.checksum != record.checksum(&path)?
@@ -383,8 +394,8 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, TournamentError> {
 }
 
 fn executable_digest() -> Result<String, TournamentError> {
-    let path = std::env::current_exe()
-        .map_err(|error| refusal(Path::new("current executable"), error))?;
+    let path =
+        std::env::current_exe().map_err(|error| refusal(Path::new("current executable"), error))?;
     let mut file = File::open(&path).map_err(|error| refusal(&path, error))?;
     let mut hash = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -407,6 +418,8 @@ fn validate_report(
     config_digest: &str,
     path: &Path,
 ) -> Result<(), TournamentError> {
+    super::validate_final_world_digest(&report.final_world_digest, ticks)
+        .map_err(|reason| refusal(path, reason))?;
     let outcome = &report.outcome;
     let families: BTreeSet<_> = plan.cohort.keys().collect();
     let names: BTreeSet<_> = plan.cohort.keys().map(|family| family.as_str()).collect();
@@ -423,10 +436,25 @@ fn validate_report(
             .map(String::as_str)
             .collect::<BTreeSet<_>>()
             != names
-        || report.initial_brain_source_scalars.keys().collect::<BTreeSet<_>>() != families
-        || report.initial_genome_digests.keys().collect::<BTreeSet<_>>() != families
-        || report.initial_mutation_rates.keys().collect::<BTreeSet<_>>() != families
-        || report.agents_final.keys().any(|family| !plan.cohort.contains_key(family))
+        || report
+            .initial_brain_source_scalars
+            .keys()
+            .collect::<BTreeSet<_>>()
+            != families
+        || report
+            .initial_genome_digests
+            .keys()
+            .collect::<BTreeSet<_>>()
+            != families
+        || report
+            .initial_mutation_rates
+            .keys()
+            .collect::<BTreeSet<_>>()
+            != families
+        || report
+            .agents_final
+            .keys()
+            .any(|family| !plan.cohort.contains_key(family))
     {
         return Err(refusal(
             path,
@@ -461,7 +489,9 @@ fn validate_report(
             || !cell.mean_lineage_depth.is_finite()
             || cell.mean_lineage_depth < 0.0
             || cell.mean_lineage_depth > f64::from(cell.max_lineage_depth)
-            || cell.extinct_at.is_some_and(|tick| tick == 0 || tick > ticks)
+            || cell
+                .extinct_at
+                .is_some_and(|tick| tick == 0 || tick > ticks)
             || cell
                 .novelty_coverage
                 .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))

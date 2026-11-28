@@ -179,12 +179,44 @@ pub enum TournamentError {
         rerun_digest: String,
         results_digest: String,
     },
+    #[error(
+        "tournament terminal-world reproducibility check failed for match {match_id:016x}: differing lanes {differing_lanes:?}; verification digest {verification_digest}, primary digest {primary_digest}"
+    )]
+    TerminalReproducibility {
+        match_id: u64,
+        differing_lanes: Vec<String>,
+        primary_digest: String,
+        verification_digest: String,
+    },
     #[error("tournament publication refused: {reason}")]
     Publication { reason: String },
     #[error("tournament recovery refused at {path}: {reason}")]
     Resume { path: PathBuf, reason: String },
     #[error("{reason}")]
     UnbalancedOrders { reason: String },
+}
+
+/// Require complete scientific evidence from the exact terminal match boundary.
+fn validate_final_world_digest(
+    digest: &scriptbots_core::WorldDigestV1,
+    ticks: u64,
+) -> Result<(), String> {
+    digest
+        .validate_contract()
+        .map_err(|error| format!("invalid terminal world digest: {error}"))?;
+    if digest.tick.0 != ticks {
+        return Err(format!(
+            "terminal world digest is at tick {}, expected {ticks}",
+            digest.tick.0
+        ));
+    }
+    if !digest.evaluator_state_covered || !digest.factory_state_covered {
+        return Err(format!(
+            "terminal world digest has incomplete scientific coverage: evaluators {:?}, factories {:?}",
+            digest.uncovered_families, digest.uncovered_factory_families
+        ));
+    }
+    Ok(())
 }
 
 /// SplitMix64 finalizer used as a pure seed hash.
@@ -804,7 +836,7 @@ pub mod execution {
     use scriptbots_brain::BrainKind;
     #[cfg(feature = "neuro")]
     use scriptbots_brain_neuro::{NeuroflowBrainConfig, NeuroflowFamilyAdapter};
-    use scriptbots_core::{AgentData, ScriptBotsConfig, WorldState};
+    use scriptbots_core::{AgentData, ScriptBotsConfig, WorldDigestV1, WorldState};
     use std::{
         collections::{BTreeMap, HashMap},
         fs,
@@ -820,6 +852,8 @@ pub mod execution {
         pub agents_final: BTreeMap<BrainKind, usize>,
         /// All live agents, including open-world newcomers not attributed to an arm.
         pub total_agents_final: usize,
+        /// Complete canonical science-state evidence captured after the last match step.
+        pub final_world_digest: WorldDigestV1,
         pub initial_brain_source_scalars: BTreeMap<BrainKind, usize>,
         pub initial_genome_digests: BTreeMap<BrainKind, String>,
         pub initial_mutation_rates: BTreeMap<BrainKind, Vec<scriptbots_core::MutationRates>>,
@@ -1536,6 +1570,21 @@ pub mod execution {
 
         assert_no_cross_kind_mating(&world, &arm_by_uid)?;
 
+        let final_world_digest =
+            world
+                .world_digest_v1()
+                .map_err(|error| TournamentError::Publication {
+                    reason: format!(
+                        "match {:016x} terminal world digest failed: {error}",
+                        plan.match_id.0
+                    ),
+                })?;
+        super::validate_final_world_digest(&final_world_digest, ticks).map_err(|reason| {
+            TournamentError::Publication {
+                reason: format!("match {:016x}: {reason}", plan.match_id.0),
+            }
+        })?;
+
         for family in &plan.spawn_order {
             let family_outcome = outcome.family(family.clone()).ok_or_else(|| {
                 TournamentError::UnbalancedOrders {
@@ -1574,6 +1623,7 @@ pub mod execution {
             plan: plan.clone(),
             agents_final: family_live,
             total_agents_final: total_live,
+            final_world_digest,
             initial_brain_source_scalars,
             initial_genome_digests,
             initial_mutation_rates,
@@ -3519,6 +3569,9 @@ pub mod leaderboard {
         pub extinct_at: Option<u64>,
         pub novelty_coverage: Option<f64>,
         pub agents_final: usize,
+        /// Absent only in historical rows, which cannot enter a new publication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub final_world_digest: Option<scriptbots_core::WorldDigestV1>,
         pub config_digest: String,
         pub manifest_digest: String,
         pub reproducible: bool,
@@ -3632,6 +3685,7 @@ pub mod leaderboard {
                     extinct_at: outcome.extinct_at,
                     novelty_coverage: outcome.novelty_coverage,
                     agents_final,
+                    final_world_digest: Some(report.final_world_digest.clone()),
                     config_digest: config_digest.clone(),
                     manifest_digest: String::new(),
                     reproducible,
@@ -3669,6 +3723,7 @@ pub mod leaderboard {
             }
         }
         let mut seen = BTreeSet::new();
+        let mut terminal_by_match = BTreeMap::new();
         for row in rows {
             let key = (row.match_id, row.family.as_str());
             let Some(plan) = expected.get(&key) else {
@@ -3724,6 +3779,29 @@ pub mod leaderboard {
                     ),
                 });
             }
+            let digest = row.final_world_digest.as_ref().ok_or_else(|| {
+                TournamentError::Publication {
+                    reason: format!(
+                        "result cell {} / {} lacks a terminal world digest; historical rows require a new execution before publication",
+                        row.match_id, row.family
+                    ),
+                }
+            })?;
+            super::validate_final_world_digest(digest, spec.ticks).map_err(|reason| {
+                TournamentError::Publication {
+                    reason: format!("result cell {} / {}: {reason}", row.match_id, row.family),
+                }
+            })?;
+            if let Some(previous) = terminal_by_match.insert(row.match_id, digest)
+                && previous != digest
+            {
+                return Err(TournamentError::Publication {
+                    reason: format!(
+                        "family rows for match {:016x} disagree on the terminal world digest",
+                        row.match_id
+                    ),
+                });
+            }
         }
         if seen.len() != expected.len() {
             return Err(TournamentError::Publication {
@@ -3732,6 +3810,86 @@ pub mod leaderboard {
                     seen.len(),
                     expected.len()
                 ),
+            });
+        }
+        Ok(())
+    }
+
+    fn require_identical_terminal_worlds(
+        primary: &[MatchRunReport],
+        verification: &[MatchRunReport],
+    ) -> Result<(), TournamentError> {
+        if primary.len() != verification.len() {
+            return Err(TournamentError::Publication {
+                reason: format!(
+                    "independent execution has {} matches; primary execution has {}",
+                    verification.len(),
+                    primary.len()
+                ),
+            });
+        }
+        for (primary, verification) in primary.iter().zip(verification) {
+            if primary.plan != verification.plan {
+                return Err(TournamentError::Publication {
+                    reason: format!(
+                        "independent execution plan differs for primary match {:016x} and verification match {:016x}",
+                        primary.plan.match_id.0, verification.plan.match_id.0
+                    ),
+                });
+            }
+            let first = &primary.final_world_digest;
+            let second = &verification.final_world_digest;
+            if first == second {
+                continue;
+            }
+            let differing_lanes = [
+                ("schema", first.schema != second.schema),
+                ("codec_version", first.codec_version != second.codec_version),
+                ("algorithm", first.algorithm != second.algorithm),
+                ("tick", first.tick != second.tick),
+                ("overall", first.overall != second.overall),
+                ("agents", first.agents != second.agents),
+                ("brains", first.brains != second.brains),
+                ("food", first.food != second.food),
+                ("terrain", first.terrain != second.terrain),
+                ("hydrology", first.hydrology != second.hydrology),
+                ("rng", first.rng != second.rng),
+                ("counters", first.counters != second.counters),
+                (
+                    "brain_registry",
+                    first.brain_registry != second.brain_registry,
+                ),
+                ("config", first.config != second.config),
+                ("effects", first.effects != second.effects),
+                (
+                    "derived_transition",
+                    first.derived_transition != second.derived_transition,
+                ),
+                ("origins", first.origins != second.origins),
+                (
+                    "evaluator_coverage",
+                    first.evaluator_state_covered != second.evaluator_state_covered
+                        || first.uncovered_families != second.uncovered_families,
+                ),
+                (
+                    "factory_coverage",
+                    first.factory_state_covered != second.factory_state_covered
+                        || first.uncovered_factory_families != second.uncovered_factory_families,
+                ),
+                (
+                    "agent_identity",
+                    first.agent_identity != second.agent_identity,
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, differs)| *differs)
+            .map(|(lane, _)| lane.to_owned())
+            .collect();
+            return Err(TournamentError::TerminalReproducibility {
+                match_id: primary.plan.match_id.0,
+                differing_lanes,
+                primary_digest: first.overall.clone(),
+                verification_digest: second.overall.clone(),
             });
         }
         Ok(())
@@ -4633,15 +4791,14 @@ pub mod leaderboard {
         if require_identical_rerun {
             tracing::info!(
                 target: "scriptbots::tournament::leaderboard",
-                "running second pass to verify byte-level reproducibility gate"
+                "checking independent second pass for terminal science and artifact reproducibility"
             );
             let reports_rerun = match &journal {
-                Some(journal) => {
-                    journal.run(&prepared, super::resume::Pass::Verification, jobs)?
-                }
+                Some(journal) => journal.run(&prepared, super::resume::Pass::Verification, jobs)?,
                 None => prepared.run(jobs)?,
             };
             super::enforce_no_config_drift(&reports_rerun)?;
+            require_identical_terminal_worlds(&reports, &reports_rerun)?;
             let rows_rerun = reports_to_result_rows(
                 &reports_rerun,
                 &spec_file.tournament.sense_backend,
@@ -4711,7 +4868,7 @@ pub mod leaderboard {
             tracing::info!(
                 target: "scriptbots::tournament::leaderboard",
                 digest = %results_digest,
-                "reproducibility gate passed: identical rows, ratings and document across execution passes"
+                "reproducibility gate passed: identical terminal science, rows, ratings and document across execution passes"
             );
         }
 
@@ -4830,7 +4987,7 @@ pub mod leaderboard {
         #[arg(long = "smoke")]
         pub smoke: bool,
 
-        /// Verify byte-level reproducibility by running twice and comparing output hashes.
+        /// Require identical terminal science digests and artifact bytes across independent passes.
         #[arg(long = "check-reproducibility")]
         pub check_reproducibility: bool,
 
@@ -6233,6 +6390,7 @@ mod tests {
             extinct_at: None,
             novelty_coverage: None,
             agents_final: 10,
+            final_world_digest: None,
             config_digest: "cfg-123".to_string(),
             manifest_digest: "mnf-123".to_string(),
             sense_backend: "cpu_simd".to_string(),
@@ -6525,7 +6683,19 @@ mod tests {
         );
         assert!(!outcome.leaderboard_md.contains("20000 ticks per match"));
 
-        for mutation in 0..14 {
+        let other_world_digest = rows
+            .iter()
+            .find(|row| {
+                row.match_id != rows[0].match_id
+                    && row.final_world_digest != rows[0].final_world_digest
+            })
+            .and_then(|row| row.final_world_digest.clone())
+            .expect("another actually executed match has a different terminal world");
+        other_world_digest
+            .validate_contract()
+            .expect("alternate match supplies valid terminal evidence");
+        assert_eq!(other_world_digest.tick.0, runtime_spec.ticks);
+        for mutation in 0..15 {
             let mut altered = rows.clone();
             match mutation {
                 0 => altered[0].seed ^= 1,
@@ -6542,6 +6712,7 @@ mod tests {
                 11 => altered[0].family = "unplanned-family".to_owned(),
                 12 => altered[0].initial_mutation_rates.clear(),
                 13 => altered[0].initial_mutation_rates[0].primary = -1.0,
+                14 => altered[0].final_world_digest = Some(other_world_digest.clone()),
                 _ => unreachable!(),
             }
             // The altered row has a valid content digest: the semantic guard must still refuse it.
