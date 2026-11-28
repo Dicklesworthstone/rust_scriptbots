@@ -18,6 +18,16 @@ export function agentRadius(agent) {
   return Math.max(1.5, 3.5 * Math.sqrt(Math.max(0, agent.health + 0.15)));
 }
 
+/** Keep the inspected subject visible when bodies coincide, without sorting the publication. */
+export function paintAgents(agents, selectedUid, paint) {
+  const selected = typeof selectedUid === "string"
+    ? agents.findIndex((agent) => agentUid(agent) === selectedUid) : -1;
+  for (let i = 0; i < agents.length; i += 1) {
+    if (i !== selected) paint(agents[i], false);
+  }
+  if (selected >= 0) paint(agents[selected], true);
+}
+
 // The body is a health-sized screen glyph. Only the protruding spike adds
 // world-space length. Project both axes before normalizing the heading since
 // world units per pixel can differ between axes.

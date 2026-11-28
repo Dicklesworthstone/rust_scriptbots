@@ -1,5 +1,5 @@
 import { EnvironmentRaster } from "./environment.js";
-import { agentPose, agentRadius, agentUid } from "../inspector.js";
+import { agentPose, agentRadius, paintAgents } from "../inspector.js";
 import { worldProjection, visitWorldCopies, visitWorldTiles } from "../world-view.js";
 
 export class CanvasRenderer {
@@ -42,10 +42,9 @@ export class CanvasRenderer {
       });
     }
 
-    for (const agent of snapshot.agents) {
+    paintAgents(snapshot.agents, presentation.selectedUid, (agent, selected) => {
       const radius = agentRadius(agent) * projection.zoom;
       const pose = agentPose(agent, projection, radius);
-      const selected = typeof presentation.selectedUid === "string" && agentUid(agent) === presentation.selectedUid;
       visitWorldCopies(agent.position, projection, Math.max(radius + 5.5, pose?.tip ?? 0), (px, py) => {
         ctx.beginPath();
         ctx.fillStyle = `rgba(${Math.round(agent.color[0] * 255)}, ${Math.round(agent.color[1] * 255)}, ${Math.round(agent.color[2] * 255)}, 0.9)`;
@@ -81,7 +80,7 @@ export class CanvasRenderer {
           ctx.stroke();
         }
       });
-    }
+    });
     return true;
   }
 

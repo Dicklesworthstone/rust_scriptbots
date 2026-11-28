@@ -1,5 +1,5 @@
 import { EnvironmentRaster } from "./environment.js";
-import { agentPose, agentRadius, agentUid } from "../inspector.js";
+import { agentPose, agentRadius, paintAgents } from "../inspector.js";
 import { worldProjection, visitWorldCopies } from "../world-view.js";
 
 const ENVIRONMENT_WGSL = /* wgsl */ `
@@ -337,10 +337,9 @@ export class WebGpuRenderer {
     const agents = snapshot.agents;
     const floatsPerAgent = AGENT_STRIDE_ALIGNED / FLOAT_BYTES;
     let visibleCount = 0;
-    for (const agent of agents) {
+    paintAgents(agents, presentation.selectedUid, (agent, selected) => {
       const radius = agentRadius(agent) * projection.zoom;
       const pose = agentPose(agent, projection, radius);
-      const selected = typeof presentation.selectedUid === "string" && agentUid(agent) === presentation.selectedUid;
       visitWorldCopies(agent.position, projection, Math.max(radius + 5.5, pose?.tip ?? 0), (x, y) => {
         if (visibleCount >= this.agentCapacity) this.ensureAgentCapacity(visibleCount + 1);
         const base = visibleCount * floatsPerAgent;
@@ -357,7 +356,7 @@ export class WebGpuRenderer {
         this.agentArray[base + 10] = pose?.tip ?? 0;
         visibleCount += 1;
       });
-    }
+    });
 
     const byteLength = visibleCount * AGENT_STRIDE_ALIGNED;
     if (byteLength) this.device.queue.writeBuffer(this.agentBuffer, 0, this.agentArray.buffer, 0, byteLength);

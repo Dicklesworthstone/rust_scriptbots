@@ -262,10 +262,10 @@ test("Canvas and WebGPU consume the same seam-aware projection and cull offscree
     close(renderers.gpu.agentArray[index * 12 + 1], circle.y, 1e-5);
     close(renderers.gpu.agentArray[index * 12 + 2], circle.radius, 1e-5);
   });
-  close(renderers.painted[0].x, 92); close(renderers.painted[1].x, 108);
+  close(renderers.painted[0].x, 108); close(renderers.painted[1].x, 92);
   close(renderers.painted[0].radius, agentRadius(snapshot.agents[0]) * 4);
-  assert.equal(renderers.gpu.agentArray[3], 1);
-  assert.equal(renderers.gpu.agentArray[15], 0);
+  assert.equal(renderers.gpu.agentArray[3], 0);
+  assert.equal(renderers.gpu.agentArray[15], 1, "the selected UID draws last on both backends");
   assert.equal(renderers.gpu.render(snapshot, { view: FIT_WORLD_VIEW }), false,
     "a busy GPU does not silently accept another camera or build a frame queue");
   assert.equal(renderers.draws.length, 1);

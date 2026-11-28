@@ -853,6 +853,12 @@ async function runRendererTests(browser, baseUrl) {
             || unselected.some(gold)) {
           throw new Error(`${backend} selected UID highlight was stale or rounded: ${JSON.stringify({ selected, selectedOther, unselected })}`);
         }
+        const overlap = { ...snapshot, agents: snapshot.agents.map((agent) => ({ ...agent, position: [640, 360] })) };
+        const [top] = await read(overlap, [[320, 180]], { selectedUid: overlap.agents[0].uid });
+        const [ordinary] = await read(overlap, [[320, 180]]);
+        if (top[1] < top[0] + 70 || ordinary[0] < ordinary[1] + 70) {
+          throw new Error(`${backend} lost the inspected subject under a coincident creature: ${JSON.stringify({ top, ordinary })}`);
+        }
         // Zoom four projects ten world units into twenty pixels. The first
         // two probes lie inside the health glyph, the last two beyond its rim.
         const poseView = { view: { centerX: 0.5, centerY: 0.5, zoom: 4 } };
