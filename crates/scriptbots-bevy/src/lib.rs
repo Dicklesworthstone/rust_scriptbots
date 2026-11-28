@@ -9517,9 +9517,18 @@ fn run_snapshot_publisher(
                 state.paused = published.playback.paused;
                 state.speed_multiplier = published.playback.speed_multiplier;
                 state.pending_steps = 0;
-                state.auto_pause_reason = if state.paused {
+                state.auto_pause_reason = if let scriptbots_runtime::HostHealth::Faulted(fault) =
+                    &published.health
+                {
+                    let reason = match fault {
+                        scriptbots_runtime::HostFault::Scientific { message, .. }
+                        | scriptbots_runtime::HostFault::Protocol { message, .. } => message,
+                        scriptbots_runtime::HostFault::Journal { failure, .. } => &failure.message,
+                    };
+                    Some(format!("Simulation stopped: {reason}"))
+                } else if state.paused {
                     snapshot_auto_pause_reason(&published)
-                        .map(|reason| format!("Pause condition met: {reason}"))
+                        .map(|reason| format!("Auto-pause: {reason}\nRun clears pause rules"))
                 } else {
                     None
                 };

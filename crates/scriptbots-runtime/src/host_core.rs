@@ -6020,7 +6020,12 @@ impl HostCore {
                 self.complete_playback_command(admission, &retry_envelope, next_control)
             }
             HostCommand::Resume => {
-                self.playback.paused = false;
+                if let Some(failed) = self.resume_playback(admission, &retry_envelope)? {
+                    return Ok(failed);
+                }
+                if speed_units(self.playback.speed_multiplier) == 0 {
+                    self.playback.speed_multiplier = 1.0;
+                }
                 self.complete_playback_command(admission, &retry_envelope, next_control)
             }
             HostCommand::SetSpeed(speed) => {
@@ -6119,17 +6124,61 @@ impl HostCore {
         update: &scriptbots_core::SimulationCommand,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
+        let requested_speed = update.speed_multiplier.map(|speed| speed.clamp(0.0, 32.0));
+        if update.paused == Some(false)
+            && !update.step_once
+            && requested_speed.is_none_or(|speed| speed_units(speed) != 0)
+        {
+            if let Some(failed) = self.resume_playback(admission, envelope)? {
+                return Ok(failed);
+            }
+            if requested_speed.is_none() && speed_units(self.playback.speed_multiplier) == 0 {
+                self.playback.speed_multiplier = 1.0;
+            }
+        }
         if let Some(paused) = update.paused {
             self.playback.paused = paused;
         }
-        if let Some(speed) = update.speed_multiplier {
-            self.playback.speed_multiplier = speed.clamp(0.0, 32.0);
+        if let Some(speed) = requested_speed {
+            self.playback.speed_multiplier = speed;
         }
         if update.step_once {
             self.apply_step_command(admission, envelope, next_control)
         } else {
             self.complete_playback_command(admission, envelope, next_control)
         }
+    }
+
+    fn resume_playback(
+        &mut self,
+        admission: AdmissionSequence,
+        envelope: &CommandEnvelope,
+    ) -> Result<Option<ApplyResult>, HostAccessError> {
+        let policy = &self.world.config().control;
+        // Disarm the automatic pause rules at the same owner boundary as Run.
+        // A separate unpause followed by a settings edit races the next tick.
+        if (self.playback.paused || speed_units(self.playback.speed_multiplier) == 0)
+            && (policy.auto_pause_on_spike_hit
+                || policy.auto_pause_age_above.is_some()
+                || policy.auto_pause_population_below.is_some())
+        {
+            let mut config = self.world.config().clone();
+            config.control.auto_pause_on_spike_hit = false;
+            config.control.auto_pause_age_above = None;
+            config.control.auto_pause_population_below = None;
+            if let Err(error) = self.world.apply_config_update(config) {
+                let blocked = self.complete_failed(
+                    envelope.command_id,
+                    admission,
+                    "resume_pause_rules",
+                    error.to_string(),
+                )?;
+                return Ok(Some(ApplyResult::completed(blocked)));
+            }
+            self.revisions.config = ConfigRevision::new(self.world.config_revision());
+        }
+        self.playback.paused = false;
+        Ok(None)
     }
 
     fn reject_revision_conflict(
@@ -6189,6 +6238,11 @@ impl HostCore {
             || matches!(
                 &envelope.command,
                 HostCommand::Step
+                    | HostCommand::Resume
+                    | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                        paused: Some(false),
+                        ..
+                    })
                     | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
                         step_once: true,
                         ..
@@ -13567,6 +13621,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn run_clears_pause_rules_and_advances_past_the_same_trigger() {
+        for resume in [
+            HostCommand::Resume,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                paused: Some(false),
+                speed_multiplier: Some(1.25),
+                step_once: false,
+            }),
+        ] {
+            let mut config = world(0).config().clone();
+            config.control.auto_pause_population_below = Some(0);
+            config.control.auto_pause_age_above = Some(0);
+            config.control.auto_pause_on_spike_hit = true;
+            let world = WorldState::new(config).expect("auto-pause world");
+            let mut core = HostCore::new(HostSessionId::new(94), world, options(false))
+                .expect("auto-pause host");
+            let mut port = core.local_port();
+            core.drive(ManualInstant::from_nanos(0)).expect("epoch");
+            assert_eq!(
+                core.drive(ManualInstant::from_nanos(100))
+                    .unwrap()
+                    .scientific_steps,
+                1
+            );
+            assert!(core.latest_snapshot().playback.paused);
+            submit(&mut port, 1, HostCommand::SetSpeed(0.0));
+            submit(&mut port, 2, resume);
+            core.drive(ManualInstant::from_nanos(200)).expect("Run");
+            assert!(matches!(
+                status(&mut port, 2).application(),
+                ApplicationState::Applied(_)
+            ));
+            let published = core.latest_snapshot();
+            assert!(!published.playback.paused);
+            assert!(published.playback.speed_multiplier >= 1.0);
+            assert_eq!(published.revisions.config, ConfigRevision::new(1));
+            assert!(!published.config.control.auto_pause_on_spike_hit);
+            assert_eq!(published.config.control.auto_pause_age_above, None);
+            assert_eq!(published.config.control.auto_pause_population_below, None);
+            assert!(
+                core.drive(ManualInstant::from_nanos(300))
+                    .unwrap()
+                    .scientific_steps
+                    > 1
+            );
+            assert!(!core.latest_snapshot().playback.paused);
+        }
+    }
+
+    #[test]
+    fn run_reports_a_latched_fault_without_changing_the_paused_world() {
+        let (mut core, mut port) = host(true);
+        core.latched_fault = Some(HostFault::Scientific {
+            tick: Tick(0),
+            code: "test_stop".to_owned(),
+            message: "incomplete scientific step".to_owned(),
+        });
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0))
+            .expect("faulted Run");
+        assert!(matches!(
+            status(&mut port, 1).application(),
+            ApplicationState::Failed(failure) if failure.code == "science_blocked"
+        ));
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(core.world_tick(), Tick(0));
+        assert_eq!(
+            core.latest_snapshot().revisions.config,
+            ConfigRevision::new(0)
+        );
     }
 
     #[test]
