@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { webcrypto } from "node:crypto";
-import { captureLocalStudy, runLocalStudy, createLocalStudyFile, readLocalStudyFile,
+import { captureLocalStudy, runLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
   validateLocalStudyJob, validateLocalStudyResult, validateLocalStudySchedule,
   MAX_LOCAL_STUDY_FILE_BYTES, MAX_STUDY_INTERVENTIONS } from "../local-study.js";
 import { attachLocalStudy } from "../local-study-view.js";
@@ -746,6 +746,91 @@ test("live capture retains the requested delay and refuses invalid timing before
     assert.equal(v.workers.length, 1);
     assert.equal(v.f.captures(), 1);
   }
+  v.controller.reset();
+});
+
+test("repetition compares both sample series, exposes the earliest drift and selects its tick", async () => {
+  const v = viewFixture(), f = fixture();
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 8, 1024), 1024);
+  const reference = { ...runLocalStudy(prepared.job, f.owner), checkpoint: prepared.checkpoint };
+  const loadReference = async () => {
+    v.field("reference").files = [new Blob([JSON.stringify(reference)])];
+    await v.field("reference").dispatch("change");
+  };
+  v.field("import").files = [prepared.file];
+  await v.field("import").dispatch("change");
+  await loadReference();
+  assert.equal(v.workers.length, 0);
+  assert.match(v.field("reference-status").textContent, /9 recorded ticks/);
+  await v.field("replay").dispatch("click");
+  v.workers[0].finish();
+  assert.match(v.field("status").textContent, /All 54 sampled measurements match/);
+  const saved = reference.treatment.samples[2].averageEnergy;
+  reference.treatment.samples[2].averageEnergy += 10;
+  reference.control.samples[4].averageHealth += 1;
+  await loadReference();
+  await v.field("replay").dispatch("click");
+  v.workers[1].finish();
+  assert.match(v.field("status").textContent, /2 of 54.*First difference at tick 73, treatment mean energy/);
+  assert.ok(v.field("status").textContent.includes(`saved ${saved + 10}, repeated ${saved}`));
+  assert.equal(v.field("sample").value, "2");
+  assert.equal(v.ownerReads(), 0);
+  const exported = await (await fetch(v.field("export").href)).json();
+  assert.equal(exported.treatment.samples[2].averageEnergy, saved, "a comparison never replaces observed measurements");
+  v.controller.reset();
+});
+
+test("historical JSON must identify the verified checkpoint and exact intervention plan", async () => {
+  const f = fixture(), prepared = await createLocalStudyFile(captureOne(f.live, action, 8, 1024), 1024);
+  const exported = { ...runLocalStudy(prepared.job, f.owner), checkpoint: prepared.checkpoint };
+  const expected = { ...prepared.job, checkpoint: prepared.checkpoint };
+  for (const change of [
+    r => { r.checkpoint.sha256 = "0".repeat(64); },
+    r => { r.checkpoint.sha256 = null; },
+    r => { r.checkpoint.bytes++; },
+    r => { r.schedule[0].action.ticks++; },
+    r => { r.source.epoch = "3"; },
+    r => { r.treatment.samples.pop(); },
+  ]) {
+    const wrong = structuredClone(exported);
+    change(wrong);
+    await assert.rejects(readLocalStudyReference(new Blob([JSON.stringify(wrong)]), expected));
+  }
+  class Oversize extends Blob {
+    async arrayBuffer() { assert.fail("oversized files must be refused before reading"); }
+  }
+  await assert.rejects(readLocalStudyReference(new Oversize([new Uint8Array(512 * 1024 + 1)]), expected), /512 KiB/);
+  await assert.rejects(readLocalStudyReference(new Blob([Uint8Array.of(255)]), expected), /UTF-8 JSON/);
+});
+
+test("a refused or interrupted reference cannot silently become an unchecked replay", async () => {
+  const v = viewFixture(), f = fixture();
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 1, 1024), 1024);
+  const exported = { ...runLocalStudy(prepared.job, f.owner), checkpoint: prepared.checkpoint };
+  v.field("import").files = [prepared.file];
+  await v.field("import").dispatch("change");
+  v.field("reference").files = [new Blob(["{}"])];
+  await v.field("reference").dispatch("change");
+  assert.match(v.field("reference-status").textContent, /Reference refused/);
+  assert.equal(v.field("replay").disabled, true);
+  await v.field("replay").dispatch("click");
+  assert.equal(v.workers.length, 0);
+  let release;
+  class Delayed extends Blob {
+    async arrayBuffer() { await new Promise(resolve => { release = resolve; }); return super.arrayBuffer(); }
+  }
+  v.field("reference").files = [new Delayed([JSON.stringify(exported)])];
+  const reading = v.field("reference").dispatch("change");
+  await v.field("cancel").dispatch("click");
+  release();
+  await reading;
+  assert.match(v.field("reference-status").textContent, /cancelled/);
+  assert.equal(v.field("replay").disabled, true);
+  await v.field("reference-clear").dispatch("click");
+  assert.equal(v.field("replay").disabled, false);
+  await v.field("replay").dispatch("click");
+  v.workers[0].finish();
+  assert.doesNotMatch(v.field("status").textContent, /match the saved result/);
   v.controller.reset();
 });
 

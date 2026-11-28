@@ -1,4 +1,5 @@
-import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, validateLocalStudyResult,
+import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
+  compareLocalStudySamples, validateLocalStudyResult,
   validateLocalStudySchedule, MAX_STUDY_INTERVENTIONS } from "./local-study.js";
 
 function describeAction(action) {
@@ -27,15 +28,19 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
   });
   const exportLink = field("export");
   const fileExport = field("file-export"), fileInput = field("import"), replay = field("replay"), fileStatus = field("file-status");
+  const referenceInput = field("reference"), referenceClear = field("reference-clear"), referenceStatus = field("reference-status");
   const samplePicker = field("sample"), sampleControls = field("samples"), sampleLabel = field("sample-label");
   let task = null, url = null, fileUrl = null, available = false, replayAvailable = false, report = null, imported = null;
   let schedule = [], scheduleButtons = [];
+  let reference = null, referenceRefused = false;
 
   function controls() {
     run.disabled = !available || task !== null;
     cancel.disabled = task === null;
     fileInput.disabled = !replayAvailable || task !== null;
-    replay.disabled = !replayAvailable || !imported || task !== null;
+    replay.disabled = !replayAvailable || !imported || task !== null || referenceRefused;
+    referenceInput.disabled = !replayAvailable || !imported || task !== null;
+    referenceClear.disabled = task !== null || (!reference && !referenceRefused);
     add.disabled = !available || task !== null || schedule.length >= MAX_STUDY_INTERVENTIONS;
     clear.disabled = task !== null || schedule.length === 0;
     for (const { button, allowed } of scheduleButtons) button.disabled = task !== null || !allowed;
@@ -115,6 +120,7 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
   function reset() {
     stop();
     imported = null;
+    clearReference();
     schedule = [];
     fileInput.value = "";
     fileStatus.textContent = "Choose a saved study to inspect its source and repeat it on independent copies.";
@@ -182,7 +188,7 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     controls();
     status.textContent = "Preparing the saved source and exact study inputs…";
     try {
-      const { job, checkpoint, file } = await prepare(current.abort.signal);
+      const { job, checkpoint, file, prior } = await prepare(current.abort.signal);
       if (task !== current) return;
       const { bytes: _, ...expected } = job;
       const worker = createWorker();
@@ -202,6 +208,17 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
             const result = validateLocalStudyResult(data.result, expected);
             stop();
             showResult({ ...result, checkpoint }, file);
+            if (prior) {
+              const { measurements, differences, first } = compareLocalStudySamples(prior, result);
+              if (first) {
+                const labels = { population: "population", averageEnergy: "mean energy", averageHealth: "mean health" };
+                status.textContent += ` ${differences} of ${measurements} sampled measurements differ from the saved result. First difference at tick ${first.tick}, ${first.arm} ${labels[first.metric]}: saved ${first.expected ?? "unavailable"}, repeated ${first.actual ?? "unavailable"}.`;
+                samplePicker.value = String(result.control.samples.findIndex(sample => sample.tick === first.tick));
+                showSample();
+              } else {
+                status.textContent += ` All ${measurements} sampled measurements match the saved result across both arms.`;
+              }
+            }
           } catch (error) {
             stop();
             clearReport();
@@ -239,6 +256,7 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     // Permit choosing the same file after a refusal or cancelled read.
     fileInput.value = "";
     imported = null;
+    clearReference();
     controls();
     if (!file) { fileStatus.textContent = "No saved study selected."; return; }
     const current = { kind: "import", abort: new AbortController(), worker: null };
@@ -249,7 +267,8 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
       const loaded = await readLocalStudyFile(file, getLimit(), { signal: current.abort.signal });
       if (task !== current) return;
       // Retain the immutable file, not a second long-lived copy of its checkpoint buffer.
-      imported = file;
+      const { source, ticks, schedule } = loaded.job;
+      imported = { file, source, ticks, schedule, checkpoint: loaded.checkpoint };
       const summary = loaded.job.schedule.map(entry => `${entry.action.kind} queued at tick ${BigInt(loaded.job.source.tick) + BigInt(entry.delayTicks)} after ${entry.delayTicks} ticks`).join("; ");
       fileStatus.textContent = `Saved comparison · source tick ${loaded.job.source.tick} · ${loaded.job.ticks} ticks per arm · ${summary} · checkpoint SHA-256 ${loaded.checkpoint.sha256}. Ready to repeat; no world has been restored.`;
       stop();
@@ -260,13 +279,47 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
     }
   });
 
-  replay.addEventListener("click", () => {
+  function clearReference() {
+    reference = null;
+    referenceRefused = false;
+    referenceInput.value = "";
+    referenceStatus.textContent = "No reference result selected. Repeat will produce a fresh observation.";
+    controls();
+  }
+  referenceClear.addEventListener("click", () => { if (!task) clearReference(); });
+  referenceInput.addEventListener("change", async () => {
     if (!replayAvailable || !imported || task) return;
+    const file = referenceInput.files?.[0];
+    referenceInput.value = "";
+    if (!file) return;
+    reference = null;
+    referenceRefused = true;
+    const current = { kind: "reference", abort: new AbortController(), worker: null };
+    task = current;
+    controls();
+    referenceStatus.textContent = "Checking the result against the saved checkpoint and schedule…";
+    try {
+      const loaded = await readLocalStudyReference(file, imported, { signal: current.abort.signal });
+      if (task !== current) return;
+      reference = loaded;
+      referenceRefused = false;
+      referenceStatus.textContent = `Reference loaded for ${loaded.control.samples.length} recorded ticks. Repeat to compare population, mean energy and mean health in both arms.`;
+    } catch (error) {
+      if (task !== current) return;
+      referenceStatus.textContent = `Reference refused: ${String(error.message ?? error).slice(0, 1024)}. Choose another result or clear the reference.`;
+    }
+    stop();
+  });
+
+  replay.addEventListener("click", () => {
+    if (!replayAvailable || !imported || task || referenceRefused) return;
     const selected = imported;
-    return launch(signal => readLocalStudyFile(selected, getLimit(), { signal }));
+    const prior = reference;
+    return launch(async signal => ({ ...await readLocalStudyFile(selected.file, getLimit(), { signal }), prior }));
   });
   cancel.addEventListener("click", () => {
     if (task?.kind === "import") fileStatus.textContent = "Study file check cancelled. Choose the file again to retry.";
+    if (task?.kind === "reference") referenceStatus.textContent = "Reference check cancelled. Choose a result or clear the reference to repeat.";
     stop();
     status.textContent = "Study cancelled.";
   });

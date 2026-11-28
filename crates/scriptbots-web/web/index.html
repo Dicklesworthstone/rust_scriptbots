@@ -1018,6 +1018,10 @@
                     <label for="local-study-import">Open a saved comparison (.sbstudy)</label>
                     <input id="local-study-import" type="file" accept=".sbstudy,application/octet-stream" disabled />
                     <p id="local-study-file-status" role="status">Choose a saved study to inspect its source and repeat it on independent copies.</p>
+                    <label for="local-study-reference">Compare with a previous result JSON (optional)</label>
+                    <input id="local-study-reference" type="file" accept=".json,application/json" disabled />
+                    <button id="local-study-reference-clear" type="button" disabled>Clear reference result</button>
+                    <p id="local-study-reference-status" role="status">No reference result selected. Repeat will produce a fresh observation.</p>
                     <button id="local-study-replay" type="button" disabled>Repeat saved comparison</button>
                     <p>The study file includes the original continuation, complete ordered schedule and tick count. Opening it checks integrity; repeating it runs two separate worlds without changing the canvas. A compatible browser build is required. Results describe one saved world; cross-build equality is not certified.</p>
                 </fieldset>

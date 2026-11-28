@@ -380,3 +380,42 @@ export function validateLocalStudyResult(result, expected) {
   }
   return freeze(structuredClone(result));
 }
+
+/** Read a previous browser export only when its checkpoint and complete plan match. */
+export async function readLocalStudyReference(file, expected, { signal } = {}) {
+  active(signal);
+  if (!(file instanceof Blob) || file.size === 0 || file.size > 512 * 1024) {
+    throw new Error("Choose a study result JSON file of at most 512 KiB");
+  }
+  const bytes = await file.arrayBuffer();
+  active(signal);
+  let exported;
+  try {
+    exported = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch (_) { throw new Error("The study result is not valid UTF-8 JSON"); }
+  if (!exported || typeof exported !== "object") throw new Error("The study result must be an exported observation");
+  const { checkpoint, ...result } = exported;
+  shape(checkpoint, ["bytes", "sha256"]);
+  if (typeof checkpoint.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(checkpoint.sha256)
+      || checkpoint.sha256 !== expected.checkpoint.sha256 || checkpoint.bytes !== expected.checkpoint.bytes) {
+    throw new Error("The study result does not identify the selected checkpoint bytes");
+  }
+  return validateLocalStudyResult(result, expected);
+}
+
+/** Both results have already passed validation against the same verified file and plan. */
+export function compareLocalStudySamples(reference, repeated) {
+  let measurements = 0, differences = 0, first = null;
+  for (let index = 0; index < reference.control.samples.length; index++) {
+    for (const arm of ["control", "treatment"]) {
+      const previous = reference[arm].samples[index], current = repeated[arm].samples[index];
+      for (const metric of metricFields) {
+        measurements++;
+        if (previous[metric] === current[metric]) continue;
+        differences++;
+        if (!first) first = { tick: current.tick, arm, metric, expected: previous[metric], actual: current[metric] };
+      }
+    }
+  }
+  return { measurements, differences, first };
+}
