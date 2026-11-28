@@ -9645,7 +9645,7 @@ fn run_snapshot_publisher(
         if timeout_due {
             brain_timeout_announced = true;
         }
-        let mut snapshot = if let Some(published) = published {
+        let snapshot = if let Some(published) = published {
             controls.update(|state| {
                 state.paused = published.playback.paused;
                 state.speed_multiplier = published.playback.speed_multiplier;
@@ -9678,8 +9678,8 @@ fn run_snapshot_publisher(
         } else {
             None
         };
-        if let Some(snapshot) = &mut snapshot {
-            let target = InspectorTarget::from_frame(snapshot);
+        if let Some(mut snapshot) = snapshot {
+            let target = InspectorTarget::from_frame(&snapshot);
             if brain_sample.as_ref().is_some_and(|sample| {
                 target.is_none_or(|current| !sample.target.visible_at(current))
             }) {
@@ -9728,9 +9728,13 @@ fn run_snapshot_publisher(
                     |sample| sample.overlay.clone(),
                 )
             };
-            if assign_presentation_revision(snapshot, last_snapshot.as_ref(), &mut next_revision)? {
+            if assign_presentation_revision(
+                &mut snapshot,
+                last_snapshot.as_ref(),
+                &mut next_revision,
+            )? {
                 last_snapshot = Some(snapshot.clone());
-                if !publisher.publish(snapshot.clone()) {
+                if !publisher.publish(snapshot) {
                     break;
                 }
             }
