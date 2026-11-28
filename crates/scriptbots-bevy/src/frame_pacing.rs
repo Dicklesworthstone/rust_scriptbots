@@ -15,6 +15,18 @@ use bevy::render::{
 
 const SLOW_FRAME: Duration = Duration::from_millis(60);
 
+// Only boundaries on the existing Render::base_schedule dependency chain.
+// In particular, Prepare is one envelope: its nested resource and bind-group
+// sets do not order unrelated systems assigned directly to Prepare.
+const PRE_CAMERA_BOUNDARIES: [(RenderSystems, RenderSystems); 6] = [
+    (RenderSystems::ExtractCommands, RenderSystems::PrepareAssets),
+    (RenderSystems::PrepareAssets, RenderSystems::PrepareMeshes),
+    (RenderSystems::PrepareMeshes, RenderSystems::ManageViews),
+    (RenderSystems::ManageViews, RenderSystems::Queue),
+    (RenderSystems::PhaseSort, RenderSystems::Prepare),
+    (RenderSystems::Prepare, RenderSystems::Render),
+];
+
 #[derive(Clone, Copy, Default)]
 struct Frame {
     sequence: u64,
@@ -40,6 +52,7 @@ struct RenderTiming {
     cameras_began: OnceLock<Instant>,
     cameras_done: OnceLock<Instant>,
     render_system_end: Instant,
+    render_set_marks: Option<[Option<Instant>; PRE_CAMERA_BOUNDARIES.len()]>,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, RenderLabel)]
@@ -67,6 +80,7 @@ impl Node for CameraTiming {
 
 pub(super) fn install(app: &mut App) {
     let pipelined = app.get_sub_app(RenderExtractApp).is_some();
+    let trace_render_sets = env::var("SB_DIAGNOSTICS_RENDER_SET_TRACE").as_deref() == Ok("1");
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
@@ -113,6 +127,7 @@ pub(super) fn install(app: &mut App) {
                 cameras_began: OnceLock::new(),
                 cameras_done: OnceLock::new(),
                 render_system_end: extracted,
+                render_set_marks: trace_render_sets.then_some([None; PRE_CAMERA_BOUNDARIES.len()]),
             });
         });
     }
@@ -132,6 +147,21 @@ pub(super) fn install(app: &mut App) {
             report_render_frame.after(RenderSystems::PostCleanup),
         ),
     );
+    if trace_render_sets {
+        for (index, (previous, next)) in PRE_CAMERA_BOUNDARIES.into_iter().enumerate() {
+            let mark = move |mut timing: ResMut<RenderTiming>| {
+                if let Some(marks) = &mut timing.render_set_marks {
+                    marks[index] = Some(Instant::now());
+                }
+            };
+            render.add_systems(
+                Render,
+                // Do not insert extra ApplyDeferred systems around a probe.
+                mark.after_ignore_deferred(previous)
+                    .before_ignore_deferred(next),
+            );
+        }
+    }
     if let Some(handoff) = app.get_sub_app_mut(RenderExtractApp)
         && let Some(mut exchange) = handoff.take_extract()
     {
@@ -241,7 +271,29 @@ fn report_render_frame(
             waiting_pipelines = pipelines.waiting_pipelines().count(),
             "Frame render stages"
         );
+        if let Some([assets, meshes, views, queue, prepare, render]) = timing.render_set_marks {
+            // Wall-time envelopes include scheduling and existing flushes. A
+            // long envelope directs further sampling, not attribution to a
+            // particular system or a sum of its systems' CPU time.
+            info!(
+                frame = timing.frame.sequence,
+                tick = timing.frame.tick,
+                focused = timing.frame.focused,
+                extract_commands_ms = elapsed_between(Some(timing.began), assets),
+                prepare_assets_ms = elapsed_between(assets, meshes),
+                prepare_meshes_ms = elapsed_between(meshes, views),
+                manage_views_ms = elapsed_between(views, queue),
+                queue_and_sort_ms = elapsed_between(queue, prepare),
+                prepare_ms = elapsed_between(prepare, render),
+                render_before_camera_ms = elapsed_between(render, cameras_began),
+                "Frame render set envelopes"
+            );
+        }
     }
+}
+
+fn elapsed_between(start: Option<Instant>, end: Option<Instant>) -> Option<f64> {
+    Some(millis(end?.checked_duration_since(start?)?))
 }
 
 fn log_stage(frame: Frame, stage: &str, duration: Duration) {
