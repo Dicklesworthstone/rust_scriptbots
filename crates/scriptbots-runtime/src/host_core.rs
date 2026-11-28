@@ -6020,9 +6020,7 @@ impl HostCore {
                 self.complete_playback_command(admission, &retry_envelope, next_control)
             }
             HostCommand::Resume => {
-                if let Some(failed) = self.resume_playback(admission, &retry_envelope)? {
-                    return Ok(failed);
-                }
+                self.playback.paused = false;
                 if speed_units(self.playback.speed_multiplier) == 0 {
                     self.playback.speed_multiplier = 1.0;
                 }
@@ -6124,62 +6122,24 @@ impl HostCore {
         update: &scriptbots_core::SimulationCommand,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
-        let requested_speed = update.speed_multiplier.map(|speed| speed.clamp(0.0, 32.0));
         if update.paused == Some(false)
             && !update.step_once
-            && requested_speed.is_none_or(|speed| speed_units(speed) != 0)
+            && update.speed_multiplier.is_none()
+            && speed_units(self.playback.speed_multiplier) == 0
         {
-            if let Some(failed) = self.resume_playback(admission, envelope)? {
-                return Ok(failed);
-            }
-            if requested_speed.is_none() && speed_units(self.playback.speed_multiplier) == 0 {
-                self.playback.speed_multiplier = 1.0;
-            }
+            self.playback.speed_multiplier = 1.0;
         }
         if let Some(paused) = update.paused {
             self.playback.paused = paused;
         }
-        if let Some(speed) = requested_speed {
-            self.playback.speed_multiplier = speed;
+        if let Some(speed) = update.speed_multiplier {
+            self.playback.speed_multiplier = speed.clamp(0.0, 32.0);
         }
         if update.step_once {
             self.apply_step_command(admission, envelope, next_control)
         } else {
             self.complete_playback_command(admission, envelope, next_control)
         }
-    }
-
-    fn resume_playback(
-        &mut self,
-        admission: AdmissionSequence,
-        envelope: &CommandEnvelope,
-    ) -> Result<Option<ApplyResult>, HostAccessError> {
-        let policy = &self.world.config().control;
-        // Disarm an active automatic pause at the same owner boundary as Run.
-        // Bootstrap and ordinary resumption before a rule fires preserve it.
-        if self.playback.paused
-            && self
-                .latest_completed_summary
-                .as_ref()
-                .is_some_and(|summary| auto_pause_triggered(policy, summary))
-        {
-            let mut config = self.world.config().clone();
-            config.control.auto_pause_on_spike_hit = false;
-            config.control.auto_pause_age_above = None;
-            config.control.auto_pause_population_below = None;
-            if let Err(error) = self.world.apply_config_update(config) {
-                let blocked = self.complete_failed(
-                    envelope.command_id,
-                    admission,
-                    "resume_pause_rules",
-                    error.to_string(),
-                )?;
-                return Ok(Some(ApplyResult::completed(blocked)));
-            }
-            self.revisions.config = ConfigRevision::new(self.world.config_revision());
-        }
-        self.playback.paused = false;
-        Ok(None)
     }
 
     fn reject_revision_conflict(
@@ -6961,6 +6921,14 @@ impl HostCore {
 
     fn automatic_step(&mut self) -> Result<ApplyResult, HostAccessError> {
         self.ensure_journal_sequence_available()?;
+        let previous_config = self.revisions.config;
+        let pause_was_active = self.latest_completed_summary.as_ref().is_some_and(|prior| {
+            auto_pause_triggered(&self.world.config().control, prior)
+                && self.events.hot.load().entries.back().is_some_and(|entry| {
+                    entry.event.tick == prior.tick
+                        && entry.event.revisions.config == previous_config
+                })
+        });
         let next_scientific = self
             .revisions
             .scientific
@@ -6997,7 +6965,12 @@ impl HostCore {
         } = outcome;
         self.revisions.scientific = next_scientific;
         self.revisions.config = ConfigRevision::new(config_revision);
-        if auto_pause_triggered(&self.world.config().control, &summary) {
+        // Pause on entry into a condition. Run acknowledges the current
+        // episode while the active rules, scientific revision and journal
+        // retain their existing configuration identity.
+        if (!pause_was_active || previous_config != self.revisions.config)
+            && auto_pause_triggered(&self.world.config().control, &summary)
+        {
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -13627,7 +13600,7 @@ mod tests {
     }
 
     #[test]
-    fn run_clears_pause_rules_and_advances_past_the_same_trigger() {
+    fn run_advances_past_the_same_trigger_without_changing_configuration() {
         for resume in [
             HostCommand::Resume,
             HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
@@ -13662,10 +13635,13 @@ mod tests {
             let published = core.latest_snapshot();
             assert!(!published.playback.paused);
             assert!(published.playback.speed_multiplier >= 1.0);
-            assert_eq!(published.revisions.config, ConfigRevision::new(1));
-            assert!(!published.config.control.auto_pause_on_spike_hit);
-            assert_eq!(published.config.control.auto_pause_age_above, None);
-            assert_eq!(published.config.control.auto_pause_population_below, None);
+            assert_eq!(published.revisions.config, ConfigRevision::new(0));
+            assert!(published.config.control.auto_pause_on_spike_hit);
+            assert_eq!(published.config.control.auto_pause_age_above, Some(0));
+            assert_eq!(
+                published.config.control.auto_pause_population_below,
+                Some(0)
+            );
             assert!(
                 core.drive(ManualInstant::from_nanos(300))
                     .unwrap()

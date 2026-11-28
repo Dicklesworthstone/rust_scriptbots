@@ -9528,7 +9528,7 @@ fn run_snapshot_publisher(
                     Some(format!("Simulation stopped: {reason}"))
                 } else if state.paused {
                     snapshot_auto_pause_reason(&published)
-                        .map(|reason| format!("Auto-pause: {reason}\nRun clears pause rules"))
+                        .map(|reason| format!("Pause rule active: {reason}\nRun continues"))
                 } else {
                     None
                 };
