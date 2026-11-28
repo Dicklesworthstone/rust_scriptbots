@@ -2741,6 +2741,17 @@ fn canonical_schema_objects_at(version: i64) -> Result<Vec<SchemaObject>, Storag
     Ok(objects)
 }
 
+/// The current binary has one canonical schema, independent of the database being opened.
+/// Publish only a successful build so a transient engine failure remains retryable.
+fn current_schema_objects() -> Result<&'static [SchemaObject], StorageError> {
+    static EXPECTED: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+    if let Some(objects) = EXPECTED.get() {
+        return Ok(objects);
+    }
+    let objects = canonical_schema_objects_at(SCRIPTBOTS_SCHEMA_VERSION)?;
+    Ok(EXPECTED.get_or_init(|| objects))
+}
+
 #[cfg(test)]
 fn canonical_schema_objects() -> Result<Vec<SchemaObject>, StorageError> {
     canonical_schema_objects_at(SCRIPTBOTS_SCHEMA_VERSION)
@@ -17931,9 +17942,15 @@ impl Storage {
             }
         }
 
-        let expected_schema = canonical_schema_objects_at(user_version)?;
+        let historical_schema;
+        let expected_schema = if user_version == SCRIPTBOTS_SCHEMA_VERSION {
+            current_schema_objects()?
+        } else {
+            historical_schema = canonical_schema_objects_at(user_version)?;
+            historical_schema.as_slice()
+        };
         let actual_schema = read_schema_objects(connection)?;
-        if actual_schema != expected_schema {
+        if actual_schema.as_slice() != expected_schema {
             let first_difference = expected_schema
                 .iter()
                 .zip(&actual_schema)
@@ -17958,7 +17975,7 @@ impl Storage {
                 context: "storage.recovery_schema",
                 reason: format!(
                     "v{user_version} schema fingerprint mismatch: expected {}, found {}; {difference}",
-                    schema_fingerprint(&expected_schema),
+                    schema_fingerprint(expected_schema),
                     schema_fingerprint(&actual_schema)
                 ),
             });
@@ -37159,6 +37176,26 @@ mod tests {
             ]
         );
 
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_schema_expectation_still_detects_a_changed_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let connection = Connection::open(":memory:")?;
+        install_scriptbots_schema(&connection)?;
+        Storage::validate_existing_scriptbots_schema(&connection)?;
+        assert!(std::ptr::eq(
+            current_schema_objects()?,
+            current_schema_objects()?
+        ));
+        connection.execute("CREATE TABLE unexpected_schema_object (v INTEGER)")?;
+        let error = Storage::validate_existing_scriptbots_schema(&connection).unwrap_err();
+        assert!(
+            error.to_string().contains("schema fingerprint mismatch"),
+            "{error}"
+        );
         connection.close()?;
         Ok(())
     }
