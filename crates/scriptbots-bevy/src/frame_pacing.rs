@@ -1,4 +1,4 @@
-//! Native render handoff and opt-in CPU-side frame timing.
+//! Opt-in CPU-side frame timing for the native renderer.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -12,83 +12,6 @@ use bevy::render::{
     renderer::{RenderContext, render_system},
     view::prepare_windows,
 };
-
-/// Render-world round trips, excluding main updates that ran without a frame.
-#[derive(Resource, Default)]
-pub(super) struct RenderCadence {
-    #[cfg(target_os = "macos")]
-    previous: Option<Instant>,
-    sample: Option<(Instant, f32)>,
-}
-
-impl RenderCadence {
-    #[cfg(target_os = "macos")]
-    fn record(&mut self, now: Instant) {
-        if let Some(previous) = self.previous.replace(now) {
-            self.sample = Some((now, now.duration_since(previous).as_secs_f32()));
-        }
-    }
-
-    pub(super) fn latest(&self) -> Option<f32> {
-        self.sample.map(|(_, seconds)| seconds)
-    }
-
-    pub(super) fn next(&self, observed: &mut Option<Instant>) -> Option<f32> {
-        let (time, seconds) = self.sample?;
-        if observed.replace(time) == Some(time) {
-            return None;
-        }
-        Some(seconds)
-    }
-}
-
-/// Bevy compiles pipelines synchronously on Metal. Keep getting window and
-/// camera input while the render world owns an expensive compilation or frame.
-#[cfg(target_os = "macos")]
-pub(super) fn avoid_blocking_for_render(app: &mut App) {
-    use bevy::ecs::schedule::MainThreadExecutor;
-    use bevy::render::pipelined_rendering::RenderAppChannels;
-    use bevy::winit::{UpdateMode, WinitSettings};
-    use std::task::{Context, Poll, Waker};
-
-    let Some(extract) = app.get_sub_app_mut(RenderExtractApp) else {
-        return;
-    };
-    extract.set_extract(|main, _| {
-        // Render systems that require the main thread can still make progress
-        // before the next attempt to receive the render world.
-        if let Some(ticker) = main.resource::<MainThreadExecutor>().0.ticker() {
-            for _ in 0..8 {
-                if !ticker.try_tick() {
-                    break;
-                }
-            }
-        }
-        main.resource_scope(|world, mut channels: Mut<RenderAppChannels>| {
-            let available =
-                std::pin::pin!(channels.recv()).poll(&mut Context::from_waker(Waker::noop()));
-            match available {
-                Poll::Ready(Some(mut render)) => {
-                    world.resource_mut::<RenderCadence>().record(Instant::now());
-                    render.extract(world);
-                    channels.send_blocking(render);
-                }
-                Poll::Ready(None) => {
-                    world.write_message(AppExit::error());
-                }
-                Poll::Pending => {}
-            }
-        });
-    });
-    // The usual render wait also acts as a clock. Bound idle updates while
-    // retaining a wakeup for window, pointer and keyboard events.
-    app.init_resource::<RenderCadence>();
-    app.insert_resource(WinitSettings {
-        focused_mode: UpdateMode::reactive(Duration::from_millis(8)),
-        ..WinitSettings::game()
-    });
-    info!("Native render handoff polls without blocking window input");
-}
 
 const SLOW_FRAME: Duration = Duration::from_millis(60);
 
@@ -105,7 +28,6 @@ struct MainTiming {
     began: Option<Instant>,
     handoff: Option<Instant>,
     previous_handoff_end: Option<Instant>,
-    previous_submitted: Option<u64>,
 }
 
 #[derive(Resource)]
@@ -169,7 +91,7 @@ pub(super) fn install(app: &mut App) {
                 if duration >= SLOW_FRAME {
                     info!(
                         frame = frame.sequence,
-                        awaiting_frame = timing.previous_submitted,
+                        awaiting_frame = frame.sequence.saturating_sub(1),
                         tick = frame.tick,
                         focused = frame.focused,
                         wait_ms = millis(duration),
@@ -179,7 +101,6 @@ pub(super) fn install(app: &mut App) {
             } else if let Some(began) = timing.began {
                 log_stage(frame, "main_update", start.duration_since(began));
             }
-            main.resource_mut::<MainTiming>().previous_submitted = Some(frame.sequence);
             extract(main, render);
             let extracted = Instant::now();
             log_stage(frame, "extract", extracted.duration_since(start));
