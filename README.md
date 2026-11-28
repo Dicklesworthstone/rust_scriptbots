@@ -631,15 +631,19 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    under `bd-2z0.5.13`.
  - `--continue-host-db FILE --host-checkpoint-id CHECKPOINT_ID --continue-ticks N`:
    restore that exact handoff, advance a positive number of ticks, and hand off again in
-   the same run and session. Supply the original `--brain` preset; the prepared executable
-   registry must match the checkpoint. Configuration overrides and frontend options are
-   refused rather than silently replacing saved state. The JSON result names the new
-   checkpoint and observed admitted/applied/durable watermarks.
+   the same run and session. The app reconstructs the saved brain registry using its compiled
+   adapters. An explicit `--brain` or `SCRIPTBOTS_BRAIN` must match the checkpoint.
+   For a multi-run database, supply the handoff report’s `run_id` with
+   `--continue-host-run-id RUN_ID`. The JSON result names the new checkpoint and
+   observed admitted/applied/durable watermarks. Configuration overrides and frontend
+   options are refused.
  - `--compare-host-db EXPECTED --compare-host-checkpoint-id ID --host-candidate-db ACTUAL
    --host-candidate-checkpoint-id ID`: compare two settled full-host artifacts at the same
    tick. Requires complete retained tick-one-to-boundary stage traces and covered brain
-   state. It reports the first observed divergent tick/stage and both artifact identities;
-   divergence exits nonzero.
+   state. Use `--compare-host-run-id RUN_ID` to select the expected run and
+   `--host-candidate-run-id RUN_ID` to select the candidate when the corresponding
+   database contains multiple runs. It reports both artifact identities and the first
+   observed divergent tick and stage. Divergence exits nonzero.
  - `--checkpoint-interval TICKS`: record a `WorldCheckpointV1` plus a replay digest into the run database every TICKS ticks of an interactive run (default 1000; `0` disables; env `SCRIPTBOTS_CHECKPOINT_INTERVAL`). `--replay-db FILE --checkpoint-start` later verifies the run from the latest one.
  - `--checkpoint-max-count COUNT` and `--checkpoint-max-bytes BYTES`: retention limits (defaults 256 and 268435456; env `SCRIPTBOTS_CHECKPOINT_MAX_COUNT` / `SCRIPTBOTS_CHECKPOINT_MAX_BYTES`). Every producer shares the storage owner's per-run and whole-database limits. SQL bytes include hexadecimal payloads and UTF-8 metadata. API artifact files have a separate budget with the same limits; downloads read through files without retaining a payload cache. Zero refuses new captures. Existing checkpoints remain intact, and exact retries reuse their row and file. Optional interval capture disables itself on quota exhaustion while science and controls continue.
  - `--dump-png <FILE>` (GUI builds): write an offscreen PNG and exit (no UI). Pair with `--png-size WxH`.
@@ -799,7 +803,7 @@ SCRIPTBOTS_STORAGE_PATH=runs/continued.sqlite scriptbots-app \
   --set persistence_interval=1 --set replay_event_tick_cap=65536 \
   --set population_minimum=20 --set food_growth_rate=0.0005
 scriptbots-app --continue-host-db runs/continued.sqlite \
-  --host-checkpoint-id first-cut --continue-ticks 11 --brain mlp
+  --host-checkpoint-id first-cut --continue-ticks 11
 ```
 
 The second command is a bounded continuation from tick 7 to tick 18. It requires a
@@ -2866,6 +2870,11 @@ window; checkpoint-start replay begins after its validated checkpoint. Without
 an explicit cutoff, full-run comparison still checks the entire candidate,
 including extra trailing ticks. A nonzero prefix needs recorded canonical
 digest evidence within its window.
+
+For a database containing several runs, pass `--replay-run-id RUN_ID` to
+verify the selected run's checkpoints, recorded inputs and events. Select the
+second run independently with `--compare-db FILE --compare-run-id RUN_ID`.
+Both paths can refer to the same database. The output identifies both runs.
 
 ### MCP HTTP server (Model Context Protocol)
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.

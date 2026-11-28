@@ -420,7 +420,11 @@ pub fn create_brain_registry_for_config(
 ///
 /// The shipped constructors allocate contiguous keys. Retired-key layouts and
 /// unknown or duplicated families remain explicit refusals.
-pub(crate) fn create_brain_registry_for_checkpoint(
+///
+/// # Errors
+///
+/// Returns an error if the compiled adapters cannot reproduce the saved registry.
+pub fn create_brain_registry_for_checkpoint(
     checkpoint: &WorldCheckpointV1,
 ) -> Result<BrainRegistry> {
     create_required_checkpoint_registry(&checkpoint.required_brain_registry(), checkpoint.config())
@@ -439,9 +443,9 @@ fn compiled_checkpoint_adapter(
         #[cfg(feature = "brain-ft")]
         FT_BRAIN_KIND => Ok(Box::new(FtBrainFamily::default())),
         #[cfg(feature = "neuro")]
-        kind if kind == NeuroflowBrain::KIND.as_str() => Ok(Box::new(
-            NeuroflowFamilyAdapter::new(NeuroflowBrainConfig::from_settings(&config.neuroflow))?,
-        )),
+        kind if kind == NeuroflowBrain::KIND.as_str() => Ok(Box::new(NeuroflowFamilyAdapter::new(
+            NeuroflowBrainConfig::from_settings(&config.neuroflow),
+        )?)),
         _ => bail!("checkpoint brain family {kind:?} is not available in this application build"),
     }
 }
@@ -610,7 +614,8 @@ mod tests {
                     registry.descriptors(),
                     original.brain_registry().descriptors()
                 );
-                let mut restored = WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
+                let mut restored =
+                    WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
                 assert_eq!(
                     restored.checkpoint_v1().unwrap().required_brain_registry(),
                     checkpoint.required_brain_registry()
@@ -619,10 +624,10 @@ mod tests {
                 // future brains without changing the source's keyed RNG streams.
                 for key in 0..u64::try_from(kinds.len()).unwrap() {
                     let first = original
-                        .try_spawn_agent(scriptbots_core::AgentData::default())
+                        .try_inject_agent(scriptbots_core::AgentData::default())
                         .unwrap();
                     let second = restored
-                        .try_spawn_agent(scriptbots_core::AgentData::default())
+                        .try_inject_agent(scriptbots_core::AgentData::default())
                         .unwrap();
                     assert!(original.bind_agent_brain(first, key).unwrap());
                     assert!(restored.bind_agent_brain(second, key).unwrap());

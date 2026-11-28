@@ -120,6 +120,14 @@ fn continue_host_handoff(
     ticks: u64,
     brain: &str,
 ) -> Output {
+    let mut command = host_continuation_command(database, checkpoint_id, ticks);
+    command.args(["--brain", brain]);
+    let output = retained_host_output(directory, name, &mut command);
+    assert_host_science_pool(&output, ticks);
+    output
+}
+
+fn host_continuation_command(database: &Path, checkpoint_id: &str, ticks: u64) -> Command {
     let mut command = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
     command
         .env_remove("SCRIPTBOTS_MODE")
@@ -128,11 +136,8 @@ fn continue_host_handoff(
         .arg("--host-checkpoint-id")
         .arg(checkpoint_id)
         .arg("--continue-ticks")
-        .arg(ticks.to_string())
-        .args(["--brain", brain]);
-    let output = retained_host_output(directory, name, &mut command);
-    assert_host_science_pool(&output, ticks);
-    output
+        .arg(ticks.to_string());
+    command
 }
 
 /// Observe the actual production step context, including steps after restoration.
@@ -175,6 +180,17 @@ fn compare_host_handoffs(
     actual_database: &Path,
     actual_id: &str,
 ) -> Output {
+    let mut command =
+        host_comparison_command(expected_database, expected_id, actual_database, actual_id);
+    retained_host_output(directory, name, &mut command)
+}
+
+fn host_comparison_command(
+    expected_database: &Path,
+    expected_id: &str,
+    actual_database: &Path,
+    actual_id: &str,
+) -> Command {
     let mut command = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
     command
         .env_remove("SCRIPTBOTS_MODE")
@@ -186,7 +202,7 @@ fn compare_host_handoffs(
         .arg(actual_database)
         .arg("--host-candidate-checkpoint-id")
         .arg(actual_id);
-    retained_host_output(directory, name, &mut command)
+    command
 }
 
 fn host_cli_report(output: &Output, schema: &str) -> serde_json::Value {
@@ -1490,6 +1506,7 @@ fn interval_checkpoints_recorded_by_a_real_run_support_checkpoint_start_replay()
     );
 
     let reader = StorageReader::open(&database.display().to_string()).expect("open run");
+    let run_id = reader.run_id();
     let checkpoints = reader.load_checkpoints().expect("load checkpoints");
     reader.close().expect("close reader");
     assert!(
@@ -1510,21 +1527,24 @@ fn interval_checkpoints_recorded_by_a_real_run_support_checkpoint_start_replay()
             .expect("stored checkpoint decodes");
     }
 
-    let mut verify = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
-    verify
-        .arg("--replay-db")
-        .arg(&database)
-        .arg("--checkpoint-start")
-        .args(["--threads", "1"])
-        .arg("--set")
-        .arg(format!("rng_seed={SEED}"))
-        .args([
-            "--set",
-            "persistence_interval=1",
-            "--set",
-            "replay_event_tick_cap=65536",
-        ]);
-    let out = verify.output().expect("run checkpoint-start replay");
+    let verify = || {
+        let mut verify = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
+        verify
+            .arg("--replay-db")
+            .arg(&database)
+            .arg("--checkpoint-start")
+            .args(["--threads", "1"])
+            .arg("--set")
+            .arg(format!("rng_seed={SEED}"))
+            .args([
+                "--set",
+                "persistence_interval=1",
+                "--set",
+                "replay_event_tick_cap=65536",
+            ]);
+        verify
+    };
+    let out = verify().output().expect("run checkpoint-start replay");
     let text = strip_ansi(&format!("{}{}", stdout_text(&out), stderr_text(&out)));
     assert!(
         out.status.success(),
@@ -1534,6 +1554,42 @@ fn interval_checkpoints_recorded_by_a_real_run_support_checkpoint_start_replay()
         text.contains("Replay matched"),
         "replay from a recorded interval checkpoint must match: {text}"
     );
+    // An empty sibling is a negative control for silently selecting the baseline twice.
+    let sibling_id = scriptbots_runtime::RunId::new(run_id.get() ^ 1);
+    let mut sibling = scriptbots_storage::StoragePipeline::append_run(
+        database.to_str().unwrap(),
+        scriptbots_storage::RunManifestRecord::unattributed(sibling_id),
+    )
+    .expect("append empty sibling run");
+    sibling.shutdown().expect("settle sibling");
+    drop(sibling);
+
+    let ambiguous = verify().output().unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(stderr_text(&ambiguous).contains("multiple runs"));
+    for (candidate, expected_match) in [(run_id, true), (sibling_id, false)] {
+        let result = verify()
+            .arg("--replay-run-id")
+            .arg(run_id.to_string())
+            .arg("--compare-db")
+            .arg(&database)
+            .arg("--compare-run-id")
+            .arg(candidate.to_string())
+            .output()
+            .unwrap();
+        let output = format!("{}{}", stdout_text(&result), stderr_text(&result));
+        assert_eq!(result.status.success(), expected_match, "{output}");
+        assert!(
+            output.contains("Replay matched") && output.contains(&format!("(run {candidate})")),
+            "{output}"
+        );
+        let expected_message = if expected_match {
+            "Event streams are identical"
+        } else {
+            "replay divergence detected"
+        };
+        assert!(output.contains(expected_message), "{output}");
+    }
 }
 
 #[test]
@@ -1712,6 +1768,101 @@ fn mock_free_checkpoint_start_replay_e2e() {
             || corrupt_text.contains("error"),
         "expected corruption diagnostic, got: {corrupt_text}"
     );
+}
+
+#[test]
+fn checkpoint_continuation_and_comparison_select_independent_runs() {
+    use scriptbots_runtime::RunId;
+    use scriptbots_storage::{RunManifestRecord, StoragePipeline};
+
+    let directory = tempdir().expect("checkpoint databases");
+    let baseline_db = directory.path().join("baseline.sqlite");
+    let split_db = directory.path().join("continued.sqlite");
+    let append_sibling = |database: &Path, name: &str, ticks| {
+        let output = produce_host_handoff(
+            directory.path(),
+            name,
+            database,
+            ticks,
+            "cut",
+            "0.0005",
+            "mlp",
+        );
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        let handoff = host_cli_report(&output, "scriptbots.host-checkpoint-handoff.v1");
+        let run_id = handoff["run_id"]
+            .as_str()
+            .unwrap()
+            .parse::<RunId>()
+            .unwrap();
+        let sibling = RunId::new(run_id.get() ^ 1);
+        let manifest = RunManifestRecord::unattributed(sibling);
+        let mut pipeline =
+            StoragePipeline::append_run(database.to_str().unwrap(), manifest.clone())
+                .expect("append independent sibling");
+        pipeline.shutdown().expect("close sibling writer");
+        (run_id.to_string(), manifest)
+    };
+    let (baseline, _) = append_sibling(&baseline_db, "baseline", 2);
+    let (source, sibling) = append_sibling(&split_db, "source", 1);
+    assert_ne!(baseline, source);
+
+    // Ambiguity and a real sibling without the named checkpoint must both refuse.
+    let continue_cut = || host_continuation_command(&split_db, "cut", 1);
+    let ambiguous = continue_cut().output().unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(stderr_text(&ambiguous).contains("multiple runs"));
+    let wrong = continue_cut()
+        .arg("--continue-host-run-id")
+        .arg(sibling.run_id.to_string())
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(stderr_text(&wrong).contains("checkpoint cut is absent"));
+
+    // An explicit preset still constrains reconstruction, including an inherited setting.
+    let mismatched = continue_cut()
+        .args(["--continue-host-run-id", &source])
+        .env("SCRIPTBOTS_BRAIN", "dwraon")
+        .output()
+        .unwrap();
+    assert!(!mismatched.status.success());
+    assert!(stderr_text(&mismatched).contains("refused world reconstruction"));
+
+    // No preset is needed to resume this nondefault MLP world.
+    let continued = continue_cut()
+        .args(["--continue-host-run-id", &source])
+        .output()
+        .unwrap();
+    assert!(continued.status.success(), "{}", stderr_text(&continued));
+    let handoff = host_cli_report(&continued, "scriptbots.host-checkpoint-handoff.v1");
+    assert_eq!(handoff["run_id"], source);
+    assert_eq!(handoff["checkpoint_tick"], 2);
+    let report = host_comparison_command(
+        &baseline_db,
+        "cut",
+        &split_db,
+        handoff["checkpoint_id"].as_str().unwrap(),
+    )
+    .args([
+        "--compare-host-run-id",
+        &baseline,
+        "--host-candidate-run-id",
+        &source,
+    ])
+    .output()
+    .unwrap();
+    assert!(report.status.success(), "{}", stderr_text(&report));
+    let comparison = host_cli_report(&report, "scriptbots.host-checkpoint-comparison.v1");
+    assert_eq!(comparison["status"], "match");
+    assert_eq!(comparison["expected"]["run_id"], baseline);
+    assert_eq!(comparison["actual"]["run_id"], source);
+    let untouched =
+        StorageReader::open_finished_for_run(split_db.to_str().unwrap(), sibling.run_id).unwrap();
+    assert_eq!(untouched.run_manifest().unwrap(), sibling);
+    assert_eq!(untouched.max_tick().unwrap(), None);
+    assert!(untouched.load_checkpoints().unwrap().is_empty());
+    untouched.close().unwrap();
 }
 
 /// Exercise the production full-host handoff and same-session continuation with real SQL.

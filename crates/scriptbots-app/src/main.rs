@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use asupersync::types::{Budget, Outcome};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use owo_colors::OwoColorize;
 use ron::ser::PrettyConfig as RonPrettyConfig;
 use scriptbots_app::archipelago_report::{self, ReportArchipelagoArgs};
@@ -440,7 +440,17 @@ fn main() -> Result<()> {
             &input.scenario.interventions,
         );
     }
-    let cli = AppCli::parse();
+    let (cli, requested_brain) = {
+        let mut matches = AppCli::command().get_matches();
+        // Fresh worlds default to Mixed. Only an operator-supplied preset constrains a restore.
+        let brain_supplied = matches!(
+            matches.value_source("brain"),
+            Some(clap::parser::ValueSource::CommandLine | clap::parser::ValueSource::EnvVariable)
+        );
+        let cli = AppCli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        let requested = brain_supplied.then_some(cli.brain);
+        (cli, requested)
+    };
     init_tracing();
 
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
@@ -538,7 +548,7 @@ fn main() -> Result<()> {
         return compare_host_checkpoint_cli(&cli, path);
     }
     if let Some(path) = cli.continue_host_db.as_deref() {
-        return continue_host_checkpoint_cli(&cli, path);
+        return continue_host_checkpoint_cli(&cli, path, requested_brain);
     }
     if cli.checkpoint_handoff.is_some() && cli.storage != StorageMode::File {
         bail!(
@@ -967,7 +977,6 @@ fn main() -> Result<()> {
             host,
             storage_pipeline,
             checkpoint_id,
-            cli.brain,
             JsonValue::Object(Default::default()),
         );
     }
@@ -2294,7 +2303,11 @@ fn recover_storage(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
+fn continue_host_checkpoint_cli(
+    cli: &AppCli,
+    path: &Path,
+    requested_brain: Option<BrainPreset>,
+) -> Result<()> {
     let path = path
         .to_str()
         .context("host continuation database path is not UTF-8")?;
@@ -2306,7 +2319,11 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         .continue_ticks
         .context("--continue-ticks is required")?
         .get();
-    let reader = StorageReader::open(path).context("failed to read host continuation database")?;
+    let reader = match cli.continue_host_run_id {
+        Some(run_id) => StorageReader::open_for_run(path, run_id),
+        None => StorageReader::open(path),
+    }
+    .with_context(|| format!("failed to read host continuation database {path} (use --continue-host-run-id for a multi-run database)"))?;
     let run_id = reader.run_id();
     let record = reader
         .load_checkpoint(checkpoint_id)
@@ -2325,7 +2342,7 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         .context("host continuation requires readable launch provenance")?;
     reader.close()?;
     configure_simulation_parallelism(manifest.thread_policy.and_then(|policy| policy.threads))?;
-    let world = prepare_bounded_host_continuation(&checkpoint, cli.brain)
+    let world = prepare_bounded_host_continuation(&checkpoint, requested_brain)
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused world reconstruction"))?;
     let mut pipeline = StoragePipeline::recover_existing_run(path, run_id)
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused leased run recovery"))?;
@@ -2363,7 +2380,6 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         host,
         pipeline,
         &next_id,
-        cli.brain,
         serde_json::json!({
             "continued_from_checkpoint": checkpoint_id, "source_tick": source_tick,
             "requested_steps": ticks,
@@ -2373,7 +2389,7 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
 
 fn prepare_bounded_host_continuation(
     checkpoint: &scriptbots_runtime::HostCheckpointV1,
-    brain: BrainPreset,
+    requested_brain: Option<BrainPreset>,
 ) -> Result<WorldState> {
     if !checkpoint.playback().paused {
         bail!("bounded continuation requires a paused host checkpoint");
@@ -2382,8 +2398,13 @@ fn prepare_bounded_host_continuation(
     if !digest.evaluator_state_covered || !digest.factory_state_covered {
         bail!("bounded continuation requires complete evaluator and factory state");
     }
-    let registry = create_brain_registry_for_config(brain, checkpoint.config())
-        .context("failed to prepare the checkpoint's executable brain registry")?;
+    let registry = match requested_brain {
+        Some(brain) => create_brain_registry_for_config(brain, checkpoint.config()),
+        None => scriptbots_app::brains::create_brain_registry_for_checkpoint(
+            checkpoint.world_checkpoint(),
+        ),
+    }
+    .context("failed to prepare the checkpoint's executable brain registry")?;
     checkpoint
         .restore_world(registry)
         .context("prepared executable adapters refused the recorded full host world")
@@ -2393,7 +2414,6 @@ fn finish_checkpoint_handoff(
     host: HostThread,
     mut pipeline: StoragePipeline,
     checkpoint_id: &str,
-    brain: BrainPreset,
     metadata: JsonValue,
 ) -> Result<()> {
     let port = host.port();
@@ -2477,7 +2497,7 @@ fn finish_checkpoint_handoff(
     // This claim belongs to the independently retained full-owner artifact. The immutable
     // launch manifest cannot attest a later host/session cut and remains conservative.
     let retained_checkpoint = retained.host_checkpoint()?;
-    let continuation = prepare_bounded_host_continuation(&retained_checkpoint, brain);
+    let continuation = prepare_bounded_host_continuation(&retained_checkpoint, None);
     let limitations = CharacterizationLimitationsV0 {
         purpose: "retained_full_host_checkpoint_continuation".to_owned(),
         evaluator_state_covered: retained_checkpoint
@@ -2518,6 +2538,7 @@ struct HostCheckpointComparisonArtifact {
 
 fn read_host_checkpoint_for_comparison(
     path: &Path,
+    run_id: Option<RunId>,
     checkpoint_id: &str,
 ) -> Result<HostCheckpointComparisonArtifact> {
     let path = path
@@ -2526,8 +2547,11 @@ fn read_host_checkpoint_for_comparison(
     // This lease rejects a live writer and holds the inspected file identity
     // throughout all artifact, ledger and journal reads. A handoff has no Host
     // Shutdown; the existing complete-graph validator does not invent one.
-    let reader = StorageReader::open_finished(path)
-        .with_context(|| format!("host comparison refused immutable storage at {path}"))?;
+    let reader = match run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(path, run_id),
+        None => StorageReader::open_finished(path),
+    }
+    .with_context(|| format!("host comparison refused immutable storage at {path}"))?;
     let record = reader
         .load_checkpoint(checkpoint_id)?
         .with_context(|| format!("host checkpoint {checkpoint_id} is absent from {path}"))?;
@@ -2690,8 +2714,16 @@ fn compare_host_checkpoint_cli(cli: &AppCli, expected_path: &Path) -> Result<()>
         .host_candidate_checkpoint_id
         .as_deref()
         .context("--host-candidate-checkpoint-id is required")?;
-    let expected = read_host_checkpoint_for_comparison(expected_path, expected_id)?;
-    let actual = read_host_checkpoint_for_comparison(actual_path, actual_id)?;
+    let expected =
+        read_host_checkpoint_for_comparison(expected_path, cli.compare_host_run_id, expected_id)
+            .context(
+                "read expected checkpoint (use --compare-host-run-id for a multi-run database)",
+            )?;
+    let actual =
+        read_host_checkpoint_for_comparison(actual_path, cli.host_candidate_run_id, actual_id)
+            .context(
+                "read candidate checkpoint (use --host-candidate-run-id for a multi-run database)",
+            )?;
     let tick = expected.checkpoint.tick().0;
     if tick != actual.checkpoint.tick().0 {
         bail!(
@@ -4580,6 +4612,9 @@ struct AppCli {
         ])]
     #[cfg_attr(feature = "bevy_render", arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"]))]
     continue_host_db: Option<PathBuf>,
+    /// Run containing the checkpoint to continue (required for a multi-run database).
+    #[arg(long, value_name = "RUN_ID", requires = "continue_host_db")]
+    continue_host_run_id: Option<RunId>,
     /// Exact complete-host artifact identity to read back from --continue-host-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "continue_host_db")]
     host_checkpoint_id: Option<String>,
@@ -4602,12 +4637,18 @@ struct AppCli {
         ])]
     #[cfg_attr(feature = "bevy_render", arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"]))]
     compare_host_db: Option<PathBuf>,
+    /// Expected run to compare (required if --compare-host-db contains multiple runs).
+    #[arg(long, value_name = "RUN_ID", requires = "compare_host_db")]
+    compare_host_run_id: Option<RunId>,
     /// Expected complete-host artifact in --compare-host-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "compare_host_db")]
     compare_host_checkpoint_id: Option<String>,
     /// Candidate settled database for --compare-host-db.
     #[arg(long, value_name = "FILE", requires = "compare_host_db")]
     host_candidate_db: Option<PathBuf>,
+    /// Candidate run to compare (required if --host-candidate-db contains multiple runs).
+    #[arg(long, value_name = "RUN_ID", requires = "host_candidate_db")]
+    host_candidate_run_id: Option<RunId>,
     /// Candidate complete-host artifact in --host-candidate-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "compare_host_db")]
     host_candidate_checkpoint_id: Option<String>,
@@ -4627,9 +4668,15 @@ struct AppCli {
     /// Path to a FrankenSQLite run to verify via headless deterministic replay.
     #[arg(long = "replay-db", value_name = "FILE", env = "SCRIPTBOTS_REPLAY_DB")]
     replay_db: Option<PathBuf>,
+    /// Baseline run to verify when the replay database contains several runs.
+    #[arg(long, value_name = "RUN_ID", requires = "replay_db")]
+    replay_run_id: Option<RunId>,
     /// Optional comparison database for divergence analysis.
     #[arg(long = "compare-db", value_name = "FILE", requires = "replay_db")]
     compare_db: Option<PathBuf>,
+    /// Candidate run to compare when the comparison database contains several runs.
+    #[arg(long, value_name = "RUN_ID", requires = "compare_db")]
+    compare_run_id: Option<RunId>,
     /// Inclusive terminal world tick for replay verification and comparison.
     #[arg(long = "tick-limit", value_name = "TICKS", requires = "replay_db")]
     tick_limit: Option<u64>,
@@ -5595,13 +5642,18 @@ fn run_replay_cli(
 
     // The checkpoint and its journal cut must describe the same immutable run as
     // the scientific rows. Hold this identity-bound lease across every input read.
-    let storage = StorageReader::open_finished(&db_display).with_context(|| {
+    let storage = match cli.replay_run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(&db_display, run_id),
+        None => StorageReader::open_finished(&db_display),
+    }
+    .with_context(|| {
         format!(
             "failed to read replay database {db_display} as a finished run \
-             (an unclean run needs `--recover-storage {db_display}` first; \
+             (select a run in a multi-run file with --replay-run-id; an unclean single-run file needs `--recover-storage {db_display}` first; \
              a recording from an earlier release requires that release)"
         )
     })?;
+    let baseline_run = storage.run_id();
     require_single_world_replay(&storage)
         .context("recorded database is not a single-world replay source")?;
     let recorded_max_tick = storage.max_tick()?.unwrap_or(0);
@@ -5801,7 +5853,7 @@ fn run_replay_cli(
         )
     };
     println!(
-        "{} Replaying {} against {} (seed {})",
+        "{} Replaying {} against {} (run {baseline_run}, seed {})",
         "▶".bright_blue().bold(),
         replay_desc,
         db_display.cyan(),
@@ -5826,8 +5878,14 @@ fn run_replay_cli(
 
     if let Some(compare_path) = cli.compare_db.as_ref() {
         let compare_display = compare_path.display().to_string();
-        let other = StorageReader::open(&compare_display)
-            .with_context(|| format!("failed to open comparison database {compare_display}"))?;
+        let other = match cli.compare_run_id {
+            Some(run_id) => StorageReader::open_for_run(&compare_display, run_id),
+            None => StorageReader::open(&compare_display),
+        }
+        .with_context(|| format!(
+            "failed to open comparison database {compare_display} (select a run in a multi-run file with --compare-run-id)"
+        ))?;
+        let candidate_run = other.run_id();
         require_single_world_replay(&other)
             .context("comparison database is not a single-world replay source")?;
         let mut other_events = other.load_replay_events()?;
@@ -5844,7 +5902,7 @@ fn run_replay_cli(
         }
 
         println!(
-            "{} Comparing {} against {}",
+            "{} Comparing {} (run {baseline_run}) against {} (run {candidate_run})",
             "▶".bright_blue().bold(),
             db_display.cyan(),
             compare_display.cyan()
@@ -8892,7 +8950,7 @@ mod tests {
             let boundary = checkpoint.world_checkpoint().source_digest();
             assert!(boundary.evaluator_state_covered);
             assert_eq!(boundary.factory_state_covered, !opaque_factory);
-            let continuation = prepare_bounded_host_continuation(&checkpoint, BrainPreset::Mlp);
+            let continuation = prepare_bounded_host_continuation(&checkpoint, None);
             if opaque_factory {
                 let refusal =
                     continuation.expect_err("uncovered factory state cannot attest continuation");
@@ -8905,7 +8963,8 @@ mod tests {
                 let restored = continuation.expect("prepare actual nonempty MLP continuation");
                 assert_eq!(restored.world_digest_v1().unwrap(), *boundary);
                 assert!(
-                    prepare_bounded_host_continuation(&checkpoint, BrainPreset::Dwraon).is_err(),
+                    prepare_bounded_host_continuation(&checkpoint, Some(BrainPreset::Dwraon))
+                        .is_err(),
                     "a different executable registry must refuse this actual MLP artifact"
                 );
             }
@@ -8949,7 +9008,7 @@ mod tests {
                 .capture_host_checkpoint_v1()
                 .expect("settled running owner permits a complete capture");
             assert!(!running.playback().paused);
-            let refusal = prepare_bounded_host_continuation(&running, BrainPreset::Mlp)
+            let refusal = prepare_bounded_host_continuation(&running, None)
                 .expect_err("bounded continuation must refuse actual running playback");
             assert!(refusal.to_string().contains("paused host checkpoint"));
         }
