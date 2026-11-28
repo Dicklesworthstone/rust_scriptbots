@@ -9358,10 +9358,31 @@ two-to-eight-arm matrix, with independent family/configuration/schedule editors,
 duplication, removal and reordering. Full-draft validation preserves exact seed
 identities and immutable admitted requests. DSR executed 453 browser module
 tests and all JavaScript syntax checks successfully with an unchanged source
-fingerprint. Numeric parameter sweeps and portable initial-condition plans are
-the next implementation slice. Authoring, loading or exporting a plan must not
-launch, resume or replace scientific work. Native and real-package browser
-acceptance remain separate and unexecuted on this host.
+fingerprint.
+
+[Numeric sweep implementation contributed — Codex, 2026-11-28;
+`bd-2z0.12.2`, `bd-2z0.12.3`; full qualification remains open]
+The browser now expands a selected arm into two-to-eight initial-parameter
+treatments across eleven ecological coefficients. Each arm retains the same
+exact seed cohort, brain family and ordered intervention schedule. Values that
+collapse to the same f32 coefficient, tick-zero overrides that erase the
+treatment, oversized requests and invalid derived run identities are refused.
+Preview, explicit draft replacement and guarded undo never submit work; stale
+previews cannot overwrite edits, and Enter in the sweep input only previews.
+
+Six protocol regressions and six editor regressions were added. The frozen
+candidate's complete browser module suite, all JavaScript syntax checks and
+`git diff --check` each returned zero through official DSR quality. The execution
+environment became unavailable before the final source fingerprint and aggregate
+receipt returned, so no completed DSR aggregate, native or packaged-browser pass
+is claimed. The five recovered code/test files match their recorded Git blob
+identities. Concurrent main commits were preserved when publishing.
+
+Portable initial-condition plans remain the next implementation slice.
+Authoring, loading or exporting a plan must not launch, resume or replace
+scientific work. An authored override plan depends on the host's defaults and
+founder policy; it is not a captured world checkpoint or a cross-build replay
+guarantee. Native and real-package browser acceptance remain separate.
 
 - status/health/read snapshots;
 - command receipts;

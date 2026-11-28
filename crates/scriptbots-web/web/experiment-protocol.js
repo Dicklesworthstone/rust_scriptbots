@@ -29,6 +29,23 @@ export const EXPERIMENT_ENDPOINT_METRICS = Object.freeze([
   "mean_age", "max_age", "max_generation", "total_food",
 ]);
 
+// A bounded authoring subset of core::KNOB_RANGES. These are ecological f32
+// coefficients, never identity, recording, geometry or population-size controls.
+// The connected owner's full configuration validation remains authoritative.
+export const EXPERIMENT_SWEEP_PARAMETERS = Object.freeze([
+  { path: "food_growth_rate", label: "Food regrowth", min: 0, max: 1, type: "f32" },
+  { path: "food_decay_rate", label: "Food decay", min: 0, max: 1, type: "f32" },
+  { path: "food_diffusion_rate", label: "Food diffusion", min: 0, max: 0.25, type: "f32" },
+  { path: "food_intake_rate", label: "Food intake", min: 0, max: 1, type: "f32" },
+  { path: "metabolism_drain", label: "Basal metabolism", min: 0, max: 1, type: "f32" },
+  { path: "movement_drain", label: "Movement cost", min: 0, max: 1, type: "f32" },
+  { path: "reproduction_energy_threshold", label: "Reproduction energy threshold", min: 0, max: 2, type: "f32" },
+  { path: "reproduction_energy_cost", label: "Reproduction energy cost", min: 0, max: 2, type: "f32" },
+  { path: "reproduction_attempt_chance", label: "Reproduction attempt probability", min: 0, max: 1, type: "f32" },
+  { path: "spike_damage", label: "Spike damage", min: 0, max: 10, type: "f32" },
+  { path: "temperature_discomfort_rate", label: "Temperature discomfort cost", min: 0, max: 10, type: "f32" },
+].map(Object.freeze));
+
 const MAX_JSON_NODES = 100_000;
 const MAX_JSON_DEPTH = 24;
 const U64_MAX = (1n << 64n) - 1n;
@@ -277,6 +294,61 @@ export function prepareExperimentRequest(input) {
     + (name === "seeds" ? "[" + seeds.join(",") + "]" : JSON.stringify(value))).join(",") + "}";
   if (utf8.encode(body).length > EXPERIMENT_LIMITS.maxRequestBytes) refuse("creation request exceeds the 64 KiB browser bound");
   return freeze({ request, body });
+}
+
+// Authoring has no admission identity. Keep unknown fields, including a saved
+// request's retry key or observed status, from being silently discarded.
+function experimentDraft(input) {
+  shape(input, ["variants", "seeds", "ticks_per_run", "max_concurrency"],
+    ["experiment_id", "description"], "experiment draft");
+  const { request } = prepareExperimentRequest({ ...input, idempotency_key: "browser-experiment-draft-validation" });
+  return freeze({ experiment_id: request.experiment_id, description: request.description,
+    variants: request.variants, seeds: request.seeds, ticks_per_run: request.ticks_per_run,
+    max_concurrency: request.max_concurrency });
+}
+
+/** Replace a draft's arms with a matched-seed sweep of one selected template. */
+export function createExperimentSweep(input, specification) {
+  shape(specification, ["variantId", "parameter", "values"], [], "sweep specification");
+  const parameter = EXPERIMENT_SWEEP_PARAMETERS.find((entry) => entry.path === specification.parameter);
+  if (!parameter) refuse("choose a supported ecological sweep parameter");
+  const values = specification.values;
+  if (!Array.isArray(values) || values.length < 2 || values.length > EXPERIMENT_LIMITS.maxVariants) {
+    refuse("a sweep needs between 2 and 8 explicit values");
+  }
+  const represented = new Set();
+  for (const value of values) {
+    finite(value, parameter.label, parameter.min, parameter.max);
+    const actual = Math.fround(value);
+    if (!Number.isFinite(actual) || represented.has(actual)) {
+      refuse("sweep values must remain distinct in the simulation's f32 representation");
+    }
+    represented.add(actual);
+  }
+  const draft = experimentDraft(input);
+  const template = draft.variants.find((variant) => variant.variant_id === specification.variantId);
+  if (!template) refuse("the selected sweep template is not an arm in this draft");
+  const path = parameter.path;
+  if ((Object.hasOwn(template.config_overrides, path) && typeof template.config_overrides[path] !== "number")
+      || Object.keys(template.config_overrides).some((key) => key.startsWith(path + "."))) {
+    refuse("the sweep parameter conflicts with a nonnumeric or nested initial override");
+  }
+  if (template.interventions.some((statement) => statement.tick === 0
+      && Object.keys(statement.set).some((key) => key === path || key.startsWith(path + ".")))) {
+    refuse("a tick-zero intervention would overwrite the swept parameter before the first scientific step");
+  }
+  const variants = values.map((value, index) => {
+    const suffix = "_sweep_" + (index + 1);
+    return {
+      variant_id: template.variant_id.slice(0, 64 - suffix.length) + suffix,
+      brain_family: template.brain_family,
+      config_overrides: { ...template.config_overrides, [path]: value === 0 ? 0 : value },
+      interventions: template.interventions,
+    };
+  });
+  // The shared validator makes independent bounded copies of every arm, checks
+  // the full expanded matrix and derived run identities, and freezes the result.
+  return experimentDraft({ ...draft, variants });
 }
 
 function batchSummary(value) {

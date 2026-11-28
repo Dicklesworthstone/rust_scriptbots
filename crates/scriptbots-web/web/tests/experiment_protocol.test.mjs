@@ -5,6 +5,7 @@ import {
   parseExperimentJson, validateExperimentStatus, validateExperimentCatalog,
   validateExperimentComparison, validateExperimentIdentifier, experimentCanResume,
   validateExperimentRunArtifacts, experimentRunArtifactPath,
+  EXPERIMENT_SWEEP_PARAMETERS, createExperimentSweep,
 } from "../experiment-protocol.js";
 
 const hash = (letter) => letter.repeat(64);
@@ -25,6 +26,135 @@ function requestFixture() {
     idempotency_key: "browser-retry-1",
   };
 }
+
+function draftFixture() {
+  const request = requestFixture();
+  delete request.idempotency_key;
+  return request;
+}
+
+test("numeric sweeps replace the matrix with independent template copies and exact shared seeds", () => {
+  const original = draftFixture();
+  original.variants[1].brain_family = "neuroflow";
+  original.variants[1].config_overrides.population_minimum = 20;
+  original.variants[1].interventions = [
+    { tick: 10, set: { food_growth_rate: 0.3 } },
+    { tick: 10, set: { movement_drain: 0.05 } },
+  ];
+  const before = clone(original);
+  const values = [0.01, 0.04, 0.2];
+  const result = createExperimentSweep(original, { variantId: "treatment", parameter: "food_growth_rate", values });
+  assert.deepEqual(original, before);
+  assert.deepEqual(result.seeds, ["7", largestSeed]);
+  assert.equal(result.experiment_id, original.experiment_id);
+  assert.equal(result.description, original.description);
+  assert.equal(result.ticks_per_run, original.ticks_per_run);
+  assert.equal(result.max_concurrency, original.max_concurrency);
+  assert.equal(Object.hasOwn(result, "idempotency_key"), false);
+  assert.deepEqual(result.variants.map((arm) => arm.variant_id), ["treatment_sweep_1", "treatment_sweep_2", "treatment_sweep_3"]);
+  assert.deepEqual(result.variants.map((arm) => arm.config_overrides.food_growth_rate), values);
+  for (const arm of result.variants) {
+    assert.equal(arm.brain_family, "ml.neuroflow");
+    assert.equal(arm.config_overrides.population_minimum, 20);
+    assert.deepEqual(arm.interventions, before.variants[1].interventions);
+    assert.ok(Object.isFrozen(arm.config_overrides));
+    assert.ok(Object.isFrozen(arm.interventions[0].set));
+  }
+  assert.notEqual(result.variants[0].interventions, result.variants[1].interventions);
+  assert.notEqual(result.variants[0].interventions[0].set, result.variants[1].interventions[0].set);
+  original.variants[1].interventions[0].set.food_growth_rate = 0.8;
+  values[0] = 0.9;
+  assert.equal(result.variants[0].interventions[0].set.food_growth_rate, 0.3);
+  assert.equal(result.variants[0].config_overrides.food_growth_rate, 0.01);
+  assert.match(prepareExperimentRequest({ ...result, idempotency_key: "explicit-new-request" }).body,
+    /"seeds":\[7,18446744073709551615\]/);
+});
+
+test("sweep ranges are typed ecological coefficients and reject duplicate f32 treatments", () => {
+  const draft = draftFixture();
+  for (const parameter of EXPERIMENT_SWEEP_PARAMETERS) {
+    assert.equal(parameter.type, "f32");
+    const result = createExperimentSweep(draft, {
+      variantId: "control", parameter: parameter.path, values: [parameter.min, parameter.max],
+    });
+    assert.deepEqual(result.variants.map((arm) => arm.config_overrides[parameter.path]), [parameter.min, parameter.max]);
+    for (const values of [[parameter.min - 1, parameter.max], [parameter.min, parameter.max + 1],
+      [0, NaN], [0, Infinity], [0, "0.1"], [0, null], [0, 0], [0, -0],
+      [0, Number.MIN_VALUE], [0.1, 0.100000000001]]) {
+      assert.throws(() => createExperimentSweep(draft, { variantId: "control", parameter: parameter.path, values }),
+        /Experiment refused/);
+    }
+  }
+  for (const parameter of ["rng_seed", "population_minimum", "world_width", "persistence_interval", "render.post.bloom.intensity", "__proto__", "unknown"]) {
+    assert.throws(() => createExperimentSweep(draft, { variantId: "control", parameter, values: [0, 1] }),
+      /supported ecological/);
+  }
+});
+
+test("sweeps retain the maximum matrix and bounded deterministic identities", () => {
+  const draft = draftFixture();
+  draft.experiment_id = null;
+  draft.variants[0].variant_id = "a".repeat(64);
+  draft.seeds = Array.from({ length: EXPERIMENT_LIMITS.maxSeeds }, (_, index) => String(index));
+  draft.seeds[draft.seeds.length - 1] = largestSeed;
+  const specification = { variantId: draft.variants[0].variant_id, parameter: "food_growth_rate",
+    values: Array.from({ length: EXPERIMENT_LIMITS.maxVariants }, (_, index) => index / 10) };
+  const result = createExperimentSweep(draft, specification);
+  assert.equal(result.variants.length * result.seeds.length, EXPERIMENT_LIMITS.maxRuns);
+  assert.equal(new Set(result.variants.map((arm) => arm.variant_id)).size, EXPERIMENT_LIMITS.maxVariants);
+  assert.ok(result.variants.every((arm) => arm.variant_id.length === 64));
+  assert.deepEqual(createExperimentSweep(draft, specification), result);
+  for (const values of [[], [0], Array.from({ length: 9 }, (_, index) => index / 10)]) {
+    assert.throws(() => createExperimentSweep(draft, { ...specification, values }), /between 2 and 8/);
+  }
+  assert.throws(() => createExperimentSweep(draft, { ...specification, variantId: "missing" }), /template/);
+  assert.throws(() => createExperimentSweep(draft, { ...specification, extra: true }), /unsupported fields/);
+});
+
+test("sweeps refuse conflicting paths and admission-bearing drafts without changing the source", () => {
+  const specification = { variantId: "control", parameter: "food_growth_rate", values: [0.01, 0.02] };
+  for (const overrides of [{ food_growth_rate: "0.1" }, { food_growth_rate: { nested: 0.1 } },
+    { "food_growth_rate.child": 0.1 }]) {
+    const draft = draftFixture();
+    draft.variants[0].config_overrides = overrides;
+    const before = clone(draft);
+    assert.throws(() => createExperimentSweep(draft, specification), /conflicts/);
+    assert.deepEqual(draft, before);
+  }
+  for (const extra of [{ idempotency_key: "saved-original" }, { session_id: "old-owner" }, { status: "completed" }]) {
+    assert.throws(() => createExperimentSweep({ ...draftFixture(), ...extra }, specification), /draft.*unsupported fields/);
+  }
+});
+
+test("sweep expansion rechecks aggregate bytes and full derived run identities", () => {
+  const draft = draftFixture();
+  draft.variants[0].config_overrides = { food_growth_rate: 0.01,
+    extra_a: "a".repeat(4000), extra_b: "b".repeat(4000), extra_c: "c".repeat(4000) };
+  const specification = { variantId: "control", parameter: "food_growth_rate",
+    values: Array.from({ length: 8 }, (_, index) => index / 10) };
+  assert.throws(() => createExperimentSweep(draft, specification), /64 KiB/);
+  const named = draftFixture();
+  named.experiment_id = "x".repeat(90);
+  // The original names fit; extending them for the sweep would overflow the
+  // real runner's 128-character derived-run identity and must fail before import.
+  prepareExperimentRequest({ ...named, idempotency_key: "validate-original" });
+  assert.throws(() => createExperimentSweep(named, { ...specification, values: [0.1, 0.2] }), /derived run identity/);
+});
+
+test("sweeps refuse tick-zero replacement but retain later and unrelated scheduled treatments", () => {
+  const draft = draftFixture();
+  const specification = { variantId: "control", parameter: "food_growth_rate", values: [0.1, 0.2] };
+  draft.variants[0].interventions = [
+    { tick: 0, set: { movement_drain: 0.01 } },
+    { tick: 10, set: { food_growth_rate: 0.05 } },
+  ];
+  const result = createExperimentSweep(draft, specification);
+  assert.deepEqual(result.variants[0].interventions, draft.variants[0].interventions);
+  draft.variants[0].interventions[0].set.food_growth_rate = 0.15;
+  const before = clone(draft);
+  assert.throws(() => createExperimentSweep(draft, specification), /tick-zero intervention/);
+  assert.deepEqual(draft, before);
+});
 
 function statusFixture({ seeds = ["7", largestSeed], state = "completed", arms = ["control", "treatment"] } = {}) {
   const runs = arms.flatMap((variant, arm) => seeds.map((seed) => ({

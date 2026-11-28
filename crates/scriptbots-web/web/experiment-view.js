@@ -1,8 +1,10 @@
-import { EXPERIMENT_ENDPOINT_METRICS, EXPERIMENT_LIMITS, experimentRunArtifactPath, prepareExperimentRequest } from "./experiment-protocol.js";
+import { EXPERIMENT_ENDPOINT_METRICS, EXPERIMENT_LIMITS, EXPERIMENT_SWEEP_PARAMETERS,
+  createExperimentSweep, experimentRunArtifactPath, prepareExperimentRequest } from "./experiment-protocol.js";
 
 const MAX_SEED = 18446744073709551615n;
 const EDITOR_VALIDATION_KEY = "browser-experiment-draft-validation";
 const armEditors = new WeakMap();
+const sweepEditors = new WeakMap();
 const ARM_FAMILIES = Object.freeze([
   ["mlp", "MLP baseline"], ["dwraon", "DWRAON baseline"],
   ["neuroflow", "NeuroFlow (requires host support)"], ["assembly", "Assembly (experimental)"],
@@ -141,7 +143,10 @@ export function initializeExperimentArmEditor(form, { onChange = () => {} } = {}
     summary.textContent = cards.length + " of " + EXPERIMENT_LIMITS.maxVariants + " arms · "
       + (count ? cards.length * count + " planned runs across " + count + " entered seeds." : "Enter the shared seed set.")
       + " Copied arms must differ in family, settings, or schedule before launch.";
-    if (changed) onChange();
+    if (changed) {
+      sweepEditors.get(form)?.refresh();
+      onChange();
+    }
   };
   const nextId = (base = "arm") => {
     const used = new Set(cards.map((card) => card.fields.id.value.trim()));
@@ -283,6 +288,146 @@ export function replaceExperimentForm(form, plan) {
   for (const [name, value] of Object.entries(values)) controls[name].value = value;
   editor.commitCards(cards);
   return readExperimentForm(form);
+}
+
+/** Expand a reviewed initial-parameter sweep in the draft without contacting a host. */
+export function initializeExperimentSweepEditor(form) {
+  if (sweepEditors.has(form)) return sweepEditors.get(form);
+  const container = form.querySelector("#experiment-plan-tools");
+  if (!container) throw new Error("Experiment plan controls are missing.");
+  const document = form.ownerDocument;
+  const details = node(document, "details");
+  details.id = "experiment-sweep";
+  details.append(node(document, "summary", "Create a numeric parameter sweep"));
+  details.append(node(document, "p", "Copy one arm across 2–8 initial values, using the same seeds, brain family and timed changes. Preview the new matrix, then replace the draft arms."));
+  const control = (name, label, tag) => {
+    const wrapper = node(document, "label", label);
+    const input = node(document, tag);
+    input.id = "experiment-sweep-" + name;
+    wrapper.htmlFor = input.id;
+    wrapper.append(input);
+    details.append(wrapper);
+    return input;
+  };
+  const template = control("template", "Copy this arm", "select");
+  const parameter = control("parameter", "Initial parameter", "select");
+  choices(parameter, EXPERIMENT_SWEEP_PARAMETERS.map((entry) => [entry.path, entry.label]));
+  const values = control("values", "Values (comma or space separated)", "input");
+  Object.assign(values, { type: "text", maxLength: 512, spellcheck: false, placeholder: "0.001, 0.003, 0.01" });
+  const hint = node(document, "p");
+  hint.id = "experiment-sweep-hint";
+  details.append(hint);
+  const previewButton = node(document, "button", "Preview sweep");
+  Object.assign(previewButton, { type: "button", id: "experiment-sweep-preview" });
+  const replaceButton = node(document, "button", "Replace arms with this sweep");
+  Object.assign(replaceButton, { type: "button", id: "experiment-sweep-apply", disabled: true });
+  const undoButton = node(document, "button", "Undo sweep replacement");
+  Object.assign(undoButton, { type: "button", id: "experiment-sweep-undo", disabled: true });
+  const status = node(document, "p");
+  Object.assign(status, { id: "experiment-sweep-status" });
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const preview = node(document, "ol");
+  preview.id = "experiment-sweep-arms";
+  details.append(previewButton, preview, replaceButton, undoButton, status);
+  container.append(details);
+  let candidate = null, previous = null, installed = null, installing = false;
+  const signature = (plan) => JSON.stringify(plan);
+  const clearPreview = () => {
+    candidate = null;
+    replaceButton.disabled = true;
+    preview.replaceChildren();
+  };
+  const inputs = () => {
+    const source = values.value.trim();
+    if (source.length > 512) throw new Error("Sweep values exceed the 512-character limit.");
+    const tokens = source.split(/[\s,]+/).filter(Boolean);
+    if (tokens.length < 2 || tokens.length > EXPERIMENT_LIMITS.maxVariants) throw new Error("Enter 2–8 distinct numeric values.");
+    const parsed = tokens.map((token) => {
+      if (!/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(token)) {
+        throw new Error("Sweep values must be decimal numbers; exponents are allowed.");
+      }
+      const value = Number(token);
+      if (!Number.isFinite(value)) throw new Error("Sweep values must be finite.");
+      return value;
+    });
+    return { variantId: template.value, parameter: parameter.value, values: parsed };
+  };
+  const refresh = () => {
+    const entries = [...form.querySelectorAll("[data-experiment-arm]")].map((card, index) => {
+      const id = card.querySelector('[data-experiment-field="id"]').value.trim();
+      return [id, "Arm " + (index + 1) + (id ? " · " + id : " · enter an ID")];
+    });
+    choices(template, entries);
+    const entry = EXPERIMENT_SWEEP_PARAMETERS.find((item) => item.path === parameter.value);
+    hint.textContent = entry ? entry.path + " · allowed range " + entry.min + " to " + entry.max
+      + ". Values that become identical in the simulator are refused. The host validates the complete configuration before admission." : "Choose an available numeric parameter.";
+    if (!installing) {
+      const hadPreview = !!candidate;
+      clearPreview();
+      if (hadPreview) status.textContent = "The draft or sweep settings changed. Preview again before replacing arms.";
+    }
+  };
+  const attempt = (action) => {
+    try { action(); }
+    catch (error) {
+      clearPreview();
+      status.textContent = String(error.message || error).slice(0, 512);
+    }
+  };
+  previewButton.addEventListener("click", () => attempt(() => {
+    const source = readExperimentForm(form);
+    const settings = inputs();
+    const plan = createExperimentSweep(source, settings);
+    candidate = { plan, original: source, source: signature(source), settings: signature(settings) };
+    preview.replaceChildren(...plan.variants.map((variant, index) => node(document, "li",
+      variant.variant_id + " · " + settings.parameter + " = " + settings.values[index]
+      + " · " + plan.seeds.length + " shared seeds")));
+    replaceButton.disabled = false;
+    status.textContent = plan.variants.length + " arms × " + plan.seeds.length + " seeds = "
+      + plan.variants.length * plan.seeds.length + " planned runs, each for " + plan.ticks_per_run
+      + " ticks. This will replace the current draft arms. No runs have been submitted.";
+  }));
+  values.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      previewButton.click();
+    }
+  });
+  replaceButton.addEventListener("click", () => attempt(() => {
+    if (!candidate) throw new Error("Preview the sweep before replacing arms.");
+    if (signature(readExperimentForm(form)) !== candidate.source || signature(inputs()) !== candidate.settings) {
+      throw new Error("The draft or sweep settings changed. Preview again before replacing arms.");
+    }
+    const prepared = candidate;
+    installing = true;
+    try { installed = signature(replaceExperimentForm(form, prepared.plan)); }
+    finally { installing = false; }
+    previous = prepared.original;
+    clearPreview();
+    refresh();
+    undoButton.disabled = false;
+    status.textContent = "Sweep installed in the draft. Review the arms and use Create matched-seed experiment when ready. No runs have been submitted.";
+  }));
+  undoButton.addEventListener("click", () => attempt(() => {
+    if (!previous) throw new Error("There is no sweep replacement to undo.");
+    if (signature(readExperimentForm(form)) !== installed) {
+      throw new Error("The draft has changed since the sweep. Undo is unavailable so those edits remain intact.");
+    }
+    installing = true;
+    try { replaceExperimentForm(form, previous); }
+    finally { installing = false; }
+    previous = null;
+    installed = null;
+    undoButton.disabled = true;
+    clearPreview();
+    refresh();
+    status.textContent = "Restored the previous draft arms. No runs have been submitted.";
+  }));
+  const api = Object.freeze({ refresh });
+  sweepEditors.set(form, api);
+  refresh();
+  return api;
 }
 
 function node(document, tag, text) {

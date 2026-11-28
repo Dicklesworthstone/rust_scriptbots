@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readExperimentForm, renderExperimentLab, experimentObservationExport, initializeExperimentArmEditor, replaceExperimentForm } from "../experiment-view.js";
-import { prepareExperimentRequest } from "../experiment-protocol.js";
+import { readExperimentForm, renderExperimentLab, experimentObservationExport, initializeExperimentArmEditor,
+  initializeExperimentSweepEditor, replaceExperimentForm } from "../experiment-view.js";
+import { EXPERIMENT_SWEEP_PARAMETERS, prepareExperimentRequest } from "../experiment-protocol.js";
 
 class Element {
   constructor(ownerDocument, tag = "div") {
@@ -35,6 +36,13 @@ class Element {
   addEventListener(type, listener) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(listener);
+  }
+  setAttribute(name, value) { this[name] = String(value); }
+  key(key) {
+    let prevented = false;
+    const event = { key, target: this, preventDefault: () => { prevented = true; } };
+    for (const listener of this.listeners.get("keydown") ?? []) listener(event);
+    return prevented;
   }
   fire(type) {
     for (const listener of this.listeners.get(type) ?? []) listener({ type, target: this });
@@ -77,7 +85,7 @@ function form(changes = {}, options = {}) {
     input.value = value;
     root.append(input);
   }
-  for (const name of ["arms", "arm-add", "arm-summary"]) {
+  for (const name of ["arms", "arm-add", "arm-summary", "plan-tools"]) {
     const element = new Element(document);
     element.id = "experiment-" + name;
     root.append(element);
@@ -90,6 +98,135 @@ function form(changes = {}, options = {}) {
 function cards(form) { return form.querySelectorAll("[data-experiment-arm]"); }
 function armField(card, name) { return card.querySelector('[data-experiment-field="' + name + '"]'); }
 function action(card, name) { return card.querySelector('[data-experiment-arm-action="' + name + '"]'); }
+
+function sweepForm(changes = {}) {
+  const root = form(changes);
+  root.sweep = initializeExperimentSweepEditor(root);
+  root.at = (name) => root.querySelector("#experiment-sweep-" + name);
+  root.at("parameter").value = "food_growth_rate";
+  root.at("values").value = "0.001, 0.003, 0.01";
+  return root;
+}
+
+test("sweep authoring previews the matched matrix without editing or submitting a request", () => {
+  const root = sweepForm({ seeds: "11, 18446744073709551615" });
+  const before = readExperimentForm(root);
+  let submissions = 0;
+  root.addEventListener("submit", () => { submissions += 1; });
+  assert.equal(initializeExperimentSweepEditor(root), root.sweep);
+  assert.equal(root.at("parameter").children.length, EXPERIMENT_SWEEP_PARAMETERS.length);
+  for (const name of ["preview", "apply", "undo"]) assert.equal(root.at(name).type, "button");
+  assert.equal(root.at("status").role, "status");
+  assert.equal(root.at("apply").disabled, true);
+  root.at("preview").click();
+  assert.deepEqual(readExperimentForm(root), before);
+  assert.equal(root.at("arms").children.length, 3);
+  assert.match(root.at("arms").textContent, /food_growth_rate = 0.003/);
+  assert.match(root.at("status").textContent, /3 arms × 2 seeds = 6 planned runs/);
+  assert.equal(root.at("apply").disabled, false);
+  assert.equal(submissions, 0);
+  assert.equal(root.at("values").key("Enter"), true, "Enter previews instead of implicitly submitting the form");
+  assert.equal(root.at("values").key("ArrowRight"), false);
+  assert.equal(submissions, 0);
+});
+
+test("sweep replacement preserves exact seeds and the selected arm's family and schedule", () => {
+  const root = sweepForm({ seeds: "9007199254740993, 18446744073709551615", description: "Matched drought response" });
+  const template = cards(root)[1];
+  armField(template, "config").value = '{"population_minimum":20,"food_growth_rate":0.002}';
+  armField(template, "schedule").value = '[{"tick":50,"set":{"food_growth_rate":0.02}}]';
+  root.at("template").value = "challenger";
+  const previous = readExperimentForm(root);
+  root.at("preview").click();
+  root.at("apply").click();
+  const swept = readExperimentForm(root);
+  assert.deepEqual(swept.seeds, previous.seeds);
+  assert.deepEqual(swept.variants.map((variant) => variant.config_overrides.food_growth_rate), [0.001, 0.003, 0.01]);
+  assert.ok(swept.variants.every((variant) => variant.brain_family === "dwraon"));
+  assert.ok(swept.variants.every((variant) => variant.config_overrides.population_minimum === 20));
+  assert.ok(swept.variants.every((variant) => JSON.stringify(variant.interventions) === JSON.stringify(previous.variants[1].interventions)));
+  assert.equal(swept.description, previous.description);
+  assert.equal(Object.hasOwn(swept, "idempotency_key"), false);
+  assert.equal(root.at("template").children.length, 3);
+  assert.equal(root.at("apply").disabled, true);
+  assert.equal(root.at("undo").disabled, false);
+  root.at("undo").click();
+  assert.deepEqual(readExperimentForm(root), previous);
+  assert.equal(root.at("undo").disabled, true);
+});
+
+test("sweep preview cannot replace edits made after review, even without input events", () => {
+  for (const edit of [
+    (root) => { root.querySelector("#experiment-seeds").value = "7, 42"; },
+    (root) => { root.at("values").value = "0.002, 0.004"; },
+    (root) => { armField(cards(root)[0], "config").value = '{"population_minimum":21}'; },
+  ]) {
+    const root = sweepForm();
+    root.at("preview").click();
+    edit(root);
+    const edited = readExperimentForm(root);
+    root.at("apply").click();
+    assert.deepEqual(readExperimentForm(root), edited);
+    assert.match(root.at("status").textContent, /changed.*Preview again/);
+    assert.equal(root.at("apply").disabled, true);
+  }
+  const root = sweepForm();
+  root.at("preview").click();
+  root.querySelector("#experiment-ticks").value = "300";
+  root.fire("input");
+  assert.equal(root.at("apply").disabled, true);
+  assert.equal(root.at("arms").children.length, 0);
+});
+
+test("arm editor mutations refresh sweep choices and invalidate a reviewed sweep", () => {
+  const root = sweepForm();
+  root.at("template").value = "challenger";
+  root.at("preview").click();
+  root.editor.moveArm(1, -1);
+  assert.equal(root.at("template").children[0].value, "challenger");
+  assert.equal(root.at("template").value, "challenger");
+  assert.equal(root.at("apply").disabled, true);
+  root.editor.addArm();
+  assert.equal(root.at("template").children.length, 3);
+  root.editor.removeArm(0);
+  assert.equal(root.at("template").children.length, 2);
+  assert.notEqual(root.at("template").value, "challenger");
+  armField(cards(root)[0], "id").value = "renamed";
+  root.fire("change");
+  assert.equal(root.at("template").children[0].value, "renamed");
+});
+
+test("invalid or ineffective sweep values never modify the current draft", () => {
+  for (const values of ["", "1", "NaN, 0.1", "0x10, 0.1", "01, 0.1", "1e400, 0.1",
+    "0.1, 0.10000000001", "-1, 0.1", "0,1,2,3,4,5,6,7,8", "1".repeat(513)]) {
+    const root = sweepForm();
+    const before = readExperimentForm(root);
+    root.at("values").value = values;
+    root.at("preview").click();
+    assert.equal(root.at("apply").disabled, true, values);
+    assert.ok(root.at("status").textContent.length > 0, values);
+    assert.deepEqual(readExperimentForm(root), before, values);
+  }
+  const root = sweepForm();
+  armField(cards(root)[0], "schedule").value = '[{"tick":0,"set":{"food_growth_rate":0.1}}]';
+  const before = readExperimentForm(root);
+  root.at("preview").click();
+  assert.equal(root.at("apply").disabled, true);
+  assert.match(root.at("status").textContent, /tick.?0|tick.?zero|first tick/i);
+  assert.deepEqual(readExperimentForm(root), before);
+});
+
+test("undo refuses to overwrite subsequent edits or a separately loaded plan", () => {
+  const root = sweepForm();
+  root.at("preview").click();
+  root.at("apply").click();
+  const installed = readExperimentForm(root);
+  replaceExperimentForm(root, { ...installed, description: "Keep this later work" });
+  const edited = readExperimentForm(root);
+  root.at("undo").click();
+  assert.deepEqual(readExperimentForm(root), edited);
+  assert.match(root.at("status").textContent, /edits remain intact/);
+});
 
 function run(variant = "baseline", seed = "11", changes = {}) {
   return {
