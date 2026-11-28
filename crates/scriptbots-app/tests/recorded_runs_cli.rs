@@ -1,0 +1,179 @@
+//! Offline run discovery and selected outbox recovery through the executable.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use scriptbots_core::{PersistenceBatch, Tick, TickSummary};
+use scriptbots_runtime::RunId;
+use scriptbots_storage::{RunManifestRecord, Storage, StoragePipeline, StorageReader};
+use serde_json::Value;
+
+const DATABASE: &str = "study.sqlite";
+const SELECTED: RunId = RunId::new(u128::MAX - 2);
+const SIBLING: RunId = RunId::new(u128::MAX - 1);
+
+fn batch(tick: u64) -> PersistenceBatch {
+    PersistenceBatch {
+        summary: TickSummary {
+            tick: Tick(tick),
+            agent_count: 0,
+            births: 0,
+            deaths: 0,
+            total_energy: 0.0,
+            average_energy: 0.0,
+            average_health: 0.0,
+            max_age: 0,
+            spike_hits: 0,
+        },
+        epoch: 0,
+        closed: false,
+        metrics: vec![],
+        events: vec![],
+        agents: vec![],
+        births: vec![],
+        deaths: vec![],
+        replay_events: vec![],
+        narrative_events: vec![],
+        genomes: vec![],
+    }
+}
+
+fn invoke(directory: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scriptbots-app"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .expect("run the offline CLI")
+}
+
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout must be exactly one JSON value")
+}
+
+#[test]
+fn list_and_recover_one_interrupted_run() -> anyhow::Result<()> {
+    // Storage::persist commits the outbox before applying its buffered rows.
+    // Exiting this child skips Drop, modeling a stopped writer with no active lease.
+    if std::env::var_os("SCRIPTBOTS_TEST_INTERRUPT_RUNS_CLI").is_some() {
+        let mut writer = Storage::recover_existing_run(DATABASE, SELECTED)?;
+        writer.persist(&batch(17))?;
+        let pending = writer.persistence_watermarks()?;
+        assert_eq!(pending.admitted.unwrap().get(), 1);
+        assert_eq!(pending.applied, None);
+        std::process::exit(0);
+    }
+
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path();
+    let database = directory.join(DATABASE);
+    let path = database.to_str().unwrap();
+    let mut first =
+        StoragePipeline::create_new_file_for_run(path, RunManifestRecord::unattributed(SELECTED))?;
+    first.shutdown()?;
+    let mut sibling = StoragePipeline::append_run(path, RunManifestRecord::unattributed(SIBLING))?;
+    let admission = sibling.submit_with_receipt(&batch(43))?;
+    let sibling_receipt = sibling.shutdown()?;
+
+    let stopped = Command::new(std::env::current_exe()?)
+        .args(["--exact", "list_and_recover_one_interrupted_run"])
+        .current_dir(directory)
+        .env("SCRIPTBOTS_TEST_INTERRUPT_RUNS_CLI", "1")
+        .output()?;
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+
+    let list = |offset| {
+        success(invoke(
+            directory,
+            &["runs", "list", DATABASE, "--offset", offset, "--limit", "1"],
+        ))
+    };
+    let latest = list("0");
+    assert_eq!(latest["schema"], "scriptbots.run-catalog.v1");
+    assert_eq!(latest["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["runs"][0]["run_id"], SIBLING.to_string());
+    assert_eq!(list("1")["runs"][0]["run_id"], SELECTED.to_string());
+    assert_eq!(list("2")["runs"], serde_json::json!([]));
+    assert!(
+        !invoke(directory, &["runs", "recover", DATABASE, "7"])
+            .status
+            .success()
+    );
+    for bad in ["0", "4097"] {
+        assert!(
+            !invoke(directory, &["runs", "list", DATABASE, "--limit", bad])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !invoke(directory, &["--recover-storage", DATABASE])
+            .status
+            .success()
+    );
+    assert!(
+        !invoke(
+            directory,
+            &["runs", "recover", DATABASE, &RunId::new(123).to_string()]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !invoke(
+            directory,
+            &["runs", "recover", "missing.sqlite", &SELECTED.to_string()]
+        )
+        .status
+        .success()
+    );
+    assert!(!directory.join("missing.sqlite").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&database, directory.join("alias.sqlite"))?;
+        assert!(
+            !invoke(
+                directory,
+                &["runs", "recover", "alias.sqlite", &SELECTED.to_string()]
+            )
+            .status
+            .success()
+        );
+    }
+
+    let before = StorageReader::open_for_run(path, SELECTED)?;
+    assert_eq!(before.max_tick()?, None);
+    assert_eq!(before.persistence_watermarks()?.durable, None);
+    before.close()?;
+
+    let receipt = success(invoke(
+        directory,
+        &["runs", "recover", DATABASE, &SELECTED.to_string()],
+    ));
+    assert_eq!(receipt["schema"], "scriptbots.run-recovery.v1");
+    assert_eq!(receipt["run_id"], SELECTED.to_string());
+    assert_eq!(receipt["committed_tick"], 17);
+    assert_eq!(receipt["guarantee"], "durable");
+    assert_eq!(
+        receipt["watermarks"],
+        serde_json::json!({"admitted": 1, "applied": 1, "durable": 1})
+    );
+    let repaired = StorageReader::open_for_run(path, SELECTED)?;
+    assert_eq!(repaired.max_tick()?, Some(17));
+    assert_eq!(repaired.persistence_watermarks()?.durable.unwrap().get(), 1);
+    repaired.close()?;
+    let other = StorageReader::open_for_run(path, SIBLING)?;
+    assert_eq!(other.max_tick()?, Some(admission.tick));
+    assert_eq!(other.persistence_watermarks()?, sibling_receipt.watermarks);
+    other.close()?;
+    assert_eq!(StorageReader::catalog_page(path, 0, 10)?.len(), 2);
+    Ok(())
+}

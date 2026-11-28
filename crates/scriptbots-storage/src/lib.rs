@@ -32857,16 +32857,22 @@ mod tests {
         let span = storage.buffered_batch_spans[0];
         let first = StorageBufferRows::from(&storage.buffer).prefix(span);
         assert_eq!(first.replay_events.len(), 1);
-        assert!(std::ptr::eq(&first.replay_events[0], &storage.buffer.replay_events[0]));
+        assert!(std::ptr::eq(
+            &first.replay_events[0],
+            &storage.buffer.replay_events[0]
+        ));
         assert_eq!(storage.buffer.replay_events.len(), 2);
 
         for expected in [1_i64, 2] {
             assert!(storage.flush_one()?);
             assert_eq!(
-                storage.persistence_watermarks()?.applied.map(PersistenceBatchId::get),
+                storage
+                    .persistence_watermarks()?
+                    .applied
+                    .map(PersistenceBatchId::get),
                 Some(u64::try_from(expected)?)
             );
-            for table in ["ticks", "agents", "replay_events"] {
+            for table in ["tick_summaries", "agents", "replay_events"] {
                 let row = storage.connection()?.query_row_with_params(
                     &format!("SELECT COUNT(*), MAX(tick) FROM {table} WHERE run_id = ?1"),
                     &[sqlite_run_id(storage.run_id)],
@@ -32890,13 +32896,19 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(matches!(
             storage.flush_one(),
-            Err(StorageError::InvalidData { context: "storage.flush_prefix", .. })
+            Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                ..
+            })
         ));
         assert_eq!(storage.persistence_watermarks()?.applied, None);
         storage.buffered_outbox_ids = ids.clone();
         assert!(storage.flush_one()?);
         assert!(!storage.flush_one()?);
-        assert_eq!(storage.persistence_watermarks()?.applied, ids.last().copied());
+        assert_eq!(
+            storage.persistence_watermarks()?.applied,
+            ids.last().copied()
+        );
         for id in ids {
             let status = storage.batch_status(id)?.expect("applied ledger entry");
             assert_eq!(status.state, BatchPersistenceState::Applied);

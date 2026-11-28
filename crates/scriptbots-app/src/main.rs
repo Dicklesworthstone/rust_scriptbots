@@ -453,6 +453,14 @@ fn main() -> Result<()> {
     };
     init_tracing();
 
+    if let Some(AppSubcommand::Runs(command)) = &cli.subcommand {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&run_storage_command(command)?)?
+        );
+        return Ok(());
+    }
+
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
         run_lab_subcommand(lab_args)?;
         return Ok(());
@@ -2305,30 +2313,97 @@ fn storage_path_from_env() -> Result<String> {
     }
 }
 
-fn recover_storage(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).with_context(|| {
-        format!(
-            "cannot recover FrankenSQLite storage {} because it does not exist",
-            path.display()
-        )
+fn existing_run_database(path: &Path) -> Result<&str> {
+    // Pass the original path to storage. Canonicalization would erase a symlink
+    // before the writer's lease and opened-file identity checks can reject it.
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        let message = if error.kind() == io::ErrorKind::NotFound {
+            format!("FrankenSQLite database {} does not exist", path.display())
+        } else {
+            format!("cannot inspect FrankenSQLite database {}", path.display())
+        };
+        anyhow::Error::new(error).context(message)
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         bail!(
-            "refusing to recover non-regular FrankenSQLite storage path {}",
+            "refusing non-regular FrankenSQLite storage path {}",
             path.display()
         );
     }
-    let path = path.to_str().with_context(|| {
-        format!(
-            "storage recovery path is not valid UTF-8: {}",
-            path.display()
-        )
-    })?;
-    let mut pipeline = StoragePipeline::recover_existing(path)
-        .with_context(|| format!("failed to recover FrankenSQLite storage at {path}"))?;
+    path.to_str()
+        .with_context(|| format!("database path is not valid UTF-8: {}", path.display()))
+}
+
+fn recover_database(path: &str, run: Option<RunId>) -> Result<(RunId, ShutdownReceipt)> {
+    let mut pipeline = match run {
+        Some(id) => StoragePipeline::recover_existing_run(path, id).with_context(|| {
+            format!("failed to recover run {id} from FrankenSQLite storage at {path}")
+        })?,
+        None => StoragePipeline::recover_existing(path)
+            .with_context(|| format!("failed to recover FrankenSQLite storage at {path}"))?,
+    };
+    let run_id = pipeline.run_id();
     let receipt = pipeline
         .shutdown()
         .context("recovered FrankenSQLite worker failed during acknowledged shutdown")?;
+    Ok((run_id, receipt))
+}
+
+fn run_storage_command(command: &RunsCommand) -> Result<serde_json::Value> {
+    match command {
+        RunsCommand::List {
+            database,
+            offset,
+            limit,
+        } => {
+            let path = existing_run_database(database)?;
+            let entries = StorageReader::catalog_page(path, *offset, limit.get())
+                .with_context(|| format!("read recorded runs from {path}"))?;
+            let runs: Vec<_> = entries
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "run_id": row.run_id,
+                        "manifest_schema_version": row.manifest_schema_version,
+                        "experiment_id": row.experiment_id,
+                        "variant_id": row.variant_id,
+                        "scenario_id": row.scenario_id,
+                        "scenario_version": row.scenario_version,
+                        "started_at_unix_ms": row.started_at_unix_ms,
+                        "reproducible": row.reproducible,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "schema": "scriptbots.run-catalog.v1",
+                "database": path, "offset": offset, "limit": limit.get(), "runs": runs,
+            }))
+        }
+        RunsCommand::Recover { database, run_id } => {
+            let path = existing_run_database(database)?;
+            let (observed_id, receipt) = recover_database(path, Some(*run_id))?;
+            let watermarks = receipt.watermarks;
+            Ok(serde_json::json!({
+                "schema": "scriptbots.run-recovery.v1",
+                "database": path, "run_id": observed_id, "committed_tick": receipt.committed_tick,
+                "guarantee": match receipt.guarantee {
+                    PersistenceGuarantee::Durable => "durable",
+                    PersistenceGuarantee::CommittedVolatile => "committed_volatile",
+                },
+                "watermarks": {
+                    "admitted": watermarks.admitted.map(|id| id.get()),
+                    "applied": watermarks.applied.map(|id| id.get()),
+                    "durable": watermarks.durable.map(|id| id.get()),
+                },
+                "analytics_revision": receipt.analytics_revision,
+            }))
+        }
+    }
+}
+
+fn recover_storage(path: &Path) -> Result<()> {
+    let path = existing_run_database(path)?;
+    let (_, receipt) = recover_database(path, None)?;
     println!(
         "{} Recovered storage {} (tick={:?}, admitted={:?}, applied={:?}, durable={:?})",
         "✔".green().bold(),
@@ -3844,6 +3919,9 @@ fn maybe_emit_config(cli: &AppCli, config: &ScriptBotsConfig) -> Result<Option<C
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 enum AppSubcommand {
+    /// Discover recorded runs or repair the outbox of one selected run.
+    #[command(subcommand)]
+    Runs(RunsCommand),
     /// Autonomous LLM lab assistant: hypothesis -> matched-seed sweep -> analysis -> lab notebook (bd-16g.1).
     Lab(LabArgs),
     /// Economy conservation audit (bd-9sg6 / bd-16g.11.2)
@@ -3870,6 +3948,22 @@ enum AppSubcommand {
     Reel(ReelArgs),
     /// Deterministic offline soundtrack render for reels + tick-rate impact gate (bd-16g.14.2).
     RenderAudio(scriptbots_app::render_audio::RenderAudioArgs),
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum RunsCommand {
+    /// List a bounded page of recorded runs as JSON, newest launch first.
+    List {
+        database: PathBuf,
+        /// Skip this many catalog rows.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of runs to return (1–4096).
+        #[arg(long, default_value = "50")]
+        limit: std::num::NonZeroUsize,
+    },
+    /// Recover a selected run's admitted storage batches and print the acknowledged receipt as JSON.
+    Recover { database: PathBuf, run_id: RunId },
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]

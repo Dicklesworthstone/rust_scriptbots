@@ -1531,6 +1531,19 @@ keep their fixed evidence palette independently of the invoking terminal.
 - **Lock-free frontend reads:** the worker atomically publishes immutable `Arc<AnalyticsSnapshot>` latest-value state. GUI, TUI, and API consumers load it without a mutex and may skip stale snapshots; they never run SQL while rendering.
 - **Hard-bounded SQL is refused:** the dependency migration does not establish a guaranteed wall-clock stop across engine work or blocking I/O on the `!Send + !Sync` connection-owner worker. `AsyncReadLane::open(path, maximum_duration)` therefore still always returns a typed `ReadExecutionBoundUnavailable` before the path is opened or inspected; there is no async SQL escape hatch. Use `AnalyticsSnapshotProvider::snapshot()` for lock-free, non-SQL frontend latest-state access. Offline/reporting callers that can wait may use the synchronous, create-free, read-only `StorageReader`; its row limits bound results and allocation, not scan, aggregation, sort, open, close, or wall-clock work.
 
+### List and recover recorded runs
+
+Use the offline run catalog to find the exact ID before recovering a multi-run database.
+
+```sh
+scriptbots-app runs list runs/study.sqlite --offset 0 --limit 25
+scriptbots-app runs recover runs/study.sqlite 00000000000000000000000000000007
+```
+
+`runs list` reads one validation-backed page, newest launch first. The default page size is 50 and the maximum is 4096. Each JSON row includes the canonical 32-character hexadecimal run ID, launch time, scenario and manifest versions, experiment and variant IDs when recorded, and the run’s reproducibility flag. Increase the offset by the number of rows returned to read another page. An empty page marks the end.
+
+`runs recover` opens the original database path under the storage writer lease, repairs only the named run’s outbox, and exits after the worker acknowledges shutdown. Its JSON receipt reports the bound run ID, committed tick, persistence guarantee, analytics revision and admitted, applied and durable batch watermarks. Empty prefixes are `null`. Use `--continue-host-db` when the objective is to advance a recorded simulation.
+
 ### Tables and query examples
 
 The V6 base schema run-scopes scientific and operational tables for matched-seed experiments. V7 adds the canonical host archive/ledger, V8 adds per-scientific-boundary domain evidence, and V9 adds normalized command records with separate application/storage transitions. Later migrations through the current V19 (`SCRIPTBOTS_SCHEMA_VERSION`) add replay interaction edges, command claims, full-text narrative search rebuilds, and the MAP-Elites archive. Unsupported pre-release data is refused rather than guessed or destructively rewritten. Use the result- and allocation-bounded typed command/domain readers above for journal evidence; those bounds do not promise a wall-clock execution deadline. The SQL below illustrates explicitly unbounded, run-scoped scientific reporting only.
