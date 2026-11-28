@@ -270,7 +270,8 @@ impl Observatory {
         Self::read_publication(snapshot, window, None)
     }
 
-    /// Include the same session's retained lifecycle records without owner or journal I/O.
+    /// Include the same session's retained lifecycle records without contacting the world owner.
+    /// This may read a bounded range from the journal. Call it off the presentation thread.
     #[must_use]
     pub fn read_with_events(
         snapshot: &RenderSnapshot,

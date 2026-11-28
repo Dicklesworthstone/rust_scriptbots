@@ -35,7 +35,6 @@ struct ObservatoryText;
 #[derive(Resource)]
 pub(super) struct PanelState {
     hub: SnapshotHub,
-    events: scriptbots_runtime::EventHub,
     watch: Option<telemetry::PopulationWatch>,
     watch_notice: &'static str,
     signal: WatchSignal,
@@ -251,40 +250,103 @@ pub(super) fn o_shortcut(
     })
 }
 
-pub(super) fn install(app: &mut App, hub: SnapshotHub, events: scriptbots_runtime::EventHub) {
-    app.insert_resource(PanelState {
-        hub,
-        events,
-        watch: None,
-        watch_notice: "",
-        signal: WatchSignal::Health,
-        open: false,
-        closed_this_frame: false,
-        window: 480,
-        sampled: None,
-        refresh_after: 0.0,
-        requested_open: None,
-        mode: PanelMode::Analysis,
-    })
-    .init_resource::<OShortcutInput>()
-    .add_systems(
-        Startup,
-        (setup, apply_font).chain().after(super::setup_scene),
-    )
-    .add_systems(
-        Update,
-        (
-            read_o_shortcut.before(interact),
-            interact
-                .after(super::lab_workflows::update)
-                .before(super::handle_selection_input)
-                .before(super::close_on_esc),
-            refresh.after(interact),
-            lineages::refresh.after(refresh),
-            layout_pages.after(interact),
-            reserve_dock_space.after(super::layout_hud_panels),
-        ),
-    );
+struct ProjectionJob {
+    snapshot: std::sync::Arc<scriptbots_runtime::RenderSnapshot>,
+    window: usize,
+    lineages: bool,
+}
+
+struct Projection {
+    window: usize,
+    lineages: bool,
+    data: telemetry::Observatory,
+}
+
+struct ProjectionWorker {
+    submit: std::sync::mpsc::SyncSender<ProjectionJob>,
+    results: std::sync::mpsc::Receiver<Projection>,
+    busy: bool,
+}
+
+impl ProjectionWorker {
+    fn start(events: scriptbots_runtime::EventHub) -> std::io::Result<Self> {
+        use std::sync::mpsc::sync_channel;
+        let (submit, pending) = sync_channel::<ProjectionJob>(1);
+        let (complete, results) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("scriptbots-observatory".into())
+            .spawn(move || {
+                while let Ok(job) = pending.recv() {
+                    let data = if job.lineages {
+                        telemetry::Observatory::read_with_events(&job.snapshot, job.window, &events)
+                    } else {
+                        telemetry::Observatory::read(&job.snapshot, job.window)
+                    };
+                    if complete
+                        .send(Projection {
+                            window: job.window,
+                            lineages: job.lineages,
+                            data,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            submit,
+            results,
+            busy: false,
+        })
+    }
+
+    fn poll(&mut self) -> Option<Projection> {
+        let result = self.results.try_recv().ok()?;
+        self.busy = false;
+        Some(result)
+    }
+}
+
+pub(super) fn install(
+    app: &mut App,
+    hub: SnapshotHub,
+    events: scriptbots_runtime::EventHub,
+) -> std::io::Result<()> {
+    app.insert_non_send_resource(ProjectionWorker::start(events)?)
+        .insert_resource(PanelState {
+            hub,
+            watch: None,
+            watch_notice: "",
+            signal: WatchSignal::Health,
+            open: false,
+            closed_this_frame: false,
+            window: 480,
+            sampled: None,
+            refresh_after: 0.0,
+            requested_open: None,
+            mode: PanelMode::Analysis,
+        })
+        .init_resource::<OShortcutInput>()
+        .add_systems(
+            Startup,
+            (setup, apply_font).chain().after(super::setup_scene),
+        )
+        .add_systems(
+            Update,
+            (
+                read_o_shortcut.before(interact),
+                interact
+                    .after(super::lab_workflows::update)
+                    .before(super::handle_selection_input)
+                    .before(super::close_on_esc),
+                refresh.after(interact),
+                lineages::refresh.after(refresh),
+                layout_pages.after(interact),
+                reserve_dock_space.after(super::layout_hud_panels),
+            ),
+        );
+    Ok(())
 }
 
 fn apply_font(
@@ -1087,26 +1149,39 @@ pub(super) fn interact(
 fn refresh(
     time: Res<Time<Real>>,
     mut state: ResMut<PanelState>,
+    mut worker: NonSendMut<ProjectionWorker>,
     mut readouts: Query<(&Readout, &mut Text)>,
     mut bars: Query<(&Bar, &mut Node)>,
     mut cells: Query<(&DensityCell, &mut BackgroundColor), Without<DistrictCell>>,
     mut districts: Query<(&DistrictCell, &mut BackgroundColor)>,
 ) {
-    if !state.open || (state.sampled.is_some() && time.elapsed_secs_f64() < state.refresh_after) {
+    let result = worker.poll();
+    if !state.open {
         return;
     }
-    let snapshot = state.hub.latest();
-    if state.sampled == Some(snapshot.revision) {
-        return;
+    let is_lineages = state.mode == PanelMode::Lineages;
+    let mut view = result
+        .filter(|result| result.window == state.window && result.lineages == is_lineages)
+        .map(|result| result.data);
+    if let Some(view) = &view {
+        state.sampled = Some(view.source.snapshot);
     }
-    state.sampled = Some(snapshot.revision);
-    state.refresh_after = time.elapsed_secs_f64() + 0.25;
-    let mut view = if state.mode == PanelMode::Lineages {
-        telemetry::Observatory::read_with_events(&snapshot, state.window, &state.events)
-    } else {
-        telemetry::Observatory::read(&snapshot, state.window)
-    };
-    if state.mode == PanelMode::Lineages {
+    if !worker.busy && (state.sampled.is_none() || time.elapsed_secs_f64() >= state.refresh_after) {
+        let snapshot = state.hub.latest();
+        if state.sampled != Some(snapshot.revision) {
+            worker.busy = worker
+                .submit
+                .try_send(ProjectionJob {
+                    snapshot,
+                    window: state.window,
+                    lineages: is_lineages,
+                })
+                .is_ok();
+            state.refresh_after = time.elapsed_secs_f64() + 0.25;
+        }
+    }
+    let Some(mut view) = view.take() else { return };
+    if is_lineages {
         state.watch = Some(std::mem::take(&mut view.watch));
     }
     let max_population = view

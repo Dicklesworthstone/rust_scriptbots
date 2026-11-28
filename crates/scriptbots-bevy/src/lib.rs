@@ -883,7 +883,8 @@ pub fn run_renderer_with_view_control(
     };
 
     let mut app = App::new();
-    observatory::install(&mut app, host_snapshots.clone(), host_events);
+    observatory::install(&mut app, host_snapshots.clone(), host_events)
+        .context("could not start Observatory telemetry")?;
     install_host_lifecycle_monitor(
         &mut app,
         host_snapshots,

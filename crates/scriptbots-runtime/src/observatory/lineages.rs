@@ -1,13 +1,16 @@
 //! Population history from typed lifecycle records and robust, descriptive
 //! comparisons with disjoint historical blocks.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use scriptbots_core::{AgentUid, BirthOrigin, BirthRecord, DynamicAgentSnapshot, TickSummary};
 use serde::Serialize;
 
 use super::{generation_band, uid_priority};
-use crate::{EventHub, GenesisOrigins, RenderSnapshot, ScientificEvent};
+use crate::{
+    EventCatchUp, EventCatchUpLocator, EventHub, EventSequence, EventSequenceRange, GenesisOrigins,
+    RenderSnapshot, ScientificEvent,
+};
 
 const CHART_POINTS: usize = 24;
 const LEADERS: usize = 4;
@@ -160,13 +163,8 @@ impl PopulationWatch {
         window: usize,
         mut living: [usize; 5],
     ) {
-        // The detached ring is immutable and holds references to the actual
-        // owner records. Do not fetch the journal or send owner work from a render.
-        let hot = events.hot.load();
         let tick = snapshot.world.tick;
-        let cut = hot
-            .entries
-            .partition_point(|entry| entry.event.tick.0 <= tick);
+        let retained = retained_events(events, tick, window);
         let mut expected_tick = tick;
         let mut expected_revision = snapshot.revisions.scientific.get();
         let mut generations = self.generation_history.clone();
@@ -177,8 +175,7 @@ impl PopulationWatch {
             .map(|agent| (agent.uid, agent))
             .collect();
         let mut parents = BTreeMap::<AgentUid, (usize, Option<&DynamicAgentSnapshot>)>::new();
-        for entry in hot.entries.range(..cut).rev().take(window) {
-            let event = entry.event.as_ref();
+        for event in retained.iter().rev().take(window) {
             if event.tick.0 != expected_tick
                 || event.revisions.scientific.get() != expected_revision
                 || event.boundary.summary().agent_count != living.iter().sum::<usize>()
@@ -261,26 +258,21 @@ impl PopulationWatch {
             .collect();
 
         let genesis = events.genesis_origins();
+        let starts_at_origin = tick == 0
+            || (retained.first().is_some_and(|event| event.tick.0 == 1)
+                && retained.last().is_some_and(|event| event.tick.0 == tick)
+                && retained.len() as u64 == tick);
         let origins = match genesis.as_ref() {
             GenesisOrigins::Open { origins } if tick == 0 => origins,
-            GenesisOrigins::Sealed { origins }
-                if tick == 0 || (cut > 0 && hot.entries[0].event.tick.0 == 1) =>
-            {
-                origins
-            }
+            GenesisOrigins::Sealed { origins } if starts_at_origin => origins,
             _ => return,
         };
-        // Limit genealogy traversal to a bounded prefix of this session.
-        // After wrap, generation history and recent parents remain available.
-        if cut > super::MAX_WINDOW {
-            return;
-        }
         let mut roots = BTreeMap::new();
         for record in origins.iter() {
             register_root(&mut roots, record);
         }
-        for entry in hot.entries.range(..cut) {
-            for record in entry.event.boundary.births() {
+        for event in &retained {
+            for record in event.boundary.births() {
                 register_root(&mut roots, record);
             }
         }
@@ -309,6 +301,65 @@ impl PopulationWatch {
             })
             .collect();
     }
+}
+
+/// Join a bounded, exact older journal range to the immutable hot tail.
+fn retained_events(events: &EventHub, tick: u64, window: usize) -> Vec<Arc<ScientificEvent>> {
+    let hot = events.hot.load_full();
+    let cut = hot
+        .entries
+        .partition_point(|entry| entry.event.tick.0 <= tick);
+    let Some(last) = cut.checked_sub(1).and_then(|index| hot.entries.get(index)) else {
+        return Vec::new();
+    };
+    let sequence = last.event.sequence.get();
+    // Retain the complete origin stream for early runs. Once that would
+    // exceed the work bound, only query the requested recent suffix.
+    let wanted = if tick <= super::MAX_WINDOW as u64 {
+        1
+    } else {
+        sequence
+            .saturating_sub(window.saturating_sub(1) as u64)
+            .max(1)
+    };
+    let tail_start = hot.entries[0].event.sequence.get();
+    let prefix = events.reader.as_ref().and_then(|reader| {
+        if tail_start <= wanted {
+            return None;
+        }
+        let available = reader.available_range()?;
+        let first = EventSequence::new(wanted.max(available.first.get()));
+        let last = EventSequence::new(tail_start.saturating_sub(1));
+        let range = EventSequenceRange { first, last };
+        if first > last || !available.contains_range(range) {
+            return None;
+        }
+        let length = last.get() - first.get() + 1;
+        if length > super::MAX_WINDOW as u64 {
+            return None;
+        }
+        let length = length as usize;
+        let locator = EventCatchUpLocator {
+            session_id: events.session_id,
+            range,
+            guarantee: reader.guarantee(),
+        };
+        match events.catch_up(locator, length).ok()? {
+            EventCatchUp::Contiguous(page) if page.events.len() == length => Some(page.events),
+            _ => None,
+        }
+    });
+    prefix
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.event)
+        .chain(
+            hot.entries
+                .range(..cut)
+                .filter(|entry| entry.event.sequence.get() >= wanted)
+                .map(|entry| Arc::clone(&entry.event)),
+        )
+        .collect()
 }
 
 fn reverse_cut(mut living: [usize; 5], event: &ScientificEvent) -> Option<[usize; 5]> {

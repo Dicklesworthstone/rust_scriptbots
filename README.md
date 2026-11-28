@@ -2916,9 +2916,10 @@ digest evidence within its window.
     25%, or at least three deaths in the most recent eight ticks at more than twice
     the rate in the previous 24 ticks.
     The `watch` report uses retained typed birth and death records to walk
-    generation counts backward from the current census. It stops at a gap or
-    unaccounted scientific edit. First-parent founder coverage depends on the
-    retained origin prefix. Parent counts are offspring edges, so two-parent
+    generation counts backward from the current census, reading older retained
+    records from the journal when available. It stops at a gap or unaccounted
+    scientific edit. First-parent founder coverage requires the origin prefix
+    and is bounded to the first 2,048 ticks. Parent counts are offspring edges, so two-parent
     offspring count for both parents. The anomaly comparison uses one recent
     eight-tick mean versus up to 24 earlier disjoint eight-tick means. A flag
     requires leaving the observed range and moving at least 0.02 from its median.
