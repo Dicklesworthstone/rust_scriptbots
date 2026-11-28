@@ -72,6 +72,37 @@ pub struct RecordedArchipelagoOptions {
 }
 
 impl RecordedArchipelagoOptions {
+    /// Resolve requested island treatments once, before constructing the owners.
+    pub(crate) fn island_specs(
+        &self,
+        config: &ScriptBotsConfig,
+        island_count: u32,
+    ) -> Result<Vec<IslandSpec>> {
+        let mut parsed_overlays = BTreeMap::new();
+        for spec in &self.island_overlays {
+            let (id, val) = parse_island_overlay(spec)?;
+            ensure!(
+                id < island_count,
+                "overlay island {id} is outside the configured islands"
+            );
+            ensure!(
+                parsed_overlays.insert(id, val).is_none(),
+                "duplicate overlay for island {id}"
+            );
+        }
+        (0..island_count)
+            .map(|id| {
+                let label = format!("island-{id}");
+                if let Some(overlay) = parsed_overlays.get(&id) {
+                    IslandSpec::with_overlay(IslandId(id), label, config, overlay)
+                        .with_context(|| format!("failed to apply overlay for island {id}"))
+                } else {
+                    Ok(IslandSpec::new(IslandId(id), label, config.clone()))
+                }
+            })
+            .collect()
+    }
+
     fn migration_policy(
         &self,
         island_count: u32,
@@ -218,43 +249,16 @@ pub fn parse_island_overlay(spec: &str) -> Result<(u32, serde_json::Value)> {
     Ok((id, value))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit launch inputs retain the selected brain and founder recipes at construction"
-)]
-fn build_recorded_archipelago(
-    config: &ScriptBotsConfig,
-    island_count: u32,
-    root_seed: u64,
+/// Construct each island using the application's brain installation and founder recipe.
+pub(crate) fn build_seeded_archipelago(
+    config: ArchipelagoConfig,
     preset: BrainPreset,
     founders: FounderRecipe,
-    overlays: &BTreeMap<u32, serde_json::Value>,
-    capture: &Rc<RefCell<BarrierCapture>>,
-    policy: (Topology, Option<ArchipelagoMigration>),
+    journals: impl FnMut(&scriptbots_runtime::archipelago::IslandMeta) -> Option<Box<dyn JournalPort>>,
 ) -> Result<Archipelago> {
-    let options = HostCoreOptions::default();
     let mut construction_error = None;
-    let specs: Result<Vec<IslandSpec>> = (0..island_count)
-        .map(|id| {
-            let label = format!("island-{id}");
-            if let Some(overlay) = overlays.get(&id) {
-                IslandSpec::with_overlay(IslandId(id), label, config, overlay)
-                    .with_context(|| format!("failed to apply overlay for island {id}"))
-            } else {
-                Ok(IslandSpec::new(IslandId(id), label, config.clone()))
-            }
-        })
-        .collect();
-    let island_specs = specs?;
     let constructed = Archipelago::with_factories(
-        ArchipelagoConfig {
-            islands: island_specs,
-            topology: policy.0,
-            barrier_interval: NonZeroU64::MIN,
-            master_seed: root_seed,
-            host_options: options,
-            migration: policy.1,
-        },
+        config,
         |meta| {
             let result = (|| -> Result<WorldState> {
                 let mut world = WorldState::new(meta.effective_config.clone())?;
@@ -269,18 +273,12 @@ fn build_recorded_archipelago(
                 WorldStateError::InvalidConfig("application brain/founder construction failed")
             })
         },
-        |meta| {
-            Some(Box::new(IslandCaptureJournal {
-                island: meta.id,
-                capture: Rc::clone(capture),
-                journal: VolatileJournal::default(),
-            }))
-        },
+        journals,
     );
     if let Some(error) = construction_error {
         return Err(error);
     }
-    constructed.context("construct recorded archipelago")
+    constructed.context("construct archipelago")
 }
 
 /// Run populations through sole-owner hosts and one atomic science/migration writer.
@@ -345,18 +343,6 @@ pub fn run_recorded_archipelago(
             "topology": policy.0, "edge_direction": "bidirectional",
         })
     });
-    let mut parsed_overlays = BTreeMap::new();
-    for spec in &options.island_overlays {
-        let (id, val) = parse_island_overlay(spec)?;
-        ensure!(
-            id < island_count,
-            "overlay island {id} is outside the configured islands"
-        );
-        ensure!(
-            parsed_overlays.insert(id, val).is_none(),
-            "duplicate overlay for island {id}"
-        );
-    }
     let root_seed = config
         .rng_seed
         .context("recorded archipelago requires an explicit rng_seed")?;
@@ -364,15 +350,24 @@ pub fn run_recorded_archipelago(
     // the runtime's versioned derivation instead of accidentally pinning identical seeds.
     config.rng_seed = None;
     let capture = Rc::new(RefCell::new(BarrierCapture::default()));
-    let mut archipelago = build_recorded_archipelago(
-        &config,
-        island_count,
-        root_seed,
+    let mut archipelago = build_seeded_archipelago(
+        ArchipelagoConfig {
+            islands: options.island_specs(&config, island_count)?,
+            topology: policy.0,
+            barrier_interval: NonZeroU64::MIN,
+            master_seed: root_seed,
+            host_options: HostCoreOptions::default(),
+            migration: policy.1,
+        },
         preset,
         founders,
-        &parsed_overlays,
-        &capture,
-        policy,
+        |meta| {
+            Some(Box::new(IslandCaptureJournal {
+                island: meta.id,
+                capture: Rc::clone(&capture),
+                journal: VolatileJournal::default(),
+            }))
+        },
     )?;
     let islands: Vec<_> = archipelago.islands().cloned().collect();
     let mut manifest = archipelago.with_island_world(IslandId(0), manifest_for_world)??;

@@ -576,7 +576,9 @@ fn main() -> Result<()> {
     // Resolve the effective bootstrap policy once: an explicit CLI/env value outranks
     // the scenario document's policy; the document outranks the built-in zero default.
     // The manifest, REST scenario view, and TUI header all read this same value.
-    let effective_bootstrap_ticks = cli.bootstrap_ticks.unwrap_or(launch_scenario.bootstrap_ticks);
+    let effective_bootstrap_ticks = cli
+        .bootstrap_ticks
+        .unwrap_or(launch_scenario.bootstrap_ticks);
     launch_scenario.bootstrap_ticks = effective_bootstrap_ticks;
     let launch_scenario_shared = Arc::new(launch_scenario.clone());
 
@@ -716,7 +718,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(ticks) = cli.det_check_archipelago {
-        run_archipelago_det_check(&cli, ticks)?;
+        run_archipelago_det_check(
+            config,
+            &launch_scenario,
+            cli.brain,
+            &cli.archipelago_options,
+            ticks,
+        )?;
         return Ok(());
     }
 
@@ -2029,85 +2037,117 @@ fn run_det_check(
     Ok(())
 }
 
-fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
-    use scriptbots_runtime::archipelago::{
-        Archipelago, ArchipelagoConfig, ArchipelagoMigration, IslandId, IslandSpec,
-    };
+/// Four evenly spaced migrations when possible, with a barrier width that lands
+/// exactly on both the migration cadence and the requested final tick.
+fn archipelago_check_intervals(ticks: u64) -> Option<(std::num::NonZeroU64, u64)> {
+    let migration_interval = (ticks / 4).max(1);
+    let mut divisor = std::num::NonZeroU64::new(ticks)?.get();
+    let mut remainder = migration_interval;
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    Some((std::num::NonZeroU64::new(divisor)?, migration_interval))
+}
+
+fn compare_archipelago_migrations(
+    baseline: &[scriptbots_runtime::archipelago::MigrationBarrierReport],
+    candidate: &[scriptbots_runtime::archipelago::MigrationBarrierReport],
+    cell: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        baseline.len() == candidate.len(),
+        "migration barrier count diverged under {cell}"
+    );
+    for (left, right) in baseline.iter().zip(candidate) {
+        // PartialEq covers the complete ordered receipts and both censuses.
+        // Also distinguish signed zero in the exact selection score.
+        if left != right
+            || left
+                .moves
+                .iter()
+                .zip(&right.moves)
+                .any(|(a, b)| a.key_value.to_bits() != b.key_value.to_bits())
+        {
+            bail!(
+                "migration record diverged at baseline tick {} under {cell}",
+                left.barrier_tick.0
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_archipelago_det_check(
+    mut base_config: ScriptBotsConfig,
+    scenario: &ScenarioIdentityV0,
+    preset: BrainPreset,
+    options: &archipelago_report::RecordedArchipelagoOptions,
+    ticks: u64,
+) -> Result<()> {
+    use scriptbots_runtime::archipelago::{ArchipelagoConfig, ArchipelagoMigration, IslandId};
     use scriptbots_runtime::migrator::EmigrantSelectionRule;
 
-    println!(
-        "{} Starting archipelago determinism self-check matrix for {} ticks...",
-        "ℹ".blue().bold(),
-        ticks
-    );
-
-    let master_seed = cli.rng_seed.unwrap_or(987_654_321);
-    let mut base_config = compose_config(cli)?;
-    base_config.rng_seed = Some(master_seed);
-
     const ISLANDS: u32 = 8;
-    let barriers = 4u32;
-    let barrier_interval = (ticks / u64::from(barriers)).max(1);
-
-    // MIGRATION IS ON. It used to be disabled here, with the comment that it
-    // "would couple the islands it compares" -- but coupling is not the problem
-    // a determinism gate has. The requirement is that the SAME coupling
-    // reproduces, and the migrator is the component most likely to carry an
-    // order dependence, so excluding it removed exactly what most needed gating.
-    let build = |order: &[u32]| -> Result<Archipelago> {
-        let specs: Vec<IslandSpec> = order
-            .iter()
-            .map(|&id| {
-                let overlay = serde_json::json!({
-                    "food_growth_rate": 0.02f32.mul_add(id as f32, 0.05),
-                });
-                IslandSpec::with_overlay(
-                    IslandId(id),
-                    format!("island-{id}"),
-                    &base_config,
-                    &overlay,
-                )
-                .with_context(|| format!("failed to apply overlay for island {id}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Archipelago::new(ArchipelagoConfig {
-            islands: specs,
-            topology: scriptbots_runtime::Topology::Ring,
-            barrier_interval: std::num::NonZeroU64::new(barrier_interval)
-                .expect("barrier interval is at least one"),
-            master_seed,
-            host_options: scriptbots_runtime::HostCoreOptions::default(),
-            migration: Some(ArchipelagoMigration {
-                interval_ticks: barrier_interval,
-                emigrants_per_edge: 1,
-                selection_rule: EmigrantSelectionRule::Fittest,
-            }),
-        })
-        .context("failed to build archipelago")
-    };
-
+    let (barrier_interval, migration_interval) = archipelago_check_intervals(ticks)
+        .context("--det-check-archipelago requires a positive tick count")?;
+    ensure_recorded_archipelago_scenario(scenario)?;
+    let founders = founder_recipe_of(scenario)?;
+    let master_seed = base_config.rng_seed.take().unwrap_or(987_654_321);
+    let specs = options.island_specs(&base_config, ISLANDS)?;
+    println!(
+        "{} Starting archipelago determinism self-check for {ticks} ticks: scenario={}, seed={master_seed}, brain={}, founders={}.",
+        "ℹ".blue().bold(),
+        scenario.id,
+        preset.as_str(),
+        founders.id()
+    );
     // Per-island digests plus the migration record, which is the half a
     // per-island comparison cannot see: every island can be individually
     // reproducible while the barrier that moves organisms between them is not.
-    let run = |order: &[u32]| -> Result<(Vec<String>, Vec<String>)> {
-        let mut arch = build(order)?;
+    let run = |order: &[u32]| -> Result<_> {
+        let mut arch = archipelago_report::build_seeded_archipelago(
+            ArchipelagoConfig {
+                islands: order.iter().map(|&id| specs[id as usize].clone()).collect(),
+                topology: scriptbots_runtime::Topology::Ring,
+                barrier_interval,
+                master_seed,
+                host_options: scriptbots_runtime::HostCoreOptions::default(),
+                migration: Some(ArchipelagoMigration {
+                    interval_ticks: migration_interval,
+                    emigrants_per_edge: 1,
+                    selection_rule: EmigrantSelectionRule::Fittest,
+                }),
+            },
+            preset,
+            founders,
+            |_| None,
+        )?;
         let mut migrations = Vec::new();
-        for _ in 0..barriers {
+        for barrier in 1..=ticks / barrier_interval.get() {
+            let expected = barrier * barrier_interval.get();
             let report = arch.step_to_barrier().context("step to barrier")?;
+            anyhow::ensure!(
+                report.barrier_tick.0 == expected
+                    && report.islands.len() == ISLANDS as usize
+                    && report
+                        .islands
+                        .iter()
+                        .all(|island| island.world_tick.0 == expected),
+                "archipelago failed to reach requested barrier tick {expected} on every island"
+            );
             if let Some(migration) = report.migration {
-                for applied in &migration.moves {
-                    migrations.push(format!(
-                        "t{} {} -> {}",
-                        migration.barrier_tick.0, applied.from, applied.to
-                    ));
-                }
+                migrations.push(migration);
             }
         }
         let digests = (0..ISLANDS)
             .map(|id| {
-                arch.island_digest(IslandId(id))
-                    .context("island digest")
-                    .map(|digest| digest.overall)
+                let digest = arch.island_digest(IslandId(id)).context("island digest")?;
+                anyhow::ensure!(
+                    digest.tick.0 == ticks,
+                    "island {id} digest was taken at tick {}, expected {ticks}",
+                    digest.tick.0
+                );
+                Ok(digest.overall)
             })
             .collect::<Result<Vec<String>>>()?;
         Ok((digests, migrations))
@@ -2121,7 +2161,7 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
     // it never had. `bd_0dmc_setting_rayon_num_threads_at_runtime_does_not_
     // change_the_pool` in tests/archipelago_determinism.rs pins that behaviour
     // so the approach cannot come back.
-    let run_on = |order: &[u32], threads: usize| -> Result<(Vec<String>, Vec<String>)> {
+    let run_on = |order: &[u32], threads: usize| -> Result<_> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -2139,7 +2179,11 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
     let ascending: Vec<u32> = (0..ISLANDS).collect();
     let (baseline_digests, baseline_migrations) = run_on(&ascending, 1)?;
 
-    if baseline_migrations.is_empty() {
+    let move_count: usize = baseline_migrations
+        .iter()
+        .map(|report| report.moves.len())
+        .sum();
+    if move_count == 0 {
         bail!(
             "no organism migrated during the baseline run, so the migration half of this \
              check compares two empty lists; raise --det-check-archipelago ticks"
@@ -2185,25 +2229,19 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
                 bail!("archipelago determinism check failed");
             }
         }
-        if migrations != baseline_migrations {
-            println!(
-                "{} migration record diverged under {label}: {} baseline moves vs {} \
-                 candidate moves",
-                "✖".red().bold(),
-                baseline_migrations.len(),
-                migrations.len()
-            );
-            bail!("archipelago determinism check failed");
-        }
+        compare_archipelago_migrations(&baseline_migrations, &migrations, &label)?;
     }
 
+    for (island, digest) in baseline_digests.iter().enumerate() {
+        println!("island={island} tick={ticks} digest={digest}");
+    }
     println!(
         "{} Archipelago determinism self-check passed: {} islands x {} ticks, migration on, \
          across bounded pools [1, 8, 4, 3] and a reversed island order ({} moves compared).",
         "✔".green().bold(),
         ISLANDS,
         ticks,
-        baseline_migrations.len()
+        move_count
     );
     println!(
         "{} Scope: this compares runs of THIS binary. WorldDigestV1 is a regression oracle \
@@ -2216,7 +2254,7 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
 fn ensure_recorded_archipelago_scenario(scenario: &ScenarioIdentityV0) -> Result<()> {
     if scenario.bootstrap_ticks != 0 || !scenario.interventions.is_empty() {
         bail!(
-            "recorded isolated-island runs require zero bootstrap ticks and no scheduled scenario interventions"
+            "archipelago runs require zero bootstrap ticks and no scheduled scenario interventions"
         );
     }
     Ok(())
@@ -3183,6 +3221,7 @@ fn bootstrap_world(
     Ok((world, persistence, analytics, pipeline, pending_manifest))
 }
 
+#[cfg(test)]
 fn compose_config(cli: &AppCli) -> Result<ScriptBotsConfig> {
     compose_config_with_scenario(cli).map(|(config, _scenario, _overrides)| config)
 }
@@ -4747,7 +4786,7 @@ struct AppCli {
     /// Run determinism self-check comparing 1-thread vs N-threads for the given number of ticks.
     #[arg(long = "det-check", value_name = "TICKS")]
     det_check: Option<u64>,
-    /// Run archipelago determinism self-check across thread budgets for N ticks.
+    /// Check exact island digests and migrations for N ticks using the selected launch inputs.
     #[arg(long = "det-check-archipelago", value_name = "TICKS")]
     det_check_archipelago: Option<u64>,
 
@@ -8137,6 +8176,56 @@ mod tests {
 
     fn default_cli() -> AppCli {
         AppCli::parse_from(["scriptbots-app"])
+    }
+
+    #[test]
+    fn archipelago_check_intervals_land_on_the_requested_tick() {
+        assert_eq!(archipelago_check_intervals(0), None);
+        for ticks in (1..=1_000).chain([10_000, 10_001, u64::MAX]) {
+            let (barrier, migration) = archipelago_check_intervals(ticks).unwrap();
+            assert_eq!(ticks % barrier, 0);
+            assert_eq!(migration % barrier, 0);
+            assert_eq!(migration, (ticks / 4).max(1));
+        }
+    }
+
+    #[test]
+    fn archipelago_migration_comparison_distinguishes_organisms_scores_and_census() {
+        use scriptbots_core::{AgentUid, Tick, rng_domains::OrganismId};
+        use scriptbots_runtime::archipelago::{AppliedMigration, IslandId, MigrationBarrierReport};
+        use scriptbots_runtime::migrator::EmigrantSelectionRule;
+
+        let from = OrganismId::new(IslandId(0), AgentUid(12));
+        let to = OrganismId::new(IslandId(1), AgentUid(19));
+        let rule = EmigrantSelectionRule::Fittest;
+        let baseline = [MigrationBarrierReport {
+            barrier_tick: Tick(3),
+            rule,
+            moves: vec![AppliedMigration {
+                from,
+                to,
+                rule,
+                rank: 0,
+                key_value: 0.0,
+            }],
+            pop_before: [(from.island, 1), (to.island, 0)].into(),
+            pop_after: [(from.island, 0), (to.island, 1)].into(),
+            census_before: [from].into(),
+            census_after: [to].into(),
+        }];
+        assert!(compare_archipelago_migrations(&baseline, &baseline, "same").is_ok());
+
+        let mut candidate = baseline.clone();
+        candidate[0].moves[0].from.uid = AgentUid(13);
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "organism").is_err());
+
+        let mut candidate = baseline.clone();
+        candidate[0].moves[0].key_value = -0.0;
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "score").is_err());
+
+        let mut candidate = baseline.clone();
+        candidate[0].census_after.clear();
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "census").is_err());
     }
 
     #[test]
