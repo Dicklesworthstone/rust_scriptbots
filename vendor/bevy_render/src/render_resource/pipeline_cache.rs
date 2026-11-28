@@ -361,7 +361,14 @@ impl PipelineCache {
     #[inline]
     pub fn block_on_render_pipeline(&mut self, id: CachedRenderPipelineId) {
         if self.pipelines.len() <= id.0 {
-            self.process_queue();
+            self.register_new_pipelines();
+        }
+        if self.waiting_pipelines.remove(&id.0) {
+            // Presentation can depend on this pipeline during the first
+            // frame. Give it a head start over the other queued pipelines.
+            let mut pipelines = mem::take(&mut self.pipelines);
+            self.process_pipeline(&mut pipelines[id.0], id.0);
+            self.pipelines = pipelines;
         }
 
         let state = &mut self.pipelines[id.0].state;
@@ -644,26 +651,25 @@ impl PipelineCache {
     ///
     /// [`RenderSystems::Render`]: crate::RenderSystems::Render
     pub fn process_queue(&mut self) {
+        self.register_new_pipelines();
         let mut waiting_pipelines = mem::take(&mut self.waiting_pipelines);
         let mut pipelines = mem::take(&mut self.pipelines);
-
-        {
-            let mut new_pipelines = self
-                .new_pipelines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for new_pipeline in new_pipelines.drain(..) {
-                let id = pipelines.len();
-                pipelines.push(new_pipeline);
-                waiting_pipelines.insert(id);
-            }
-        }
 
         for id in waiting_pipelines {
             self.process_pipeline(&mut pipelines[id], id);
         }
 
         self.pipelines = pipelines;
+    }
+
+    fn register_new_pipelines(&mut self) {
+        let pending = self
+            .new_pipelines
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let start = self.pipelines.len();
+        self.waiting_pipelines.extend(start..start + pending.len());
+        self.pipelines.append(pending);
     }
 
     fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {

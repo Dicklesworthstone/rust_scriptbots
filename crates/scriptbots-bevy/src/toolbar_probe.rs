@@ -29,6 +29,7 @@ struct Probe {
 }
 
 pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> {
+    std::fs::create_dir_all(&directory)?;
     let directory = directory.join(format!("toolbar-{}", std::process::id()));
     std::fs::create_dir(&directory)?;
     let (sender, receiver) = mpsc::sync_channel::<(u32, Image)>(usize::from(DEFAULT_BURST_FRAMES));

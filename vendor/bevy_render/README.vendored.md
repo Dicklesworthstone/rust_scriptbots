@@ -9,3 +9,6 @@ the Apple Silicon cold-start measurements are discussed in
 [Bevy issue #26151](https://github.com/bevyengine/bevy/issues/26151).
 Set `SCRIPTBOTS_METAL_SYNC_PIPELINES=1` for the synchronous fallback in the
 desktop window. Deterministic capture explicitly requests synchronous pipelines.
+
+The blocking presentation lookup starts its requested pipeline before the rest
+of the queue. The normal render schedule still processes the rest each frame.

@@ -13,6 +13,7 @@ vendor/
 /vendor/*
 !/vendor/crossterm/
 !/vendor/bevy_render/
+!/vendor/wgpu-hal/
 *.backup
 scriptbots.db.wal
 scriptbots*.db
