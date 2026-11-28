@@ -33062,6 +33062,20 @@ struct GroundMeshSamples {
     spike: GroundSupportMesh,
 }
 
+struct GroundMeshScratch {
+    offsets: Vec<Vec3>,
+    grid: Vec<Vec2>,
+}
+
+impl GroundMeshScratch {
+    fn with_capacity(vertices: usize) -> Self {
+        Self {
+            offsets: Vec::with_capacity(vertices),
+            grid: Vec::with_capacity(vertices),
+        }
+    }
+}
+
 fn ground_mesh_samples() -> &'static GroundMeshSamples {
     static SAMPLES: std::sync::OnceLock<GroundMeshSamples> = std::sync::OnceLock::new();
     SAMPLES.get_or_init(|| {
@@ -33143,24 +33157,48 @@ fn include_ground_mesh(
     rotation: Quat,
     position: Vec2,
     surface: ContactSurface<'_>,
+    include: impl FnMut(Vec3),
+) {
+    include_ground_mesh_with_scratch(
+        mesh,
+        transform,
+        rotation,
+        position,
+        surface,
+        &mut GroundMeshScratch::with_capacity(mesh.vertices.len()),
+        include,
+    );
+}
+
+fn include_ground_mesh_with_scratch(
+    mesh: &GroundSupportMesh,
+    transform: Transform,
+    rotation: Quat,
+    position: Vec2,
+    surface: ContactSurface<'_>,
+    scratch: &mut GroundMeshScratch,
     mut include: impl FnMut(Vec3),
 ) {
     let terrain = surface.field;
     let cell = terrain.cell_size.max(1) as f32 / TERRAIN_SUBDIVISIONS as f32;
-    let offsets: Vec<Vec3> = mesh
-        .vertices
-        .iter()
-        .map(|&point| rotation * transform.transform_point(point))
-        .collect();
-    let grid: Vec<Vec2> = offsets
-        .iter()
-        .map(|&offset| (position + Vec2::new(offset.x, -offset.z)) / cell)
-        .collect();
-    for &point in &offsets {
+    let GroundMeshScratch { offsets, grid } = scratch;
+    offsets.clear();
+    offsets.extend(
+        mesh.vertices
+            .iter()
+            .map(|&point| rotation * transform.transform_point(point)),
+    );
+    grid.clear();
+    grid.extend(
+        offsets
+            .iter()
+            .map(|&offset| (position + Vec2::new(offset.x, -offset.z)) / cell),
+    );
+    for &point in offsets.iter() {
         include(point);
     }
     if let Some(exterior) = surface.exterior {
-        include_exterior_contacts(exterior, position, &offsets, &mesh.faces, &mut include);
+        include_exterior_contacts(exterior, position, offsets, &mesh.faces, &mut include);
     }
     // A triangle is convex. If all projected mesh vertices lie in one
     // terrain triangle, every mesh face does too, and vertex support is exact
@@ -33469,22 +33507,32 @@ fn terrain_footprint_height(
     // Use the exact built-in mesh vertices as well as the analytic support
     // samples. A terrain crease can pass between the latter.
     let meshes = ground_mesh_samples();
-    include_ground_mesh(
+    let mut scratch = GroundMeshScratch::with_capacity(
+        meshes
+            .body
+            .vertices
+            .len()
+            .max(meshes.wheel.vertices.len())
+            .max(meshes.spike.vertices.len()),
+    );
+    include_ground_mesh_with_scratch(
         &meshes.body,
         Transform::from_scale(Vec3::splat(radius)),
         rotation,
         position,
         surface,
+        &mut scratch,
         &mut include,
     );
     for side in [-1.0, 1.0] {
         let center = Vec3::new(0.0, -0.46, side * 0.9856) * radius;
-        include_ground_mesh(
+        include_ground_mesh_with_scratch(
             &meshes.wheel,
             Transform::from_translation(center).with_scale(Vec3::splat(radius)),
             rotation,
             position,
             surface,
+            &mut scratch,
             &mut include,
         );
     }
@@ -33495,12 +33543,13 @@ fn terrain_footprint_height(
     for (fraction, lower) in [(0.0, -0.156), (0.5, -0.048), (1.0, 0.06)] {
         include(rotation * Vec3::new(base + spike * fraction, lower * radius, 0.0));
     }
-    include_ground_mesh(
+    include_ground_mesh_with_scratch(
         &meshes.spike,
         spike_transform,
         rotation,
         position,
         surface,
+        &mut scratch,
         &mut include,
     );
     required
