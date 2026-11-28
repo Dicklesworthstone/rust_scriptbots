@@ -6155,12 +6155,13 @@ impl HostCore {
         envelope: &CommandEnvelope,
     ) -> Result<Option<ApplyResult>, HostAccessError> {
         let policy = &self.world.config().control;
-        // Disarm the automatic pause rules at the same owner boundary as Run.
-        // A separate unpause followed by a settings edit races the next tick.
-        if (self.playback.paused || speed_units(self.playback.speed_multiplier) == 0)
-            && (policy.auto_pause_on_spike_hit
-                || policy.auto_pause_age_above.is_some()
-                || policy.auto_pause_population_below.is_some())
+        // Disarm an active automatic pause at the same owner boundary as Run.
+        // Bootstrap and ordinary resumption before a rule fires preserve it.
+        if self.playback.paused
+            && self
+                .latest_completed_summary
+                .as_ref()
+                .is_some_and(|summary| auto_pause_triggered(policy, summary))
         {
             let mut config = self.world.config().clone();
             config.control.auto_pause_on_spike_hit = false;
@@ -6996,15 +6997,7 @@ impl HostCore {
         } = outcome;
         self.revisions.scientific = next_scientific;
         self.revisions.config = ConfigRevision::new(config_revision);
-        let control = &self.world.config().control;
-        if (control.auto_pause_on_spike_hit && summary.spike_hits > 0)
-            || control
-                .auto_pause_age_above
-                .is_some_and(|limit| summary.max_age >= limit)
-            || control
-                .auto_pause_population_below
-                .is_some_and(|limit| summary.agent_count <= limit as usize)
-        {
+        if auto_pause_triggered(&self.world.config().control, &summary) {
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -7389,6 +7382,16 @@ fn validate_options(options: HostCoreOptions) -> Result<(), HostCoreBuildError> 
         });
     }
     Ok(())
+}
+
+fn auto_pause_triggered(policy: &scriptbots_core::ControlSettings, summary: &TickSummary) -> bool {
+    (policy.auto_pause_on_spike_hit && summary.spike_hits > 0)
+        || policy
+            .auto_pause_age_above
+            .is_some_and(|limit| summary.max_age >= limit)
+        || policy
+            .auto_pause_population_below
+            .is_some_and(|limit| summary.agent_count <= limit as usize)
 }
 
 #[allow(
@@ -13671,6 +13674,30 @@ mod tests {
             );
             assert!(!core.latest_snapshot().playback.paused);
         }
+    }
+
+    #[test]
+    fn startup_resume_leaves_auto_pause_armed_until_it_triggers() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let world = WorldState::new(config).expect("auto-pause world");
+        let mut core =
+            HostCore::new(HostSessionId::new(95), world, options(true)).expect("auto-pause host");
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0)).expect("start");
+        assert!(!core.latest_snapshot().playback.paused);
+        assert_eq!(
+            core.latest_snapshot()
+                .config
+                .control
+                .auto_pause_population_below,
+            Some(0)
+        );
+        core.drive(ManualInstant::from_nanos(100))
+            .expect("first automatic pause");
+        assert_eq!(core.world_tick(), Tick(1));
+        assert!(core.latest_snapshot().playback.paused);
     }
 
     #[test]
