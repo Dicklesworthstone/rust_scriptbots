@@ -15410,6 +15410,7 @@ mod adaptive_governor_tests {
 #[cfg(test)]
 mod quality_tier_consumer_tests {
     use super::*;
+    use scriptbots_core::ScriptBotsConfig;
 
     #[test]
     fn fxaa_follows_the_world_camera_tier_and_respects_preference() {
@@ -16010,6 +16011,7 @@ mod quality_tier_consumer_tests {
                 computed,
                 ..Default::default()
             },
+            Projection::Perspective(PerspectiveProjection::default()),
             GlobalTransform::from(
                 Transform::from_translation(Vec3::new(0.0, 400.0, 500.0))
                     .looking_at(Vec3::ZERO, Vec3::Y),
@@ -16039,18 +16041,18 @@ mod quality_tier_consumer_tests {
                 delta: None,
             })
         };
-        let press_state = |state| {
+        let press_state = |button, state| {
             WindowEvent::MouseButtonInput(MouseButtonInput {
                 window: window_id,
-                button: MouseButton::Left,
+                button,
                 state,
             })
         };
         for event in [
             moved(center),
-            press_state(ButtonState::Pressed),
+            press_state(MouseButton::Left, ButtonState::Pressed),
             moved(center + Vec2::new(82.0, 43.0)),
-            press_state(ButtonState::Released),
+            press_state(MouseButton::Left, ButtonState::Released),
             moved(center),
         ] {
             app.world_mut().write_message(event);
@@ -16060,17 +16062,52 @@ mod quality_tier_consumer_tests {
         assert!(calls.lock().unwrap().is_empty(), "a drag cannot select");
 
         app.world_mut()
-            .write_message(press_state(ButtonState::Pressed));
+            .write_message(press_state(MouseButton::Left, ButtonState::Pressed));
         app.update();
         assert!(calls.lock().unwrap().is_empty());
         app.world_mut()
-            .write_message(press_state(ButtonState::Released));
+            .write_message(press_state(MouseButton::Left, ButtonState::Released));
         app.update();
         assert_eq!(
             calls.lock().unwrap().len(),
             1,
             "a short left click still selects or clears"
         );
+        let yaw = app.world().resource::<CameraRig>().yaw;
+        let right_drag = |app: &mut App| {
+            for event in [
+                moved(center),
+                press_state(MouseButton::Right, ButtonState::Pressed),
+                moved(center + Vec2::new(82.0, 43.0)),
+                press_state(MouseButton::Right, ButtonState::Released),
+            ] {
+                app.world_mut().write_message(event);
+            }
+            app.update();
+        };
+        right_drag(&mut app);
+        let pan = std::mem::take(&mut app.world_mut().resource_mut::<CameraRig>().pointer_pan);
+        assert_ne!(pan, Vec2::ZERO, "right drag pans");
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ControlLeft);
+        right_drag(&mut app);
+        let precise = std::mem::take(&mut app.world_mut().resource_mut::<CameraRig>().pointer_pan);
+        assert!(
+            precise.abs_diff_eq(pan * 0.25, 0.001),
+            "Ctrl scales the pan"
+        );
+
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ControlLeft);
+        keys.press(KeyCode::AltLeft);
+        right_drag(&mut app);
+        let rig = app.world().resource::<CameraRig>();
+        assert_eq!(rig.yaw, yaw, "right drag does not orbit");
+        assert_eq!(rig.pointer_pan, Vec2::ZERO, "Alt replaces pan");
+        assert!(rig.pointer_dolly < 0.0, "Alt and right drag dolly");
+        assert_eq!(calls.lock().unwrap().len(), 1, "right drag does not select");
     }
 
     #[test]
