@@ -6180,6 +6180,7 @@ enum BrainOverlayStatus {
     /// Core typed-refused this target.
     Unavailable,
     /// The selected agent has no stable UID (already despawned).
+    #[cfg(test)]
     NoStableIdentity,
 }
 
@@ -6222,22 +6223,16 @@ fn run_brain_projection_worker(
     while running.load(Ordering::Acquire) {
         match requests.recv_timeout(Duration::from_millis(15)) {
             Ok(job) => {
-                let Some(overlay) = BrainOverlay::capture_host(
+                let Some(sample) = BrainOverlaySample::capture_host(
                     &mut host,
-                    &job.snapshot,
+                    job,
                     client_id,
                     &mut revision,
                     running,
                 ) else {
                     break;
                 };
-                if results
-                    .send(BrainOverlaySample {
-                        target: job.target,
-                        overlay,
-                    })
-                    .is_err()
-                {
+                if results.send(sample).is_err() {
                     break;
                 }
             }
@@ -6305,33 +6300,23 @@ struct PopulationTrendCaption;
 #[derive(Component)]
 struct PopulationTrendBar(usize);
 
-impl BrainOverlay {
+impl BrainOverlaySample {
     fn capture_host(
         host: &mut ChannelHostPort,
-        snapshot: &RenderSnapshot,
+        job: BrainOverlayJob,
         client_id: scriptbots_runtime::ProjectionClientId,
         next_revision: &mut u64,
         running: &AtomicBool,
     ) -> Option<Self> {
-        let Some((index, _)) = snapshot
-            .agent_selection
-            .iter()
-            .enumerate()
-            .find(|(_, selection)| matches!(selection, SelectionState::Selected))
-        else {
-            return Some(Self::default());
-        };
-        let Some(agent) = snapshot.world.agents.get(index) else {
-            return Some(Self {
-                status: BrainOverlayStatus::NoStableIdentity,
-                ..Self::default()
-            });
-        };
+        let BrainOverlayJob {
+            mut target,
+            snapshot,
+        } = job;
         *next_revision = next_revision.saturating_add(1);
         let request = scriptbots_runtime::BrainProjectionRequest {
             client_id,
             revision: scriptbots_runtime::ProjectionRequestRevision::new(*next_revision),
-            targets: vec![agent.uid],
+            targets: vec![target.uid],
             limits: BrainInspectionLimits::default(),
         };
         let response = match host
@@ -6351,31 +6336,47 @@ impl BrainOverlay {
             },
             Err(error) => Err(error),
         };
-        Some(match response {
-            Ok(response) if response.source.matches_snapshot(snapshot) => {
-                Self::from_response(response.inspection)
+        let overlay = match response {
+            Ok(response) => {
+                let latest = host.snapshot_hub().latest();
+                let subject = InspectorTarget {
+                    source: response.source,
+                    epoch: latest.world.epoch,
+                    uid: target.uid,
+                };
+                if response.source.matches_snapshot(&snapshot) {
+                    BrainOverlay::from_response(response.inspection)
+                } else if target.visible_at(subject) && response.source.matches_snapshot(&latest) {
+                    target = subject;
+                    BrainOverlay::from_response(response.inspection)
+                } else {
+                    // The owner and the publisher raced. Keep the last valid
+                    // sample until another observation can be paired to a frame.
+                    BrainOverlay {
+                        status: BrainOverlayStatus::Pending,
+                        ..default()
+                    }
+                }
             }
-            Ok(response) => Self {
-                status: BrainOverlayStatus::Unavailable,
-                source_tick: response.source.inspected_tick.0,
-                ..Self::default()
-            },
-            Err(HostAccessError::OwnerReadTimeout) => Self {
+            Err(HostAccessError::OwnerReadTimeout) => BrainOverlay {
                 status: BrainOverlayStatus::TimedOut,
                 source_tick: snapshot.world.tick,
-                ..Self::default()
+                ..default()
             },
             Err(error) => {
                 warn!(%error, "Bevy selected brain inspection failed");
-                Self {
+                BrainOverlay {
                     status: BrainOverlayStatus::Unavailable,
                     source_tick: snapshot.world.tick,
-                    ..Self::default()
+                    ..default()
                 }
             }
-        })
+        };
+        Some(Self { target, overlay })
     }
+}
 
+impl BrainOverlay {
     /// Capture the primary selection's activations, or issue no request at all.
     ///
     /// Returns early with `NotRequested` when nothing is selected, BEFORE
@@ -6457,6 +6458,7 @@ fn format_brain_overlay(overlay: &BrainOverlay) -> String {
         BrainOverlayStatus::NotRequested => "Brain: select an agent".to_string(),
         BrainOverlayStatus::Pending => "Brain: waiting for selected creature detail".to_string(),
         BrainOverlayStatus::TimedOut => "Brain: waiting for owner; retry pending".to_string(),
+        #[cfg(test)]
         BrainOverlayStatus::NoStableIdentity => {
             "Brain: selection has no stable identity".to_string()
         }
@@ -9595,6 +9597,7 @@ fn run_snapshot_publisher(
     let mut next_revision = 1_u64;
     let mut latest_published = None;
     let mut brain_sample: Option<BrainOverlaySample> = None;
+    let mut brain_unpublished: Option<BrainOverlaySample> = None;
     let mut brain_in_flight = false;
     let mut brain_pending: Option<(InspectorTarget, Instant)> = None;
     let mut brain_timeout_announced = false;
@@ -9611,10 +9614,21 @@ fn run_snapshot_publisher(
                 brain_in_flight = false;
                 brain_pending = None;
                 brain_timeout_announced = false;
-                if sample.overlay.status == BrainOverlayStatus::TimedOut {
-                    brain_last_attempt = None;
+                match sample.overlay.status {
+                    BrainOverlayStatus::Pending => {
+                        brain_last_attempt = None;
+                    }
+                    BrainOverlayStatus::TimedOut => {
+                        brain_last_attempt = None;
+                        if !brain_sample
+                            .as_ref()
+                            .is_some_and(|last| last.overlay.status == BrainOverlayStatus::Ready)
+                        {
+                            brain_unpublished = Some(sample);
+                        }
+                    }
+                    _ => brain_unpublished = Some(sample),
                 }
-                brain_sample = Some(sample);
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -9671,6 +9685,16 @@ fn run_snapshot_publisher(
             }) {
                 brain_sample = None;
             }
+            if brain_unpublished.as_ref().is_some_and(|sample| {
+                target.is_none_or(|current| !sample.target.same_subject(current))
+            }) {
+                brain_unpublished = None;
+            }
+            if brain_unpublished.as_ref().is_some_and(|sample| {
+                target.is_some_and(|current| sample.target.visible_at(current))
+            }) {
+                brain_sample = brain_unpublished.take();
+            }
             if brain_last_attempt
                 .is_some_and(|old| target.is_none_or(|current| !old.same_subject(current)))
             {
@@ -9678,6 +9702,9 @@ fn run_snapshot_publisher(
                 brain_last_request = None;
             }
             snapshot.brain = if brain_timeout_announced
+                && !brain_sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.overlay.status == BrainOverlayStatus::Ready)
                 && brain_pending.is_some_and(|(pending, _)| {
                     target.is_some_and(|current| pending.same_subject(current))
                 }) {
@@ -9710,6 +9737,7 @@ fn run_snapshot_publisher(
         }
         let target = last_snapshot.as_ref().and_then(InspectorTarget::from_frame);
         if !brain_in_flight
+            && brain_unpublished.is_none()
             && brain_last_request.is_none_or(|at| at.elapsed() >= OWNER_INSPECTOR_REFRESH)
             && let (Some(target), Some(published)) = (target, latest_published.as_ref())
             && brain_last_attempt != Some(target)
@@ -11614,9 +11642,9 @@ fn update_creature_card(
                 "BRAIN  /  WAITING FOR ACTIVITY".to_owned()
             }
             BrainOverlayStatus::TimedOut => "BRAIN  /  OWNER TIMEOUT".to_owned(),
-            BrainOverlayStatus::Unavailable | BrainOverlayStatus::NoStableIdentity => {
-                "BRAIN  /  ACTIVITY UNAVAILABLE".to_owned()
-            }
+            BrainOverlayStatus::Unavailable => "BRAIN  /  ACTIVITY UNAVAILABLE".to_owned(),
+            #[cfg(test)]
+            BrainOverlayStatus::NoStableIdentity => "BRAIN  /  ACTIVITY UNAVAILABLE".to_owned(),
             BrainOverlayStatus::Ready => unreachable!(),
         }
     };
@@ -19602,6 +19630,27 @@ mod owner_inspector_tests {
                 "matching brain reply not published"
             );
             thread::sleep(Duration::from_millis(10));
+        }
+
+        // A refresh can complete after the owner has advanced beyond any
+        // snapshot the worker can verify. Retrying that observation must not
+        // remove the already displayed sample or reflow the HUD.
+        results
+            .send(BrainOverlaySample {
+                target: next_job.target,
+                overlay: BrainOverlay {
+                    status: BrainOverlayStatus::Pending,
+                    ..default()
+                },
+            })
+            .unwrap();
+        let retry = request_inbox
+            .recv_timeout(Duration::from_secs(3))
+            .expect("an unmatched reply should be retried");
+        assert_eq!(retry.target, next_job.target);
+        if let Some(frame) = inbox.take_latest() {
+            assert_eq!(frame.brain.status, BrainOverlayStatus::Ready);
+            assert_eq!(frame.brain.source_tick, stepped.tick);
         }
         running.store(false, Ordering::Release);
         worker.join().unwrap().unwrap();
