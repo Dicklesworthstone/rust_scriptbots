@@ -11254,8 +11254,9 @@ impl FinishedRunView<'_> {
 impl StorageReader {
     /// Read one result-bounded page of validated run identities, newest launch first.
     ///
-    /// This catalog is the discovery path for multi-run frontends. Callers then bind every
-    /// scientific query through [`Self::open_for_run`]. Page sizes share the storage-wide 4096-row
+    /// The catalog reads all supported schema versions without upgrading the database. Callers
+    /// can select a run for recovery or bind scientific queries on a current database through
+    /// [`Self::open_for_run`]. Page sizes share the storage-wide 4096-row
     /// ceiling, so browsing cannot materialize an arbitrarily large experiment database.
     /// That ceiling does not bound database execution time.
     pub fn catalog_page(
@@ -11274,7 +11275,7 @@ impl StorageReader {
         })?;
         let connection = open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let result = (|| {
-            Storage::validate_existing_scriptbots_schema(&connection)?;
+            Storage::validate_supported_existing_scriptbots_schema(&connection)?;
             let rows = connection.query_with_params(
                 "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
                  FROM runs
@@ -17686,7 +17687,7 @@ impl Storage {
         };
         let recovery_identity = if recover_existing {
             let validation_connection = open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let validation = existing_lease
+            let run_selection = existing_lease
                 .as_ref()
                 .ok_or(StorageError::InvalidData {
                     context: "storage.recovery_identity",
@@ -17695,20 +17696,18 @@ impl Storage {
                 .and_then(|lease| lease.bind_connection(&validation_connection, &path))
                 .and_then(|()| {
                     Self::validate_supported_existing_scriptbots_database(&validation_connection)
-                        .map(|_| ())
+                })
+                .and_then(|_| match &run_open {
+                    RunOpen::Recover(_) | RunOpen::RecoverSole => {
+                        StorageReader::resolve_run_id(&validation_connection, selected_run_id)
+                            .map(Some)
+                    }
+                    RunOpen::Register { .. } => Ok(selected_run_id),
                 });
-            let run_selection = if validation.is_ok() && matches!(&run_open, RunOpen::RecoverSole) {
-                StorageReader::resolve_run_id(&validation_connection, None).map(Some)
-            } else {
-                Ok(None)
-            };
             let close_result = validation_connection
                 .close_without_checkpoint()
                 .map_err(StorageError::from);
-            validation?;
-            if let Some(run_id) = run_selection? {
-                selected_run_id = Some(run_id);
-            }
+            selected_run_id = run_selection?;
             close_result?;
             let identity_lease = existing_lease.as_ref().ok_or(StorageError::InvalidData {
                 context: "storage.recovery_identity",
@@ -35505,6 +35504,25 @@ mod tests {
             );
         }
         connection.close()?;
+
+        let historical_bytes = std::fs::read(&path)?;
+        let page = StorageReader::catalog_page(&path_text, 0, 2)?;
+        let listed: Vec<_> = page.iter().map(|entry| entry.run_id).collect();
+        assert_eq!(listed, [runs[1], runs[0]]);
+        assert!(matches!(
+            Storage::recover_existing_run(&path_text, RunId::new(0xdead)),
+            Err(StorageError::InvalidData {
+                context: "runs.run_id",
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&path)?, historical_bytes);
+        let unchanged = open_with_flags(&path_text, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            Storage::validate_supported_existing_scriptbots_schema(&unchanged)?,
+            SCRIPTBOTS_SCHEMA_V19_VERSION
+        );
+        unchanged.close_without_checkpoint()?;
 
         for run_id in runs {
             let storage = Storage::recover_existing_run(&path_text, run_id)?;
