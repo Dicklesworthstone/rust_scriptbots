@@ -415,6 +415,102 @@ mod tests {
         );
         assert_eq!(o_shortcut(&keys, None), Some(OShortcut::Observatory));
     }
+
+    #[test]
+    fn equal_chart_projection_keeps_layout_clean_and_changed_sample_updates_it() {
+        use scriptbots_core::{ScriptBotsConfig, WorldState};
+        use scriptbots_runtime::{HostCore, HostCoreOptions, HostSessionId};
+        use std::sync::mpsc::sync_channel;
+
+        let world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(3),
+            ..default()
+        })
+        .unwrap();
+        let host = HostCore::new(HostSessionId::new(81), world, HostCoreOptions::default()).unwrap();
+        let hub = host.snapshot_hub();
+        let (submit, _jobs) = sync_channel(1);
+        let (result, results) = sync_channel(1);
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_non_send_resource(ProjectionWorker {
+                submit,
+                results,
+                busy: false,
+                disconnected: false,
+            })
+            .insert_resource(PanelState {
+                hub: hub.clone(),
+                watch: None,
+                watch_notice: "",
+                signal: WatchSignal::Health,
+                open: true,
+                closed_this_frame: false,
+                window: 60,
+                sampled: None,
+                refresh_after: 1.0,
+                requested_open: None,
+                mode: PanelMode::History,
+            })
+            .add_systems(Update, refresh);
+        let diet = app
+            .world_mut()
+            .spawn((
+                Bar {
+                    series: Series::Diet,
+                    index: 0,
+                },
+                Node::default(),
+            ))
+            .id();
+        let cell = app
+            .world_mut()
+            .spawn((DensityCell(0), BackgroundColor(Color::BLACK)))
+            .id();
+        let deliver = |count| {
+            let mut data = telemetry::Observatory::read(&hub.latest(), 60);
+            data.population = 2;
+            data.diets = [count, 2 - count, 0];
+            data.density.fill(0);
+            data.density[0] = count;
+            result
+                .send(Projection {
+                    window: 60,
+                    lineages: false,
+                    data,
+                })
+                .unwrap();
+        };
+        let stamps = |world: &World| {
+            (
+                world.entity(diet).get_ref::<Node>().unwrap().last_changed(),
+                world
+                    .entity(cell)
+                    .get_ref::<BackgroundColor>()
+                    .unwrap()
+                    .last_changed(),
+            )
+        };
+
+        deliver(1);
+        app.update();
+        let drawn = stamps(app.world());
+        assert_eq!(app.world().get::<Node>(diet).unwrap().width, Val::Percent(50.0));
+        deliver(1);
+        app.update();
+        assert_eq!(stamps(app.world()), drawn);
+
+        deliver(0);
+        app.update();
+        let changed = stamps(app.world());
+        assert_ne!(changed.0, drawn.0);
+        assert_ne!(changed.1, drawn.1);
+        assert_eq!(app.world().get::<Node>(diet).unwrap().width, Val::Percent(0.0));
+        assert_eq!(
+            *app.world().get::<BackgroundColor>(cell).unwrap(),
+            BackgroundColor(Color::srgb(0.094, 0.148, 0.170))
+        );
+    }
 }
 
 pub(super) fn world_input_allowed(state: Option<Res<PanelState>>) -> bool {
@@ -1252,37 +1348,46 @@ fn refresh(
     for (&Bar { series, index }, mut node) in &mut bars {
         if matches!(series, Series::SpatialRange | Series::SpatialObserved) {
             let reference = view.analysis.spatial_diet.as_ref();
-            node.display = if reference.is_some() {
+            let display = if reference.is_some() {
                 Display::Flex
             } else {
                 Display::None
             };
+            node.reborrow()
+                .map_unchanged(|node| &mut node.display)
+                .set_if_neq(display);
             if let Some(reference) = reference {
                 let position =
                     |bits: f64| (100.0 * (bits / reference.scale_max_bits).clamp(0.0, 1.0)) as f32;
                 if matches!(series, Series::SpatialRange) {
                     let low = position(reference.shuffled_p10_bits);
                     let high = position(reference.shuffled_p90_bits);
-                    node.left = Val::Percent(low);
-                    node.width = Val::Percent((high - low).max(0.0));
+                    node.reborrow()
+                        .map_unchanged(|node| &mut node.left)
+                        .set_if_neq(Val::Percent(low));
+                    node.map_unchanged(|node| &mut node.width)
+                        .set_if_neq(Val::Percent((high - low).max(0.0)));
                 } else {
-                    node.left = Val::Percent(position(reference.observed_bits).min(99.0));
+                    node.map_unchanged(|node| &mut node.left)
+                        .set_if_neq(Val::Percent(position(reference.observed_bits).min(99.0)));
                 }
             }
             continue;
         }
         if let Series::Reserve(diet) = series {
             let distribution = &view.analysis.diet_reserves[diet];
-            node.height = Val::Percent(
-                100.0 * fraction(distribution.bins[index], distribution.count) / reserve_scale,
-            );
+            node.map_unchanged(|node| &mut node.height)
+                .set_if_neq(Val::Percent(
+                    100.0 * fraction(distribution.bins[index], distribution.count) / reserve_scale,
+                ));
             continue;
         }
         if let Series::Shift(metric, right) = series {
             let movement =
                 shift_metric(&view, metric).map_or(0.0, |row| 2.0 * row.recent_superiority - 1.0);
             let width = if right { movement } else { -movement };
-            node.width = Val::Percent(100.0 * width.max(0.0) as f32);
+            node.map_unchanged(|node| &mut node.width)
+                .set_if_neq(Val::Percent(100.0 * width.max(0.0) as f32));
             continue;
         }
         if let Series::Diet | Series::Generation = series {
@@ -1291,7 +1396,8 @@ fn refresh(
             } else {
                 view.generations[index]
             };
-            node.width = Val::Percent(100.0 * fraction(count, view.population));
+            node.map_unchanged(|node| &mut node.width)
+                .set_if_neq(Val::Percent(100.0 * fraction(count, view.population)));
             continue;
         }
         // Right-align short histories. Buckets contain equal sample counts to
@@ -1300,7 +1406,7 @@ fn refresh(
         let entry = index
             .checked_sub(offset)
             .and_then(|index| view.trend.get(index));
-        node.height = Val::Percent(entry.map_or(0.0, |point| {
+        let height = Val::Percent(entry.map_or(0.0, |point| {
             100.0
                 * match series {
                     Series::Population => fraction(point.population, max_population),
@@ -1320,14 +1426,15 @@ fn refresh(
                     | Series::SpatialObserved => 0.0,
                 }
         }));
+        node.map_unchanged(|node| &mut node.height).set_if_neq(height);
     }
     for (cell, mut background) in &mut cells {
         let intensity = fraction(view.density[cell.0], max_density).sqrt();
-        background.0 = Color::srgb(
+        background.set_if_neq(BackgroundColor(Color::srgb(
             0.094 + intensity * 0.31,
             0.148 + intensity * 0.65,
             0.170 + intensity * 0.44,
-        );
+        )));
     }
     for (cell, mut background) in &mut districts {
         let district = &view.analysis.districts[cell.0];
