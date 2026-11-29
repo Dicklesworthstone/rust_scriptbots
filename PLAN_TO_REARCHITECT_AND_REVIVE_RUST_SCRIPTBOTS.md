@@ -2,6 +2,30 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Complete comparison families in native Lab workflows (2026-11-29):**
+[Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
+
+GPUI, Bevy and the terminal now submit complete all-other-arm comparisons through
+the canonical family service, for the selected endpoint or all eight endpoints.
+Admission requires every arm and planned seed to be complete and refuses more
+than seven challengers without truncation. The shared model verifies the exact
+requested rectangle, shared seed cohort and tick, current plan/status source,
+inference procedures, finite statistics and the reported joint BH adjustment.
+
+A separate report retains every cell and pages eight at a time, exposing shared
+provenance and method parameters plus per-cell estimates, intervals, raw/adjusted
+p-values, effects and both interpretation reasons. Paging does no new analysis.
+Selection/source changes invalidate stale results while an occupied worker stays
+occupied; same-generation refresh preserves the report and page. The terminal's
+g/G actions and report paging/scrolling expose the same evidence on small displays.
+
+Eleven focused regressions are authored across the shared model, real application
+provider, Bevy panel and terminal, including the full 56-cell bound, correct joint
+adjustment from real verified bundles, source invalidation, late results and
+80×24 terminal reachability. Independent source review found no blocking issue;
+native compilation, tests, formatting and Clippy remain unverified after host loss.
+The complete scientific and product acceptance criteria remain open.
+
 **Observed behavioral coverage in real tournaments (2026-11-29):**
 [Source implementation contribution to `bd-16g.12`; native qualification pending]
 

@@ -4263,7 +4263,7 @@ pub mod renderer {
         export_directory: Result<String, String>,
     ) -> scriptbots_runtime::lab_workflows::LabWorkflowSubmit {
         use scriptbots_runtime::lab_workflows::{
-            LAB_PAGE_SIZE, LabArtifactPage, LabCheckpoint, LabCheckpointPage, LabComparison,
+            LAB_PAGE_SIZE, LabArtifactPage, LabCheckpoint, LabCheckpointPage,
             LabExperimentPage, LabReplayCapabilities, LabWorkflowRequest, LabWorkflowResponse,
         };
         Arc::new(move |request| {
@@ -4408,32 +4408,29 @@ pub mod renderer {
                         &challenger_variant,
                         metric.key(),
                     )
-                    .and_then(|comparison| {
-                        if comparison.metric != metric.key() {
-                            return Err(crate::control::ControlError::Conflict(
-                                "comparison service returned a different scientific endpoint"
-                                    .into(),
-                            ));
-                        }
-                        Ok(LabWorkflowResponse::Comparison(LabComparison {
-                            experiment_id: comparison.experiment_id,
-                            baseline_variant: comparison.baseline_variant,
-                            challenger_variant: comparison.challenger_variant,
-                            metric,
-                            endpoint_tick: comparison.endpoint_tick,
-                            matched_seeds: comparison.matched_seeds,
-                            mean_difference: comparison.mean_difference,
-                            ci_95: comparison.ci_95,
-                            standardized_effect: comparison.standardized_effect,
-                            p_value: comparison.p_value,
-                            adjusted_p_value: comparison.adjusted_p_value,
-                            descriptive_only: comparison.descriptive_only,
-                            underpowered_reason: comparison.underpowered_reason,
-                            undefined_effect_reason: comparison.undefined_effect_reason,
-                            plan_digest: comparison.plan_digest,
-                            status_generation: comparison.status_generation,
-                        }))
-                    }),
+                    .and_then(|comparison| project_lab_comparison(comparison, metric))
+                    .map(LabWorkflowResponse::Comparison),
+                LabWorkflowRequest::CompareFamily {
+                    experiment_id,
+                    baseline_variant,
+                    challenger_variants,
+                    metrics,
+                } => {
+                    let challengers = challenger_variants
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let metric_keys = metrics.iter().map(|metric| metric.key()).collect::<Vec<_>>();
+                    control
+                        .compare_experiment_family(
+                            &experiment_id,
+                            &baseline_variant,
+                            &challengers,
+                            &metric_keys,
+                        )
+                        .and_then(project_lab_comparison_family)
+                        .map(LabWorkflowResponse::ComparisonFamily)
+                }
                 LabWorkflowRequest::ListCheckpoints { cursor } => control
                     .list_checkpoints(Some(LAB_PAGE_SIZE), cursor.as_deref())
                     .map(|page| {
@@ -5285,6 +5282,96 @@ pub mod renderer {
         })
     }
 
+    fn project_lab_comparison(
+        comparison: crate::control::ExperimentComparisonDto,
+        metric: scriptbots_runtime::lab_workflows::LabMetric,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabComparison, crate::control::ControlError> {
+        use scriptbots_runtime::lab_workflows::LabComparison;
+
+        if comparison.metric != metric.key() {
+            return Err(crate::control::ControlError::Conflict(
+                "comparison service returned a different scientific endpoint".into(),
+            ));
+        }
+        Ok(LabComparison {
+            experiment_id: comparison.experiment_id,
+            baseline_variant: comparison.baseline_variant,
+            challenger_variant: comparison.challenger_variant,
+            metric,
+            endpoint_tick: comparison.endpoint_tick,
+            matched_seeds: comparison.matched_seeds,
+            mean_difference: comparison.mean_difference,
+            ci_95: comparison.ci_95,
+            standardized_effect: comparison.standardized_effect,
+            p_value: comparison.p_value,
+            adjusted_p_value: comparison.adjusted_p_value,
+            descriptive_only: comparison.descriptive_only,
+            underpowered_reason: comparison.underpowered_reason,
+            undefined_effect_reason: comparison.undefined_effect_reason,
+            plan_digest: comparison.plan_digest,
+            status_generation: comparison.status_generation,
+        })
+    }
+
+    fn project_lab_comparison_family(
+        family: crate::control::ExperimentComparisonFamilyDto,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabComparisonFamily, crate::control::ControlError> {
+        use scriptbots_runtime::lab_workflows::{
+            LabComparisonFamily, LabComparisonInference, LabMetric,
+        };
+
+        let metric_for_key = |key: &str| {
+            LabMetric::ALL
+                .into_iter()
+                .find(|metric| metric.key() == key)
+                .ok_or_else(|| {
+                    crate::control::ControlError::Conflict(
+                        "comparison family contains an unsupported scientific endpoint".into(),
+                    )
+                })
+        };
+        let metrics = family
+            .metrics
+            .iter()
+            .map(|key| metric_for_key(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let comparisons = family
+            .comparisons
+            .into_iter()
+            .map(|comparison| {
+                let metric = metric_for_key(&comparison.metric)?;
+                project_lab_comparison(comparison, metric)
+            })
+            .collect::<Result<Vec<_>, crate::control::ControlError>>()?;
+        Ok(LabComparisonFamily {
+            schema_version: family.schema_version,
+            experiment_id: family.experiment_id,
+            baseline_variant: family.baseline_variant,
+            challenger_variants: family.challenger_variants,
+            metrics,
+            endpoint_tick: family.endpoint_tick,
+            matched_seeds: family.matched_seeds,
+            plan_digest: family.plan_digest,
+            status_generation: family.status_generation,
+            correction: family.params.correction.as_str().into(),
+            alpha: family.params.alpha,
+            alternative: family.params.alternative.as_str().into(),
+            bootstrap_iterations: family.params.bootstrap_iterations,
+            permutation_iterations: family.params.permutation_iterations,
+            resampling_seed: family.params.resampling_seed,
+            recommended_pairs: family.params.recommended_pairs,
+            inference: family.inference.map(|inference| LabComparisonInference {
+                p_value_procedure: inference.p_value_procedure.as_str().into(),
+                sign_assignments_evaluated: inference.sign_assignments_evaluated,
+                confidence_interval_procedure: inference
+                    .confidence_interval_procedure
+                    .as_str()
+                    .into(),
+            }),
+            comparisons,
+        })
+    }
+
     fn project_lab_experiment(
         batch: crate::control::ExperimentBatchStatusDto,
     ) -> Result<scriptbots_runtime::lab_workflows::LabExperiment, crate::control::ControlError>
@@ -5979,6 +6066,115 @@ pub mod renderer {
             assert_eq!(retained.runs[1].final_digest, completed[1].final_digest);
             assert!(directory.join("status.json.retries").is_dir());
             assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+        }
+
+        #[test]
+        fn native_lab_family_preserves_joint_correction_and_exact_source_without_advancing_owner() {
+            use scriptbots_runtime::lab_workflows::{
+                LabMetric, LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+
+            let root = tempfile::tempdir().unwrap();
+            let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(42),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let host = TestHost::spawn(world);
+            let handle = host
+                .handle()
+                .with_artifacts_dir(root.path().to_path_buf())
+                .unwrap();
+            let runner = crate::control::tests::comparison_catalog_family_runner(
+                root.path(),
+                "native-family",
+                vec![29, 7, 11],
+                0.0,
+                &[("baseline", 0.0), ("food", 10.0), ("null", 0.0)],
+            );
+            let status_path = runner.output_dir.join("status.json");
+            let completed = runner.execute_batch(&status_path).unwrap();
+            assert_eq!(completed.completed_runs, 9);
+            let saved_status = std::fs::read(&status_path).unwrap();
+            let live_digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+            let Response::ComparisonFamily(family) = provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into(), "null".into()],
+                metrics: vec![LabMetric::TotalFood, LabMetric::AliveAgents],
+            })
+            .unwrap() else {
+                panic!("expected one complete comparison family");
+            };
+            assert_eq!(family.schema_version, 1);
+            assert_eq!(family.challenger_variants, ["food", "null"]);
+            assert_eq!(family.metrics, [LabMetric::TotalFood, LabMetric::AliveAgents]);
+            assert_eq!(family.matched_seeds, [7, 11, 29]);
+            assert_eq!(family.endpoint_tick, 2);
+            assert_eq!(family.plan_digest, completed.plan_digest);
+            assert_eq!(family.status_generation, completed.generation);
+            assert_eq!(family.correction, "benjamini_hochberg");
+            assert_eq!(family.alternative, "two_sided");
+            assert_eq!(family.alpha, 0.05);
+            let inference = family.inference.as_ref().unwrap();
+            assert_eq!(inference.p_value_procedure, "paired_sign_flip_exact");
+            assert_eq!(inference.sign_assignments_evaluated, 8);
+            assert_eq!(inference.confidence_interval_procedure, "percentile_bootstrap");
+            assert_eq!(family.comparisons.len(), 4);
+            assert_eq!(
+                family.comparisons.iter().map(|row| {
+                    (row.challenger_variant.as_str(), row.metric)
+                }).collect::<Vec<_>>(),
+                [
+                    ("food", LabMetric::TotalFood),
+                    ("food", LabMetric::AliveAgents),
+                    ("null", LabMetric::TotalFood),
+                    ("null", LabMetric::AliveAgents),
+                ]
+            );
+            // The real food contrast has p=2/8; the other three cells are null.
+            // Correcting four cells together yields 1, rather than the 0.25
+            // produced by separately requesting just this pair and endpoint.
+            assert!(family.comparisons[0].mean_difference > 0.0);
+            assert_eq!(family.comparisons[0].p_value, Some(0.25));
+            assert_eq!(family.comparisons[0].adjusted_p_value, Some(1.0));
+            assert_eq!(
+                handle.compare_experiment_variants(
+                    "native-family", "baseline", "food", "total_food"
+                ).unwrap().adjusted_p_value,
+                Some(0.25)
+            );
+            for row in &family.comparisons {
+                assert_eq!(row.matched_seeds, family.matched_seeds);
+                assert_eq!(row.endpoint_tick, family.endpoint_tick);
+                assert_eq!(row.plan_digest, family.plan_digest);
+                assert_eq!(row.status_generation, family.status_generation);
+            }
+            for row in &family.comparisons[1..] {
+                assert_eq!(row.mean_difference, 0.0);
+                assert_eq!(row.p_value, Some(1.0));
+            }
+            assert!(provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into(), "missing".into()],
+                metrics: vec![LabMetric::TotalFood],
+            }).is_err(), "a missing member must refuse the whole requested matrix");
+            assert!(provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into()],
+                metrics: vec![LabMetric::TotalFood, LabMetric::TotalFood],
+            }).is_err(), "duplicate endpoints must not change the correction family");
+            assert_eq!(std::fs::read(&status_path).unwrap(), saved_status);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
         }
 
         #[test]

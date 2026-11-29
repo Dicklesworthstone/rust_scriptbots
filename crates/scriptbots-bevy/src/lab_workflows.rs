@@ -10,7 +10,7 @@ use bevy::input::keyboard::{Key as LogicalKey, KeyboardInput};
 use scriptbots_runtime::{
     HostSessionId,
     lab_workflows::{
-        LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
+        COMPARISONS_PER_PAGE, LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
         LabArtifactExportState, LabBranchCreationState, LabBranchTreatment, LabCheckpointSaveState,
         LabCheckpointView, LabEventIdentity, LabEventReview, LabExperimentCapabilities,
         LabExperimentCreationState, LabExperimentDesign, LabExperimentTreatment, LabMetric,
@@ -1789,6 +1789,30 @@ fn experiment_rows(
             ));
             return;
         };
+        if let Some(family) = &model.comparison_family {
+            rows.push(PanelRow::workflow(
+                "Back to comparison setup",
+                LabAction::ClearComparisonFamily,
+                true,
+            ));
+            rows.extend(model.comparison_family_lines().into_iter().map(PanelRow::text));
+            rows.push(PanelRow::workflow(
+                "Previous comparison rows",
+                LabAction::ComparisonFamilyPage(
+                    model.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+                ),
+                model.comparison_family_offset > 0,
+            ));
+            rows.push(PanelRow::workflow(
+                "Next comparison rows",
+                LabAction::ComparisonFamilyPage(
+                    model.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+                ),
+                model.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE)
+                    < family.comparisons.len(),
+            ));
+            return;
+        }
         let summary = &batch.summary;
         rows.push(PanelRow::text(format!(
             "{} | {}\n{} / {} completed; {} failed\nPlan {} | observation generation {}",
@@ -1902,6 +1926,19 @@ fn experiment_rows(
             format!("Compare verified {} endpoints", model.metric.label()),
             LabAction::Compare,
             idle && model.comparison_request().is_some(),
+        ));
+        rows.push(PanelRow::text(
+            "Compare every other arm with this baseline in one jointly corrected family (up to seven challengers).",
+        ));
+        rows.push(PanelRow::workflow(
+            format!("Compare all arms: {}", model.metric.label()),
+            LabAction::CompareFamily { all_metrics: false },
+            idle && model.comparison_family_request(false).is_some(),
+        ));
+        rows.push(PanelRow::workflow(
+            "Compare all arms and all endpoints",
+            LabAction::CompareFamily { all_metrics: true },
+            idle && model.comparison_family_request(true).is_some(),
         ));
         if let Some(comparison) = &model.comparison {
             rows.extend(comparison_lines(comparison).into_iter().map(PanelRow::text));
@@ -4039,6 +4076,123 @@ mod tests {
         assert!(last.iter().any(|row| row.text.starts_with(&last_variant)));
         assert!(!last.iter().any(|row| row.text.starts_with("variant-0 |")));
         assert!(first.len() <= MAX_PANEL_ROWS && last.len() <= MAX_PANEL_ROWS);
+    }
+
+    #[test]
+    fn family_report_pages_complete_metric_rows_within_the_fixed_widget_pool() {
+        use scriptbots_runtime::lab_workflows::{LabComparisonFamily, LabComparisonInference};
+
+        let mut model = consumer(Some(Arc::new(|_| Err("paging must not call the provider".into()))));
+        model.synchronize(HostSessionId::new(1), LabPanel::Experiments);
+        model.selected_experiment = Some("family-cohort".into());
+        model.baseline = Some("baseline".into());
+        model.challenger = Some("arm-1".into());
+        model.batch = Some(LabExperiment {
+            summary: LabExperimentSummary {
+                experiment_id: "family-cohort".into(),
+                status: "completed".into(),
+                total_runs: 6,
+                completed_runs: 6,
+                failed_runs: 0,
+            },
+            plan_digest: "family-plan".into(),
+            generation: 3,
+            variants: ["baseline", "arm-1", "arm-2"].into_iter().map(|id| LabVariantProgress {
+                variant_id: id.into(),
+                brain_family: "mlp".into(),
+                total_runs: 2,
+                completed_runs: 2,
+                failed_runs: 0,
+                running_runs: 0,
+            }).collect(),
+            error_reason: None,
+        });
+        let comparisons = ["arm-1", "arm-2"].into_iter().flat_map(|challenger| {
+            LabMetric::ALL.into_iter().map(move |metric| LabComparison {
+                experiment_id: "family-cohort".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variant: challenger.into(),
+                metric,
+                endpoint_tick: 12,
+                matched_seeds: vec![7, 11],
+                mean_difference: 0.0,
+                ci_95: Some((0.0, 0.0)),
+                standardized_effect: None,
+                p_value: Some(1.0),
+                adjusted_p_value: Some(1.0),
+                descriptive_only: false,
+                underpowered_reason: Some("two independent seed pairs".into()),
+                undefined_effect_reason: Some("zero_variance".into()),
+                plan_digest: "family-plan".into(),
+                status_generation: 3,
+            })
+        }).collect();
+        model.comparison_family = Some(LabComparisonFamily {
+            schema_version: 1,
+            experiment_id: "family-cohort".into(),
+            baseline_variant: "baseline".into(),
+            challenger_variants: vec!["arm-1".into(), "arm-2".into()],
+            metrics: LabMetric::ALL.to_vec(),
+            endpoint_tick: 12,
+            matched_seeds: vec![7, 11],
+            plan_digest: "family-plan".into(),
+            status_generation: 3,
+            correction: "benjamini_hochberg".into(),
+            alpha: 0.05,
+            alternative: "two_sided".into(),
+            bootstrap_iterations: 2_000,
+            permutation_iterations: 4_000,
+            resampling_seed: 0x7453,
+            recommended_pairs: 10,
+            inference: Some(LabComparisonInference {
+                p_value_procedure: "paired_sign_flip_exact".into(),
+                sign_assignments_evaluated: 4,
+                confidence_interval_procedure: "percentile_bootstrap".into(),
+            }),
+            comparisons,
+        });
+        let presentation = LabPresentation {
+            panel: LabPanel::Experiments,
+            source: Some(HostSessionId::new(1)),
+            ..default()
+        };
+        let first = panel_rows(&model, &presentation);
+        for metric in LabMetric::ALL {
+            assert!(first.iter().any(|row| {
+                row.text.starts_with(&format!("arm-1 · {}:", metric.label()))
+            }));
+            assert!(!first.iter().any(|row| {
+                row.text.starts_with(&format!("arm-2 · {}:", metric.label()))
+            }));
+        }
+        let next = first.iter().find(|row| {
+            row.enabled && row.action == Some(PanelAction::Workflow(
+                LabAction::ComparisonFamilyPage(COMPARISONS_PER_PAGE),
+            ))
+        }).expect("the displayed report has a reachable next page");
+        let Some(PanelAction::Workflow(action)) = next.action.clone() else {
+            panic!("expected comparison page action");
+        };
+        model.dispatch(action);
+        let last = panel_rows(&model, &presentation);
+        for metric in LabMetric::ALL {
+            assert!(last.iter().any(|row| {
+                row.text.starts_with(&format!("arm-2 · {}:", metric.label()))
+            }));
+            assert!(!last.iter().any(|row| {
+                row.text.starts_with(&format!("arm-1 · {}:", metric.label()))
+            }));
+        }
+        assert!(first.len() <= MAX_PANEL_ROWS && last.len() <= MAX_PANEL_ROWS);
+        assert!(!model.is_busy(), "paging a retained matrix must not start another read");
+        model.dispatch(LabAction::ClearComparisonFamily);
+        assert!(model.comparison_family.is_none());
+        assert_eq!(model.baseline.as_deref(), Some("baseline"));
+        assert!(panel_rows(&model, &presentation).iter().any(|row| {
+            row.enabled && row.action == Some(PanelAction::Workflow(
+                LabAction::CompareFamily { all_metrics: true },
+            ))
+        }), "returning to setup restores the whole-family action");
     }
 
     #[test]

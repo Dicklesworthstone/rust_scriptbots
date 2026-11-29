@@ -820,15 +820,24 @@ pub(super) fn render_live_experiments_screen(
     );
     frame.render_widget(Clear, body);
     let mut lines = vec!["EXPERIMENT LAB — matched-seed studies".to_owned()];
-    if !workflows.composing_experiment {
+    if !workflows.composing_experiment && workflows.comparison_family.is_none() {
         lines.push("Up/Down select · Enter inspect · R refresh · PgUp/PgDn scroll".into());
     }
     if workflows.submit.is_none() {
         lines.push("Experiment services are unavailable on this source.".into());
     } else if workflows.composing_experiment {
         lines.extend(lab.composer_lines());
+    } else if workflows.comparison_family.is_some() {
+        lines.push("JOINT EXPERIMENT COMPARISON — complete retained report".into());
+        lines.push("[ / ] or Left/Right page · Home/End first/last · Up/Down or PgUp/PgDn scroll".into());
+        lines.push("Esc or B comparison setup · A catalog · R refresh source · X discard pending result".into());
+        lines.extend(workflows.comparison_family_lines());
     } else if let Some(batch) = &workflows.batch {
         lines.push("A catalog · B baseline · V challenger · M or [/] metric · C compare · X discard pending result".into());
+        lines.push(format!(
+            "g all other arms at this endpoint · G all other arms × all {} endpoints (one joint correction)",
+            LabMetric::ALL.len(),
+        ));
         lines.push("N new experiment · D cancel batch · U resume retained batch".into());
         if workflows.failed_experiment_retry_action().is_some() {
             lines.push("F retry failed runs from saved continuations; completed results and prior failures are retained".into());

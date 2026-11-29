@@ -55,7 +55,8 @@ use scriptbots_runtime::{
     channel::ChannelHostPort,
     lab_guide::{LabGuideSource, LabGuideStep},
     lab_workflows::{
-        LabAction, LabCheckpoint, LabCheckpointSave, LabCheckpointSaveState, LabCheckpointView,
+        COMPARISONS_PER_PAGE, LabAction, LabCheckpoint, LabCheckpointSave, LabCheckpointSaveState,
+        LabCheckpointView,
         LabExperiment, LabExperimentCreationState, LabExperimentDesign, LabExperimentDraft,
         LabMetric, LabPanel, LabReplaySummary, LabReplayVerification, LabWorkflowRequest,
         LabWorkflowResponse, LabWorkflowSubmit, LabWorkflows,
@@ -1351,6 +1352,36 @@ impl TerminalExperimentLab {
         self.scroll = 0;
     }
 
+    fn handle_comparison_family_key(&mut self, key: ftui::core::event::KeyCode) -> bool {
+        use ftui::core::event::KeyCode as K;
+        let action = match key {
+            K::Escape | K::Char('b' | 'B') => LabAction::ClearComparisonFamily,
+            K::Left | K::Char('[') => LabAction::ComparisonFamilyPage(
+                self.workflows.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+            ),
+            K::Right | K::Char(']') => LabAction::ComparisonFamilyPage(
+                self.workflows.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+            ),
+            K::Home => LabAction::ComparisonFamilyPage(0),
+            K::End => LabAction::ComparisonFamilyPage(usize::MAX),
+            K::Up | K::PageUp => {
+                self.scroll = self.scroll.saturating_sub(if key == K::Up { 1 } else { 6 });
+                return true;
+            }
+            K::Down | K::PageDown => {
+                self.scroll = self.scroll.saturating_add(if key == K::Down { 1 } else { 6 });
+                return true;
+            }
+            K::Char('r' | 'R') => LabAction::Refresh,
+            K::Char('x' | 'X') => LabAction::CancelRequest,
+            K::Char('a' | 'A') => LabAction::AllExperiments,
+            _ => return false,
+        };
+        self.workflows.dispatch(action);
+        self.scroll = 0;
+        true
+    }
+
     fn handle_key(&mut self, key: ftui::core::event::KeyCode, session: HostSessionId) -> bool {
         use ftui::core::event::KeyCode as K;
         if self
@@ -1368,6 +1399,8 @@ impl TerminalExperimentLab {
                             | 'M'
                             | 'c'
                             | 'C'
+                            | 'g'
+                            | 'G'
                             | 'd'
                             | 'D'
                             | 'u'
@@ -1387,6 +1420,9 @@ impl TerminalExperimentLab {
         {
             self.workflows.set_notice("Experiment request pending. X discards its result; navigation leaves the request view.");
             return true;
+        }
+        if self.workflows.comparison_family.is_some() {
+            return self.handle_comparison_family_key(key);
         }
         if self.workflows.composing_experiment && self.handle_composer_key(key, session) {
             return true;
@@ -1467,6 +1503,12 @@ impl TerminalExperimentLab {
                 LabAction::Metric(LabMetric::ALL[(index + step) % LabMetric::ALL.len()])
             }
             K::Char('c' | 'C') if self.workflows.batch.is_some() => LabAction::Compare,
+            K::Char('g') if self.workflows.batch.is_some() => {
+                LabAction::CompareFamily { all_metrics: false }
+            }
+            K::Char('G') if self.workflows.batch.is_some() => {
+                LabAction::CompareFamily { all_metrics: true }
+            }
             K::Char('d' | 'D') if self.workflows.batch.is_some() => LabAction::CancelExperiment,
             K::Char('u' | 'U') if self.workflows.batch.is_some() => LabAction::ResumeExperiment,
             K::Char('f' | 'F') => {
@@ -1476,7 +1518,7 @@ impl TerminalExperimentLab {
                 };
                 action
             }
-            K::Enter | K::Char('b' | 'B' | 'v' | 'V' | 'm' | 'M' | 'c' | 'C' | '[' | ']') => {
+            K::Enter | K::Char('b' | 'B' | 'v' | 'V' | 'm' | 'M' | 'c' | 'C' | 'g' | 'G' | '[' | ']') => {
                 self.workflows.set_notice("Select an experiment from the catalog and wait for its details before comparing arms.");
                 return true;
             }
@@ -22655,6 +22697,284 @@ for case in ('panic', 'subscription', 'renderer'):
             );
             assert!(simulator.model().active_request.borrow().is_none());
         }
+    }
+
+    fn terminal_family_fixture(
+        metrics: Vec<LabMetric>,
+    ) -> scriptbots_runtime::lab_workflows::LabComparisonFamily {
+        use scriptbots_runtime::lab_workflows::{LabComparison, LabComparisonFamily};
+
+        let challenger_variants = vec!["treatment-a".to_owned(), "treatment-b".to_owned()];
+        let mut comparisons = Vec::new();
+        for challenger in &challenger_variants {
+            for metric in &metrics {
+                comparisons.push(LabComparison {
+                    experiment_id: "terminal-family".into(),
+                    baseline_variant: "baseline".into(),
+                    challenger_variant: challenger.clone(),
+                    metric: *metric,
+                    endpoint_tick: 2,
+                    matched_seeds: vec![7],
+                    mean_difference: f64::from(u32::try_from(comparisons.len() + 1).unwrap()),
+                    ci_95: None,
+                    standardized_effect: None,
+                    p_value: None,
+                    adjusted_p_value: None,
+                    descriptive_only: true,
+                    underpowered_reason: Some("one observation".into()),
+                    undefined_effect_reason: Some("paired variance unavailable".into()),
+                    plan_digest: "terminal-family-plan".into(),
+                    status_generation: 3,
+                });
+            }
+        }
+        LabComparisonFamily {
+            schema_version: 1,
+            experiment_id: "terminal-family".into(),
+            baseline_variant: "baseline".into(),
+            challenger_variants,
+            metrics,
+            endpoint_tick: 2,
+            matched_seeds: vec![7],
+            plan_digest: "terminal-family-plan".into(),
+            status_generation: 3,
+            correction: "benjamini_hochberg".into(),
+            alpha: 0.05,
+            alternative: "two_sided".into(),
+            bootstrap_iterations: 2000,
+            permutation_iterations: 4000,
+            resampling_seed: 0x7453,
+            recommended_pairs: 10,
+            inference: None,
+            comparisons,
+        }
+    }
+
+    fn terminal_family_lab() -> TerminalExperimentLab {
+        use scriptbots_runtime::lab_workflows::{
+            LabExperiment, LabExperimentSummary, LabVariantProgress, LabWorkflowResponse,
+        };
+
+        let mut lab = TerminalExperimentLab {
+            enabled: true,
+            selected_row: Some("treatment-a".into()),
+            ..TerminalExperimentLab::default()
+        };
+        lab.workflows
+            .synchronize(HostSessionId::new(1), LabPanel::Experiments);
+        lab.workflows.selected_experiment = Some("terminal-family".into());
+        lab.workflows.baseline = Some("baseline".into());
+        lab.workflows.challenger = Some("treatment-a".into());
+        lab.workflows.metric = LabMetric::TotalFood;
+        lab.workflows.batch = Some(LabExperiment {
+            summary: LabExperimentSummary {
+                experiment_id: "terminal-family".into(),
+                status: "completed".into(),
+                total_runs: 3,
+                completed_runs: 3,
+                failed_runs: 0,
+            },
+            plan_digest: "terminal-family-plan".into(),
+            generation: 3,
+            variants: ["baseline", "treatment-a", "treatment-b"]
+                .into_iter()
+                .map(|id| LabVariantProgress {
+                    variant_id: id.into(),
+                    brain_family: "mlp.baseline".into(),
+                    total_runs: 1,
+                    completed_runs: 1,
+                    failed_runs: 0,
+                    running_runs: 0,
+                })
+                .collect(),
+            error_reason: None,
+        });
+        lab.workflows.submit = Some(Arc::new(|request| match request {
+            LabWorkflowRequest::CompareFamily {
+                experiment_id,
+                baseline_variant,
+                challenger_variants,
+                metrics,
+            } => {
+                assert_eq!(experiment_id, "terminal-family");
+                assert_eq!(baseline_variant, "baseline");
+                assert_eq!(challenger_variants, ["treatment-a", "treatment-b"]);
+                Ok(LabWorkflowResponse::ComparisonFamily(terminal_family_fixture(metrics)))
+            }
+            other => panic!("unexpected terminal family fixture request: {other:?}"),
+        }));
+        lab
+    }
+
+    fn finish_terminal_family_request(lab: &mut TerminalExperimentLab) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lab.workflows.is_busy() {
+            let _ = lab.workflows.poll();
+            assert!(Instant::now() < deadline, "terminal family fixture deadline");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert!(
+            lab.workflows.comparison_family.is_some(),
+            "family response was not accepted: {:?}",
+            lab.workflows.notice,
+        );
+    }
+
+    fn render_terminal_family(lab: &TerminalExperimentLab, width: u16, height: u16) -> String {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                science_screens::render_live_experiments_screen(frame, lab, Style::default());
+            })
+            .unwrap();
+        export::buffer_to_plain_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn terminal_comparison_family_keys_route_scope_and_page_without_resubmission() {
+        use ftui::core::event::KeyCode as K;
+        use std::sync::Mutex;
+
+        let session = HostSessionId::new(1);
+        let mut lab = terminal_family_lab();
+        let provider = lab.workflows.submit.take().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        lab.workflows.submit = Some(Arc::new(move |request| {
+            observed.lock().unwrap().push(request.clone());
+            provider(request)
+        }));
+
+        assert!(lab.handle_key(K::Char('g'), session));
+        finish_terminal_family_request(&mut lab);
+        assert_eq!(
+            lab.workflows.comparison_family.as_ref().unwrap().comparisons.len(),
+            2,
+        );
+        assert_eq!(
+            lab.workflows.comparison_family.as_ref().unwrap().metrics,
+            [LabMetric::TotalFood],
+        );
+        assert!(lab.handle_key(K::Escape, session));
+        assert!(lab.workflows.comparison_family.is_none());
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(lab.workflows.baseline.as_deref(), Some("baseline"));
+        assert_eq!(lab.workflows.challenger.as_deref(), Some("treatment-a"));
+
+        assert!(lab.handle_key(K::Char('G'), session));
+        finish_terminal_family_request(&mut lab);
+        let retained = lab.workflows.comparison_family.clone();
+        assert_eq!(retained.as_ref().unwrap().comparisons.len(), 16);
+        for (key, expected) in [
+            (K::Right, COMPARISONS_PER_PAGE),
+            (K::Char('['), 0),
+            (K::End, COMPARISONS_PER_PAGE),
+            (K::Home, 0),
+            (K::Char(']'), COMPARISONS_PER_PAGE),
+            (K::Left, 0),
+        ] {
+            assert!(lab.handle_key(key, session));
+            assert_eq!(lab.workflows.comparison_family_offset, expected);
+            assert_eq!(lab.workflows.comparison_family, retained);
+            assert!(!lab.workflows.is_busy());
+        }
+        assert!(lab.handle_key(K::PageDown, session));
+        assert_eq!(lab.scroll, 6);
+        assert!(lab.handle_key(K::Down, session));
+        assert_eq!(lab.scroll, 7);
+        assert!(lab.handle_key(K::Up, session));
+        assert_eq!(lab.scroll, 6);
+        assert!(lab.handle_key(K::PageUp, session));
+        assert_eq!(lab.scroll, 0);
+        assert!(lab.handle_key(K::Char('B'), session));
+        assert!(lab.workflows.comparison_family.is_none());
+        assert_eq!(lab.workflows.comparison_family_offset, 0);
+        assert_eq!(lab.selected_row.as_deref(), Some("treatment-a"));
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(lab.workflows.baseline.as_deref(), Some("baseline"));
+        assert_eq!(lab.workflows.challenger.as_deref(), Some("treatment-a"));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "paging, scrolling and back must not rerun analysis");
+        for (request, expected_metrics) in requests
+            .iter()
+            .zip([vec![LabMetric::TotalFood], LabMetric::ALL.to_vec()])
+        {
+            let LabWorkflowRequest::CompareFamily {
+                challenger_variants, metrics, ..
+            } = request else {
+                panic!("expected one complete comparison family request");
+            };
+            assert_eq!(challenger_variants, &["treatment-a", "treatment-b"]);
+            assert_eq!(metrics, &expected_metrics);
+        }
+    }
+
+    #[test]
+    fn terminal_comparison_family_report_scrolls_every_endpoint_in_small_viewports() {
+        use ftui::core::event::KeyCode as K;
+        use std::{collections::BTreeSet, sync::atomic::{AtomicUsize, Ordering}};
+
+        let session = HostSessionId::new(1);
+        let mut lab = terminal_family_lab();
+        let provider = lab.workflows.submit.take().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&requests);
+        lab.workflows.submit = Some(Arc::new(move |request| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            provider(request)
+        }));
+        assert!(lab.handle_key(K::Char('G'), session));
+        finish_terminal_family_request(&mut lab);
+
+        let wide = render_terminal_family(&lab, 180, 60);
+        assert!(wide.contains("JOINT EXPERIMENT COMPARISON"));
+        assert!(wide.contains("2 challengers × 8 endpoints = 16 comparisons"));
+        assert!(wide.contains("benjamini_hochberg correction across all 16 comparisons"));
+        assert!(wide.contains("Descriptive only"));
+        assert!(wide.contains("Verified source generation 3"));
+        assert!(!wide.contains("g all other arms at this endpoint"));
+        for metric in LabMetric::ALL {
+            assert!(wide.contains(&format!("treatment-a · {}:", metric.label())));
+            assert!(!wide.contains(&format!("treatment-b · {}:", metric.label())));
+        }
+
+        // The real 80×24 paragraph wraps, then clamps vertical scrolling.
+        // Every cell and both limitation reasons must remain reachable even
+        // when a single retained eight-cell page is taller than the viewport.
+        let first = render_terminal_family(&lab, 80, 24);
+        assert!(!first.contains("treatment-a · Total food:"));
+        let mut seen = BTreeSet::new();
+        let mut saw_interpretation_limit = false;
+        let mut saw_undefined_effect = false;
+        let mut saw_report_footer = false;
+        for challenger in ["treatment-a", "treatment-b"] {
+            assert_eq!(lab.scroll, 0, "changing report page resets vertical position");
+            for _ in 0..24 {
+                let visible = render_terminal_family(&lab, 80, 24);
+                for metric in LabMetric::ALL {
+                    if visible.contains(&format!("{challenger} · {}:", metric.label())) {
+                        seen.insert((challenger, metric.key()));
+                    }
+                }
+                saw_interpretation_limit |= visible.contains("Interpretation limit:");
+                saw_undefined_effect |= visible.contains("Undefined standardized effect:");
+                saw_report_footer |= visible.contains("Each value describes a final-state endpoint");
+                assert!(lab.handle_key(K::PageDown, session));
+            }
+            assert!(lab.scroll > 0);
+            assert!(lab.handle_key(K::Char(']'), session));
+        }
+        assert_eq!(seen.len(), 16, "a small terminal must reach the complete matrix");
+        assert!(saw_interpretation_limit && saw_undefined_effect && saw_report_footer);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(lab.handle_key(K::Escape, session));
+        let setup = render_terminal_family(&lab, 180, 60);
+        assert!(setup.contains("g all other arms at this endpoint"));
+        assert!(!setup.contains("JOINT EXPERIMENT COMPARISON"));
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]

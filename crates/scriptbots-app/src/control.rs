@@ -10779,7 +10779,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn comparison_catalog_family_runner(
+    pub(crate) fn comparison_catalog_family_runner(
         root: &Path,
         id: &str,
         seeds: Vec<u64>,

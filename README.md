@@ -870,11 +870,12 @@ database-backed bundles rather than claiming an engine memory or time bound.
   running and failed counts for every variant, stop active execution or resume
   unfinished runs. Catalog and active-batch observations refresh every two seconds;
   manual Refresh is also available. Variant paging keeps all 64 admitted arms
-  reachable even when each has many seeds. Choose a baseline and challenger, then
-  **Compare verified population endpoints** to analyze `alive_agents` through the
-  shared bundle/checkpoint verifier. The result shows challenger minus baseline,
-  endpoint tick, paired sample count, confidence interval, p values and paired
-  effect size, including explicit descriptive-only and undefined outcomes.
+  reachable even when each has many seeds. Choose a baseline, challenger and
+  endpoint to compare one verified pair, or use **Compare all arms** for a complete
+  jointly corrected family with the selected endpoint or all eight endpoints.
+  Families require two to eight complete arms. The separate report pages every
+  comparison while retaining the shared source and correction; it shows estimates,
+  intervals, raw and adjusted p-values, paired effects and explicit limitations.
 - **Checkpoints** lists retained scientific cuts in pages of 12. Select a cut and
   **Review selected checkpoint in World** to reconstruct its verified historical
   frame. **Return World to live** restores the current view; a later World-window
@@ -1277,6 +1278,37 @@ for eligible stopped batches and captures the observed source and generation.
 It retains completed results and prior failure evidence; a lost or mismatched
 reply requires fresh status before another explicit retry. The experiment CLI
 and API remain available for larger scripted designs.
+
+For a complete comparison family, GPUI and Bevy offer **Compare all arms: [endpoint]**
+and **Compare all arms and all endpoints**. These actions compare every other
+admitted arm against the selected baseline, using either the selected endpoint
+or all eight endpoints in one jointly corrected analysis. The complete batch
+must contain two to eight arms, with every planned run completed. Wider or
+incomplete batches are refused; the interface never silently selects a subset.
+
+The family opens a separate report with eight comparisons per page. **Previous
+comparison rows**, **Next comparison rows** and **Back to comparison setup**
+navigate the retained result without running another analysis. Every cell shows
+the named endpoint and units, challenger-minus-baseline estimate, 95% interval,
+raw and jointly adjusted p-values, paired effect size, and available limitation
+reasons. Common evidence includes the exact seed cohort, endpoint tick, plan and
+status generation, correction scope, resampling parameters and observed inference
+procedures. One seed pair remains descriptive. Intervals are individual 95%
+intervals; the joint p-value correction does not make them simultaneous intervals.
+
+In the terminal's selected experiment, press **g** for all other arms at the
+current endpoint or **G** for all endpoints. In the report, **[ / ]** or
+**Left/Right** changes pages, **Home/End** selects the first/last page, and
+**Up/Down** or **PageUp/PageDown** scrolls the current page. **Esc** or **B**
+returns to comparison setup. The terminal uses the same complete-family
+validation and evidence as the graphical panes.
+
+Native report admission checks the complete ordered matrix, shared cohort and
+source, supported inference metadata and the reported joint correction. A source
+or selection change invalidates the displayed family and pending result; a
+refresh with the same verified generation preserves the report and current page.
+All comparisons use the existing verified-bundle service without changing the
+live simulation.
 
 The saved-checkpoint pane can **save the current live world**, list retained
 scientific cuts and reconstruct a selected cut for inspection. A completed save

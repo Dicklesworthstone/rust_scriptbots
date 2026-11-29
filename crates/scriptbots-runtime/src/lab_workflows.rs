@@ -20,6 +20,10 @@ pub const LAB_PAGE_SIZE: usize = 12;
 pub const LAB_MAX_VARIANTS: usize = 64;
 /// Variant rows presented together by native frontends.
 pub const VARIANTS_PER_PAGE: usize = 8;
+/// Maximum challengers in one application-owned, jointly corrected comparison.
+pub const LAB_MAX_COMPARISON_CHALLENGERS: usize = 7;
+/// Comparison rows displayed at once; paging never performs another analysis.
+pub const COMPARISONS_PER_PAGE: usize = 8;
 /// Hard bound on compiled family choices retained by the native composer.
 pub const LAB_MAX_EXPERIMENT_FAMILIES: usize = 8;
 /// Hard bound on the seed vector before any capability-driven allocation.
@@ -645,6 +649,17 @@ pub enum LabWorkflowRequest {
         /// Final-state observation to compare across the matched seed pairs.
         metric: LabMetric,
     },
+    /// Compare every requested challenger and endpoint as one correction family.
+    CompareFamily {
+        /// Stable experiment identity.
+        experiment_id: String,
+        /// Shared reference variant.
+        baseline_variant: String,
+        /// Complete ordered challenger selection; never silently truncated.
+        challenger_variants: Vec<String>,
+        /// Complete ordered endpoint selection.
+        metrics: Vec<LabMetric>,
+    },
     /// Read one bounded application-wide artifact catalog page.
     ListArtifacts {
         /// Canonical offset cursor; the application chooses the displayed destination.
@@ -826,6 +841,61 @@ pub struct LabComparison {
     pub plan_digest: String,
     /// Exact source status generation.
     pub status_generation: u64,
+}
+
+/// Actual inferential procedures observed in one complete comparison family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabComparisonInference {
+    /// Paired sign-flip procedure used by the analysis service.
+    pub p_value_procedure: String,
+    /// Actual sign assignments evaluated for each endpoint.
+    pub sign_assignments_evaluated: usize,
+    /// Confidence-interval procedure used by the analysis service.
+    pub confidence_interval_procedure: String,
+}
+
+/// One complete challenger-by-endpoint matrix from a single verified source cut.
+///
+/// Presentation checks scope, provenance, procedure metadata and joint correction;
+/// it never reconstructs statistical inference from individual run observations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabComparisonFamily {
+    /// Application comparison schema.
+    pub schema_version: u16,
+    /// Stable experiment identity.
+    pub experiment_id: String,
+    /// Shared reference variant.
+    pub baseline_variant: String,
+    /// Challenger-major row order.
+    pub challenger_variants: Vec<String>,
+    /// Endpoint order within each challenger.
+    pub metrics: Vec<LabMetric>,
+    /// Common observed completed boundary.
+    pub endpoint_tick: u64,
+    /// Exact ordered independent seed cohort shared by every row.
+    pub matched_seeds: Vec<u64>,
+    /// Source plan verified by the application.
+    pub plan_digest: String,
+    /// Exact source status generation.
+    pub status_generation: u64,
+    /// Multiplicity correction applied once across the complete matrix.
+    pub correction: String,
+    /// Declared significance threshold.
+    pub alpha: f64,
+    /// Declared directional alternative.
+    pub alternative: String,
+    /// Requested paired bootstrap budget.
+    pub bootstrap_iterations: usize,
+    /// Requested Monte Carlo budget; exact inference reports actual assignments.
+    pub permutation_iterations: u32,
+    /// Exact reproducible resampling seed.
+    pub resampling_seed: u64,
+    /// Interpretation floor disclosed by the analysis service.
+    pub recommended_pairs: usize,
+    /// Absent only when one independent pair cannot support inference.
+    pub inference: Option<LabComparisonInference>,
+    /// Complete ordered rectangle, retained independently of its visible page.
+    pub comparisons: Vec<LabComparison>,
 }
 
 /// Complete catalog observation for one retained application artifact.
@@ -1414,6 +1484,8 @@ pub enum LabWorkflowResponse {
     Experiment(LabExperiment),
     /// Verified endpoint comparison.
     Comparison(LabComparison),
+    /// Complete jointly corrected family with shared provenance and procedures.
+    ComparisonFamily(LabComparisonFamily),
     /// Complete bounded retained-artifact page and its displayed destination.
     Artifacts(LabArtifactPage),
     /// Verified receipt for the exact frozen file export.
@@ -1526,6 +1598,15 @@ pub enum LabAction {
     VariantsPage(usize),
     /// Request a verified comparison.
     Compare,
+    /// Compare all other admitted arms with the selected baseline.
+    CompareFamily {
+        /// False selects the current endpoint; true selects every supported endpoint.
+        all_metrics: bool,
+    },
+    /// Page the retained complete matrix without starting another analysis.
+    ComparisonFamilyPage(usize),
+    /// Return to comparison setup, preserving selections and issuing no request.
+    ClearComparisonFamily,
     /// Request cancellation of the selected batch.
     CancelExperiment,
     /// Request validated resume of the selected batch.
@@ -1656,6 +1737,10 @@ pub struct LabWorkflows {
     pub variant_offset: usize,
     /// Last accepted comparison for the current plan and status generation.
     pub comparison: Option<LabComparison>,
+    /// Last complete comparison family for the selected source and scientific scope.
+    pub comparison_family: Option<LabComparisonFamily>,
+    /// First displayed row of the retained complete family.
+    pub comparison_family_offset: usize,
     /// Whether retained artifacts replace the current Experiments or Checkpoints view.
     pub viewing_artifacts: bool,
     /// Last validated complete artifact page from the current application source.
@@ -2100,6 +2185,22 @@ fn comparison_matches_batch(comparison: &LabComparison, batch: &LabExperiment) -
     comparison.plan_digest == batch.plan_digest && same_generation
 }
 
+fn comparison_family_matches_batch(family: &LabComparisonFamily, batch: &LabExperiment) -> bool {
+    batch_is_bounded(batch)
+        && family.experiment_id == batch.summary.experiment_id
+        && family.plan_digest == batch.plan_digest
+        && family.status_generation == batch.generation
+        && batch.variants.iter().any(|row| row.variant_id == family.baseline_variant)
+        && batch.variants.iter().all(|row| {
+            row.total_runs == family.matched_seeds.len()
+                && row.completed_runs == row.total_runs
+        })
+        && batch.variants.iter()
+            .filter(|row| row.variant_id != family.baseline_variant)
+            .map(|row| &row.variant_id)
+            .eq(family.challenger_variants.iter())
+}
+
 impl LabWorkflows {
     /// Invalidate pending results without releasing an occupied worker slot.
     pub fn invalidate(&mut self) {
@@ -2107,6 +2208,8 @@ impl LabWorkflows {
         // refuses when this counter is exhausted.
         self.context = self.context.saturating_add(1);
         self.last_refresh = None;
+        self.comparison_family = None;
+        self.comparison_family_offset = 0;
         self.event_review = None;
         self.replay_review = None;
         if let Some(creation) = &mut self.latest_experiment_creation
@@ -3444,6 +3547,8 @@ impl LabWorkflows {
             // Only a fresh read can offer another explicit generation-bound attempt.
             self.batch = None;
             self.comparison = None;
+            self.comparison_family = None;
+            self.comparison_family_offset = 0;
             self.last_refresh = None;
         }
     }
@@ -3496,6 +3601,116 @@ impl LabWorkflows {
             challenger_variant: challenger.clone(),
             metric: self.metric,
         })
+    }
+
+    /// Request all other admitted arms with one shared baseline and correction.
+    ///
+    /// Incomplete arms, unknown selections and over-wide families are refused;
+    /// no hidden subset of an admitted experiment is substituted.
+    #[must_use]
+    pub fn comparison_family_request(&self, all_metrics: bool) -> Option<LabWorkflowRequest> {
+        if self.panel != LabPanel::Experiments
+            || self.composing_experiment
+            || self.viewing_artifacts
+            || self.session.is_none()
+        {
+            return None;
+        }
+        let batch = self.batch.as_ref()?;
+        let baseline = self.baseline.as_ref()?;
+        if self.selected_experiment.as_ref() != Some(&batch.summary.experiment_id)
+            || !batch_is_bounded(batch)
+            || !(2..=LAB_MAX_COMPARISON_CHALLENGERS + 1).contains(&batch.variants.len())
+            || !batch.variants.iter().any(|row| &row.variant_id == baseline)
+            || batch.variants.iter().any(|row| {
+                row.total_runs == 0 || row.completed_runs != row.total_runs
+            })
+        {
+            return None;
+        }
+        Some(LabWorkflowRequest::CompareFamily {
+            experiment_id: batch.summary.experiment_id.clone(),
+            baseline_variant: baseline.clone(),
+            challenger_variants: batch
+                .variants
+                .iter()
+                .filter(|row| &row.variant_id != baseline)
+                .map(|row| row.variant_id.clone())
+                .collect(),
+            metrics: if all_metrics {
+                LabMetric::ALL.to_vec()
+            } else {
+                vec![self.metric]
+            },
+        })
+    }
+
+    /// Render only the current page while disclosing the full correction scope.
+    #[must_use]
+    pub fn comparison_family_lines(&self) -> Vec<String> {
+        let Some(family) = &self.comparison_family else {
+            return Vec::new();
+        };
+        let total = family.comparisons.len();
+        let first = self.comparison_family_offset.min(total.saturating_sub(1));
+        let last = first.saturating_add(COMPARISONS_PER_PAGE).min(total);
+        let mut lines = vec![
+            format!(
+                "Complete comparison family: {} challengers × {} endpoints = {total} comparisons.",
+                family.challenger_variants.len(), family.metrics.len(),
+            ),
+            format!(
+                "Experiment {} · baseline {} · endpoint tick {}.",
+                family.experiment_id, family.baseline_variant, family.endpoint_tick,
+            ),
+            format!(
+                "Challengers: {}. Endpoints: {}.",
+                family.challenger_variants.join(", "),
+                family.metrics.iter().map(|metric| metric.key()).collect::<Vec<_>>().join(", "),
+            ),
+            format!(
+                "One joint {} correction across all {total} comparisons; alpha {:.6}, alternative {}.",
+                family.correction, family.alpha, family.alternative,
+            ),
+            format!(
+                "{} independent seed pairs: {}.",
+                family.matched_seeds.len(),
+                family.matched_seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(", "),
+            ),
+            format!(
+                "Verified source generation {} · plan {}.",
+                family.status_generation, family.plan_digest,
+            ),
+            format!(
+                "Resampling seed {} · bootstrap budget {} · Monte Carlo budget {} · recommended pairs {}.",
+                family.resampling_seed, family.bootstrap_iterations,
+                family.permutation_iterations, family.recommended_pairs,
+            ),
+        ];
+        if let Some(inference) = &family.inference {
+            lines.push(format!(
+                "Observed procedures: {} ({} sign assignments per endpoint); 95% CI {}.",
+                inference.p_value_procedure, inference.sign_assignments_evaluated,
+                inference.confidence_interval_procedure,
+            ));
+            if family.matched_seeds.len() < family.recommended_pairs {
+                lines.push(format!(
+                    "Underpowered: {} pairs are fewer than the reported recommendation of {}.",
+                    family.matched_seeds.len(), family.recommended_pairs,
+                ));
+            }
+        } else {
+            lines.push("Descriptive only: one independent seed pair cannot support inference; p-values, intervals and standardized effects are unavailable.".into());
+        }
+        lines.push(format!(
+            "Showing comparisons {}–{last} of {total}; paging retains the same joint analysis.",
+            first.saturating_add(1).min(total),
+        ));
+        for comparison in family.comparisons.iter().skip(first).take(COMPARISONS_PER_PAGE) {
+            lines.extend(comparison_family_row_lines(comparison));
+        }
+        lines.push("Each value describes a final-state endpoint, not a fitness ranking or winner.".into());
+        lines
     }
 
     /// Consume one worker result without blocking the frontend.
@@ -3600,8 +3815,11 @@ impl LabWorkflows {
                         | LabWorkflowRequest::CancelExperiment { .. }
                         | LabWorkflowRequest::ResumeExperiment { .. }
                         | LabWorkflowRequest::Compare { .. }
+                        | LabWorkflowRequest::CompareFamily { .. }
                 ) {
                     self.comparison = None;
+                    self.comparison_family = None;
+                    self.comparison_family_offset = 0;
                 }
                 self.notice = Some(format!("Lab request failed: {}", bounded_message(&error)));
                 return None;
@@ -3670,6 +3888,10 @@ impl LabWorkflows {
                 request @ LabWorkflowRequest::Compare { .. },
                 LabWorkflowResponse::Comparison(comparison),
             ) => self.accept_comparison(request, comparison),
+            (
+                request @ LabWorkflowRequest::CompareFamily { .. },
+                LabWorkflowResponse::ComparisonFamily(family),
+            ) => self.accept_comparison_family(request, family),
             (
                 LabWorkflowRequest::ReplayCapabilities,
                 LabWorkflowResponse::ReplayCapabilities(capabilities),
@@ -3779,6 +4001,34 @@ impl LabWorkflows {
         true
     }
 
+    fn accept_comparison_family(
+        &mut self,
+        request: &LabWorkflowRequest,
+        family: LabComparisonFamily,
+    ) -> bool {
+        let LabWorkflowRequest::CompareFamily {
+            experiment_id, baseline_variant, challenger_variants, metrics,
+        } = request else {
+            return false;
+        };
+        let all_metrics = metrics.as_slice() == LabMetric::ALL.as_slice();
+        if self.comparison_family_request(all_metrics).as_ref() != Some(request)
+            || family.experiment_id != *experiment_id
+            || family.baseline_variant != *baseline_variant
+            || family.challenger_variants != *challenger_variants
+            || family.metrics != *metrics
+            || !self.batch.as_ref().is_some_and(|batch| {
+                comparison_family_matches_batch(&family, batch)
+            })
+            || !comparison_family_is_bounded(&family)
+        {
+            return false;
+        }
+        self.comparison_family = Some(family);
+        self.comparison_family_offset = 0;
+        true
+    }
+
     fn accept_branch_response(
         &mut self,
         request: &LabWorkflowRequest,
@@ -3866,9 +4116,12 @@ impl LabWorkflows {
                     | LabWorkflowRequest::CancelExperiment { .. }
                     | LabWorkflowRequest::ResumeExperiment { .. }
                     | LabWorkflowRequest::Compare { .. }
+                    | LabWorkflowRequest::CompareFamily { .. }
             )
         {
             self.comparison = None;
+            self.comparison_family = None;
+            self.comparison_family_offset = 0;
         }
         self.notice = Some(if accepted {
             "Application evidence refreshed.".into()
@@ -4099,6 +4352,12 @@ impl LabWorkflows {
 
     fn accept_batch(&mut self, mut batch: LabExperiment) {
         batch.error_reason = batch.error_reason.as_deref().map(bounded_message);
+        if self.comparison_family.as_ref().is_some_and(|family| {
+            !comparison_family_matches_batch(family, &batch)
+        }) {
+            self.comparison_family = None;
+            self.comparison_family_offset = 0;
+        }
         if self
             .comparison
             .as_ref()
@@ -4560,6 +4819,33 @@ impl LabWorkflows {
                     self.start(request);
                 }
             }
+            LabAction::CompareFamily { all_metrics } => {
+                if self.is_busy() {
+                    self.set_notice("The Lab worker is still occupied; wait before requesting another comparison family.");
+                } else if let Some(request) = self.comparison_family_request(all_metrics) {
+                    self.comparison_family = None;
+                    self.comparison_family_offset = 0;
+                    self.start(request);
+                } else {
+                    self.set_notice(format!(
+                        "Whole-experiment comparison requires a current baseline and two to {} complete admitted arms. No arms are silently omitted; refresh completed cohorts before retrying.",
+                        LAB_MAX_COMPARISON_CHALLENGERS + 1,
+                    ));
+                }
+            }
+            LabAction::ClearComparisonFamily => {
+                self.comparison_family = None;
+                self.comparison_family_offset = 0;
+                self.set_notice("Returned to comparison setup. No analysis was rerun.");
+            }
+            LabAction::ComparisonFamilyPage(offset) => {
+                let maximum = self.comparison_family.as_ref().map_or(0, |family| {
+                    family.comparisons.len().saturating_sub(1) / COMPARISONS_PER_PAGE
+                        * COMPARISONS_PER_PAGE
+                });
+                self.comparison_family_offset =
+                    (offset / COMPARISONS_PER_PAGE * COMPARISONS_PER_PAGE).min(maximum);
+            }
             LabAction::CancelExperiment | LabAction::ResumeExperiment => {
                 if let Some(id) = self.selected_experiment.clone() {
                     let request = if matches!(action, LabAction::CancelExperiment) {
@@ -4582,6 +4868,8 @@ impl LabWorkflows {
                 } = action
                 {
                     self.comparison = None;
+                    self.comparison_family = None;
+                    self.comparison_family_offset = 0;
                     self.start(LabWorkflowRequest::RetryFailedExperiment {
                         experiment_id,
                         session_id,
@@ -4989,6 +5277,152 @@ pub fn branch_report_lines(report: &LabBranchReport) -> Vec<String> {
         "Retained source: {} bytes; BLAKE3 {}.",
         report.source_byte_size, report.source_checksum_blake3
     ));
+    lines
+}
+
+fn comparison_family_metadata_is_bounded(family: &LabComparisonFamily) -> bool {
+    family.schema_version == 1
+        && identity_is_bounded(&family.experiment_id)
+        && identity_is_bounded(&family.baseline_variant)
+        && identity_is_bounded(&family.plan_digest)
+        && (1..=LAB_MAX_COMPARISON_CHALLENGERS).contains(&family.challenger_variants.len())
+        && family.challenger_variants.iter().enumerate().all(|(index, id)| {
+            identity_is_bounded(id)
+                && id != &family.baseline_variant
+                && !family.challenger_variants[..index].contains(id)
+        })
+        && (1..=LabMetric::ALL.len()).contains(&family.metrics.len())
+        && family.metrics.iter().enumerate().all(|(index, metric)| {
+            !family.metrics[..index].contains(metric)
+        })
+        && family.endpoint_tick > 0
+        && (1..=LAB_MAX_EXPERIMENT_SEEDS).contains(&family.matched_seeds.len())
+        && family.matched_seeds.windows(2).all(|pair| pair[0] < pair[1])
+        && family.comparisons.len() == family.challenger_variants.len() * family.metrics.len()
+        && family.correction == "benjamini_hochberg"
+        && family.alpha.is_finite()
+        && family.alpha > 0.0
+        && family.alpha < 1.0
+        && family.alternative == "two_sided"
+        && (1..=1_000_000).contains(&family.bootstrap_iterations)
+        && (1..=1_000_000).contains(&family.permutation_iterations)
+        && (1..=LAB_MAX_EXPERIMENT_SEEDS).contains(&family.recommended_pairs)
+}
+
+fn comparison_family_inference_is_valid(family: &LabComparisonFamily) -> bool {
+    let pairs = family.matched_seeds.len();
+    if pairs < 2 {
+        return family.inference.is_none();
+    }
+    let Some(inference) = &family.inference else {
+        return false;
+    };
+    if inference.confidence_interval_procedure != "percentile_bootstrap" {
+        return false;
+    }
+    // Schema 1's canonical service enumerates the complete null through twelve
+    // pairs. Larger cohorts disclose the requested Monte Carlo budget instead.
+    if pairs <= 12 {
+        inference.p_value_procedure == "paired_sign_flip_exact"
+            && inference.sign_assignments_evaluated == 1_usize << pairs
+    } else {
+        inference.p_value_procedure == "paired_sign_flip_monte_carlo"
+            && usize::try_from(family.permutation_iterations)
+                .is_ok_and(|count| inference.sign_assignments_evaluated == count)
+    }
+}
+
+fn comparison_explanation_is_bounded(reason: &Option<String>) -> bool {
+    reason.as_deref().is_none_or(|reason| {
+        !reason.is_empty() && reason.len() <= 2048 && !reason.chars().any(char::is_control)
+    })
+}
+
+fn comparison_family_is_bounded(family: &LabComparisonFamily) -> bool {
+    if !comparison_family_metadata_is_bounded(family)
+        || !comparison_family_inference_is_valid(family)
+    {
+        return false;
+    }
+    let descriptive = family.matched_seeds.len() < 2;
+    if !family.comparisons.iter().enumerate().all(|(index, comparison)| {
+        comparison.experiment_id == family.experiment_id
+            && comparison.baseline_variant == family.baseline_variant
+            && comparison.challenger_variant
+                == family.challenger_variants[index / family.metrics.len()]
+            && comparison.metric == family.metrics[index % family.metrics.len()]
+            && comparison.endpoint_tick == family.endpoint_tick
+            && comparison.matched_seeds == family.matched_seeds
+            && comparison.plan_digest == family.plan_digest
+            && comparison.status_generation == family.status_generation
+            && comparison.descriptive_only == descriptive
+            && comparison_is_bounded(comparison)
+            && comparison_explanation_is_bounded(&comparison.underpowered_reason)
+            && comparison_explanation_is_bounded(&comparison.undefined_effect_reason)
+            && (comparison.standardized_effect.is_none()
+                == comparison.undefined_effect_reason.is_some())
+            && (descriptive
+                || (comparison.ci_95.is_some()
+                    && comparison.p_value.is_some()
+                    && comparison.adjusted_p_value.is_some()))
+    }) {
+        return false;
+    }
+    descriptive || comparison_family_adjustment_is_valid(family)
+}
+
+fn comparison_family_adjustment_is_valid(family: &LabComparisonFamily) -> bool {
+    // Check the reported joint correction using only already reported p-values;
+    // all raw inference remains the application service's responsibility.
+    let mut ranked = family.comparisons.iter().filter_map(|row| {
+        row.p_value.map(|p| (p, row.adjusted_p_value))
+    }).collect::<Vec<_>>();
+    if ranked.len() != family.comparisons.len() {
+        return false;
+    }
+    let Ok(count) = u32::try_from(ranked.len()) else {
+        return false;
+    };
+    ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut adjusted = 1.0_f64;
+    for (index, (p, observed)) in ranked.iter().enumerate().rev() {
+        let (Ok(rank), Some(observed)) = (u32::try_from(index + 1), observed) else {
+            return false;
+        };
+        adjusted = adjusted.min(f64::from(count) * p / f64::from(rank));
+        if (observed - adjusted).abs() > 8.0 * f64::EPSILON {
+            return false;
+        }
+    }
+    true
+}
+
+fn comparison_family_row_lines(comparison: &LabComparison) -> Vec<String> {
+    let optional = |value: Option<f64>| {
+        value.map_or_else(|| "unavailable".into(), |value| format!("{value:.6}"))
+    };
+    let mut lines = vec![
+        format!(
+            "{} · {}: challenger − baseline {:.6} {} · 95% CI {}.",
+            comparison.challenger_variant, comparison.metric.label(),
+            comparison.mean_difference, comparison.metric.unit(),
+            comparison.ci_95.map_or_else(
+                || "unavailable".into(),
+                |(low, high)| format!("[{low:.6}, {high:.6}]"),
+            ),
+        ),
+        format!(
+            "p {} · joint adjusted p {} · paired Cohen's d_z {}.",
+            optional(comparison.p_value), optional(comparison.adjusted_p_value),
+            optional(comparison.standardized_effect),
+        ),
+    ];
+    if let Some(reason) = &comparison.underpowered_reason {
+        lines.push(format!("Interpretation limit: {reason}."));
+    }
+    if let Some(reason) = &comparison.undefined_effect_reason {
+        lines.push(format!("Undefined standardized effect: {reason}."));
+    }
     lines
 }
 
@@ -7488,6 +7922,339 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn family_comparison_fixture(
+        challengers: usize,
+        metrics: &[LabMetric],
+        seeds: &[u64],
+    ) -> LabComparisonFamily {
+        let descriptive = seeds.len() == 1;
+        let mut comparisons = Vec::new();
+        let challenger_variants = (1..=challengers)
+            .map(|index| format!("arm-{index:02}"))
+            .collect::<Vec<_>>();
+        for challenger in &challenger_variants {
+            for metric in metrics {
+                let mut row = comparison(challenger);
+                row.metric = *metric;
+                row.matched_seeds = seeds.to_vec();
+                row.mean_difference = f64::from(u32::try_from(comparisons.len() + 1).unwrap());
+                row.descriptive_only = descriptive;
+                if !descriptive {
+                    row.ci_95 = Some((row.mean_difference - 0.5, row.mean_difference + 0.5));
+                    row.standardized_effect = Some(1.25);
+                    row.p_value = Some(0.5);
+                    row.adjusted_p_value = Some(0.5);
+                    row.undefined_effect_reason = None;
+                    row.underpowered_reason = (seeds.len() < 10).then(|| "small cohort".into());
+                }
+                comparisons.push(row);
+            }
+        }
+        LabComparisonFamily {
+            schema_version: 1,
+            experiment_id: "actual-batch".into(),
+            baseline_variant: "arm-00".into(),
+            challenger_variants,
+            metrics: metrics.to_vec(),
+            endpoint_tick: 2,
+            matched_seeds: seeds.to_vec(),
+            plan_digest: "recorded-plan".into(),
+            status_generation: 9,
+            correction: "benjamini_hochberg".into(),
+            alpha: 0.05,
+            alternative: "two_sided".into(),
+            bootstrap_iterations: 2_000,
+            permutation_iterations: 4_000,
+            resampling_seed: 0x7453,
+            recommended_pairs: 10,
+            inference: (!descriptive).then(|| LabComparisonInference {
+                p_value_procedure: if seeds.len() <= 12 {
+                    "paired_sign_flip_exact"
+                } else {
+                    "paired_sign_flip_monte_carlo"
+                }.into(),
+                sign_assignments_evaluated: if seeds.len() <= 12 {
+                    1_usize << seeds.len()
+                } else {
+                    4_000
+                },
+                confidence_interval_procedure: "percentile_bootstrap".into(),
+            }),
+            comparisons,
+        }
+    }
+
+    fn family_comparison_state(variants: usize, seeds: usize) -> LabWorkflows {
+        let mut state = LabWorkflows::default();
+        state.synchronize(HostSessionId::new(1), LabPanel::Experiments);
+        state.selected_experiment = Some("actual-batch".into());
+        let mut observed = batch(variants);
+        observed.summary.total_runs = variants * seeds;
+        observed.summary.completed_runs = variants * seeds;
+        for row in &mut observed.variants {
+            row.total_runs = seeds;
+            row.completed_runs = seeds;
+        }
+        state.accept_batch(observed);
+        state
+    }
+
+    #[test]
+    fn comparison_family_request_includes_every_other_admitted_arm_without_truncation() {
+        let mut state = family_comparison_state(8, 3);
+        state.dispatch(LabAction::Baseline("arm-03".into()));
+        state.dispatch(LabAction::Metric(LabMetric::TotalFood));
+        let LabWorkflowRequest::CompareFamily {
+            baseline_variant, challenger_variants, metrics, ..
+        } = state.comparison_family_request(false).unwrap() else {
+            panic!("the whole-experiment request has its own protocol variant");
+        };
+        assert_eq!(baseline_variant, "arm-03");
+        assert_eq!(challenger_variants, [
+            "arm-00", "arm-01", "arm-02", "arm-04", "arm-05", "arm-06", "arm-07",
+        ]);
+        assert_eq!(metrics, [LabMetric::TotalFood]);
+        let complete = state.comparison_family_request(true).unwrap();
+        state.dispatch(LabAction::Challenger("arm-07".into()));
+        assert_eq!(state.comparison_family_request(true), Some(complete.clone()));
+        assert!(matches!(complete,
+            LabWorkflowRequest::CompareFamily { metrics, .. } if metrics == LabMetric::ALL
+        ));
+        for count in [1, 9, LAB_MAX_VARIANTS] {
+            let state = family_comparison_state(count, 1);
+            assert!(state.comparison_family_request(true).is_none(),
+                "{count} arms cannot be silently narrowed to a supported family");
+        }
+        let mut incomplete = family_comparison_state(3, 3);
+        let observed = incomplete.batch.as_mut().unwrap();
+        observed.variants[2].completed_runs -= 1;
+        observed.summary.completed_runs -= 1;
+        assert!(incomplete.comparison_family_request(false).is_none());
+        incomplete.dispatch(LabAction::CompareFamily { all_metrics: false });
+        assert!(incomplete.notice.as_deref().unwrap().contains("No arms are silently omitted"));
+        let mut foreign = family_comparison_state(3, 3);
+        foreign.selected_experiment = Some("another-batch".into());
+        assert!(foreign.comparison_family_request(true).is_none());
+    }
+
+    type FamilyMutation = (&'static str, fn(&mut LabComparisonFamily));
+
+    fn assert_family_mutations_are_refused(mutations: &[FamilyMutation]) {
+        let exact = family_comparison_fixture(2, &LabMetric::ALL, &[7, 11, 13]);
+        let mut state = family_comparison_state(3, 3);
+        let request = state.comparison_family_request(true).unwrap();
+        for (reason, mutate) in mutations {
+            deliver(&mut state, request.clone(),
+                LabWorkflowResponse::ComparisonFamily(exact.clone()));
+            assert_eq!(state.comparison_family.as_ref(), Some(&exact));
+            let mut changed = exact.clone();
+            mutate(&mut changed);
+            deliver(&mut state, request.clone(), LabWorkflowResponse::ComparisonFamily(changed));
+            assert!(state.comparison_family.is_none(), "accepted {reason}");
+            assert_eq!(state.comparison_family_offset, 0);
+            assert!(state.notice.as_deref().unwrap().contains("did not match"));
+        }
+    }
+
+    #[test]
+    fn comparison_family_refuses_partial_reordered_or_foreign_evidence() {
+        assert_family_mutations_are_refused(&[
+            ("missing cell", |f| { f.comparisons.pop(); }),
+            ("extra cell", |f| { f.comparisons.push(f.comparisons[0].clone()); }),
+            ("reordered cells", |f| f.comparisons.swap(0, 1)),
+            ("duplicate cell", |f| f.comparisons[1] = f.comparisons[0].clone()),
+            ("dropped challenger", |f| { f.challenger_variants.pop(); }),
+            ("reordered challengers", |f| f.challenger_variants.swap(0, 1)),
+            ("different endpoint order", |f| f.metrics.swap(0, 1)),
+            ("foreign baseline", |f| f.baseline_variant = "arm-02".into()),
+            ("foreign experiment", |f| f.experiment_id = "other-batch".into()),
+            ("foreign plan", |f| f.plan_digest = "other-plan".into()),
+            ("stale generation", |f| f.status_generation -= 1),
+            ("row plan", |f| f.comparisons[0].plan_digest = "other-plan".into()),
+            ("row generation", |f| f.comparisons[0].status_generation += 1),
+            ("different row endpoint", |f| f.comparisons[0].endpoint_tick += 1),
+            ("different row seeds", |f| f.comparisons[0].matched_seeds[1] = 12),
+            ("duplicate seed", |f| f.matched_seeds[1] = f.matched_seeds[0]),
+            ("schema change", |f| f.schema_version += 1),
+        ]);
+    }
+
+    #[test]
+    fn comparison_family_refuses_incomplete_inference_and_invalid_numeric_evidence() {
+        assert_family_mutations_are_refused(&[
+            ("nonfinite estimate", |f| f.comparisons[0].mean_difference = f64::NAN),
+            ("reversed interval", |f| f.comparisons[0].ci_95 = Some((2.0, 1.0))),
+            ("infinite effect", |f| f.comparisons[0].standardized_effect = Some(f64::INFINITY)),
+            ("missing effect explanation", |f| f.comparisons[0].standardized_effect = None),
+            ("missing interval", |f| f.comparisons[0].ci_95 = None),
+            ("missing raw p", |f| f.comparisons[0].p_value = None),
+            ("missing adjusted p", |f| f.comparisons[0].adjusted_p_value = None),
+            ("out-of-range p", |f| f.comparisons[0].p_value = Some(1.01)),
+            ("false descriptive flag", |f| f.comparisons[0].descriptive_only = true),
+            ("missing procedures", |f| f.inference = None),
+            ("wrong assignment count", |f| f.inference.as_mut().unwrap().sign_assignments_evaluated = 4),
+            ("wrong interval procedure", |f| f.inference.as_mut().unwrap().confidence_interval_procedure = "unobserved".into()),
+            ("wrong correction", |f| f.correction = "none".into()),
+            ("invalid alpha", |f| f.alpha = 0.0),
+            ("invalid bootstrap budget", |f| f.bootstrap_iterations = 0),
+            ("terminal controls in reason", |f| f.comparisons[0].underpowered_reason = Some("\u{1b}[2J".into())),
+        ]);
+    }
+
+    #[test]
+    fn comparison_family_checks_joint_adjustment_and_actual_resampling_procedures() {
+        let mut family = family_comparison_fixture(2, &[LabMetric::AliveAgents], &[7, 11, 13]);
+        family.comparisons[0].p_value = Some(0.01);
+        family.comparisons[0].adjusted_p_value = Some(0.02);
+        assert!(comparison_family_is_bounded(&family));
+        family.comparisons[0].adjusted_p_value = Some(0.01);
+        assert!(!comparison_family_is_bounded(&family),
+            "an isolated pair's adjustment is not the joint two-comparison adjustment");
+        family.comparisons[0].adjusted_p_value = Some(0.02 + 2.0 * f64::EPSILON);
+        assert!(comparison_family_is_bounded(&family));
+        family.inference.as_mut().unwrap().p_value_procedure =
+            "paired_sign_flip_monte_carlo".into();
+        assert!(!comparison_family_is_bounded(&family));
+
+        let seeds = (0..13).collect::<Vec<u64>>();
+        let mut monte_carlo = family_comparison_fixture(2, &[LabMetric::AliveAgents], &seeds);
+        assert!(comparison_family_is_bounded(&monte_carlo));
+        monte_carlo.permutation_iterations += 1;
+        assert!(!comparison_family_is_bounded(&monte_carlo));
+        monte_carlo.inference.as_mut().unwrap().sign_assignments_evaluated += 1;
+        assert!(comparison_family_is_bounded(&monte_carlo));
+
+        let mut descriptive = family_comparison_fixture(2, &[LabMetric::TotalFood], &[u64::MAX]);
+        assert!(comparison_family_is_bounded(&descriptive));
+        descriptive.comparisons[0].p_value = Some(0.5);
+        assert!(!comparison_family_is_bounded(&descriptive));
+        descriptive.comparisons[0].p_value = None;
+        descriptive.inference = family.inference.clone();
+        assert!(!comparison_family_is_bounded(&descriptive));
+    }
+
+    #[test]
+    fn comparison_family_pages_show_every_cell_without_another_read_or_analysis() {
+        let mut state = family_comparison_state(8, 3);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        state.submit = Some(Arc::new(move |_| {
+            observed.fetch_add(1, AtomicOrdering::SeqCst);
+            Err("paging must not submit work".into())
+        }));
+        let family = family_comparison_fixture(7, &LabMetric::ALL, &[7, 11, u64::MAX]);
+        let request = state.comparison_family_request(true).unwrap();
+        deliver(&mut state, request, LabWorkflowResponse::ComparisonFamily(family.clone()));
+        let context = state.context;
+        let baseline = state.baseline.clone();
+        let challenger = state.challenger.clone();
+        let metric = state.metric;
+        let mut seen = std::collections::BTreeSet::new();
+        for offset in (0..family.comparisons.len()).step_by(COMPARISONS_PER_PAGE) {
+            state.dispatch(LabAction::ComparisonFamilyPage(offset));
+            let lines = state.comparison_family_lines();
+            assert!(lines.len() <= 11 + 4 * COMPARISONS_PER_PAGE);
+            assert!(lines.iter().any(|line| line.contains("all 56 comparisons")));
+            assert!(lines.iter().any(|line| line.contains(&u64::MAX.to_string())));
+            let cells = lines.iter().filter(|line| line.starts_with("arm-")).collect::<Vec<_>>();
+            assert_eq!(cells.len(), COMPARISONS_PER_PAGE);
+            for cell in cells {
+                assert!(seen.insert(cell.clone()), "a page repeated a matrix cell");
+            }
+            assert_eq!(state.context, context);
+            assert!(!state.is_busy());
+            assert_eq!(state.comparison_family.as_ref(), Some(&family));
+        }
+        assert_eq!(seen.len(), family.comparisons.len());
+        state.dispatch(LabAction::ComparisonFamilyPage(usize::MAX));
+        assert_eq!(state.comparison_family_offset, 48);
+        state.dispatch(LabAction::ClearComparisonFamily);
+        assert!(state.comparison_family.is_none());
+        assert_eq!(state.comparison_family_offset, 0);
+        assert_eq!((state.baseline.clone(), state.challenger.clone(), state.metric),
+            (baseline, challenger, metric));
+        assert_eq!(state.context, context);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn comparison_family_keeps_same_generation_refresh_but_rejects_changed_scope_or_source() {
+        let family = family_comparison_fixture(2, &LabMetric::ALL, &[7, 11, 13]);
+        let actions = [
+            LabAction::Baseline("arm-01".into()),
+            LabAction::Challenger("arm-02".into()),
+            LabAction::Metric(LabMetric::TotalFood),
+            LabAction::AllExperiments,
+            LabAction::CancelRequest,
+        ];
+        for action in actions {
+            let mut state = family_comparison_state(3, 3);
+            let request = state.comparison_family_request(true).unwrap();
+            deliver(&mut state, request, LabWorkflowResponse::ComparisonFamily(family.clone()));
+            state.dispatch(LabAction::ComparisonFamilyPage(COMPARISONS_PER_PAGE));
+            let unchanged = state.batch.as_ref().unwrap().clone();
+            state.accept_batch(unchanged);
+            assert_eq!(state.comparison_family.as_ref(), Some(&family));
+            assert_eq!(state.comparison_family_offset, COMPARISONS_PER_PAGE);
+            state.dispatch(action);
+            assert!(state.comparison_family.is_none());
+            assert_eq!(state.comparison_family_offset, 0);
+        }
+        for change_source in [false, true] {
+            let mut state = family_comparison_state(3, 3);
+            let request = state.comparison_family_request(true).unwrap();
+            deliver(&mut state, request, LabWorkflowResponse::ComparisonFamily(family.clone()));
+            if change_source {
+                state.synchronize(HostSessionId::new(2), LabPanel::Experiments);
+            } else {
+                let mut changed = state.batch.as_ref().unwrap().clone();
+                changed.generation += 1;
+                state.accept_batch(changed);
+            }
+            assert!(state.comparison_family.is_none());
+        }
+    }
+
+    #[test]
+    fn comparison_family_changed_scope_retains_one_worker_and_discards_late_matrix() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&calls);
+        let (started, observed_start) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        let mut state = family_comparison_state(3, 1);
+        state.submit = Some(Arc::new(move |request| {
+            let LabWorkflowRequest::CompareFamily { metrics, .. } = request else {
+                panic!("only a complete family request is expected");
+            };
+            observed_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            started.send(metrics.clone()).unwrap();
+            released.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(LabWorkflowResponse::ComparisonFamily(
+                family_comparison_fixture(2, &metrics, &[7]),
+            ))
+        }));
+        state.dispatch(LabAction::CompareFamily { all_metrics: true });
+        assert_eq!(observed_start.recv_timeout(Duration::from_secs(5)).unwrap(), LabMetric::ALL);
+        state.dispatch(LabAction::Metric(LabMetric::TotalFood));
+        state.dispatch(LabAction::CompareFamily { all_metrics: false });
+        assert!(state.is_busy());
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        release.send(()).unwrap();
+        drain_worker(&mut state);
+        assert!(state.comparison_family.is_none());
+        assert!(state.notice.as_deref().unwrap().contains("discarded"));
+
+        state.dispatch(LabAction::CompareFamily { all_metrics: false });
+        assert_eq!(observed_start.recv_timeout(Duration::from_secs(5)).unwrap(),
+            [LabMetric::TotalFood]);
+        release.send(()).unwrap();
+        drain_worker(&mut state);
+        assert_eq!(state.comparison_family.as_ref().unwrap().metrics, [LabMetric::TotalFood]);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        assert!(state.comparison_family_lines().iter().any(|line| line.contains("Descriptive only")));
     }
 
     #[test]

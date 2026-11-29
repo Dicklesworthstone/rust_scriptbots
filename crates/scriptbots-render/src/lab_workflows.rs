@@ -5,7 +5,7 @@
 
 use super::*;
 use scriptbots_runtime::lab_workflows::{
-    LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
+    COMPARISONS_PER_PAGE, LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
     LabArtifactExportState, LabBranchCreationState, LabBranchTreatment, LabCheckpointSaveState,
     LabCheckpointView, LabExperimentCapabilities, LabExperimentCreationState, LabExperimentDesign,
     LabExperimentTreatment, LabMetric, LabPanel, VARIANTS_PER_PAGE, artifact_export_lines,
@@ -1528,6 +1528,51 @@ impl SimulationView {
             let Some(batch) = &state.batch else {
                 return panel.child("Loading selected experiment…");
             };
+            if let Some(family) = &state.comparison_family {
+                return panel
+                    .child(self.lab_button(
+                        "lab-family-back".into(),
+                        "Back to comparison setup".into(),
+                        LabAction::ClearComparisonFamily,
+                        true,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("lab-family-report")
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(state.comparison_family_lines().into_iter().map(|line| {
+                                div().text_xs().child(line)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.lab_button(
+                                "lab-family-prev".into(),
+                                "Previous comparison rows".into(),
+                                LabAction::ComparisonFamilyPage(
+                                    state.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+                                ),
+                                state.comparison_family_offset > 0,
+                                cx,
+                            ))
+                            .child(self.lab_button(
+                                "lab-family-next".into(),
+                                "Next comparison rows".into(),
+                                LabAction::ComparisonFamilyPage(
+                                    state.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+                                ),
+                                state.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE)
+                                    < family.comparisons.len(),
+                                cx,
+                            )),
+                    );
+            }
             let summary = &batch.summary;
             panel = panel
                 .child(div().text_sm().child(format!(
@@ -1709,6 +1754,23 @@ impl SimulationView {
                     format!("Compare verified {} endpoints", state.metric.label()),
                     LabAction::Compare,
                     idle && state.comparison_request().is_some(),
+                    cx,
+                ))
+                .child(div().text_xs().child(
+                    "Compare every other arm with this baseline in one jointly corrected family (up to seven challengers).",
+                ))
+                .child(self.lab_button(
+                    "lab-family-selected-metric".into(),
+                    format!("Compare all arms: {}", state.metric.label()),
+                    LabAction::CompareFamily { all_metrics: false },
+                    idle && state.comparison_family_request(false).is_some(),
+                    cx,
+                ))
+                .child(self.lab_button(
+                    "lab-family-all-metrics".into(),
+                    "Compare all arms and all endpoints".into(),
+                    LabAction::CompareFamily { all_metrics: true },
+                    idle && state.comparison_family_request(true).is_some(),
                     cx,
                 ));
             if let Some(comparison) = &state.comparison {
