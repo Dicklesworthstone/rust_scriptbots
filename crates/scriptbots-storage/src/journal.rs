@@ -3146,13 +3146,37 @@ enum CommandAuthorityLookupKey {
         command_id: CommandId,
         envelope_digest: [u8; blake3::OUT_LEN],
         policy: CommandClaimPolicy,
+        shutdown: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandAuthorityLookupClass {
+    Status,
+    Submit,
+    Shutdown,
+}
+
+impl CommandAuthorityLookupKey {
+    const fn class(self) -> CommandAuthorityLookupClass {
+        match self {
+            Self::Status(_) => CommandAuthorityLookupClass::Status,
+            Self::Submit {
+                shutdown: false, ..
+            } => CommandAuthorityLookupClass::Submit,
+            Self::Submit { shutdown: true, .. } => CommandAuthorityLookupClass::Shutdown,
+        }
+    }
 }
 
 struct StorageCommandAuthorityReader {
     session_id: HostSessionId,
     tx: xchan::Sender<StorageCommand>,
+    /// Existing journal capacity reported when the shared byte budget refuses a claim.
     capacity: usize,
+    status_capacity: usize,
+    submit_capacity: usize,
+    shutdown_capacity: usize,
     timeout: Duration,
     max_envelope_bytes: usize,
     inflight_bytes: Arc<AtomicUsize>,
@@ -3170,17 +3194,29 @@ impl StorageCommandAuthorityReader {
         inflight_bytes: Arc<AtomicUsize>,
         max_inflight_bytes: usize,
     ) -> Self {
+        // HostCore orders cache-miss submissions through one pending authority claim.
+        // Shutdown may cancel that claim without consuming its retained worker reply,
+        // so it needs its own slot as well. Abandoned reads cannot borrow either slot.
+        // The default aggregate remains unchanged; smaller journal lanes retain at
+        // most three authority requests, within the existing storage command bound.
+        let submit_capacity = 1;
+        let shutdown_capacity = 1;
+        let pending_capacity = capacity.max(submit_capacity + shutdown_capacity + 1);
+        let status_capacity = pending_capacity - submit_capacity - shutdown_capacity;
         Self {
             session_id,
             tx,
             capacity,
+            status_capacity,
+            submit_capacity,
+            shutdown_capacity,
             timeout,
             max_envelope_bytes: max_envelope_bytes
                 .min(max_inflight_bytes / 2)
                 .min(MAX_COMMAND_ENVELOPE_BYTES),
             inflight_bytes,
             max_inflight_bytes,
-            pending: Mutex::new(HashMap::with_capacity(capacity)),
+            pending: Mutex::new(HashMap::with_capacity(pending_capacity)),
         }
     }
 
@@ -3235,9 +3271,16 @@ impl StorageCommandAuthorityReader {
         // Polling another key's one-shot reply here would consume its ready authority truth.
         // Only the exact-key branch above may observe that outcome; this sweep expires deadlines.
         pending.retain(|_, existing| existing.requested_at.elapsed() < self.timeout);
-        if pending.len() >= self.capacity {
+        let class = key.class();
+        let capacity = match class {
+            CommandAuthorityLookupClass::Status => self.status_capacity,
+            CommandAuthorityLookupClass::Submit => self.submit_capacity,
+            CommandAuthorityLookupClass::Shutdown => self.shutdown_capacity,
+        };
+        let occupied = pending.keys().filter(|key| key.class() == class).count();
+        if occupied >= capacity {
             return CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity {
-                capacity: self.capacity,
+                capacity,
             });
         }
         let (request, permit) = match build_request() {
@@ -3288,6 +3331,7 @@ impl CommandAuthorityReader for StorageCommandAuthorityReader {
                 command_id: envelope.command_id,
                 envelope_digest,
                 policy,
+                shutdown: matches!(envelope.command, HostCommand::Shutdown),
             },
             envelope.command_id,
             || {
@@ -5201,6 +5245,442 @@ mod tests {
             reader.resolve_status(first_id),
             CommandAuthorityLookup::Collision
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one bounded-lane matrix retains distinct ready read outcomes while real step, flush and shutdown envelopes obtain authority"
+    )]
+    fn command_authority_abandoned_status_replies_cannot_starve_control_claims() {
+        for configured_capacity in [1, 2, DEFAULT_COMMAND_CAPACITY] {
+            let session_id = HostSessionId::new(0x40c);
+            let (worker_tx, worker_rx) = xchan::bounded(DEFAULT_COMMAND_CAPACITY);
+            let inflight_bytes = Arc::new(AtomicUsize::new(0));
+            let reader = StorageCommandAuthorityReader::new(
+                session_id,
+                worker_tx,
+                configured_capacity,
+                Duration::from_secs(60),
+                1_024,
+                Arc::clone(&inflight_bytes),
+                4_096,
+            );
+            let aggregate_capacity = configured_capacity.max(3);
+            let status_capacity = aggregate_capacity - 2;
+            assert!(aggregate_capacity <= DEFAULT_COMMAND_CAPACITY);
+            let mut retained = Vec::new();
+            for index in 0..status_capacity {
+                let sequence = u64::try_from(index).expect("bounded status index") + 1;
+                let command_id = CommandId::new(u128::from(sequence));
+                assert_eq!(
+                    reader.resolve_status(command_id),
+                    CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Pending)
+                );
+                let reply = match worker_rx.try_recv().expect("status reaches worker") {
+                    StorageCommand::ResolveCommandAuthority {
+                        command_id: observed,
+                        request: CommandAuthorityRequest::Status { .. },
+                        reply,
+                        permit: None,
+                        ..
+                    } => {
+                        assert_eq!(observed, command_id);
+                        reply
+                    }
+                    other => panic!("unexpected storage command: {other:?}"),
+                };
+                let outcome = CommandAuthorityLookup::Found(
+                    scriptbots_runtime::JournaledCommandAuthority::try_new(
+                        command_id,
+                        *blake3::hash(&sequence.to_le_bytes()).as_bytes(),
+                        Some(AdmissionSequence::new(sequence)),
+                        ApplicationState::Applied(applied()),
+                        JournalState::Durable,
+                    )
+                    .expect("distinct committed command authority"),
+                );
+                reply.try_send(outcome.clone()).expect("ready status reply");
+                retained.push((command_id, outcome));
+            }
+            let extra_status = CommandId::new(0x400);
+            assert_eq!(
+                reader.resolve_status(extra_status),
+                CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity {
+                    capacity: status_capacity,
+                })
+            );
+
+            for (sequence, command) in [
+                (0x500_u64, HostCommand::Step),
+                (0x501, HostCommand::FlushPersistence),
+                (0x502, HostCommand::Shutdown),
+            ] {
+                let envelope = CommandEnvelope::new(CommandId::new(u128::from(sequence)), command);
+                let digest = *blake3::hash(&sequence.to_le_bytes()).as_bytes();
+                assert_eq!(
+                    reader.resolve_for_submit(
+                        &envelope,
+                        digest,
+                        CommandClaimPolicy::ReserveIfAbsent,
+                    ),
+                    CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Pending),
+                    "abandoned completed reads must not occupy the mutation authority slot"
+                );
+                assert_eq!(
+                    reader.resolve_for_submit(
+                        &envelope,
+                        digest,
+                        CommandClaimPolicy::ReserveIfAbsent,
+                    ),
+                    CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Pending),
+                    "an exact retry reuses its original worker request"
+                );
+                let (reply, permit) = match worker_rx.try_recv().expect("claim reaches worker") {
+                    StorageCommand::ResolveCommandAuthority {
+                        command_id,
+                        request:
+                            CommandAuthorityRequest::Submit {
+                                envelope_postcard_hex,
+                                policy,
+                                ..
+                            },
+                        reply,
+                        permit: Some(permit),
+                        ..
+                    } => {
+                        assert_eq!(command_id, envelope.command_id);
+                        assert_eq!(policy, CommandClaimPolicy::ReserveIfAbsent);
+                        assert_eq!(
+                            decode_command_envelope_postcard_hex(
+                                "isolated authority claim",
+                                &envelope_postcard_hex,
+                            )
+                            .expect("decode actual submitted envelope"),
+                            envelope
+                        );
+                        (reply, permit)
+                    }
+                    other => panic!("unexpected storage command: {other:?}"),
+                };
+                assert!(matches!(
+                    worker_rx.try_recv(),
+                    Err(xchan::TryRecvError::Empty)
+                ));
+                assert_eq!(reader.pending.lock().unwrap().len(), status_capacity + 1);
+                reply
+                    .try_send(CommandAuthorityLookup::Claimed)
+                    .expect("worker resolves exact claim");
+                drop(permit);
+                assert_eq!(
+                    reader.resolve_for_submit(
+                        &envelope,
+                        digest,
+                        CommandClaimPolicy::ReserveIfAbsent,
+                    ),
+                    CommandAuthorityLookup::Claimed
+                );
+                assert_eq!(inflight_bytes.load(Ordering::SeqCst), 0);
+                assert_eq!(reader.pending.lock().unwrap().len(), status_capacity);
+                assert_eq!(
+                    reader.resolve_status(extra_status),
+                    CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity {
+                        capacity: status_capacity,
+                    }),
+                    "the reserved mutation slot is never borrowed by more retained reads"
+                );
+            }
+
+            for (command_id, outcome) in retained {
+                assert_eq!(reader.resolve_status(command_id), outcome);
+            }
+            assert!(reader.pending.lock().unwrap().is_empty());
+            assert!(matches!(
+                worker_rx.try_recv(),
+                Err(xchan::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one reverse-pressure regression proves independent status admission and exact claim identity under both lane bounds"
+    )]
+    fn command_authority_pending_claim_preserves_status_capacity_and_exact_key() {
+        let (worker_tx, worker_rx) = xchan::bounded(2);
+        let inflight_bytes = Arc::new(AtomicUsize::new(0));
+        let reader = StorageCommandAuthorityReader::new(
+            HostSessionId::new(0x40d),
+            worker_tx,
+            1,
+            Duration::from_secs(60),
+            1_024,
+            Arc::clone(&inflight_bytes),
+            4_096,
+        );
+        let envelope = CommandEnvelope::new(CommandId::new(1), HostCommand::Pause);
+        let digest = [1; blake3::OUT_LEN];
+        assert_eq!(
+            reader.resolve_for_submit(&envelope, digest, CommandClaimPolicy::ReserveIfAbsent),
+            CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Pending)
+        );
+        let (claim_reply, permit) = match worker_rx.try_recv().expect("first claim reaches worker")
+        {
+            StorageCommand::ResolveCommandAuthority {
+                command_id,
+                reply,
+                permit: Some(permit),
+                ..
+            } => {
+                assert_eq!(command_id, envelope.command_id);
+                (reply, permit)
+            }
+            other => panic!("unexpected storage command: {other:?}"),
+        };
+        let status_id = CommandId::new(2);
+        assert_eq!(
+            reader.resolve_status(status_id),
+            CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Pending),
+            "a pending mutation cannot borrow the independent status slot"
+        );
+        let status_reply = match worker_rx.try_recv().expect("status reaches worker") {
+            StorageCommand::ResolveCommandAuthority {
+                command_id,
+                request: CommandAuthorityRequest::Status { .. },
+                reply,
+                permit: None,
+                ..
+            } => {
+                assert_eq!(command_id, status_id);
+                reply
+            }
+            other => panic!("unexpected storage command: {other:?}"),
+        };
+        claim_reply
+            .try_send(CommandAuthorityLookup::Claimed)
+            .expect("ready exact claim");
+        status_reply
+            .try_send(CommandAuthorityLookup::Absent)
+            .expect("ready exact status");
+        let charged_bytes = inflight_bytes.load(Ordering::SeqCst);
+        assert!(charged_bytes > 0);
+        for (candidate, candidate_digest, policy) in [
+            (
+                envelope.clone(),
+                [2; blake3::OUT_LEN],
+                CommandClaimPolicy::ReserveIfAbsent,
+            ),
+            (envelope.clone(), digest, CommandClaimPolicy::CompareOnly),
+            (
+                CommandEnvelope::new(CommandId::new(3), HostCommand::SetSpeed(2.0)),
+                [3; blake3::OUT_LEN],
+                CommandClaimPolicy::ReserveIfAbsent,
+            ),
+        ] {
+            assert_eq!(
+                reader.resolve_for_submit(&candidate, candidate_digest, policy),
+                CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity {
+                    capacity: 1
+                }),
+                "another ID, digest or policy cannot consume the ready exact claim"
+            );
+            assert_eq!(inflight_bytes.load(Ordering::SeqCst), charged_bytes);
+        }
+        assert_eq!(
+            reader.resolve_status(CommandId::new(4)),
+            CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity { capacity: 1 })
+        );
+        assert_eq!(reader.pending.lock().unwrap().len(), 2);
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Err(xchan::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            reader.resolve_status(status_id),
+            CommandAuthorityLookup::Absent
+        );
+        assert_eq!(
+            reader.resolve_for_submit(&envelope, digest, CommandClaimPolicy::ReserveIfAbsent),
+            CommandAuthorityLookup::Claimed
+        );
+        drop(permit);
+        assert_eq!(inflight_bytes.load(Ordering::SeqCst), 0);
+        assert!(reader.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "actual HostCore cancellation must retain an abandoned claim and read while admitting and committing exactly one ordered shutdown"
+    )]
+    fn command_authority_shutdown_has_capacity_after_owner_cancels_a_pending_claim() {
+        use scriptbots_runtime::{HostLifecycle, HostPort, ManualHostDriver};
+
+        for claim_ready_before_cancel in [false, true] {
+            let session_id = HostSessionId::new(0x40e);
+            let options = StorageJournalOptions {
+                admission_capacity: 1,
+                ..StorageJournalOptions::default()
+            };
+            let (worker_tx, worker_rx) = xchan::bounded(DEFAULT_COMMAND_CAPACITY);
+            let (receipt_tx, receipt_rx) = xchan::bounded(options.admission_capacity);
+            let publisher =
+                JournalReaderPublisher::new(session_id, JournalReaderBackend::Memory, options);
+            let journal = StorageJournalPort::new(
+                worker_tx,
+                Arc::new(Mutex::new(AdmissionState { open: true })),
+                Arc::new(JournalSessionShared::new(options.admission_capacity)),
+                receipt_rx,
+                &publisher,
+                options,
+                ShutdownCommitRequirement::CommittedVolatile,
+            );
+            let authority = journal.command_authority_reader(session_id).unwrap();
+            let mut core = HostCore::with_journal(
+                session_id,
+                timeout_test_world(),
+                timeout_host_options(),
+                Box::new(journal),
+            )
+            .expect("owner backed by the actual storage journal port");
+            let mut port = core.local_port();
+            let before = core.scientific_digest_v1().unwrap();
+
+            let status_id = CommandId::new(9);
+            assert!(matches!(
+                port.command_status(status_id),
+                Err(HostAccessError::CommandAuthorityLookup {
+                    failure: CommandAuthorityLookupFailure::Pending,
+                    ..
+                })
+            ));
+            let status_reply = match worker_rx.try_recv().expect("status request") {
+                StorageCommand::ResolveCommandAuthority {
+                    request: CommandAuthorityRequest::Status { .. },
+                    reply,
+                    ..
+                } => reply,
+                other => panic!("unexpected storage command: {other:?}"),
+            };
+            status_reply
+                .try_send(CommandAuthorityLookup::Absent)
+                .expect("ready abandoned read");
+
+            let step = CommandEnvelope::new(CommandId::new(10), HostCommand::Step);
+            assert!(matches!(
+                port.submit(step.clone()),
+                Err(HostAccessError::CommandAuthorityLookup {
+                    failure: CommandAuthorityLookupFailure::Pending,
+                    ..
+                })
+            ));
+            let (step_reply, step_permit) = match worker_rx.try_recv().expect("step claim") {
+                StorageCommand::ResolveCommandAuthority {
+                    command_id,
+                    reply,
+                    permit: Some(permit),
+                    ..
+                } => {
+                    assert_eq!(command_id, step.command_id);
+                    (reply, permit)
+                }
+                other => panic!("unexpected storage command: {other:?}"),
+            };
+            if claim_ready_before_cancel {
+                step_reply
+                    .try_send(CommandAuthorityLookup::Claimed)
+                    .expect("ready abandoned ordinary claim");
+            }
+            assert_eq!(core.pending_command_authority_id(), Some(step.command_id));
+            assert!(matches!(
+                core.request_shutdown(),
+                Err(HostAccessError::CommandAuthorityLookup {
+                    failure: CommandAuthorityLookupFailure::Pending,
+                    ..
+                })
+            ));
+            let shutdown_id = core.pending_command_authority_id().unwrap();
+            assert_ne!(shutdown_id, step.command_id);
+            let (shutdown_reply, shutdown_permit) = match worker_rx
+                .try_recv()
+                .expect("shutdown reaches its reserved slot")
+            {
+                StorageCommand::ResolveCommandAuthority {
+                    command_id,
+                    request:
+                        CommandAuthorityRequest::Submit {
+                            envelope_postcard_hex,
+                            ..
+                        },
+                    reply,
+                    permit: Some(permit),
+                    ..
+                } => {
+                    assert_eq!(command_id, shutdown_id);
+                    assert_eq!(
+                        decode_command_envelope_postcard_hex(
+                            "reserved shutdown claim",
+                            &envelope_postcard_hex,
+                        )
+                        .unwrap()
+                        .command,
+                        HostCommand::Shutdown
+                    );
+                    (reply, permit)
+                }
+                other => panic!("unexpected storage command: {other:?}"),
+            };
+            assert_eq!(
+                authority.resolve_for_submit(
+                    &CommandEnvelope::new(CommandId::new(11), HostCommand::Shutdown),
+                    [11; blake3::OUT_LEN],
+                    CommandClaimPolicy::ReserveIfAbsent,
+                ),
+                CommandAuthorityLookup::Failed(CommandAuthorityLookupFailure::Capacity {
+                    capacity: 1
+                }),
+                "the dedicated shutdown reserve is bounded too"
+            );
+            assert!(matches!(
+                port.submit(step),
+                Err(HostAccessError::CommandAuthorityLookup {
+                    failure: CommandAuthorityLookupFailure::Cancelled,
+                    ..
+                })
+            ));
+            shutdown_reply
+                .try_send(CommandAuthorityLookup::Claimed)
+                .expect("worker resolves shutdown authority");
+            drop(shutdown_permit);
+            let admitted = core.request_shutdown().expect("ordered shutdown admission");
+            assert_eq!(admitted.command_id(), shutdown_id);
+            assert_eq!(core.request_shutdown().unwrap(), admitted);
+            core.drive(ManualInstant::from_nanos(0)).unwrap();
+            let batch = admitted_journal_batch(worker_rx.try_recv().expect("shutdown journal"))
+                .expect("actual shutdown batch");
+            assert!(batch.is_applied_shutdown());
+            receipt_tx
+                .try_send(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::CommittedVolatile,
+                ))
+                .expect("worker acknowledges the shutdown batch");
+            core.drive(ManualInstant::from_nanos(1)).unwrap();
+            assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+            assert_eq!(core.world_tick(), Tick(0));
+            assert_eq!(core.scientific_digest_v1().unwrap(), before);
+            assert_eq!(
+                authority.resolve_status(status_id),
+                CommandAuthorityLookup::Absent
+            );
+            assert!(matches!(
+                worker_rx.try_recv(),
+                Err(xchan::TryRecvError::Empty)
+            ));
+            drop(step_permit);
+            drop(step_reply);
+        }
     }
 
     #[test]
