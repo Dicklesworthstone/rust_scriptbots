@@ -2,6 +2,30 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Observed behavioral coverage in real tournaments (2026-11-29):**
+[Source implementation contribution to `bd-16g.12`; native qualification pending]
+
+Real match execution now supplies the previously absent novelty-coverage axis
+from per-arm cumulative observed behavior cells. The read-only observer follows
+the configured archive space, cadence and minimum lifetime, separates entered
+arms sharing an adapter, includes candidates that do not become elites, and
+retains cells after their agents die. Disabled or unobserved coverage remains
+unavailable with an explicit qualifier.
+
+Versioned evidence carries the sampling contract and observation/cell counts
+through ratings, result rows, leaderboard disclosure and completed-match
+recovery. Inconsistent scores, grids, versions or recovered configurations refuse.
+Observer bitsets are bounded before world construction; the observer does not
+change scientific state or consume simulation RNG. Recovery envelopes advance
+to v3 and refuse old records rather than inventing missing observations.
+
+Six focused unit/integration tests are authored, including same-adapter arms,
+death retention, digest neutrality, exact cadence/lifetime, parallel results,
+missing observations and checksummed recovery corruption; the existing publication
+negative also rejects a numeric score without evidence. Native compilation,
+tests, formatting and Clippy remain unverified after execution-host loss.
+This does not establish the original tournament publication or scaling acceptance.
+
 **Complete comparison families through the control CLI (2026-11-29):**
 [Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
 

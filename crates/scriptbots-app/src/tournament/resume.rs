@@ -18,8 +18,8 @@ const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PENDING_FILES: usize = 1_024;
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = "writer.lock";
-const MANIFEST_SCHEMA: &str = "scriptbots.tournament-resume.v2";
-const COMPLETED_MATCH_SCHEMA: &str = "scriptbots.tournament-completed-match.v2";
+const MANIFEST_SCHEMA: &str = "scriptbots.tournament-resume.v3";
+const COMPLETED_MATCH_SCHEMA: &str = "scriptbots.tournament-completed-match.v3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,7 +218,7 @@ impl Journal {
                     "completed match has no committed journal manifest",
                 ));
             }
-            journal.read(*pass, plan, prepared.ticks)?;
+            journal.read(*pass, plan, prepared.ticks, prepared.config())?;
             journal.retained.insert((*pass, plan.match_id.0));
         }
         if !manifest_exists {
@@ -243,12 +243,19 @@ impl Journal {
         );
         prepared.run_with(jobs, &|plan| {
             if self.retained.contains(&(pass, plan.match_id.0)) {
-                return self.read(pass, plan, prepared.ticks);
+                return self.read(pass, plan, prepared.ticks, prepared.config());
             }
             let report =
                 super::run_match(plan, prepared.ticks, prepared.closed, prepared.config())?;
             let path = self.directory.join(pass.filename(plan.match_id.0));
-            validate_report(&report, plan, prepared.ticks, &self.config_digest, &path)?;
+            validate_report(
+                &report,
+                plan,
+                prepared.ticks,
+                prepared.config(),
+                &self.config_digest,
+                &path,
+            )?;
             let mut record = CompletedMatch {
                 schema: COMPLETED_MATCH_SCHEMA.to_owned(),
                 journal_digest: self.digest.clone(),
@@ -279,6 +286,7 @@ impl Journal {
         pass: Pass,
         plan: &MatchPlan,
         ticks: u64,
+        config: &scriptbots_core::ScriptBotsConfig,
     ) -> Result<MatchRunReport, TournamentError> {
         let path = self.directory.join(pass.filename(plan.match_id.0));
         let bytes = read_bounded(&path)?;
@@ -295,7 +303,14 @@ impl Journal {
                 "completed match identity, checksum or canonical encoding differs",
             ));
         }
-        validate_report(&record.report, plan, ticks, &self.config_digest, &path)?;
+        validate_report(
+            &record.report,
+            plan,
+            ticks,
+            config,
+            &self.config_digest,
+            &path,
+        )?;
         Ok(record.report)
     }
 
@@ -415,11 +430,31 @@ fn validate_report(
     report: &MatchRunReport,
     plan: &MatchPlan,
     ticks: u64,
+    config: &scriptbots_core::ScriptBotsConfig,
     config_digest: &str,
     path: &Path,
 ) -> Result<(), TournamentError> {
     super::validate_final_world_digest(&report.final_world_digest, ticks)
         .map_err(|reason| refusal(path, reason))?;
+    super::validate_report_behavior_coverage(report).map_err(|reason| refusal(path, reason))?;
+    if config.archive_enabled {
+        if report.behavior_coverage.len() != plan.cohort.len()
+            || report
+                .behavior_coverage
+                .values()
+                .any(|evidence| !evidence.matches_config(config))
+        {
+            return Err(refusal(
+                path,
+                "retained behavioral coverage is missing or disagrees with the configured observer",
+            ));
+        }
+    } else if !report.behavior_coverage.is_empty() {
+        return Err(refusal(
+            path,
+            "disabled behavioral coverage has retained observation evidence",
+        ));
+    }
     let outcome = &report.outcome;
     let families: BTreeSet<_> = plan.cohort.keys().collect();
     let names: BTreeSet<_> = plan.cohort.keys().map(|family| family.as_str()).collect();

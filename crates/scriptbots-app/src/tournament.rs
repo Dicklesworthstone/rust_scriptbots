@@ -99,8 +99,163 @@ pub struct FamilyOutcome {
     pub max_lineage_depth: u32,
     /// First tick on which the family had no live agents.
     pub extinct_at: Option<u64>,
-    /// Reserved for the novelty archive.
+    /// Cumulative eligible behavioral cells visited by this arm divided by the
+    /// configured grid's total cells. Unavailable when disabled or unobserved.
     pub novelty_coverage: Option<f64>,
+}
+
+/// Versioned observations supporting one arm's behavioral-coverage score.
+///
+/// Coverage counts every eligible observed cell, including cells whose agent
+/// never became the global archive's winning elite and cells visited by agents
+/// that later died. It is not a k-nearest-neighbor novelty score or an elite share.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorCoverageEvidence {
+    pub schema_version: u16,
+    pub space: scriptbots_core::BehaviorSpaceV0,
+    pub sample_interval_ticks: u64,
+    pub min_lifetime_ticks: u32,
+    pub sampled_boundaries: u64,
+    pub eligible_observations: u64,
+    pub occupied_cells: u64,
+    pub total_cells: u64,
+}
+
+impl BehaviorCoverageEvidence {
+    const SCHEMA_VERSION: u16 = 1;
+
+    fn from_config(config: &scriptbots_core::ScriptBotsConfig) -> Result<Self, String> {
+        config
+            .archive_space
+            .validate_with_cap(config.archive_max_cells)
+            .map_err(|error| format!("invalid behavioral coverage space: {error}"))?;
+        if config.archive_interval == 0 {
+            return Err("behavioral coverage sample interval must be positive".to_owned());
+        }
+        let evidence = Self {
+            schema_version: Self::SCHEMA_VERSION,
+            space: config.archive_space.clone(),
+            sample_interval_ticks: config.archive_interval,
+            min_lifetime_ticks: config.archive_min_lifetime_ticks,
+            sampled_boundaries: 0,
+            eligible_observations: 0,
+            occupied_cells: 0,
+            total_cells: config
+                .archive_space
+                .total_cells()
+                .map_err(|error| format!("behavioral coverage cell count: {error}"))?,
+        };
+        evidence.validate(0)?;
+        Ok(evidence)
+    }
+
+    /// Observed coverage; no eligible samples must not become a fabricated zero.
+    #[must_use]
+    pub fn coverage(&self) -> Option<f64> {
+        if self.eligible_observations == 0 || self.total_cells == 0 {
+            None
+        } else {
+            let occupied = u32::try_from(self.occupied_cells).ok()?;
+            let total = u32::try_from(self.total_cells).ok()?;
+            Some(f64::from(occupied) / f64::from(total))
+        }
+    }
+
+    /// Why a configured coverage measurement cannot supply a rating value.
+    #[must_use]
+    pub const fn unavailable_reason(&self) -> Option<&'static str> {
+        if self.eligible_observations == 0 {
+            Some("no eligible behavioral observations at the configured archive cadence")
+        } else {
+            None
+        }
+    }
+
+    fn matches_config(&self, config: &scriptbots_core::ScriptBotsConfig) -> bool {
+        config.archive_enabled
+            && self.space == config.archive_space
+            && self.sample_interval_ticks == config.archive_interval
+            && self.min_lifetime_ticks == config.archive_min_lifetime_ticks
+    }
+
+    fn same_sampling(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.space == other.space
+            && self.sample_interval_ticks == other.sample_interval_ticks
+            && self.min_lifetime_ticks == other.min_lifetime_ticks
+            && self.sampled_boundaries == other.sampled_boundaries
+            && self.total_cells == other.total_cells
+    }
+
+    fn validate(&self, ticks: u64) -> Result<(), String> {
+        if self.schema_version != Self::SCHEMA_VERSION
+            || self.space.version != scriptbots_core::map_elites::BEHAVIOR_SPACE_SCHEMA_VERSION_V0
+        {
+            return Err("unsupported behavioral coverage evidence or space version".to_owned());
+        }
+        self.space
+            .validate()
+            .map_err(|error| format!("invalid behavioral coverage space: {error}"))?;
+        let cells = self
+            .space
+            .total_cells()
+            .map_err(|error| format!("behavioral coverage cell count: {error}"))?;
+        if self.sample_interval_ticks == 0
+            || self.total_cells != cells
+            || self.sampled_boundaries != ticks / self.sample_interval_ticks
+            || self.occupied_cells > cells
+            || self.occupied_cells > self.eligible_observations
+            || (self.eligible_observations == 0) != (self.occupied_cells == 0)
+            || ((self.sampled_boundaries == 0 || u64::from(self.min_lifetime_ticks) > ticks)
+                && self.eligible_observations != 0)
+        {
+            return Err("behavioral coverage counters disagree with their sampling contract".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn validate_behavior_coverage(
+    evidence: Option<&BehaviorCoverageEvidence>,
+    coverage: Option<f64>,
+    ticks: u64,
+) -> Result<(), String> {
+    let expected = if let Some(evidence) = evidence {
+        evidence.validate(ticks)?;
+        evidence.coverage()
+    } else {
+        None
+    };
+    if coverage.map(f64::to_bits) != expected.map(f64::to_bits) {
+        return Err("novelty coverage does not match its behavioral observation evidence".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_report_behavior_coverage(report: &MatchRunReport) -> Result<(), String> {
+    if !report.behavior_coverage.is_empty()
+        && report
+            .behavior_coverage
+            .keys()
+            .map(BrainKind::as_str)
+            .collect::<BTreeSet<_>>()
+            != report.outcome.per_family.keys().map(String::as_str).collect()
+    {
+        return Err("behavioral coverage evidence does not cover the entered arm matrix".to_owned());
+    }
+    let reference = report.behavior_coverage.values().next();
+    for (family, outcome) in &report.outcome.per_family {
+        let evidence = report.behavior_coverage.get(&BrainKind::from(family.clone()));
+        validate_behavior_coverage(evidence, outcome.novelty_coverage, report.outcome.ticks_run)
+            .map_err(|reason| format!("arm {family}: {reason}"))?;
+        if let (Some(reference), Some(evidence)) = (reference, evidence) {
+            if !reference.same_sampling(evidence) {
+                return Err("arms disagree on behavioral coverage sampling".to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Typed per-match result.
@@ -150,6 +305,8 @@ pub enum TournamentError {
     ZeroTicks,
     #[error("cohort size must be at least 1")]
     EmptyCohort,
+    #[error("tournament behavioral coverage refused: {reason}")]
+    BehaviorCoverage { reason: String },
     #[error("family {family} is entered more than once")]
     DuplicateFamilies { family: String },
     #[error("tournament family {family:?} is unavailable: {reason}")]
@@ -830,7 +987,8 @@ mod planning_tests {
 /// Match execution and outcome computation.
 pub mod execution {
     use super::{
-        FamilyOutcome, MAX_PARALLEL_MATCH_WORKERS, MatchOutcome, MatchPlan, TournamentError,
+        BehaviorCoverageEvidence, FamilyOutcome, MAX_PARALLEL_MATCH_WORKERS, MatchOutcome,
+        MatchPlan, TournamentError,
     };
     use crate::precedence::{ConfigLayerKind, ConfigLayerStatement, resolve_config_layers};
     use scriptbots_brain::BrainKind;
@@ -857,6 +1015,168 @@ pub mod execution {
         pub initial_brain_source_scalars: BTreeMap<BrainKind, usize>,
         pub initial_genome_digests: BTreeMap<BrainKind, String>,
         pub initial_mutation_rates: BTreeMap<BrainKind, Vec<scriptbots_core::MutationRates>>,
+        /// Per-arm sampling evidence; empty only when archive observation is disabled.
+        pub behavior_coverage: BTreeMap<BrainKind, BehaviorCoverageEvidence>,
+    }
+
+    // Additional observer state is bounded per match independently of the world's
+    // retained genomes. Never allocate a cell set per agent or retain tick history.
+    const MAX_BEHAVIOR_COVERAGE_BYTES: usize = 8 * 1024 * 1024;
+
+    struct ArmBehaviorCoverage {
+        evidence: BehaviorCoverageEvidence,
+        cells: Vec<u64>,
+    }
+
+    fn coverage_refusal(reason: impl std::fmt::Display) -> TournamentError {
+        TournamentError::BehaviorCoverage {
+            reason: reason.to_string(),
+        }
+    }
+
+    impl ArmBehaviorCoverage {
+        fn record(
+            &mut self,
+            descriptor: &scriptbots_core::BehaviorDescriptor,
+        ) -> Result<(), TournamentError> {
+            let cell = self
+                .evidence
+                .space
+                .cell_index(descriptor)
+                .map_err(coverage_refusal)?
+                .get();
+            let index = usize::try_from(cell / u64::from(u64::BITS))
+                .map_err(coverage_refusal)?;
+            let mask = 1_u64 << (cell % u64::from(u64::BITS));
+            let word = self
+                .cells
+                .get_mut(index)
+                .ok_or_else(|| coverage_refusal("behavioral cell exceeds its admitted bitset"))?;
+            let eligible = self
+                .evidence
+                .eligible_observations
+                .checked_add(1)
+                .ok_or_else(|| coverage_refusal("eligible observation count overflow"))?;
+            let occupied = self
+                .evidence
+                .occupied_cells
+                .checked_add(u64::from(*word & mask == 0))
+                .ok_or_else(|| coverage_refusal("occupied behavioral cell count overflow"))?;
+            *word |= mask;
+            self.evidence.eligible_observations = eligible;
+            self.evidence.occupied_cells = occupied;
+            Ok(())
+        }
+    }
+
+    struct BehaviorCoverageTracker {
+        arms: BTreeMap<BrainKind, ArmBehaviorCoverage>,
+    }
+
+    impl BehaviorCoverageTracker {
+        fn new(
+            config: &ScriptBotsConfig,
+            families: &[BrainKind],
+        ) -> Result<Option<Self>, TournamentError> {
+            if !config.archive_enabled {
+                return Ok(None);
+            }
+            let evidence = BehaviorCoverageEvidence::from_config(config)
+                .map_err(coverage_refusal)?;
+            let words = usize::try_from(evidence.total_cells.div_ceil(u64::from(u64::BITS)))
+                .map_err(coverage_refusal)?;
+            let bytes = words
+                .checked_mul(std::mem::size_of::<u64>())
+                .and_then(|per_arm| per_arm.checked_mul(families.len()))
+                .ok_or_else(|| coverage_refusal("behavioral coverage allocation size overflow"))?;
+            let limit = config.archive_max_bytes.min(MAX_BEHAVIOR_COVERAGE_BYTES);
+            if bytes > limit {
+                return Err(coverage_refusal(format!(
+                    "per-arm behavioral cell bitsets require {bytes} bytes, exceeding the {limit}-byte observer limit"
+                )));
+            }
+            let mut arms = BTreeMap::new();
+            for family in families {
+                let mut cells = Vec::new();
+                cells.try_reserve_exact(words).map_err(coverage_refusal)?;
+                cells.resize(words, 0);
+                if arms.insert(
+                    family.clone(),
+                    ArmBehaviorCoverage {
+                        evidence: evidence.clone(),
+                        cells,
+                    },
+                ).is_some() {
+                    return Err(coverage_refusal("duplicate behavioral coverage arm"));
+                }
+            }
+            Ok(Some(Self { arms }))
+        }
+
+        fn observe(
+            &mut self,
+            world: &WorldState,
+            arm_by_uid: &HashMap<scriptbots_core::AgentUid, BrainKind>,
+        ) -> Result<(), TournamentError> {
+            let tick = world.tick().0;
+            let first = self
+                .arms
+                .values()
+                .next()
+                .ok_or_else(|| coverage_refusal("behavioral coverage has no entered arms"))?;
+            if !first.evidence.matches_config(world.config()) || world.archive().is_none() {
+                return Err(coverage_refusal("behavioral coverage configuration changed during a match"));
+            }
+            let interval = first.evidence.sample_interval_ticks;
+            if tick == 0 || !tick.is_multiple_of(interval) {
+                return Ok(());
+            }
+            let boundary = tick / interval;
+            if self.arms.values().any(|arm| {
+                arm.evidence.sampled_boundaries.checked_add(1) != Some(boundary)
+            }) {
+                return Err(coverage_refusal("behavioral coverage skipped or repeated a sampling boundary"));
+            }
+            for arm in self.arms.values_mut() {
+                arm.evidence.sampled_boundaries = boundary;
+            }
+            // Use all eligible observed agents, not only global archive winners.
+            // Lineage attribution preserves distinct controls sharing one adapter.
+            for handle in world.agents().iter_handles() {
+                let Some(uid) = world.agent_uid(handle) else {
+                    continue;
+                };
+                let Some(family) = arm_by_uid.get(&uid) else {
+                    continue;
+                };
+                let Some(stats) = world.agent_stats().get(&uid) else {
+                    continue;
+                };
+                let Some(runtime) = world.agent_runtime(handle) else {
+                    continue;
+                };
+                let arm = self.arms.get_mut(family).ok_or_else(|| {
+                    coverage_refusal(format!("agent {uid:?} is attributed to an unplanned arm"))
+                })?;
+                if stats.ticks_observed < arm.evidence.min_lifetime_ticks
+                    || runtime.brain.genome().is_none()
+                {
+                    continue;
+                }
+                let descriptor = stats
+                    .compute_descriptor(&arm.evidence.space, runtime)
+                    .map_err(coverage_refusal)?;
+                arm.record(&descriptor)?;
+            }
+            Ok(())
+        }
+
+        fn into_evidence(self) -> BTreeMap<BrainKind, BehaviorCoverageEvidence> {
+            self.arms
+                .into_iter()
+                .map(|(family, arm)| (family, arm.evidence))
+                .collect()
+        }
     }
 
     /// One admitted tournament with its plan and configuration files resolved once.
@@ -1280,6 +1600,8 @@ pub mod execution {
         .to_hex()
         .to_string();
 
+        // Admission checks and fallible observer allocation precede the world.
+        let mut behavior_coverage = BehaviorCoverageTracker::new(&config, &plan.spawn_order)?;
         let mut world =
             WorldState::new(config).map_err(|error| TournamentError::UnbalancedOrders {
                 reason: format!("match world construction failed: {error}"),
@@ -1453,6 +1775,9 @@ pub mod execution {
             // that disappears before match completion must not evade the barrier proof.
             assert_no_cross_kind_mating(&world, &arm_by_uid)?;
             register_offspring_arms(&world, &mut arm_by_uid, &arm_by_registry_key);
+            if let Some(coverage) = &mut behavior_coverage {
+                coverage.observe(&world, &arm_by_uid)?;
+            }
             let counts = arm_counts(&world, &arm_by_uid);
             for family in &plan.spawn_order {
                 if counts.get(family).copied().unwrap_or(0) == 0 {
@@ -1461,6 +1786,9 @@ pub mod execution {
             }
         }
 
+        let behavior_coverage = behavior_coverage
+            .map(BehaviorCoverageTracker::into_evidence)
+            .unwrap_or_default();
         let columns = world.agents().columns();
         let generations = columns.generations();
         let mut total_live = 0_usize;
@@ -1535,11 +1863,22 @@ pub mod execution {
                     mean_lineage_depth,
                     max_lineage_depth,
                     extinct_at: extinct_at.get(family).copied(),
-                    novelty_coverage: None,
+                    novelty_coverage: behavior_coverage
+                        .get(family)
+                        .and_then(BehaviorCoverageEvidence::coverage),
                 },
             );
         }
 
+        for (family, evidence) in &behavior_coverage {
+            evidence.validate(ticks_run).map_err(coverage_refusal)?;
+            if let Some(reason) = evidence.unavailable_reason() {
+                outcome.warnings.push(format!(
+                    "family {}: novelty coverage unavailable: {reason}",
+                    family.as_str()
+                ));
+            }
+        }
         if !closed {
             outcome.warnings.push(
                 "open-world respawn active; survival share includes respawned agents".to_owned(),
@@ -1601,6 +1940,8 @@ pub mod execution {
                 biomass_share = family_outcome.biomass_share,
                 mean_lineage_depth = family_outcome.mean_lineage_depth,
                 extinct_at = ?family_outcome.extinct_at,
+                novelty_coverage = ?family_outcome.novelty_coverage,
+                behavior_coverage = ?behavior_coverage.get(family),
                 agents_final = family_live.get(family).copied().unwrap_or(0),
                 "match family outcome"
             );
@@ -1627,6 +1968,7 @@ pub mod execution {
             initial_brain_source_scalars,
             initial_genome_digests,
             initial_mutation_rates,
+            behavior_coverage,
         })
     }
 
@@ -1701,6 +2043,158 @@ pub mod execution {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod behavior_coverage_tests {
+        use super::*;
+        use scriptbots_core::{BehaviorDescriptor, BehaviorSpaceV0, PhenotypeFeature, Position};
+        use scriptbots_core::map_elites::{Axis, BEHAVIOR_SPACE_SCHEMA_VERSION_V0};
+
+        fn coverage_config() -> ScriptBotsConfig {
+            ScriptBotsConfig {
+                world_width: 480,
+                world_height: 480,
+                food_cell_size: 40,
+                closed: true,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                reproduction_attempt_chance: 0.0,
+                rng_seed: Some(73),
+                archive_enabled: true,
+                archive_interval: 1,
+                archive_min_lifetime_ticks: 1,
+                archive_space: BehaviorSpaceV0 {
+                    version: BEHAVIOR_SPACE_SCHEMA_VERSION_V0,
+                    axes: vec![
+                        Axis::new("diet", PhenotypeFeature::DietTendency, (0.0, 1.0), 4)
+                            .expect("valid four-cell behavior space"),
+                    ],
+                },
+                ..ScriptBotsConfig::default()
+            }
+        }
+
+        #[test]
+        fn same_family_arms_keep_distinct_cells_after_death_without_changing_science() {
+            let config = ScriptBotsConfig {
+                aging_tick_interval: 1,
+                aging_health_decay_start: 1,
+                aging_health_decay_rate: 10.0,
+                aging_health_decay_max: 10.0,
+                ..coverage_config()
+            };
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms)
+                .expect("admitted coverage")
+                .expect("enabled coverage");
+            let mut world = WorldState::new(config).expect("real world");
+            let keys = register_entered_families(&mut world, &arms).expect("one shared MLP adapter");
+            assert_eq!(keys[&arms[0]], keys[&arms[1]]);
+            let mut attribution = HashMap::new();
+            for (arm_index, diet, x, y) in [
+                (0, 0.05, 100.0, 100.0),
+                (0, 0.35, 250.0, 100.0),
+                (1, 0.95, 100.0, 250.0),
+                (1, 0.95, 250.0, 250.0),
+            ] {
+                let id = world
+                    .try_spawn_agent_with(
+                        AgentData {
+                            position: Position::new(x, y),
+                            ..AgentData::default()
+                        },
+                        |runtime| runtime.herbivore_tendency = diet,
+                    )
+                    .expect("founder with a known behavior cell");
+                assert!(world.bind_agent_brain(id, keys[&arms[arm_index]]).unwrap());
+                attribution.insert(world.agent_uid(id).unwrap(), arms[arm_index].clone());
+            }
+
+            world.step().expect("first real archive boundary");
+            assert_eq!(world.agents().len(), 4);
+            let before = world.world_digest_v1().expect("canonical science before observation");
+            tracker.observe(&world, &attribution).expect("first sample");
+            assert_eq!(world.world_digest_v1().unwrap(), before);
+            assert_eq!(tracker.arms[&arms[0]].evidence.occupied_cells, 2);
+            assert_eq!(tracker.arms[&arms[1]].evidence.occupied_cells, 1);
+            assert_eq!(tracker.arms[&arms[0]].evidence.eligible_observations, 2);
+            assert_eq!(tracker.arms[&arms[1]].evidence.eligible_observations, 2);
+
+            world.step().expect("deterministic extinction boundary");
+            assert!(world.agents().is_empty(), "the deterministic aging fixture must die");
+            assert!(world.agent_stats().is_empty(), "dead agents no longer have live stats");
+            let before = world.world_digest_v1().expect("post-extinction science");
+            tracker.observe(&world, &attribution).expect("empty second sample");
+            assert_eq!(world.world_digest_v1().unwrap(), before);
+            let evidence = tracker.into_evidence();
+            for arm in &arms {
+                evidence[arm].validate(2).expect("complete sampling evidence");
+                assert_eq!(evidence[arm].sampled_boundaries, 2);
+                assert_eq!(evidence[arm].eligible_observations, 2);
+            }
+            assert_eq!(evidence[&arms[0]].coverage(), Some(0.5));
+            assert_eq!(evidence[&arms[1]].coverage(), Some(0.25));
+        }
+
+        #[test]
+        fn coverage_admission_is_bounded_and_invalid_samples_do_not_change_counts() {
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut config = coverage_config();
+            config.archive_enabled = false;
+            assert!(BehaviorCoverageTracker::new(&config, &arms).unwrap().is_none());
+            config.archive_enabled = true;
+            config.archive_max_bytes = 15;
+            assert!(matches!(
+                BehaviorCoverageTracker::new(&config, &arms),
+                Err(TournamentError::BehaviorCoverage { .. })
+            ));
+            config.archive_max_bytes = 16;
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms)
+                .unwrap()
+                .unwrap();
+            let arm = tracker.arms.get_mut(&arms[0]).unwrap();
+            arm.record(&BehaviorDescriptor::new(vec![0.35])).unwrap();
+            arm.record(&BehaviorDescriptor::new(vec![0.35])).unwrap();
+            assert_eq!(arm.evidence.eligible_observations, 2);
+            assert_eq!(arm.evidence.occupied_cells, 1);
+            let before = arm.evidence.clone();
+            assert!(arm.record(&BehaviorDescriptor::new(vec![f32::NAN])).is_err());
+            assert_eq!(arm.evidence, before);
+            config.archive_space.version += 1;
+            assert!(matches!(
+                BehaviorCoverageTracker::new(&config, &arms),
+                Err(TournamentError::BehaviorCoverage { .. })
+            ));
+        }
+
+        #[test]
+        fn coverage_refuses_repeated_or_skipped_sampling_boundaries() {
+            let config = ScriptBotsConfig {
+                archive_interval: 2,
+                ..coverage_config()
+            };
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms).unwrap().unwrap();
+            let mut skipped = BehaviorCoverageTracker::new(&config, &arms).unwrap().unwrap();
+            let mut world = WorldState::new(config).unwrap();
+            let attribution = HashMap::new();
+            world.step().expect("tick before sampling");
+            tracker.observe(&world, &attribution).unwrap();
+            assert_eq!(tracker.arms[&arms[0]].evidence.sampled_boundaries, 0);
+            world.step().expect("first sampling boundary");
+            tracker.observe(&world, &attribution).unwrap();
+            assert!(tracker.observe(&world, &attribution).is_err());
+            world.step().expect("third tick");
+            world.step().expect("second sampling boundary");
+            assert!(skipped.observe(&world, &attribution).is_err());
+            tracker.observe(&world, &attribution).unwrap();
+            let evidence = tracker.into_evidence();
+            assert_eq!(evidence[&arms[0]].sampled_boundaries, 2);
+            assert_eq!(evidence[&arms[0]].coverage(), None);
+            assert!(evidence[&arms[0]].unavailable_reason().is_some());
+            evidence[&arms[0]].validate(4).unwrap();
+        }
     }
 }
 
@@ -2181,6 +2675,8 @@ pub mod rating {
         FittingFailure { reason: String },
         #[error("non-finite value encountered in {context}")]
         NonFiniteValue { context: String },
+        #[error("invalid behavioral coverage evidence: {reason}")]
+        InvalidBehaviorCoverage { reason: String },
     }
 
     /// Fitted parameters from Bradley-Terry MM optimization.
@@ -3206,6 +3702,29 @@ pub mod rating {
         reports: &[MatchRunReport],
         options: &RatingOptions,
     ) -> Result<RatingTable, RatingError> {
+        let mut sampling: Option<Option<&super::BehaviorCoverageEvidence>> = None;
+        for report in reports {
+            super::validate_report_behavior_coverage(report).map_err(|reason| {
+                RatingError::InvalidBehaviorCoverage {
+                    reason: format!("match {:?}: {reason}", report.outcome.match_id),
+                }
+            })?;
+            let current = report.behavior_coverage.values().next();
+            if let Some(reference) = sampling {
+                let compatible = match (reference, current) {
+                    (Some(reference), Some(current)) => reference.same_sampling(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !compatible {
+                    return Err(RatingError::InvalidBehaviorCoverage {
+                        reason: "matches disagree on behavioral coverage sampling".to_owned(),
+                    });
+                }
+            } else {
+                sampling = Some(current);
+            }
+        }
         let outcomes: Vec<MatchOutcome> = reports.iter().map(|r| r.outcome.clone()).collect();
         rate_tournament(&outcomes, options)
     }
@@ -3568,6 +4087,9 @@ pub mod leaderboard {
         pub max_lineage_depth: u32,
         pub extinct_at: Option<u64>,
         pub novelty_coverage: Option<f64>,
+        /// Versioned sampling and cell counts behind the optional novelty score.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub behavior_coverage: Option<super::BehaviorCoverageEvidence>,
         pub agents_final: usize,
         /// Absent only in historical rows, which cannot enter a new publication.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3684,6 +4206,7 @@ pub mod leaderboard {
                     max_lineage_depth: outcome.max_lineage_depth,
                     extinct_at: outcome.extinct_at,
                     novelty_coverage: outcome.novelty_coverage,
+                    behavior_coverage: report.behavior_coverage.get(&entered_family).cloned(),
                     agents_final,
                     final_world_digest: Some(report.final_world_digest.clone()),
                     config_digest: config_digest.clone(),
@@ -3724,6 +4247,7 @@ pub mod leaderboard {
         }
         let mut seen = BTreeSet::new();
         let mut terminal_by_match = BTreeMap::new();
+        let mut behavior_reference: Option<Option<&super::BehaviorCoverageEvidence>> = None;
         for row in rows {
             let key = (row.match_id, row.family.as_str());
             let Some(plan) = expected.get(&key) else {
@@ -3778,6 +4302,28 @@ pub mod leaderboard {
                         row.match_id, row.family
                     ),
                 });
+            }
+            super::validate_behavior_coverage(
+                row.behavior_coverage.as_ref(),
+                row.novelty_coverage,
+                row.ticks_run,
+            )
+            .map_err(|reason| TournamentError::Publication {
+                reason: format!("result cell {} / {}: {reason}", row.match_id, row.family),
+            })?;
+            if let Some(previous) = behavior_reference {
+                let same = match (previous, row.behavior_coverage.as_ref()) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => left.same_sampling(right),
+                    _ => false,
+                };
+                if !same {
+                    return Err(TournamentError::Publication {
+                        reason: "result cells disagree on behavioral coverage sampling".to_owned(),
+                    });
+                }
+            } else {
+                behavior_reference = Some(row.behavior_coverage.as_ref());
             }
             let digest = row.final_world_digest.as_ref().ok_or_else(|| {
                 TournamentError::Publication {
@@ -4134,6 +4680,18 @@ pub mod leaderboard {
         out.push_str(
             "| Reproductive Isolation | Cross-family births checked at every completed tick |\n",
         );
+        if let Some(evidence) = rows.iter().find_map(|row| row.behavior_coverage.as_ref()) {
+            out.push_str(&format!(
+                "| Behavioral Coverage | Cumulative distinct eligible cells per arm / {} configured cells; every {} ticks; minimum {} lifetime observations; evidence v{} |\n",
+                evidence.total_cells,
+                evidence.sample_interval_ticks,
+                evidence.min_lifetime_ticks,
+                evidence.schema_version
+            ));
+            out.push_str(
+                "| Coverage Interpretation | Includes cells visited by agents that later died and candidates that did not replace an archive elite; absent eligible observations remain unavailable |\n",
+            );
+        }
         let topology: BTreeSet<_> = rows
             .iter()
             .map(|row| row.initial_brain_source_scalars)
@@ -6389,6 +6947,7 @@ mod tests {
             max_lineage_depth: 5,
             extinct_at: None,
             novelty_coverage: None,
+            behavior_coverage: None,
             agents_final: 10,
             final_world_digest: None,
             config_digest: "cfg-123".to_string(),
@@ -6695,7 +7254,7 @@ mod tests {
             .validate_contract()
             .expect("alternate match supplies valid terminal evidence");
         assert_eq!(other_world_digest.tick.0, runtime_spec.ticks);
-        for mutation in 0..15 {
+        for mutation in 0..16 {
             let mut altered = rows.clone();
             match mutation {
                 0 => altered[0].seed ^= 1,
@@ -6713,6 +7272,7 @@ mod tests {
                 12 => altered[0].initial_mutation_rates.clear(),
                 13 => altered[0].initial_mutation_rates[0].primary = -1.0,
                 14 => altered[0].final_world_digest = Some(other_world_digest.clone()),
+                15 => altered[0].novelty_coverage = Some(0.25),
                 _ => unreachable!(),
             }
             // The altered row has a valid content digest: the semantic guard must still refuse it.

@@ -3343,6 +3343,33 @@ ordered reports after the pipeline's existing checks.
 
 ### Comparing FtBrain with MLP
 
+#### Measured behavioral coverage
+
+When the resolved tournament configuration enables `archive_enabled`, each
+competing arm now accumulates the distinct behavior-grid cells visited by its
+eligible agents at `archive_interval` boundaries. The observer uses the configured
+`archive_space` and `archive_min_lifetime_ticks`. Its coverage score is the
+number of observed distinct cells divided by the configured total cell count.
+Entered arms remain separate even when they use the same brain adapter.
+
+This counts sampled exploration, including candidates that never won an archive
+cell and previously observed cells whose agents later died. It is not a share
+of surviving elites or a nearest-neighbor novelty score. Disabled observation,
+or an arm with no eligible samples, keeps coverage unavailable; missing
+observations are not replaced with zero.
+
+Completed reports and result rows retain versioned sampling evidence: the exact
+space, cadence, lifetime threshold, sampled-boundary count, eligible-observation
+count and occupied/total cells. Ratings and publication reject inconsistent
+scores or sampling contracts. Additional observer bitsets are bounded per match
+by the smaller of 8 MiB and the configured archive byte budget; the observer
+does not mutate the world or consume simulation randomness.
+
+Tournament recovery now uses `scriptbots.tournament-resume.v3` and
+`scriptbots.tournament-completed-match.v3`, binding the retained observations to
+the resolved configuration. Older recovery directories are refused; use a fresh
+resume directory for this format. Existing recovery files are not rewritten.
+
 The tournament runner accepts the versioned FtBrain family when the application
 is built with `brain-ft`. The bundled opt-in profile exercises real founding
 genomes, both spawn orders, equal founder cohorts, result rows and leaderboard

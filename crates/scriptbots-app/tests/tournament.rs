@@ -39,6 +39,176 @@ fn two_family_spec(ticks: u64) -> TournamentSpec {
     }
 }
 
+fn coverage_world() -> ScriptBotsConfig {
+    ScriptBotsConfig {
+        archive_enabled: true,
+        archive_interval: 2,
+        archive_min_lifetime_ticks: 3,
+        reproduction_attempt_chance: 0.0,
+        archive_space: scriptbots_core::BehaviorSpaceV0 {
+            version: scriptbots_core::map_elites::BEHAVIOR_SPACE_SCHEMA_VERSION_V0,
+            axes: vec![
+                scriptbots_core::map_elites::Axis::new(
+                    "diet",
+                    scriptbots_core::PhenotypeFeature::DietTendency,
+                    (0.0, 1.0),
+                    4,
+                )
+                .expect("valid configured behavior grid"),
+            ],
+        },
+        ..small_world()
+    }
+}
+
+#[test]
+fn real_behavior_coverage_uses_configured_sampling_and_is_parallel_reproducible() {
+    let spec = TournamentSpec {
+        families: vec![MLP_A, MLP_B],
+        seeds: vec![17, 29],
+        cohort_size: 4,
+        ..two_family_spec(4)
+    };
+    let config = coverage_world();
+    let serial = run_tournament_with_jobs(&spec, &config, 1).expect("real coverage tournament");
+    let parallel = run_tournament_with_jobs(&spec, &config, 3).expect("parallel coverage tournament");
+    assert_eq!(
+        serde_json::to_vec(&serial).unwrap(),
+        serde_json::to_vec(&parallel).unwrap()
+    );
+    for report in &serial {
+        assert_eq!(report.behavior_coverage.len(), 2);
+        for family in &spec.families {
+            let evidence = &report.behavior_coverage[family];
+            assert_eq!(evidence.space, config.archive_space);
+            assert_eq!(evidence.sample_interval_ticks, 2);
+            assert_eq!(evidence.min_lifetime_ticks, 3);
+            assert_eq!(evidence.sampled_boundaries, 2);
+            // Tick two is sampled but its founders are too young. Tick four supplies
+            // exactly one eligible observation from each of this arm's two founders.
+            assert_eq!(evidence.eligible_observations, 2);
+            assert_eq!(evidence.total_cells, 4);
+            assert!((1..=2).contains(&evidence.occupied_cells));
+            assert_eq!(
+                report.outcome.per_family[family.as_str()].novelty_coverage,
+                evidence.coverage()
+            );
+            assert!(evidence.coverage().is_some());
+            assert!(evidence.unavailable_reason().is_none());
+        }
+    }
+    let ratings = rate_reports(
+        &serial,
+        &RatingOptions {
+            bootstrap_replicates: 0,
+            ..RatingOptions::default()
+        },
+    )
+    .expect("real observed coverage reaches rating reduction");
+    if let scriptbots_app::tournament::AxisRatingOutcome::Undetermined { reason } =
+        &ratings.axes[&RatingAxis::NoveltyCoverage]
+    {
+        // Equal observed coverage is a legitimate zero-variance result, distinct
+        // from the formerly unconditional missing-data result.
+        assert!(reason.contains("zero variance"), "{reason}");
+    }
+
+    for corruption in [
+        "missing-arm",
+        "missing-evidence",
+        "unsupported-version",
+        "different-grid",
+        "wrong-score",
+    ] {
+        let mut invalid = serial.clone();
+        let report = &mut invalid[0];
+        let family = report.plan.spawn_order[0].clone();
+        match corruption {
+            "missing-arm" => {
+                report.behavior_coverage.remove(&family);
+                report.outcome.per_family.get_mut(family.as_str()).unwrap().novelty_coverage = None;
+            }
+            "missing-evidence" => report.behavior_coverage.clear(),
+            "unsupported-version" => {
+                report.behavior_coverage.get_mut(&family).unwrap().schema_version += 1;
+            }
+            "different-grid" => {
+                for evidence in report.behavior_coverage.values_mut() {
+                    evidence.space.axes[0].domain = (0.0, 2.0);
+                }
+            }
+            "wrong-score" => {
+                report.outcome.per_family.get_mut(family.as_str()).unwrap().novelty_coverage = Some(0.0);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                rate_reports(&invalid, &RatingOptions::default()),
+                Err(RatingError::InvalidBehaviorCoverage { .. })
+            ),
+            "{corruption} must not supply a rating"
+        );
+    }
+}
+
+#[test]
+fn disabled_or_unobserved_coverage_never_becomes_a_zero_measurement() {
+    let spec = TournamentSpec {
+        cohort_size: 4,
+        ..two_family_spec(2)
+    };
+    for (name, config, expected_samples) in [
+        (
+            "disabled",
+            ScriptBotsConfig {
+                archive_enabled: false,
+                ..coverage_world()
+            },
+            None,
+        ),
+        ("too-young", coverage_world(), Some(1)),
+        (
+            "before-first-boundary",
+            ScriptBotsConfig {
+                archive_interval: 3,
+                archive_min_lifetime_ticks: 1,
+                ..coverage_world()
+            },
+            Some(0),
+        ),
+    ] {
+        let reports = run_tournament(&spec, &config).expect("bounded measurement fixture");
+        for report in &reports {
+            for family in &spec.families {
+                assert_eq!(report.outcome.per_family[family.as_str()].novelty_coverage, None);
+                if let Some(samples) = expected_samples {
+                    let evidence = &report.behavior_coverage[family];
+                    assert_eq!(evidence.sampled_boundaries, samples);
+                    assert_eq!(evidence.eligible_observations, 0);
+                    assert_eq!(evidence.occupied_cells, 0);
+                    assert!(evidence.unavailable_reason().is_some());
+                    assert!(report.outcome.warnings.iter().any(|warning| {
+                        warning.contains(family.as_str())
+                            && warning.contains("no eligible behavioral observations")
+                    }));
+                } else {
+                    assert!(report.behavior_coverage.is_empty());
+                }
+            }
+        }
+        let ratings = rate_reports(&reports, &RatingOptions::default()).unwrap();
+        assert!(
+            matches!(
+                &ratings.axes[&RatingAxis::NoveltyCoverage],
+                scriptbots_app::tournament::AxisRatingOutcome::Undetermined { reason }
+                    if reason.contains("absent or incomplete")
+            ),
+            "{name} cannot fabricate an observed zero"
+        );
+    }
+}
+
 mod recovery {
     use super::small_world;
     use scriptbots_app::{
@@ -260,6 +430,89 @@ mod recovery {
             assert_eq!(
                 fs::read(&pending).expect("preserved interrupted bytes"),
                 b"{\"report\":"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_coverage_survives_resume_and_rejects_incompatible_evidence() {
+        let directory = tempfile::tempdir().expect("coverage recovery fixtures");
+        let spec = specification();
+        let config = ScriptBotsConfig {
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            ..super::coverage_world()
+        };
+        let build = BuildProvenanceV0::current();
+        let journal = directory.path().join("observed");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("completed real behavioral observations");
+        let rows = scriptbots_app::tournament::TournamentResultRow::deserialize_jsonl(&first.results_jsonl)
+            .expect("published coverage evidence round trip");
+        for row in &rows {
+            let evidence = row.behavior_coverage.as_ref().expect("one observer per entered arm");
+            assert_eq!(evidence.sampled_boundaries, row.ticks_run);
+            assert!(evidence.eligible_observations > 0);
+            assert_eq!(row.novelty_coverage, evidence.coverage());
+        }
+        assert!(first.leaderboard_md.contains("Cumulative distinct eligible cells per arm"));
+        let before = snapshot(&journal);
+        let resumed = execute(&spec, &config, &build, 1, Some(&journal), None)
+            .expect("coverage evidence is reused with its completed match");
+        assert_same_artifacts(&first, &resumed);
+        assert_eq!(before, snapshot(&journal));
+
+        let primary = before.keys().find(|name| name.starts_with("primary-")).unwrap();
+        for corruption in [
+            "missing-evidence",
+            "unsupported-version",
+            "wrong-space",
+            "wrong-cadence",
+            "wrong-total",
+            "wrong-score",
+            "old-report",
+        ] {
+            let invalid = directory.path().join(corruption);
+            copy_selected(&before, &invalid, |_| true);
+            let path = invalid.join(primary);
+            if corruption == "old-report" {
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                record["report"].as_object_mut().unwrap().remove("behavior_coverage");
+                fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            } else {
+                // Recompute the checksum: refusal must come from semantic evidence
+                // validation, not merely byte corruption.
+                rewrite_report(&path, |report| {
+                    if corruption == "missing-evidence" {
+                        report.behavior_coverage.clear();
+                        for outcome in report.outcome.per_family.values_mut() {
+                            outcome.novelty_coverage = None;
+                        }
+                        return;
+                    }
+                    let family = report.plan.spawn_order[0].clone();
+                    let evidence = report.behavior_coverage.get_mut(&family).unwrap();
+                    match corruption {
+                        "unsupported-version" => evidence.schema_version += 1,
+                        "wrong-space" => evidence.space.axes[0].domain = (0.0, 2.0),
+                        "wrong-cadence" => {
+                            evidence.sample_interval_ticks = 2;
+                            evidence.sampled_boundaries = report.outcome.ticks_run / 2;
+                        }
+                        "wrong-total" => evidence.total_cells += 1,
+                        "wrong-score" => {
+                            report.outcome.per_family.get_mut(family.as_str()).unwrap()
+                                .novelty_coverage = Some(0.0);
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            }
+            let output = directory.path().join(format!("refused-{corruption}"));
+            assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&invalid), Some(&output)),
+                &output,
             );
         }
     }
