@@ -1293,6 +1293,7 @@ fn refresh(
     mut cells: Query<(&DensityCell, &mut BackgroundColor), Without<DistrictCell>>,
     mut districts: Query<(&DistrictCell, &mut BackgroundColor)>,
     mut profile: Local<Option<bool>>,
+    mut profile_force_style_refresh: Local<Option<bool>>,
 ) {
     let result = worker.poll();
     if !state.open {
@@ -1494,6 +1495,17 @@ fn refresh(
         }
     }
     if let Some(started) = started {
+        // Profiling can restore the old invalidation workload against the same executable.
+        if *profile_force_style_refresh.get_or_insert_with(|| {
+            std::env::var("SCRIPTBOTS_OBSERVATORY_FORCE_STYLE_REFRESH").as_deref() == Ok("1")
+        }) {
+            for (_, mut node) in &mut bars {
+                node.set_changed();
+            }
+            for (_, mut color) in &mut cells {
+                color.set_changed();
+            }
+        }
         let refresh_us = started.elapsed().as_micros() as u64;
         let tick = change_tick.this_run();
         tracing::info!(

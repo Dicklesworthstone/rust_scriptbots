@@ -291,7 +291,7 @@ impl PipelineCache {
                 target_os = "macos",
                 feature = "multi_threaded"
             )) && !synchronous_pipeline_compilation
-                && std::env::var("SCRIPTBOTS_METAL_COLD_PRIORITY").as_deref() == Ok("1")
+                && std::env::var("SCRIPTBOTS_METAL_COLD_PRIORITY").as_deref() != Ok("0")
                 && render_adapter.get_info().backend == wgpu::Backend::Metal,
             startup_trace: (cfg!(target_os = "macos")
                 && std::env::var("SCRIPTBOTS_METAL_PIPELINE_PROFILE").as_deref() == Ok("1"))
@@ -722,7 +722,7 @@ impl PipelineCache {
     /// [`RenderSystems::Render`]: crate::RenderSystems::Render
     pub fn process_queue(&mut self) {
         self.register_new_pipelines();
-        let mut waiting_pipelines = mem::take(&mut self.waiting_pipelines);
+        let waiting_pipelines = mem::take(&mut self.waiting_pipelines);
         let mut pipelines = mem::take(&mut self.pipelines);
 
         for id in waiting_pipelines {
