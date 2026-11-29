@@ -207,6 +207,24 @@ impl FixedDeadlineHost {
         self.core.retry_retained_journal()
     }
 
+    /// Observe native liveness without moving the scientific cadence.
+    pub(crate) fn observe_journal_stall(
+        &mut self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Result<(), HostAccessError> {
+        self.core.observe_journal_stall(now, timeout_nanos)
+    }
+
+    /// Remaining journal budget, independent of the scientific cadence.
+    pub(crate) fn journal_stall_remaining_nanos(
+        &self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Option<u64> {
+        self.core.journal_stall_remaining_nanos(now, timeout_nanos)
+    }
+
     #[cfg(all(feature = "native-asupersync", not(target_arch = "wasm32")))]
     fn record_panicked_boundary(&mut self, message: &str) -> Result<(), HostAccessError> {
         self.core.record_panicked_boundary(message)

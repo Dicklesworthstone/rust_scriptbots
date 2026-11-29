@@ -3864,11 +3864,14 @@ pub enum HostFault {
         /// Human-readable diagnostic detail.
         message: String,
     },
-    /// An accepted journal batch later failed.
+    /// A journal failure or unresolved commitment prevents the host from continuing.
+    ///
+    /// A host deadline does not establish whether an external write committed and
+    /// does not turn its pending command/event journal states into failed receipts.
     Journal {
-        /// Stable failed batch identity.
+        /// Stable affected batch identity, including pre-admission retained work.
         batch_id: JournalBatchId,
-        /// Typed journal failure detail.
+        /// Typed journal failure or unresolved-commitment detail.
         failure: JournalFailure,
     },
     /// The host detected an internal protocol invariant violation.
@@ -5365,7 +5368,7 @@ pub enum HostAccessError {
         /// Maximum number of returned pre-admission statuses awaiting journal admission.
         capacity: usize,
     },
-    /// The ordered shutdown barrier closed the command-evidence ingress path.
+    /// Ordered shutdown or a terminal journal deadline closed command-evidence ingress.
     #[error("command evidence ingress is closed while host lifecycle is {lifecycle:?}")]
     CommandEvidenceClosed {
         /// Lifecycle observed when the caller attempted submission.

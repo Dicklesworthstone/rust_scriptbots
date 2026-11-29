@@ -2905,6 +2905,12 @@ struct PendingJournalPersistence {
     requirement: ShutdownCommitRequirement,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct JournalStallObservation {
+    batch_id: JournalBatchId,
+    since: ManualInstant,
+}
+
 #[derive(Clone)]
 struct SnapshotLayerCache {
     revisions: SnapshotLayerRevisions,
@@ -3454,6 +3460,11 @@ pub struct HostCore {
     event_pressure: Option<HostBlocker>,
     inflight_journal: HashMap<JournalBatchId, InflightJournal>,
     pending_journal_persistence: Option<PendingJournalPersistence>,
+    // Native liveness observations are not scientific state or checkpoint evidence.
+    // Their clock continues while a full-owner capture holds the science cadence.
+    journal_stall: Option<JournalStallObservation>,
+    journal_stall_last_now: Option<ManualInstant>,
+    journal_stall_terminal: bool,
     shutdown_receipt: Option<(JournalBatchId, ShutdownCommitRequirement)>,
     failed_journal_batches: HashSet<JournalBatchId>,
     latched_fault: Option<HostFault>,
@@ -3782,6 +3793,9 @@ impl HostCore {
             event_pressure: None,
             inflight_journal: HashMap::new(),
             pending_journal_persistence: None,
+            journal_stall: None,
+            journal_stall_last_now: None,
+            journal_stall_terminal: false,
             shutdown_receipt: None,
             failed_journal_batches: HashSet::new(),
             latched_fault: None,
@@ -4025,7 +4039,10 @@ impl HostCore {
     }
 
     fn request_scheduled_failure_shutdown(&mut self) -> Result<(), HostAccessError> {
-        if !self.scheduled_failure_shutdown || self.shutdown_command_id().is_some() {
+        if self.journal_stall_terminal
+            || !self.scheduled_failure_shutdown
+            || self.shutdown_command_id().is_some()
+        {
             return Ok(());
         }
         match self.request_shutdown() {
@@ -4066,6 +4083,11 @@ impl HostCore {
     /// retained by either live or archived idempotency authority are skipped,
     /// while the current sequence remains admissible before a successor is required.
     pub fn request_shutdown(&mut self) -> Result<CommandStatus, HostAccessError> {
+        if self.journal_stall_terminal {
+            return self.shutdown_command_status().ok_or(HostAccessError::CommandEvidenceClosed {
+                lifecycle: self.lifecycle,
+            });
+        }
         self.shared
             .borrow_mut()
             .cancel_pending_non_shutdown_authority();
@@ -4108,6 +4130,11 @@ impl HostCore {
     /// lifecycle namespace as shutdown. Exhaustion is checked before submission so an
     /// exhausted flush cannot consume the final shutdown identity or queue unreported work.
     pub fn request_persistence_flush(&mut self) -> Result<CommandStatus, HostAccessError> {
+        if self.journal_stall_terminal {
+            return Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: self.lifecycle,
+            });
+        }
         loop {
             let sequence = self.next_lifecycle_command_sequence;
             let advanced = sequence
@@ -4976,6 +5003,16 @@ impl HostCore {
     /// Current scheduling interest for a platform-owned driver.
     #[must_use]
     pub fn drive_interest(&self) -> HostDriveInterest {
+        // A later authority lookup or an earlier scientific-fault drain cannot
+        // hide terminal journal/protocol failure. Preserve its evidence and stop.
+        if self.journal_stall_terminal
+            || matches!(
+                &self.latched_fault,
+                Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+            )
+        {
+            return HostDriveInterest::Faulted;
+        }
         if self.shared.borrow().pending_command_authority.is_some() {
             return HostDriveInterest::Draining;
         }
@@ -5061,10 +5098,129 @@ impl HostCore {
         self.retained_journal.as_ref().map(Arc::clone)
     }
 
+
+    /// Observe native journal liveness without advancing the scientific clock.
+    ///
+    /// Only the oldest obligation's required terminal receipt releases its deadline.
+    /// Admission, weaker/duplicate receipts, publications and later batches do not.
+    /// An already executing synchronous adapter call cannot be interrupted here.
+    #[cfg_attr(
+        not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
+        allow(dead_code, reason = "the native channel adapter owns elapsed journal policy")
+    )]
+    pub(crate) fn observe_journal_stall(
+        &mut self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Result<(), HostAccessError> {
+        if self.journal_stall_last_now.is_some_and(|last| now < last) {
+            return Err(protocol_violation("journal watchdog time moved backwards"));
+        }
+        self.journal_stall_last_now = Some(now);
+        if self.journal_stall_terminal
+            || matches!(
+                &self.latched_fault,
+                Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+            )
+            || self.lifecycle == HostLifecycle::Stopped
+        {
+            return Ok(());
+        }
+        // An already delivered qualifying receipt settles through its normal path
+        // before absence of proof can become a timeout.
+        let changed = self.poll_journal_receipts()?;
+        let oldest = self
+            .inflight_journal
+            .keys()
+            .copied()
+            .chain(self.retained_journal.as_ref().map(|batch| batch.id()))
+            .min_by_key(|batch_id| batch_id.sequence());
+        let mut faulted = false;
+        if !matches!(
+            &self.latched_fault,
+            Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+        ) {
+            match (self.journal_stall, oldest) {
+                (Some(observed), Some(batch_id)) if observed.batch_id == batch_id => {
+                    let waited = now.as_nanos().saturating_sub(observed.since.as_nanos());
+                    if waited >= timeout_nanos {
+                        self.latch_journal_stall(batch_id, waited, timeout_nanos)?;
+                        faulted = true;
+                    }
+                }
+                (_, Some(batch_id)) => {
+                    self.journal_stall = Some(JournalStallObservation {
+                        batch_id,
+                        since: now,
+                    });
+                }
+                (_, None) => self.journal_stall = None,
+            }
+        }
+        if changed || faulted {
+            self.publish_snapshot()?;
+        }
+        Ok(())
+    }
+
+    fn latch_journal_stall(
+        &mut self,
+        batch_id: JournalBatchId,
+        waited_nanos: u64,
+        timeout_nanos: u64,
+    ) -> Result<(), HostAccessError> {
+        let requirement = self.journal.shutdown_commit_requirement();
+        tracing::error!(
+            ?batch_id,
+            ?requirement,
+            waited_nanos,
+            timeout_nanos,
+            prior_fault = ?self.latched_fault,
+            "lossless journal commitment stalled; terminating without resolving retained obligations"
+        );
+        // A deadline observes missing proof, not rollback or an external write failure.
+        // Keep the first diagnosis, exact allocations and every receipt status intact.
+        self.journal_stall_terminal = true;
+        if self.latched_fault.is_none() {
+            self.latched_fault = Some(HostFault::Journal {
+                batch_id,
+                failure: JournalFailure {
+                    code: "journal_stalled".to_owned(),
+                    message: format!(
+                        "oldest lossless journal batch {batch_id:?} has not reached {requirement:?} after {waited_nanos} ns (limit {timeout_nanos} ns); commitment remains unconfirmed and retained work is unchanged while this owner exists"
+                    ),
+                },
+            });
+        }
+        if self.lifecycle == HostLifecycle::Running {
+            self.lifecycle = HostLifecycle::Stopping;
+            let mut shared = self.shared.borrow_mut();
+            shared.admission_lifecycle = HostLifecycle::Stopping;
+            shared.emit(HostEventKind::LifecycleChanged(HostLifecycle::Stopping))?;
+        }
+        self.synchronize_health().map(|_| ())
+    }
+
+    /// Remaining native budget for the oldest observed lossless obligation.
+    #[cfg_attr(
+        not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
+        allow(dead_code, reason = "the native channel adapter owns elapsed journal policy")
+    )]
+    pub(crate) fn journal_stall_remaining_nanos(
+        &self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Option<u64> {
+        self.journal_stall.map(|observed| {
+            timeout_nanos.saturating_sub(now.as_nanos().saturating_sub(observed.since.as_nanos()))
+        })
+    }
+
     /// Full work remains retryable even when the published health carries a scientific fault.
     #[must_use]
     pub fn journal_full_retry_needed(&self) -> bool {
-        self.failed_journal_batches.is_empty()
+        !self.journal_stall_terminal
+            && self.failed_journal_batches.is_empty()
             && matches!(
                 &self.latched_fault,
                 None | Some(HostFault::Scientific { .. })
@@ -5443,10 +5599,12 @@ impl HostCore {
                 JournalReceiptState::Failed(failure) => {
                     self.inflight_journal.remove(&batch_id);
                     self.failed_journal_batches.insert(batch_id);
-                    self.latched_fault = Some(HostFault::Journal {
-                        batch_id,
-                        failure: failure.clone(),
-                    });
+                    if !self.journal_stall_terminal {
+                        self.latched_fault = Some(HostFault::Journal {
+                            batch_id,
+                            failure: failure.clone(),
+                        });
+                    }
                     changed = true;
                 }
             }
@@ -5569,10 +5727,12 @@ impl HostCore {
         code: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<(), HostAccessError> {
-        self.latched_fault = Some(HostFault::Protocol {
-            code: code.into(),
-            message: message.into(),
-        });
+        if !self.journal_stall_terminal {
+            self.latched_fault = Some(HostFault::Protocol {
+                code: code.into(),
+                message: message.into(),
+            });
+        }
         self.synchronize_health().map(|_| ())
     }
 
@@ -14784,6 +14944,274 @@ mod tests {
             state,
             sink_calls,
         }
+    }
+
+
+    #[test]
+    fn journal_watchdog_full_retry_preserves_payload_and_original_deadline() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core, mut port, state, sink_calls,
+        } = receipt_persistence_fixture(
+            Some(authority.clone()), Some(authority),
+            ShutdownCommitRequirement::Durable, true,
+        );
+        state.borrow_mut().full = true;
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let batch = core.pending_journal_batch().unwrap();
+        let persistence = Arc::clone(batch.persistence().unwrap());
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        for now in [25, 50] {
+            assert!(matches!(
+                core.retry_retained_journal().unwrap(),
+                Some(JournalAdmission::Full { .. })
+            ));
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100).unwrap();
+            assert!(Arc::ptr_eq(&batch, &core.pending_journal_batch().unwrap()));
+            assert!(core.health().fault().is_none());
+        }
+        state.borrow_mut().full = false;
+        core.retry_retained_journal().unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(99), 100).unwrap();
+        assert!(core.pending_journal_batch().is_none());
+        assert!(Arc::ptr_eq(
+            &persistence, &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        assert!(matches!(
+            core.health().fault(),
+            Some(HostFault::Journal { batch_id, failure })
+                if *batch_id == batch.id() && failure.code == "journal_stalled"
+        ));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+        assert_eq!(core.persistence.last_admitted_tick(), None);
+        assert_eq!(*sink_calls.lock().unwrap(), 0);
+        assert!(std::ptr::eq(
+            core.persistence.pending_batch().unwrap(), persistence.as_ref()
+        ));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(core.latest_snapshot().health, *core.health());
+    }
+
+    #[test]
+    fn journal_watchdog_later_and_weaker_receipts_do_not_reset_oldest_commitment() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core, mut port, state, ..
+        } = receipt_persistence_fixture(
+            Some(authority.clone()), Some(authority),
+            ShutdownCommitRequirement::Durable, true,
+        );
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let science = state.borrow().attempts[0].id();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        submit(&mut port, 2, HostCommand::Pause);
+        core.drive(ManualInstant::from_nanos(20)).unwrap();
+        let control = state.borrow().attempts[1].id();
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            control, JournalReceiptState::Durable,
+        ));
+        core.observe_journal_stall(ManualInstant::from_nanos(40), 100).unwrap();
+        assert_eq!(status(&mut port, 2).journal(), &JournalState::Durable);
+        for now in [60, 99] {
+            state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                science, JournalReceiptState::CommittedVolatile,
+            ));
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100).unwrap();
+            assert!(core.health().fault().is_none());
+            assert_eq!(core.persistence.last_admitted_tick(), None);
+            assert_eq!(
+                core.journal_stall_remaining_nanos(ManualInstant::from_nanos(now), 100),
+                Some(100 - now)
+            );
+        }
+        let digest = core.scientific_digest_v1().unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        let fault = core.health().fault().cloned().unwrap();
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::CommittedVolatile);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+
+        // A real later terminal receipt may settle its original obligation, but
+        // cannot erase the deadline or restart science on this terminal owner.
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            science, JournalReceiptState::Durable,
+        ));
+        assert_eq!(core.drive(ManualInstant::from_nanos(200)).unwrap().scientific_steps, 0);
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Durable);
+        assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
+        assert_eq!(core.health().fault(), Some(&fault));
+        assert_eq!(core.scientific_digest_v1().unwrap(), digest);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        let refused = port.submit(envelope(3, HostCommand::Step));
+        assert!(
+            refused.is_err()
+                || refused.is_ok_and(|status| matches!(status.application(), ApplicationState::Rejected(_)))
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_qualifying_receipt_at_deadline_releases_exact_obligation() {
+        for requirement in [
+            ShutdownCommitRequirement::CommittedVolatile,
+            ShutdownCommitRequirement::Durable,
+        ] {
+            let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+            let ReceiptPersistenceFixture {
+                mut core, mut port, state, ..
+            } = receipt_persistence_fixture(
+                Some(authority.clone()), Some(authority), requirement, true,
+            );
+            submit(&mut port, 1, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(0)).unwrap();
+            let first = state.borrow().attempts[0].id();
+            core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+            let committed = match requirement {
+                ShutdownCommitRequirement::CommittedVolatile => JournalReceiptState::CommittedVolatile,
+                ShutdownCommitRequirement::Durable => JournalReceiptState::Durable,
+            };
+            state.borrow_mut().receipts.push_back(JournalReceipt::new(first, committed));
+            core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+            assert!(core.health().fault().is_none());
+            assert!(core.journal_stall.is_none());
+            assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
+            submit(&mut port, 2, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(101)).unwrap();
+            let second = state.borrow().attempts[1].id();
+            core.observe_journal_stall(ManualInstant::from_nanos(101), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(200), 100).unwrap();
+            assert!(core.health().fault().is_none());
+            core.observe_journal_stall(ManualInstant::from_nanos(201), 100).unwrap();
+            assert!(matches!(
+                core.health().fault(),
+                Some(HostFault::Journal { batch_id, failure })
+                    if *batch_id == second && failure.code == "journal_stalled"
+            ));
+        }
+    }
+
+    #[test]
+    fn journal_watchdog_scientific_fault_drain_ends_without_replacing_first_diagnosis() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core, mut port, state, ..
+        } = receipt_persistence_fixture(
+            Some(authority.clone()), Some(authority),
+            ShutdownCommitRequirement::Durable, true,
+        );
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let payload = Arc::clone(&core.pending_journal_persistence.as_ref().unwrap().batch);
+        let scientific = HostFault::Scientific {
+            tick: Tick(1),
+            code: "injected_scientific_fault".to_owned(),
+            message: "the earlier scientific diagnosis must survive journal timeout".to_owned(),
+        };
+        core.latched_fault = Some(scientific.clone());
+        core.synchronize_health().unwrap();
+        assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        assert_eq!(core.latest_snapshot().health.fault(), Some(&scientific));
+        assert!(Arc::ptr_eq(
+            &payload, &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+        assert!(!core.journal_full_retry_needed());
+
+        core.scheduled_failure_shutdown = true;
+        core.request_scheduled_failure_shutdown().unwrap();
+        assert!(core.shutdown_command_id().is_none());
+
+        // Explicit diagnostic polling can learn a real later failure. Preserve
+        // that receipt while keeping the terminal owner's original diagnosis.
+        let batch_id = core.pending_journal_persistence.as_ref().unwrap().batch_id;
+        let failure = JournalFailure {
+            code: "late_storage_failure".to_owned(),
+            message: "a real terminal receipt arrived after the host deadline".to_owned(),
+        };
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            batch_id, JournalReceiptState::Failed(failure.clone()),
+        ));
+        core.drive(ManualInstant::from_nanos(200)).unwrap();
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Failed(failure.clone()));
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert!(Arc::ptr_eq(
+            &payload, &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            batch_id, JournalReceiptState::Failed(failure),
+        ));
+        core.drive(ManualInstant::from_nanos(201)).unwrap();
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+    }
+
+    #[test]
+    fn journal_watchdog_timeout_outranks_unresolved_later_command_authority() {
+        let ReceiptPersistenceFixture {
+            mut core, mut port, ..
+        } = receipt_persistence_fixture(
+            None, None, ShutdownCommitRequirement::Durable, true,
+        );
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        let waiting = envelope(2, HostCommand::Step);
+        core.shared.borrow_mut().command_authority_reader = Some(Arc::new(ScriptedCommandAuthority {
+            outcomes: Mutex::new(HashMap::from([(
+                waiting.command_id,
+                VecDeque::from([crate::CommandAuthorityLookup::Failed(
+                    crate::CommandAuthorityLookupFailure::Pending,
+                )]),
+            )])),
+        }));
+        assert!(matches!(
+            port.submit(waiting.clone()),
+            Err(HostAccessError::CommandAuthorityLookup {
+                failure: crate::CommandAuthorityLookupFailure::Pending, ..
+            })
+        ));
+        let cursor = core.admission_cursor();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        let lifecycle_sequence = core.next_lifecycle_command_sequence;
+        assert!(matches!(
+            core.request_shutdown(),
+            Err(HostAccessError::CommandEvidenceClosed { lifecycle: HostLifecycle::Stopping })
+        ));
+        assert!(matches!(
+            core.request_persistence_flush(),
+            Err(HostAccessError::CommandEvidenceClosed { lifecycle: HostLifecycle::Stopping })
+        ));
+        assert_eq!(core.next_lifecycle_command_sequence, lifecycle_sequence);
+        assert_eq!(core.admission_cursor(), cursor);
+        assert_eq!(
+            core.shared.borrow().pending_command_authority.as_ref().unwrap().envelope,
+            waiting
+        );
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+    }
+
+    #[test]
+    fn journal_watchdog_idle_owner_has_no_deadline_and_rejects_regressing_observations() {
+        let mut core = HostCore::new(HostSessionId::new(919), world(0), options(true)).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(1_000), 100).unwrap();
+        assert!(core.health().fault().is_none());
+        assert_eq!(core.drive_interest(), HostDriveInterest::WakeOnly);
+        assert_eq!(
+            core.journal_stall_remaining_nanos(ManualInstant::from_nanos(1_000), 100),
+            None
+        );
+        let snapshot = core.latest_snapshot();
+        assert!(core.observe_journal_stall(ManualInstant::from_nanos(999), 100).is_err());
+        assert!(Arc::ptr_eq(&snapshot, &core.latest_snapshot()));
     }
 
     #[test]

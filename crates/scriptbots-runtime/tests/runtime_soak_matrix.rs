@@ -109,6 +109,7 @@ const fn fast_channel_options() -> ChannelHostOptions {
         protocol_event_capacity: 1024,
         submit_deadline: Duration::from_secs(5),
         maintenance_period: Duration::from_millis(2),
+        journal_stall_timeout: None,
     }
 }
 

@@ -82,6 +82,14 @@ pub struct ChannelHostOptions {
     pub submit_deadline: Duration,
     /// Polling cadence while journal or shutdown work drains.
     pub maintenance_period: Duration,
+    /// Maximum time without required commitment of the oldest lossless journal batch.
+    ///
+    /// `None` disables this native policy. New work starts its deadline at the next
+    /// owner observation; maintenance bounds that initial observation delay. Driver
+    /// time continues during checkpoint capture. The deadline cannot interrupt a
+    /// synchronous call already running on the owner thread, or diagnose
+    /// event-history gaps after journal commitment.
+    pub journal_stall_timeout: Option<Duration>,
 }
 
 impl Default for ChannelHostOptions {
@@ -93,12 +101,13 @@ impl Default for ChannelHostOptions {
             protocol_event_capacity: DEFAULT_CHANNEL_BOARD_CAPACITY,
             submit_deadline: DEFAULT_CHANNEL_SUBMIT_DEADLINE,
             maintenance_period: DEFAULT_CHANNEL_MAINTENANCE_PERIOD,
+            journal_stall_timeout: None,
         }
     }
 }
 
 impl ChannelHostOptions {
-    const fn validate(self) -> Result<Self, ChannelHostOptionsError> {
+    fn validate(self) -> Result<Self, ChannelHostOptionsError> {
         if self.ingress_capacity == 0 {
             return Err(ChannelHostOptionsError::EmptyIngress);
         }
@@ -116,6 +125,11 @@ impl ChannelHostOptions {
         }
         if self.maintenance_period.is_zero() {
             return Err(ChannelHostOptionsError::MissingMaintenancePeriod);
+        }
+        if let Some(timeout) = self.journal_stall_timeout
+            && (timeout.is_zero() || timeout.as_nanos() > u128::from(u64::MAX))
+        {
+            return Err(ChannelHostOptionsError::InvalidJournalStallTimeout);
         }
         Ok(self)
     }
@@ -142,6 +156,9 @@ pub enum ChannelHostOptionsError {
     /// Drain polling must have a positive period.
     #[error("channel maintenance_period must be nonzero")]
     MissingMaintenancePeriod,
+    /// The optional journal deadline must fit the monotonic nanosecond clock.
+    #[error("channel journal_stall_timeout must be nonzero and fit u64 nanoseconds")]
+    InvalidJournalStallTimeout,
 }
 
 /// One pre-admission message offered to the owner thread.
@@ -1286,6 +1303,7 @@ pub struct ChannelHostDriver {
     status_board_capacity: usize,
     protocol_event_capacity: usize,
     maintenance_period: Duration,
+    journal_stall_timeout_nanos: Option<u64>,
     journal_retry_at: Option<ManualInstant>,
     controller_disconnected: bool,
     shutdown_requested: bool,
@@ -1380,6 +1398,9 @@ impl ChannelHostDriver {
             status_board_capacity: options.status_board_capacity,
             protocol_event_capacity: options.protocol_event_capacity,
             maintenance_period: options.maintenance_period,
+            journal_stall_timeout_nanos: options
+                .journal_stall_timeout
+                .map(|timeout| u64::try_from(timeout.as_nanos()).expect("validated journal timeout")),
             journal_retry_at: None,
             controller_disconnected: false,
             shutdown_requested: false,
@@ -1958,7 +1979,7 @@ impl ChannelHostDriver {
         interest: HostDriveInterest,
         now: &mut impl FnMut() -> ManualInstant,
     ) -> Result<Duration, HostAccessError> {
-        match interest {
+        let wait = match interest {
             HostDriveInterest::Draining => {
                 Ok(self
                     .journal_retry_at
@@ -1983,7 +2004,11 @@ impl ChannelHostDriver {
             | HostDriveInterest::Faulted => Err(ChannelHostPort::protocol_violation(format!(
                 "driver requested a timed wait for non-timed interest {interest:?}"
             ))),
-        }
+        }?;
+        let remaining = self
+            .journal_stall_timeout_nanos
+            .and_then(|timeout| self.host.journal_stall_remaining_nanos(now(), timeout));
+        Ok(remaining.map_or(wait, |remaining| wait.min(Duration::from_nanos(remaining))))
     }
 
     fn wait_for_timed_ingress(
@@ -2117,11 +2142,18 @@ impl ChannelHostDriver {
             .into());
         }
         let admission_before = self.host.core().admission_cursor();
+        if let Some(timeout) = self.journal_stall_timeout_nanos {
+            self.host.observe_journal_stall(now, timeout)?;
+        }
         // Release elapsed readers before new ingress competes for the same bounded lane.
         self.expire_parked_captures();
         self.drain_ingress();
         self.update_journal_retry_deadline(now)?;
         let drove = self.handoff != HandoffState::Retired && self.drive_due_boundary(now)?;
+        // Newly created work is first observed on the next step. This supplied
+        // time predates the drive: charging a new batch for that work could
+        // expire it immediately after a slow science or synchronous adapter call.
+        // Pending journal work already keeps the native maintenance cadence live.
         // A batch acknowledgement can seal the boundary outside a science drive, so
         // parked captures are retried on every step, not only after a tick.
         if self.handoff != HandoffState::Retired {
@@ -2134,6 +2166,7 @@ impl ChannelHostDriver {
         if self.controller_disconnected
             && !self.shutdown_requested
             && self.handoff != HandoffState::Retired
+            && self.host.drive_interest() != HostDriveInterest::Faulted
         {
             match self.host.request_shutdown() {
                 Ok(_) => self.shutdown_requested = true,
@@ -2169,7 +2202,14 @@ impl ChannelHostDriver {
             || self.capture_flush == CaptureFlush::Submitting
             || !self.parked_captures.is_empty()
             || !self.parked_host_captures.is_empty();
-        if retrying_submission && interest == HostDriveInterest::WakeOnly {
+        let journal_watchdog_pending = self.journal_stall_timeout_nanos.is_some_and(|timeout| {
+            self.host
+                .journal_stall_remaining_nanos(now, timeout)
+                .is_some()
+        });
+        if (retrying_submission || journal_watchdog_pending)
+            && interest == HostDriveInterest::WakeOnly
+        {
             interest = HostDriveInterest::Draining;
         }
         let admission_after = self.host.core().admission_cursor();
@@ -4435,6 +4475,198 @@ mod tests {
         fn command_authority_mode(&self) -> crate::CommandAuthorityMode {
             crate::CommandAuthorityMode::ProcessLocal
         }
+    }
+
+
+    struct JournalWatchdogFixture {
+        driver: ChannelHostDriver,
+        port: ChannelHostPort,
+        journal: Rc<RefCell<DeferredJournalState>>,
+        dropped: Rc<Cell<bool>>,
+    }
+
+    fn journal_watchdog_fixture(timeout: Option<Duration>) -> JournalWatchdogFixture {
+        let journal = Rc::new(RefCell::new(DeferredJournalState {
+            suppress_receipts: true,
+            ..DeferredJournalState::default()
+        }));
+        let dropped = Rc::new(Cell::new(false));
+        let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(0x57a11),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let core = HostCore::with_journal(
+            HostSessionId::new(0x57a11),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                tick_period_nanos: 1_000,
+                ..HostCoreOptions::default()
+            },
+            Box::new(DeferredJournal {
+                state: Rc::clone(&journal),
+                dropped: Rc::clone(&dropped),
+            }),
+        )
+        .unwrap();
+        let (driver, port) = ChannelHostDriver::new(
+            FixedDeadlineHost::new(core),
+            ChannelHostOptions {
+                maintenance_period: Duration::from_nanos(1_000),
+                journal_stall_timeout: timeout,
+                ..fast_options()
+            },
+        )
+        .unwrap();
+        JournalWatchdogFixture { driver, port, journal, dropped }
+    }
+
+    #[test]
+    fn journal_watchdog_timeout_options_are_positive_and_clock_representable() {
+        for timeout in [Duration::ZERO, Duration::from_secs(u64::MAX)] {
+            assert!(matches!(
+                ChannelHostOptions {
+                    journal_stall_timeout: Some(timeout),
+                    ..fast_options()
+                }.validate(),
+                Err(ChannelHostOptionsError::InvalidJournalStallTimeout)
+            ));
+        }
+        assert!(ChannelHostOptions {
+            journal_stall_timeout: Some(Duration::from_nanos(u64::MAX)),
+            ..fast_options()
+        }.validate().is_ok());
+        assert_eq!(ChannelHostOptions::default().journal_stall_timeout, None);
+    }
+
+    #[test]
+    fn journal_watchdog_uses_driver_time_while_checkpoint_capture_holds_science_clock() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, dropped,
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        let batch = journal.borrow().attempts[0];
+        let held_capture = queue_host_capture(&port, false, Instant::now() + Duration::from_secs(5));
+        driver.step(ManualInstant::from_nanos(10)).unwrap();
+        assert_eq!(driver.parked_host_captures.len(), 1);
+        assert_eq!(driver.host().last_observed(), Some(ManualInstant::from_nanos(0)));
+        let wait = driver.timed_ingress_wait(
+            HostDriveInterest::Draining,
+            &mut || ManualInstant::from_nanos(10),
+        ).unwrap();
+        assert_eq!(wait, Duration::from_nanos(100));
+        let report = driver.step(ManualInstant::from_nanos(110)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Faulted);
+        assert!(!report.drove);
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+        assert!(matches!(
+            port.snapshot_hub().latest().health.fault(),
+            Some(crate::HostFault::Journal { batch_id, failure })
+                if *batch_id == batch && failure.code == "journal_stalled"
+        ));
+        let mut local = driver.host().local_port();
+        assert_eq!(
+            local.command_status(CommandId::new(1)).unwrap().unwrap().journal(),
+            &crate::JournalState::Pending
+        );
+        assert!(held_capture.try_recv().unwrap().is_err());
+        assert!(!dropped.get());
+        assert_eq!(journal.borrow().attempts.len(), 1);
+        assert_eq!(
+            driver.run(|| ManualInstant::from_nanos(110)).unwrap().outcome,
+            ChannelRunOutcome::Faulted
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_first_observation_does_not_charge_prior_drive_time() {
+        let JournalWatchdogFixture {
+            mut driver, port, ..
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        let created = driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        assert_eq!(created.interest, HostDriveInterest::Draining);
+
+        // The next sample may be far beyond the preceding drive's input time.
+        // That drive could have spent all of the interval creating this batch.
+        let observed = driver.step(ManualInstant::from_nanos(5_000)).unwrap();
+        assert_eq!(observed.interest, HostDriveInterest::Draining);
+        assert!(driver.host().core().health().fault().is_none());
+        assert_eq!(
+            driver.host().journal_stall_remaining_nanos(
+                ManualInstant::from_nanos(5_000), 100
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            driver.step(ManualInstant::from_nanos(5_099)).unwrap().interest,
+            HostDriveInterest::Draining
+        );
+        assert_eq!(
+            driver.step(ManualInstant::from_nanos(5_100)).unwrap().interest,
+            HostDriveInterest::Faulted
+        );
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+    }
+
+    #[test]
+    fn journal_watchdog_disconnected_timeout_does_not_admit_shutdown() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, ..
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        driver.step(ManualInstant::from_nanos(1)).unwrap();
+        let admission = driver.host().core().admission_cursor();
+        let batch = journal.borrow().attempts[0];
+        drop(port);
+
+        let report = driver.step(ManualInstant::from_nanos(101)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Faulted);
+        assert!(driver.controller_disconnected);
+        assert!(!driver.shutdown_requested);
+        assert_eq!(driver.host().core().admission_cursor(), admission);
+        assert_eq!(journal.borrow().attempts, vec![batch]);
+        assert!(matches!(
+            driver.host().core().health().fault(),
+            Some(crate::HostFault::Journal { batch_id, failure })
+                if *batch_id == batch && failure.code == "journal_stalled"
+        ));
+        let mut local = driver.host().local_port();
+        assert_eq!(
+            local.command_status(CommandId::new(1)).unwrap().unwrap().journal(),
+            &crate::JournalState::Pending
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_none_keeps_existing_pending_owner_policy() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, dropped,
+        } = journal_watchdog_fixture(None);
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        let report = driver.step(ManualInstant::from_nanos(10_000)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Draining);
+        assert!(driver.host().core().health().fault().is_none());
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+        assert_eq!(journal.borrow().attempts.len(), 1);
+        assert!(!dropped.get());
     }
 
     fn assert_step_applied_with_pending_journal(port: &mut ChannelHostPort, command_id: CommandId) {

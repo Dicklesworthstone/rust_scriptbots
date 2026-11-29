@@ -1688,6 +1688,7 @@ fn file_channel_concurrent_exact_duplicate_clients_apply_once_and_persist_author
                 protocol_event_capacity: 16,
                 submit_deadline: Duration::from_secs(10),
                 maintenance_period: Duration::from_millis(1),
+                journal_stall_timeout: None,
             },
         )
         .expect("bounded channel driver");
