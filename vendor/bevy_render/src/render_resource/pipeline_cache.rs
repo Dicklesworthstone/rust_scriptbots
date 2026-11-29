@@ -303,7 +303,7 @@ impl PipelineCache {
                 && render_adapter.get_info().backend == wgpu::Backend::Metal,
             metal_startup_batches: if cfg!(all(target_os = "macos", feature = "multi_threaded"))
                 && !synchronous_pipeline_compilation
-                && std::env::var("SCRIPTBOTS_METAL_STARTUP_ORDER").as_deref() != Ok("0")
+                && std::env::var("SCRIPTBOTS_METAL_STARTUP_ORDER").as_deref() == Ok("1")
                 && render_adapter.get_info().backend == wgpu::Backend::Metal
             {
                 3
