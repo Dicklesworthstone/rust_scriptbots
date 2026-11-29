@@ -747,8 +747,6 @@ fn renderer_plugins(
     logging: LoggingOwnership,
     serial_render: bool,
 ) -> bevy::app::PluginGroupBuilder {
-    let cpu_mesh_preparation = cfg!(target_os = "macos")
-        && env::var("SCRIPTBOTS_METAL_CPU_MESH_PREP").as_deref() == Ok("1");
     // The optional soundscape opens Kira only on an explicit user request.
     // Bevy's unrelated audio plugin would open a second device eagerly, even
     // when sound is off, so it remains disabled in both feature variants.
@@ -756,7 +754,6 @@ fn renderer_plugins(
         .set(bevy::pbr::PbrPlugin {
             // World uses forward rendering, including its depth/normal prepass.
             add_default_deferred_lighting_plugin: false,
-            use_gpu_instance_buffer_builder: !cpu_mesh_preparation,
             ..default()
         })
         .set(WindowPlugin {
@@ -775,11 +772,27 @@ fn renderer_plugins(
         })
         .disable::<bevy::audio::AudioPlugin>();
     #[cfg(target_os = "macos")]
-    if env::var("SCRIPTBOTS_METAL_SYNC_PIPELINES").as_deref() == Ok("1") {
-        plugins = plugins.set(bevy::render::RenderPlugin {
-            synchronous_pipeline_compilation: true,
-            ..default()
-        });
+    {
+        use bevy::render::settings::{RenderCreation, WgpuSettings};
+
+        let synchronous = env::var("SCRIPTBOTS_METAL_SYNC_PIPELINES").as_deref() == Ok("1");
+        let preprocess_only =
+            env::var("SCRIPTBOTS_METAL_GPU_PREPROCESS_ONLY").as_deref() == Ok("1");
+        if synchronous || preprocess_only {
+            // Removing multi-draw selects Bevy's supported GPU preprocessing
+            // mode for direct draws and avoids the occlusion pipeline bundle.
+            let settings = WgpuSettings {
+                disabled_features: preprocess_only.then_some(
+                    wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT,
+                ),
+                ..default()
+            };
+            plugins = plugins.set(bevy::render::RenderPlugin {
+                render_creation: RenderCreation::Automatic(settings),
+                synchronous_pipeline_compilation: synchronous,
+                ..default()
+            });
+        }
     }
     if serial_render {
         plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
