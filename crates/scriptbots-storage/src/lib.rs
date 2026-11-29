@@ -22466,9 +22466,9 @@ impl Storage {
         let validation_started = TRACE_READ_CLOSE
             .get_or_init(|| std::env::var("SCRIPTBOTS_JOURNAL_READ_PROFILE").as_deref() == Ok("1"))
             .then(std::time::Instant::now);
-        // Read back the committed rows after the write transaction has finished. Both complete
-        // validators share one fresh snapshot, avoiding a committed-state reload per query.
-        // Roll back only this read scope; the journal transition is already committed.
+        // Both read-only validators share a fresh snapshot after the write commits.
+        // Completing a successful read scope avoids FrankenSQLite's full rollback
+        // reload. A refused validation still rolls back this scope before returning.
         let mut snapshot = self.connection()?.transaction()?;
         let validation = Self::validate_domain_event_projection_for_connection(
             &snapshot,
@@ -22488,7 +22488,11 @@ impl Storage {
             )
         });
         let close_started = validation_started.map(|_| std::time::Instant::now());
-        let closed = snapshot.rollback();
+        let closed = if validation.is_ok() {
+            snapshot.commit()
+        } else {
+            snapshot.rollback()
+        };
         if let Some((validation_started, close_started)) = validation_started.zip(close_started) {
             tracing::info!(
                 batch = batch_id.sequence(),
