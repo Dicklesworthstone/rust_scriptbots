@@ -2,6 +2,25 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Usable GPU parity qualification (2026-11-29):**
+[Source implemented and independently reviewed; native acceptance pending —
+Codex; functional contribution to `bd-16g.15.3`]
+
+`sb-sense-parity` connects the existing real CPU/GPU comparison to a supported
+executable, retains completed unqualified or divergent reports, and returns success
+only when the unchanged complete production matcher accepts the actual adapter
+and build. Application startup accepts an explicit retained report, loads it once
+before adapter initialization and storage, and rechecks the initialized device.
+Missing or malformed explicit inputs refuse startup even with approximate opt-in.
+
+Regression source covers command parsing, diagnostic retention, no-adapter/output
+refusals, retained report loading and actual application pre-storage rejection.
+The DSR native baseline stopped before compilation because pinned `rust-xcb`
+revision `ae3b2cd0` was uncached. The execution host then became unavailable before
+post-change formatting, UBS, check, Clippy or tests could run. This contribution
+is source-reviewed only; no native execution, hardware certification, scaling
+qualification or original GPU acceptance is claimed. The original bead stays open.
+
 **Complete comparison families in native Lab workflows (2026-11-29):**
 [Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
 

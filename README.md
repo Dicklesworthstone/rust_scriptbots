@@ -599,6 +599,36 @@ cargo run -p scriptbots-app --features neuro
 ```
 Valid activations: `tanh`, `sigmoid`, `relu`.
 
+### Generate and select GPU sensing evidence
+
+`sb-sense-parity` runs the canonical CPU/GPU comparison on the same native adapter
+selection path used by the application. In a DSR-managed native environment, use
+both executables from the same source and build configuration, with complete
+embedded provenance:
+
+```bash
+sb-sense-parity --output runs/host-sense-parity.json
+scriptbots-app --sense-backend gpu --sense-parity-report runs/host-sense-parity.json
+```
+
+The default comparison runs 1,000 ticks. The command writes the report to a new
+file and stdout, including completed divergent or unqualified observations; it
+refuses to overwrite existing reports. Exit `0` means the complete production
+adapter/build/evidence matcher accepted the observed report. Exit `1` retains a
+completed comparison that did not qualify. Exit `2` indicates an argument,
+adapter, execution or output failure. A shorter positive `--ticks N` is diagnostic
+only; `--fault perturb-channel` exercises a real dispatch followed by an injected
+accumulator difference.
+
+`--sense-parity-report FILE` also works with `--sense-backend auto`, which chooses
+GPU only when the report matches the actual initialized adapter. The report is
+loaded once before initialization; missing or malformed explicit files refuse
+startup before storage is created. Software adapters, incomplete build provenance,
+stale adapter/driver/build identities and short diagnostics cannot qualify. See
+[the GPU lane guide](docs/gpu-lane.md) for required build provenance and the
+remaining hardware and performance acceptance. This workflow does not establish
+those broader acceptance criteria.
+
 ### Commands cheat sheet
 ```bash
 # Build the whole workspace
@@ -625,6 +655,9 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
   - `bevy`: require the Bevy frontend and fail clearly unless built with the `bevy_render` application feature.
   - `terminal`: force emoji TUI.
 - `--bootstrap-ticks N`: explicitly run `N` science ticks after seeding and before frontend launch (default `0`, so ordinary startup launches at tick zero).
+ - `--sense-backend {cpu|gpu|auto}`: select fixed-point CPU sensing (default), require GPU sensing, or choose a certified GPU with CPU fallback.
+ - `--sense-parity-report FILE`: select retained comparison evidence for `gpu` or `auto` (env `SCRIPTBOTS_SENSE_PARITY_REPORT`). The production matcher revalidates the actual adapter and build before allowing reproducible GPU execution.
+ - `--allow-approximate-sense`: explicitly allow an uncertified GPU lane with `gpu`; its manifest remains non-reproducible. This does not repair a missing or malformed explicitly selected report.
  - `--checkpoint-handoff CHECKPOINT_ID`: after explicit bootstrap, save a paused
    owner checkpoint and retire the owner without closing its host session. Requires
    `--storage file`. This bounded continuation candidate still has open native qualification

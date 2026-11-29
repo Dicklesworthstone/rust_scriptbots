@@ -177,6 +177,19 @@ impl SenseLaneParityReport {
         }
     }
 
+    /// Return qualification evidence only when this report matches the actual adapter
+    /// and the current build's complete identity and observation requirements.
+    ///
+    /// An observed exact comparison is not sufficient: software adapters, short
+    /// diagnostics, noncanonical fixtures and missing provenance remain unqualified.
+    #[must_use]
+    pub fn certified_evidence_for_adapter(
+        &self,
+        adapter_info: &wgpu::AdapterInfo,
+    ) -> Option<SenseGateEvidenceV0> {
+        certified_report_evidence(self, adapter_info, ParityBuildIdentity::current().as_ref())
+    }
+
     /// Save the report to a JSON file at the specified path.
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
         if let Some(parent) = path.parent() {
@@ -468,6 +481,23 @@ pub fn probe_gpu_adapter() -> Option<wgpu::AdapterInfo> {
 ///
 /// Returns [`GpuSenseError::NoAdapter`] if no compatible adapter is found.
 pub fn init_gpu_sense_provider() -> Result<(GpuSenseProvider, wgpu::AdapterInfo), GpuSenseError> {
+    let SenseGpuDevice {
+        device,
+        queue,
+        adapter_info,
+    } = init_gpu_sense_device()?;
+    let pipeline = GpuSensePipeline::new(&device, &adapter_info, PRODUCTION_WORKGROUP_SIZE)?;
+    let provider = GpuSenseProvider::new(device, queue, pipeline);
+    Ok((provider, adapter_info))
+}
+
+struct SenseGpuDevice {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter_info: wgpu::AdapterInfo,
+}
+
+fn init_gpu_sense_device() -> Result<SenseGpuDevice, GpuSenseError> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -483,13 +513,11 @@ pub fn init_gpu_sense_provider() -> Result<(GpuSenseProvider, wgpu::AdapterInfo)
             Err(e) => return Err(GpuSenseError::Device(e.to_string())),
         };
 
-    let adapter_info = adapter.get_info();
-    let device = Arc::new(device);
-    let queue = Arc::new(queue);
-    let pipeline = GpuSensePipeline::new(&device, &adapter_info, PRODUCTION_WORKGROUP_SIZE)?;
-    let provider = GpuSenseProvider::new(device, queue, pipeline);
-
-    Ok((provider, adapter_info))
+    Ok(SenseGpuDevice {
+        device: Arc::new(device),
+        queue: Arc::new(queue),
+        adapter_info: adapter.get_info(),
+    })
 }
 
 /// Verify whether an adapter is certified bit-exact against reference evidence.
@@ -507,11 +535,7 @@ pub fn is_adapter_certified_exact(
     let default_path = Path::new("ci/fixtures/sense_lane_parity.json");
     let path = parity_report_path.unwrap_or(default_path);
     let report = SenseLaneParityReport::load_from_file(path).ok()?;
-    certified_report_evidence(
-        &report,
-        adapter_info,
-        ParityBuildIdentity::current().as_ref(),
-    )
+    report.certified_evidence_for_adapter(adapter_info)
 }
 
 /// Build-time evidence only: runtime environment changes cannot recertify a binary.
@@ -693,6 +717,38 @@ impl Default for SenseParityOptions {
             fault_injection: None,
         }
     }
+}
+
+/// Observed host comparison and its qualification against the actual adapter.
+#[derive(Debug)]
+pub struct SenseParityRun {
+    /// Complete observed comparison, including diagnostic or divergent results.
+    pub report: SenseLaneParityReport,
+    /// Whether the complete report qualifies as exact for the device used.
+    pub certified_exact: bool,
+}
+
+/// Run the canonical parity harness using the same device initialization as production.
+///
+/// Qualification uses the same complete report matcher as application startup.
+/// Short diagnostics, software adapters and incomplete provenance remain unqualified.
+///
+/// # Errors
+///
+/// Returns an adapter, device, execution, simulation or report-encoding error. An
+/// unavailable adapter is a refusal, not a skipped or fabricated parity report.
+pub fn run_sense_parity_on_host(
+    options: &SenseParityOptions,
+) -> Result<SenseParityRun, SenseParityError> {
+    let gpu = init_gpu_sense_device()?;
+    let report = run_sense_parity_check(options, &gpu.device, &gpu.queue, &gpu.adapter_info)?;
+    let certified_exact = report
+        .certified_evidence_for_adapter(&gpu.adapter_info)
+        .is_some();
+    Ok(SenseParityRun {
+        report,
+        certified_exact,
+    })
 }
 
 /// Hash every report field except its own digest using the versioned report wire.
@@ -1505,12 +1561,14 @@ environment variables cannot replace them. Legacy v0 checksums are not accepted.
 | Flag | Values | Default | Purpose |
 |------|--------|---------|---------|
 | `--sense-backend` | `cpu`, `gpu`, `auto` | `cpu` | Selects sensory execution backend. `cpu` is default. `gpu` requires compatible GPU. `auto` chooses verified GPU or falls back honestly to CPU. |
+| `--sense-parity-report` | JSON file | Default retained fixture | Explicit report produced by `sb-sense-parity`; also accepts `SCRIPTBOTS_SENSE_PARITY_REPORT`. Requires `gpu` or `auto`. |
 | `--allow-approximate-sense` | Flag (bool) | `false` | Explicit opt-in required to execute on uncertified GPU targets or approximate adapters. |
 
 ### Failure Modes Before Storage Writes:
 - **No Adapter**: Passing `--sense-backend gpu` on a machine without a supported GPU returns a typed pre-storage error. Silent fallback to CPU is forbidden.
 - **Uncertified Adapter**: Passing `--sense-backend gpu` on an uncertified target without `--allow-approximate-sense` returns a typed pre-storage error detailing required guidance.
 - **Auto Selection**: `--sense-backend auto` probes for certified bit-exact GPU hardware. If certified, it selects GPU; otherwise, it honestly logs and selects the CPU lane.
+- **Explicit Report**: A missing or malformed `--sense-parity-report` refuses startup before adapter selection or storage writes, including with `--allow-approximate-sense`. An explicit report is loaded once and the same retained contents are checked against the initialized adapter. A valid but unqualified report follows the ordinary GPU/auto policy above; it cannot authorize a different device, driver, shader or build.
 
 ---
 
@@ -1527,6 +1585,37 @@ When GPU sensing is classified as `Approximate`:
 ---
 
 ## 5. Running the Parity Verification Gate
+
+The supported producer runs the real CPU reference and GPU provider on the host.
+Run these commands inside an approved DSR profile on the target machine, using a
+build with the provenance inputs described above:
+
+```bash
+cargo run --locked -p scriptbots-world-gfx --bin sb-sense-parity -- \
+  --output /path/to/sense-parity.json
+cargo run --locked -p scriptbots-app -- \
+  --sense-backend gpu --sense-parity-report /path/to/sense-parity.json
+```
+
+The producer defaults to the canonical minimum tick count, seed and population.
+It records the actual adapter/driver/backend, build and shader identities, observed
+dispatches, sensor comparisons, saturation count and final scientific digests.
+The application and producer use the same complete qualification matcher.
+
+- Exit `0` means the observed report qualifies as exact for that actual adapter
+  and current build. Matching CPU/GPU results alone are insufficient.
+- Exit `1` means comparison completed but the report is unqualified or divergent.
+  The JSON report is retained at `--output` and emitted on stdout before exiting.
+- Exit `2` means invalid arguments, unavailable adapter/device, execution failure
+  or output failure. An unavailable adapter does not create a placeholder report.
+
+An existing output path is refused; use a new path for each run. A positive shorter
+`--ticks N` is a diagnostic and cannot satisfy the minimum-tick gate. The only
+exposed fault is `--fault perturb-channel`, which exercises the existing real GPU
+provider with an accumulator perturbation; it cannot qualify the canonical fixture.
+Software adapters and builds without complete provenance remain unqualified even
+when an observed comparison is exact. This command does not establish performance
+or scaling qualification.
 
 To run the current focused provider, policy and documentation checks:
 

@@ -54,8 +54,8 @@ use scriptbots_storage::{
     PersistenceGuarantee, ShutdownReceipt, StoragePipeline, StorageReader,
 };
 use scriptbots_world_gfx::sense_parity::{
-    SenseBackendId, SenseDeterminism, SenseGateEvidenceV0, SensePolicyV0, init_gpu_sense_provider,
-    is_adapter_certified_exact, probe_gpu_adapter,
+    SenseBackendId, SenseDeterminism, SenseGateEvidenceV0, SenseLaneParityReport, SensePolicyV0,
+    init_gpu_sense_provider, is_adapter_certified_exact, probe_gpu_adapter,
 };
 use scriptbots_world_gfx::wgpu;
 use serde_json::{self, Value as JsonValue};
@@ -177,6 +177,13 @@ struct ResolvedSenseConfig {
 }
 
 fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
+    let retained_report = load_sense_parity_report(cli)?;
+    let certify = |info: &wgpu::AdapterInfo| {
+        retained_report.as_ref().map_or_else(
+            || is_adapter_certified_exact(info, None),
+            |report| report.certified_evidence_for_adapter(info),
+        )
+    };
     match cli.sense_backend {
         SenseBackendMode::Cpu => Ok(ResolvedSenseConfig {
             policy: SensePolicyV0 {
@@ -206,7 +213,7 @@ fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
                 }
             };
 
-            let certified_evidence = is_adapter_certified_exact(&info, None);
+            let certified_evidence = certify(&info);
             if let Some(evidence) = certified_evidence {
                 info!(
                     adapter = %info.name,
@@ -268,9 +275,24 @@ fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
             cli.allow_approximate_sense,
             probe_gpu_adapter(),
             init_gpu_sense_provider,
-            |info| is_adapter_certified_exact(info, None),
+            certify,
         )),
     }
+}
+
+fn load_sense_parity_report(cli: &AppCli) -> Result<Option<SenseLaneParityReport>> {
+    let Some(path) = &cli.sense_parity_report else {
+        return Ok(None);
+    };
+    if cli.sense_backend == SenseBackendMode::Cpu {
+        bail!("--sense-parity-report requires --sense-backend gpu or auto");
+    }
+    // An explicit report is an input, not a best-effort discovery hint. Load it
+    // once before adapter initialization and retain the same evidence for both
+    // the auto probe and the independently selected production device.
+    SenseLaneParityReport::load_from_file(path)
+        .with_context(|| format!("cannot load --sense-parity-report {}", path.display()))
+        .map(Some)
 }
 
 fn resolve_auto_sense_config<P: SenseProvider + 'static>(
@@ -4687,6 +4709,17 @@ struct AppCli {
         default_value_t = SenseBackendMode::Cpu
     )]
     sense_backend: SenseBackendMode,
+    /// Retained CPU/GPU parity report to match against the actual adapter and this build.
+    ///
+    /// Generate with sb-sense-parity. Requires gpu or auto; short diagnostics,
+    /// software adapters, stale identities and incomplete build provenance cannot qualify.
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "SCRIPTBOTS_SENSE_PARITY_REPORT",
+        conflicts_with_all = ["report_archipelago", "recover_storage", "characterize_v0"]
+    )]
+    sense_parity_report: Option<PathBuf>,
     /// Permit approximate (non-bit-exact) GPU sensing backend.
     ///
     /// When enabled on an uncertified GPU target, the run is explicitly marked non-reproducible,
@@ -4763,7 +4796,7 @@ struct AppCli {
             "auto_pause_below", "auto_pause_age_above", "auto_pause_on_spike",
             "bootstrap_ticks", "checkpoint_interval", "checkpoint_max_count",
             "checkpoint_max_bytes", "storage_thresholds", "storage", "sense_backend",
-            "allow_approximate_sense", "print_config", "write_config", "mode",
+            "allow_approximate_sense", "sense_parity_report", "print_config", "write_config", "mode",
             "low_power", "threads", "island_overlays", "debug_watermark", "renderer_safe",
             "png_size", "compare_host_db",
         ])]
@@ -4789,7 +4822,7 @@ struct AppCli {
             "auto_pause_below", "auto_pause_age_above", "auto_pause_on_spike",
             "bootstrap_ticks", "checkpoint_interval", "checkpoint_max_count",
             "checkpoint_max_bytes", "storage_thresholds", "storage", "sense_backend",
-            "allow_approximate_sense", "print_config", "write_config", "mode",
+            "allow_approximate_sense", "sense_parity_report", "print_config", "write_config", "mode",
             "low_power", "threads", "island_overlays", "debug_watermark", "renderer_safe", "png_size",
         ])]
     #[cfg_attr(feature = "bevy_render", arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"]))]
@@ -7440,6 +7473,63 @@ mod tests {
         assert_eq!(config.policy.allow_approximate, allow_approximate);
         assert!(config.policy.gate_evidence.is_none());
         assert!(config.provider.is_none());
+    }
+
+    #[test]
+    fn sense_parity_report_is_an_explicit_immutable_startup_input() {
+        let directory = tempdir().unwrap();
+        let report_path = directory.path().join("retained.json");
+        let mut payload: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ci/fixtures/sense_lane_parity.json"
+        ))
+        .unwrap();
+        // The historical software report predates this required observation field.
+        // This constructed diagnostic exercises input loading, not certification.
+        payload["sensor_values_compared"] = serde_json::json!(0);
+        let expected: SenseLaneParityReport = serde_json::from_value(payload).unwrap();
+        expected.save_to_file(&report_path).unwrap();
+        let cli = AppCli::try_parse_from([
+            "scriptbots-app", "--sense-backend", "auto", "--sense-parity-report",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let retained = load_sense_parity_report(&cli).unwrap().unwrap();
+        assert_eq!(retained, expected);
+        fs::write(&report_path, b"changed after startup input load").unwrap();
+        assert_eq!(retained, expected, "probe and initialized device share one retained value");
+        assert!(retained.certified_evidence_for_adapter(&selection_control_adapter()).is_none());
+        assert!(load_sense_parity_report(&cli).is_err(), "a later load must observe the malformed file");
+
+        let cpu = AppCli::try_parse_from([
+            "scriptbots-app", "--sense-backend", "cpu", "--sense-parity-report",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let error = load_sense_parity_report(&cpu).unwrap_err().to_string();
+        assert!(error.contains("requires --sense-backend gpu or auto"));
+    }
+
+    #[test]
+    fn sense_parity_report_missing_or_malformed_refuses_before_adapter_selection() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("report.json");
+        for contents in [None, Some("not a parity report")] {
+            if let Some(contents) = contents {
+                fs::write(&path, contents).unwrap();
+            }
+            for backend in ["gpu", "auto"] {
+                let cli = AppCli::try_parse_from([
+                    "scriptbots-app", "--sense-backend", backend, "--allow-approximate-sense",
+                    "--sense-parity-report", path.to_str().unwrap(),
+                ])
+                .unwrap();
+                let error = match resolve_sense_config(&cli) {
+                    Ok(_) => panic!("invalid explicit report must refuse before adapter selection"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(error.contains("cannot load --sense-parity-report"), "{error}");
+            }
+        }
     }
 
     #[test]

@@ -62,6 +62,7 @@ fn launch_with(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> std::process
         // pins it). Each case below must control the resolver's environment
         // input explicitly or it is testing the verifier rather than the app.
         .env_remove("SCRIPTBOTS_MAX_THREADS")
+        .env_remove("SCRIPTBOTS_SENSE_PARITY_REPORT")
         .env("SCRIPTBOTS_STORAGE_PATH", &db)
         .env("SCRIPTBOTS_RNG_SEED", "4242")
         // Preserve real control-server startup while allowing parallel test cases
@@ -1498,6 +1499,28 @@ fn interrupted_run_leaves_initial_manifest_sidecar() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_sense_parity_report_failures_are_pre_storage_even_with_approximate_opt_in() {
+    for backend in ["gpu", "auto"] {
+        for malformed in [false, true] {
+            let dir = run_dir("sense_parity_report_refusal");
+            let path = dir.join("selected-evidence.json");
+            if malformed {
+                std::fs::write(&path, b"not a parity report").expect("malformed input fixture");
+            }
+            let output = launch_with(&dir, &[], &[
+                "--sense-backend", backend, "--allow-approximate-sense",
+                "--sense-parity-report", path.to_str().unwrap(),
+            ]);
+            assert!(!output.status.success(), "invalid explicit evidence was accepted");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("cannot load --sense-parity-report"), "{stderr}");
+            assert!(!dir.join("run.sqlite").exists(), "invalid evidence must precede database creation");
+            assert!(!dir.join("run.manifest.json").exists(), "invalid evidence must precede manifest creation");
+        }
+    }
 }
 
 #[test]
