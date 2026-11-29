@@ -134,6 +134,33 @@ pub struct AncestryNode {
 /// worse — it will render, and it will be a lie.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AncestryError {
+    /// A requested ancestor or retained child is absent from the graph.
+    #[error("ancestry graph has no node for uid {0:?}")]
+    UnknownAgent(AgentUid),
+    /// A retained child edge disagrees with the child's recorded parents.
+    #[error("ancestry edge {parent:?} -> {child:?} is not present in the child's parent record")]
+    InvalidChildLink {
+        /// The node whose child list contains the inconsistent edge.
+        parent: AgentUid,
+        /// The named child.
+        child: AgentUid,
+    },
+    /// A discovered descendant has no established path from the requested ancestor.
+    #[error("no lineage depth from {ancestor:?} to discovered descendant {descendant:?}")]
+    MissingDescendantDepth {
+        /// The requested ancestor.
+        ancestor: AgentUid,
+        /// The descendant whose path is missing.
+        descendant: AgentUid,
+    },
+    /// The longest retained lineage path cannot fit in the published depth field.
+    #[error("lineage depth from {ancestor:?} to {descendant:?} exceeds u32")]
+    DepthOverflow {
+        /// The requested ancestor.
+        ancestor: AgentUid,
+        /// The descendant at the overflowing edge.
+        descendant: AgentUid,
+    },
     /// This arrival's logical identity is already in the graph.
     #[error("duplicate arrival for uid {0:?}")]
     DuplicateBirth(AgentUid),
@@ -541,32 +568,110 @@ impl AncestryGraph {
         results
     }
 
-    /// Computes detailed fitness summary for a specific founder lineage (bd-2z0.11.1).
-    #[must_use]
-    pub fn compute_lineage_fitness(&self, founder_uid: AgentUid) -> Option<LineageFitnessSummary> {
-        let node = self.nodes.get(&founder_uid)?;
-        let lifetime_offspring_count = node.children.len();
-
+    /// Longest edge distance to each retained descendant, including the ancestor at depth zero.
+    ///
+    /// A sexual pedigree is a DAG rather than a tree: the same descendant may be reachable
+    /// along paths of different lengths. Discover each node once, then propagate maximum
+    /// depths in birth-tick order, after every reachable parent has been processed. This
+    /// avoids both first-visit undercounts and exponential enumeration of pedigree paths.
+    /// Work and memory depend only on the retained reachable nodes and edges; no recursion
+    /// or assumption that UID or generation order is topological is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an unknown node, inconsistent child edge, non-increasing
+    /// birth-tick edge (which also rejects cycles), or an unrepresentable lineage depth.
+    pub fn descendant_depths(
+        &self,
+        ancestor_uid: AgentUid,
+    ) -> Result<BTreeMap<AgentUid, u32>, AncestryError> {
         let mut visited = std::collections::BTreeSet::new();
-        let mut stack = vec![(founder_uid, 0u32)];
-        let mut max_depth = 0u32;
-        let mut living_count = 0usize;
-
-        while let Some((current, depth)) = stack.pop() {
+        let mut stack = vec![ancestor_uid];
+        let mut ordered = Vec::new();
+        while let Some(current) = stack.pop() {
             if !visited.insert(current) {
                 continue;
             }
-            max_depth = max_depth.max(depth);
+            let node = self
+                .nodes
+                .get(&current)
+                .ok_or(AncestryError::UnknownAgent(current))?;
+            for &child in &node.children {
+                let child_node = self
+                    .nodes
+                    .get(&child)
+                    .ok_or(AncestryError::UnknownAgent(child))?;
+                if !child_node.parents.contains(&Some(current)) {
+                    return Err(AncestryError::InvalidChildLink {
+                        parent: current,
+                        child,
+                    });
+                }
+                if child_node.birth_tick.0 <= node.birth_tick.0 {
+                    return Err(AncestryError::ChildPrecedesParent {
+                        child,
+                        child_tick: child_node.birth_tick.0,
+                        parent: current,
+                        parent_tick: node.birth_tick.0,
+                    });
+                }
+                stack.push(child);
+            }
+            ordered.push(node);
+        }
+        ordered.sort_unstable_by_key(|node| (node.birth_tick, node.uid));
 
-            if let Some(n) = self.nodes.get(&current) {
-                if current != founder_uid && n.death_tick.is_none() && !n.pruned {
-                    living_count += 1;
-                }
-                for &child in &n.children {
-                    stack.push((child, depth + 1));
-                }
+        let mut depths = BTreeMap::from([(ancestor_uid, 0_u32)]);
+        for node in ordered {
+            // Every discovered descendant has an incoming reachable edge. The validated
+            // strictly increasing birth ticks put that predecessor before this node.
+            let depth =
+                depths
+                    .get(&node.uid)
+                    .copied()
+                    .ok_or(AncestryError::MissingDescendantDepth {
+                        ancestor: ancestor_uid,
+                        descendant: node.uid,
+                    })?;
+            for &child in &node.children {
+                let next = depth.checked_add(1).ok_or(AncestryError::DepthOverflow {
+                    ancestor: ancestor_uid,
+                    descendant: child,
+                })?;
+                depths
+                    .entry(child)
+                    .and_modify(|existing| *existing = (*existing).max(next))
+                    .or_insert(next);
             }
         }
+        Ok(depths)
+    }
+
+    /// Computes detailed fitness summary for a specific founder lineage (bd-2z0.11.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same retained-graph errors as [`Self::descendant_depths`].
+    pub fn compute_lineage_fitness(
+        &self,
+        founder_uid: AgentUid,
+    ) -> Result<LineageFitnessSummary, AncestryError> {
+        let node = self
+            .nodes
+            .get(&founder_uid)
+            .ok_or(AncestryError::UnknownAgent(founder_uid))?;
+        let lifetime_offspring_count = node.children.len();
+        let depths = self.descendant_depths(founder_uid)?;
+        let living_count = depths
+            .keys()
+            .filter(|&&uid| {
+                uid != founder_uid
+                    && self
+                        .nodes
+                        .get(&uid)
+                        .is_some_and(|node| node.death_tick.is_none() && !node.pruned)
+            })
+            .count();
 
         let total_living = self.living();
         let share = if total_living > 0 {
@@ -575,11 +680,11 @@ impl AncestryGraph {
             0.0
         };
 
-        Some(LineageFitnessSummary {
+        Ok(LineageFitnessSummary {
             founder_uid,
             lifetime_offspring_count,
-            total_lineage_offspring: visited.len().saturating_sub(1),
-            max_generation_depth: max_depth,
+            total_lineage_offspring: depths.len().saturating_sub(1),
+            max_generation_depth: depths.values().copied().max().unwrap_or(0),
             founder_contribution_share: share,
         })
     }
@@ -1173,5 +1278,106 @@ mod tests {
         assert_eq!(fitness.lifetime_offspring_count, 1);
         assert_eq!(fitness.total_lineage_offspring, 2);
         assert_eq!(fitness.max_generation_depth, 2);
+    }
+
+    #[test]
+    fn lineage_depth_uses_the_longest_pedigree_path_for_either_parent_order() {
+        for swap_parents in [false, true] {
+            let mut graph = AncestryGraph::new();
+            graph
+                .apply_birth(&birth_with_origin(
+                    90,
+                    0,
+                    [None, None],
+                    0,
+                    BirthOrigin::Seeded,
+                ))
+                .unwrap();
+            graph
+                .apply_birth(&birth(40, 10, [Some(90), None], 1))
+                .unwrap();
+            let parents = if swap_parents {
+                [Some(40), Some(90)]
+            } else {
+                [Some(90), Some(40)]
+            };
+            graph.apply_birth(&birth(1, 20, parents, 2)).unwrap();
+            graph
+                .apply_birth(&birth(70, 30, [Some(1), None], 3))
+                .unwrap();
+
+            // A first-visit DFS reaches 90 -> 1 -> 70 before the longer
+            // 90 -> 40 -> 1 -> 70 path and used to report a maximum of two.
+            let before = graph.canonical_digest();
+            for _ in 0..2 {
+                let depths = graph.descendant_depths(AgentUid(90)).unwrap();
+                assert_eq!(depths.len(), 4, "shared descendants are counted once");
+                assert_eq!(depths[&AgentUid(1)], 2);
+                assert_eq!(depths[&AgentUid(70)], 3);
+                let fitness = graph.compute_lineage_fitness(AgentUid(90)).unwrap();
+                assert_eq!(fitness.total_lineage_offspring, 3);
+                assert_eq!(fitness.max_generation_depth, 3);
+                assert_eq!(graph.canonical_digest(), before, "inspection is read-only");
+                graph
+                    .nodes
+                    .get_mut(&AgentUid(90))
+                    .unwrap()
+                    .children
+                    .reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn descendant_depths_refuse_missing_edges_and_cycles_without_looping() {
+        let mut graph = AncestryGraph::new();
+        graph.apply_birth(&birth(1, 0, [None, None], 0)).unwrap();
+        graph
+            .apply_birth(&birth(2, 10, [Some(1), None], 1))
+            .unwrap();
+        assert_eq!(
+            graph.descendant_depths(AgentUid(999)),
+            Err(AncestryError::UnknownAgent(AgentUid(999)))
+        );
+
+        let mut missing = graph.clone();
+        missing
+            .nodes
+            .get_mut(&AgentUid(1))
+            .unwrap()
+            .children
+            .push(AgentUid(3));
+        assert_eq!(
+            missing.descendant_depths(AgentUid(1)),
+            Err(AncestryError::UnknownAgent(AgentUid(3)))
+        );
+
+        let mut mismatched = graph.clone();
+        mismatched.nodes.get_mut(&AgentUid(2)).unwrap().parents = [None, None];
+        assert_eq!(
+            mismatched.descendant_depths(AgentUid(1)),
+            Err(AncestryError::InvalidChildLink {
+                parent: AgentUid(1),
+                child: AgentUid(2),
+            })
+        );
+
+        // Only malformed deserialization can evade apply_birth's temporal guard.
+        graph
+            .nodes
+            .get_mut(&AgentUid(2))
+            .unwrap()
+            .children
+            .push(AgentUid(1));
+        graph.nodes.get_mut(&AgentUid(1)).unwrap().parents = [Some(AgentUid(2)), None];
+        assert_eq!(
+            graph.descendant_depths(AgentUid(1)),
+            Err(AncestryError::ChildPrecedesParent {
+                child: AgentUid(1),
+                child_tick: 0,
+                parent: AgentUid(2),
+                parent_tick: 10,
+            })
+        );
     }
 }

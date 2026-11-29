@@ -895,6 +895,12 @@ fn test_bd_2z0_11_8_summarize_and_sql_conformance_agreement() {
     assert_eq!(founder1.direct_offspring, 1);
     assert_eq!(founder1.total_descendants, 2);
     assert_eq!(founder1.max_generation_depth, 2);
+    assert_eq!(summary.founder_lineages.len(), 2);
+    let founder2 = &summary.founder_lineages[1];
+    assert_eq!(founder2.founder_uid, 2);
+    assert_eq!(founder2.direct_offspring, 0);
+    assert_eq!(founder2.total_descendants, 0);
+    assert_eq!(founder2.max_generation_depth, 0);
 
     // Verify Markdown table contains all major sections
     assert!(summary.markdown_table.contains("# Run Summary Report:"));
@@ -956,10 +962,13 @@ fn paged_summary_matches_materialized_statistics_and_upstream_rolling() {
             .sum::<usize>(),
         (EXPORT_PAGE_ROWS / 2 + 3) * 5
     );
-    assert!(
-        summary.founder_lineages.is_empty(),
-        "seeded agents have no parent edges"
-    );
+    assert_eq!(summary.founder_lineages.len(), EXPORT_PAGE_ROWS / 2 + 3);
+    for (index, founder) in summary.founder_lineages.iter().enumerate() {
+        assert_eq!(founder.founder_uid, u64::try_from(index + 1).unwrap());
+        assert_eq!(founder.direct_offspring, 0);
+        assert_eq!(founder.total_descendants, 0);
+        assert_eq!(founder.max_generation_depth, 0);
+    }
 
     let singleton = summary
         .diet_summaries
@@ -1017,6 +1026,49 @@ fn paged_summary_preserves_both_parents_and_legacy_lineage_fallback() {
     let reader = StorageReader::open_finished(&db_path).expect("legacy source lease");
     let legacy = summarize_run(&reader, 2, 2).expect("summary through birth-parent fallback");
     assert_eq!(legacy, summary, "fallback must retain the complete report");
+}
+
+#[test]
+fn summary_uses_longest_pedigree_depth_and_includes_childless_roots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("pedigree.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&db_path).expect("storage");
+    let mut shared_child = make_birth(2, 4, Some(1), 2, BirthOrigin::Born, 0.5, "mlp");
+    shared_child.parent_b = Some(AgentUid(3));
+    let arrivals = [
+        vec![
+            make_birth(0, 1, None, 0, BirthOrigin::Seeded, 0.5, "mlp"),
+            make_birth(0, 2, None, 0, BirthOrigin::Seeded, 0.5, "mlp"),
+        ],
+        vec![make_birth(1, 3, Some(1), 1, BirthOrigin::Born, 0.5, "mlp")],
+        vec![shared_child],
+        vec![make_birth(3, 5, Some(4), 3, BirthOrigin::Born, 0.5, "mlp")],
+    ];
+    for (tick, births) in arrivals.into_iter().enumerate() {
+        storage
+            .persist(&fixture_batch(
+                u64::try_from(tick).unwrap(),
+                tick + 2,
+                usize::from(tick != 0),
+                Vec::new(),
+                births,
+            ))
+            .expect("persist pedigree");
+    }
+    storage.close().expect("close storage");
+    let reader = StorageReader::open_finished(&db_path).expect("reader");
+    let summary = summarize_run(&reader, 10, 5).expect("summary");
+    assert_eq!(summary.founder_lineages.len(), 2);
+    let founder = &summary.founder_lineages[0];
+    assert_eq!(founder.founder_uid, 1);
+    assert_eq!(founder.direct_offspring, 2);
+    assert_eq!(founder.total_descendants, 3);
+    assert_eq!(founder.max_generation_depth, 3);
+    let childless = &summary.founder_lineages[1];
+    assert_eq!(childless.founder_uid, 2);
+    assert_eq!(childless.direct_offspring, 0);
+    assert_eq!(childless.total_descendants, 0);
+    assert_eq!(childless.max_generation_depth, 0);
 }
 
 #[test]

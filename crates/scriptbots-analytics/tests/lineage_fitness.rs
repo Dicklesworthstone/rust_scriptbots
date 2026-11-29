@@ -8,10 +8,11 @@
 //! - Multi-generation dynamics and turnover rate calculations.
 //! - Deterministic machine and markdown output across repeated runs.
 
+use std::collections::BTreeMap;
 use std::process::Command;
 
 use scriptbots_analytics::{
-    LINEAGE_FITNESS_SCHEMA_ID_V1, REPORT_SCHEMA_VERSION, ReaderCtx, Registry, ReportParams,
+    LINEAGE_FITNESS_SCHEMA_ID_V2, LINEAGE_FITNESS_SCHEMA_VERSION, ReaderCtx, Registry, ReportParams,
 };
 use scriptbots_core::{
     AgentUid, BirthOrigin, BirthRecord, DeathCause, DeathRecord, Generation, PersistenceBatch,
@@ -162,6 +163,51 @@ fn populated_fixture(dir: &tempfile::TempDir) -> String {
     path
 }
 
+/// Persist an explicit pedigree with coherent live counts at every lifecycle boundary.
+fn pedigree_fixture(
+    dir: &tempfile::TempDir,
+    births: Vec<BirthRecord>,
+    deaths: Vec<DeathRecord>,
+    terminal_tick: u64,
+) -> String {
+    let path = dir.path().join("pedigree.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).expect("create pedigree fixture");
+    let mut boundaries: BTreeMap<u64, (Vec<BirthRecord>, Vec<DeathRecord>)> = BTreeMap::new();
+    for birth in births {
+        boundaries.entry(birth.tick.0).or_default().0.push(birth);
+    }
+    for death in deaths {
+        boundaries.entry(death.tick.0).or_default().1.push(death);
+    }
+    boundaries.entry(terminal_tick).or_default();
+    let mut living = 0;
+    for (tick, (arrivals, removals)) in boundaries {
+        living += arrivals.len();
+        living -= removals.len();
+        let born = arrivals
+            .iter()
+            .filter(|row| row.origin == BirthOrigin::Born)
+            .count();
+        let mut boundary = batch(tick, born, removals.len());
+        boundary.summary.agent_count = living;
+        boundary.births = arrivals;
+        boundary.deaths = removals;
+        storage
+            .persist(&boundary)
+            .expect("persist pedigree boundary");
+    }
+    storage.close().expect("finish pedigree fixture");
+    path
+}
+
+fn assert_near(actual: &serde_json::Value, expected: f64) {
+    let actual = actual.as_f64().expect("finite report number");
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "{actual} differs from {expected}"
+    );
+}
+
 #[test]
 fn registry_exposes_lineage_fitness() {
     let registry = Registry::builtin();
@@ -186,19 +232,24 @@ fn empty_database_reconciles_cleanly() {
         .run("lineage-fitness", &cx, &ReportParams::default())
         .expect("run lineage-fitness");
 
-    assert_eq!(out.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(out.schema_version, LINEAGE_FITNESS_SCHEMA_VERSION);
     assert_eq!(out.report, "lineage-fitness");
     assert_eq!(out.row_count, 0);
 
     let m = &out.machine;
-    assert_eq!(m["schema"], LINEAGE_FITNESS_SCHEMA_ID_V1);
+    assert_eq!(m["schema"], LINEAGE_FITNESS_SCHEMA_ID_V2);
     assert_eq!(m["reconciliation"]["total_arrivals"], 0);
     assert_eq!(m["reconciliation"]["total_deaths"], 0);
     assert_eq!(m["reconciliation"]["living_agents"], 0);
     assert_eq!(m["reconciliation"]["arrivals_accounted"], true);
     assert_eq!(m["reconciliation"]["founder_count"], 0);
     assert_eq!(m["reconciliation"]["contribution_share_reconciled"], true);
+    assert_eq!(m["reconciliation"]["total_pedigree_share"], 0.0);
+    assert_eq!(m["reconciliation"]["pedigree_share_reconciled"], true);
     assert_eq!(m["evolutionary_change"]["turnover_rate"], 0.0);
+    assert_eq!(m["evolutionary_change"]["shannon_diversity"], 0.0);
+    assert_eq!(m["evolutionary_change"]["simpson_diversity"], 0.0);
+    assert_eq!(m["evolutionary_change"]["max_founder_dominance"], 0.0);
     assert!(out.human_md.contains("No founder lineages recorded"));
 }
 
@@ -212,7 +263,7 @@ fn reconciled_lineage_fitness_on_persisted_run() {
         .run("lineage-fitness", &cx, &ReportParams::default())
         .expect("run lineage-fitness");
 
-    assert_eq!(out.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(out.schema_version, LINEAGE_FITNESS_SCHEMA_VERSION);
     assert_eq!(out.report, "lineage-fitness");
     assert_eq!(out.row_count, 2, "two founder lineages");
 
@@ -228,6 +279,8 @@ fn reconciled_lineage_fitness_on_persisted_run() {
     assert_eq!(rec["founder_count"], 2);
     assert_eq!(rec["living_founders"], 1);
     assert_eq!(rec["contribution_share_reconciled"], true);
+    assert_eq!(rec["total_pedigree_share"], 1.0);
+    assert_eq!(rec["pedigree_share_reconciled"], true);
 
     // Founder records
     let founders = m["founders"].as_array().expect("founders array");
@@ -245,6 +298,7 @@ fn reconciled_lineage_fitness_on_persisted_run() {
     assert_eq!(f100["living_descendants"], 2); // 101, 102
     assert_eq!(f100["living_lineage_members"], 3); // 100, 101, 102
     assert_eq!(f100["contribution_share"], 1.0); // 3 / 3
+    assert_eq!(f100["pedigree_share"], 1.0);
     assert_eq!(f100["max_generation_depth"], 2);
 
     // Founder 200 (extinct lineage)
@@ -259,6 +313,7 @@ fn reconciled_lineage_fitness_on_persisted_run() {
     assert_eq!(f200["living_descendants"], 0);
     assert_eq!(f200["living_lineage_members"], 0);
     assert_eq!(f200["contribution_share"], 0.0);
+    assert_eq!(f200["pedigree_share"], 0.0);
 
     // Evolutionary change: 1 of 2 lineages extinct -> turnover = 0.5
     let evo = &m["evolutionary_change"];
@@ -293,6 +348,186 @@ fn reconciled_lineage_fitness_on_persisted_run() {
     assert!(out.human_md.contains("RECONCILED"));
     assert!(out.human_md.contains("## Founder Lineage Fitness"));
     assert!(out.human_md.contains("## Generation Dynamics"));
+}
+
+#[test]
+fn shared_child_has_two_half_pedigrees_without_negative_simpson_diversity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = pedigree_fixture(
+        &dir,
+        vec![
+            birth_record(0, 1, None, None, 0, BirthOrigin::Seeded),
+            birth_record(0, 2, None, None, 0, BirthOrigin::Seeded),
+            birth_record(1, 3, Some(1), Some(2), 1, BirthOrigin::Born),
+        ],
+        vec![
+            death_record(2, 1, 2, DeathCause::Aging),
+            death_record(2, 2, 2, DeathCause::Aging),
+        ],
+        3,
+    );
+    let cx = ReaderCtx::open(&path).expect("finished reader");
+    let out = Registry::builtin()
+        .run("lineage-fitness", &cx, &ReportParams::default())
+        .expect("shared-child report");
+    let m = &out.machine;
+    assert_eq!(m["schema"], "scriptbots.lineage-fitness.v2");
+    assert_eq!(out.schema_version, 2);
+    assert_eq!(m["reconciliation"]["living_agents"], 1);
+    assert_eq!(m["reconciliation"]["total_contribution_share"], 2.0);
+    assert_eq!(m["reconciliation"]["total_pedigree_share"], 1.0);
+    assert_eq!(m["reconciliation"]["pedigree_share_reconciled"], true);
+    for founder in m["founders"].as_array().unwrap() {
+        assert_eq!(founder["contribution_share"], 1.0);
+        assert_eq!(founder["pedigree_share"], 0.5);
+        assert_eq!(founder["living_descendants"], 1);
+    }
+    assert_near(
+        &m["evolutionary_change"]["shannon_diversity"],
+        std::f64::consts::LN_2,
+    );
+    assert_eq!(m["evolutionary_change"]["simpson_diversity"], 0.5);
+    assert_eq!(m["evolutionary_change"]["max_founder_dominance"], 0.5);
+    assert_eq!(
+        m["evolutionary_change"]["diversity_basis"],
+        "equal_parent_pedigree_share_v1"
+    );
+    assert!(out.human_md.contains("Coverage (%)"));
+    assert!(out.human_md.contains("Pedigree Share (%)"));
+    assert!(out.human_md.contains("not measured genome fractions"));
+}
+
+#[test]
+fn backcrossed_pedigree_weights_and_longest_paths_survive_shared_descendants() {
+    for swap_parents in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (first, second) = if swap_parents { (20, 10) } else { (10, 20) };
+        let (backcross_first, backcross_second) = if swap_parents { (30, 10) } else { (10, 30) };
+        let path = pedigree_fixture(
+            &dir,
+            vec![
+                birth_record(0, 10, None, None, 0, BirthOrigin::Seeded),
+                birth_record(0, 20, None, None, 0, BirthOrigin::Seeded),
+                birth_record(1, 30, Some(first), Some(second), 1, BirthOrigin::Born),
+                birth_record(
+                    2,
+                    40,
+                    Some(backcross_first),
+                    Some(backcross_second),
+                    2,
+                    BirthOrigin::Born,
+                ),
+                // A one-parent arrival must copy all ancestry even when the parent
+                // occupies the second slot, rather than treating it as half-known.
+                birth_record(3, 50, None, Some(40), 3, BirthOrigin::Born),
+            ],
+            vec![
+                death_record(4, 10, 4, DeathCause::Aging),
+                death_record(4, 20, 4, DeathCause::Aging),
+                death_record(4, 30, 3, DeathCause::Aging),
+                death_record(4, 40, 2, DeathCause::Aging),
+            ],
+            5,
+        );
+        let cx = ReaderCtx::open(&path).expect("finished reader");
+        let out = Registry::builtin()
+            .run("lineage-fitness", &cx, &ReportParams::default())
+            .expect("backcross report");
+        let founders = out.machine["founders"].as_array().unwrap();
+        assert_eq!(founders[0]["founder_uid"], 10);
+        assert_eq!(founders[0]["pedigree_share"], 0.75);
+        assert_eq!(founders[1]["founder_uid"], 20);
+        assert_eq!(founders[1]["pedigree_share"], 0.25);
+        for founder in founders {
+            assert_eq!(founder["contribution_share"], 1.0);
+            assert_eq!(founder["living_descendants"], 1);
+            assert_eq!(
+                founder["total_descendants"], 3,
+                "one shared child is counted once"
+            );
+            assert_eq!(
+                founder["max_generation_depth"], 3,
+                "count the longest pedigree path"
+            );
+            assert_eq!(founder["descendant_lifespan"]["count"], 3);
+            assert_eq!(founder["descendant_lifespan"]["censored_count"], 1);
+        }
+        let evo = &out.machine["evolutionary_change"];
+        assert_near(
+            &evo["shannon_diversity"],
+            -(0.75_f64 * 0.75_f64.ln() + 0.25_f64 * 0.25_f64.ln()),
+        );
+        assert_eq!(evo["simpson_diversity"], 0.375);
+        assert_eq!(evo["max_founder_dominance"], 0.75);
+        assert_eq!(out.machine["reconciliation"]["total_pedigree_share"], 1.0);
+    }
+}
+
+#[test]
+fn extinct_population_has_zero_ancestry_and_zero_diversity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = pedigree_fixture(
+        &dir,
+        vec![
+            birth_record(0, 1, None, None, 0, BirthOrigin::Seeded),
+            birth_record(0, 2, None, None, 0, BirthOrigin::Seeded),
+            birth_record(1, 3, Some(1), Some(2), 1, BirthOrigin::Born),
+        ],
+        vec![
+            death_record(2, 1, 2, DeathCause::Aging),
+            death_record(2, 2, 2, DeathCause::Aging),
+            death_record(2, 3, 1, DeathCause::Starvation),
+        ],
+        3,
+    );
+    let cx = ReaderCtx::open(&path).expect("finished reader");
+    let out = Registry::builtin()
+        .run("lineage-fitness", &cx, &ReportParams::default())
+        .expect("extinct report");
+    let m = &out.machine;
+    assert_eq!(m["reconciliation"]["total_pedigree_share"], 0.0);
+    assert_eq!(m["reconciliation"]["pedigree_share_reconciled"], true);
+    assert_eq!(m["evolutionary_change"]["surviving_lineages"], 0);
+    assert_eq!(m["evolutionary_change"]["extinct_lineages"], 2);
+    assert_eq!(m["evolutionary_change"]["turnover_rate"], 1.0);
+    for metric in [
+        "shannon_diversity",
+        "simpson_diversity",
+        "max_founder_dominance",
+    ] {
+        assert_eq!(m["evolutionary_change"][metric], 0.0);
+    }
+    for founder in m["founders"].as_array().unwrap() {
+        assert_eq!(founder["pedigree_share"], 0.0);
+        assert_eq!(founder["contribution_share"], 0.0);
+    }
+}
+
+#[test]
+fn parentless_injected_arrivals_are_explicit_roots_with_ancestry_mass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = pedigree_fixture(
+        &dir,
+        vec![
+            birth_record(0, 1, None, None, 0, BirthOrigin::Seeded),
+            birth_record(2, 2, None, None, 0, BirthOrigin::Injected),
+        ],
+        Vec::new(),
+        3,
+    );
+    let cx = ReaderCtx::open(&path).expect("finished reader");
+    let out = Registry::builtin()
+        .run("lineage-fitness", &cx, &ReportParams::default())
+        .expect("injected-root report");
+    let founders = out.machine["founders"].as_array().unwrap();
+    assert_eq!(founders.len(), 2);
+    assert_eq!(founders[1]["origin"], "injected");
+    for founder in founders {
+        assert_eq!(founder["pedigree_share"], 0.5);
+        assert_eq!(founder["contribution_share"], 0.5);
+        assert_eq!(founder["total_descendants"], 0);
+        assert_eq!(founder["max_generation_depth"], 0);
+    }
 }
 
 #[test]

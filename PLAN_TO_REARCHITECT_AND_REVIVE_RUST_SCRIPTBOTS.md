@@ -2,6 +2,25 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Persistence liveness and scientific analytics (2026-11-28):**
+[Source implemented and independently reviewed; native acceptance pending —
+Codex; contributions to `bd-w1oi`, `bd-2z0.11.9`, `bd-16g.2.9` and `bd-16g.5`]
+
+Command authority now reserves separate bounded capacity for status, ordinary
+submission and shutdown, including shutdown after cancellation leaves an earlier
+storage reply outstanding. This does not establish the persistent database-growth
+or throughput budgets. Lineage schema V2 separates overlapping descendant coverage
+from fractional pedigree ancestry for diversity and uses the longest retained DAG
+path across core fitness, lineage reports and dataframe summaries; childless
+founders are included. Narrative validation schema V4 analyzes a selected island's
+exact input stream and events with bound construction identity and bounded paging.
+
+Regression coverage was added for these failures. DSR formatting checks on changed
+Rust files and diff checks passed. Locked-offline workspace check/clippy and native
+test attempts stopped before compilation because the pinned GPUI/Zed revision was
+not cached after shared-disk exhaustion. No native test pass or original scientific
+acceptance is claimed; the original acceptance beads remain open.
+
 **Remote command recovery across page reloads (2026-11-27):**
 [Source implemented and independently reviewed; DSR browser module/syntax checks
 passed — Codex; functional contribution to `bd-ac4l` and `bd-2z0.12.2`;

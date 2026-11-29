@@ -1705,6 +1705,32 @@ from the same observations, not a correction for detector selection or proof of
 causation. An incomplete window is reported as skipped rather than shortened or
 filled from another island.
 
+### Founder ancestry and lineage fitness
+
+```bash
+sb-analyze runs/example.sqlite run lineage-fitness --params top_founders=20 --json lineage.json
+```
+
+The version-2 lineage report distinguishes two measurements. `contribution_share`
+is the fraction of living agents descended from a founder; sexual descendants can
+belong to several founders, so these coverage fractions can sum to more than one.
+`pedigree_share` is the mean fractional recorded ancestry across living agents:
+one-parent children inherit that parent's shares, and two-parent children average
+both parents' shares. Each parentless arrival starts a new founder lineage.
+
+Shannon diversity, Simpson diversity and maximum founder dominance use pedigree
+shares. For two dead founders with one shared living child, coverage is 100% for
+each founder but pedigree ancestry is 50% each, yielding Simpson diversity 0.5.
+Empty or extinct populations have zero diversity. The report identifies the
+weighting rule and reconciles total pedigree ancestry to one for a nonempty
+population. These are genealogical weights, not measured genome fractions.
+
+Generation depth follows the longest parent-to-descendant path, including when
+sexual ancestry joins paths of different lengths. Core lineage fitness, the
+lineage report and dataframe summaries use the same retained-graph calculation.
+Summary exports include founders with no offspring, with zero descendants and
+zero depth. Missing or malformed ancestry produces a typed error.
+
 ### Streaming demographic and metric summaries
 
 ```bash

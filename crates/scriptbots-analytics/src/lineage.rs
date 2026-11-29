@@ -12,9 +12,10 @@
 //!   standard deviation, median, min, max, and a deterministic moving-block/i.i.d. bootstrap 95%
 //!   confidence interval.
 //! - **Evolutionary change explanation**: Generation-by-generation survivorship, founder lineage
-//!   extinction vs persistence (turnover rate), and Shannon/Simpson diversity indices over the
-//!   living population.
-//! - **Deterministic provenance exports**: Versioned schema (`scriptbots.lineage-fitness.v1`),
+//!   extinction vs persistence (turnover rate), and Shannon/Simpson diversity of fractional
+//!   pedigree ancestry across the living population. Overlapping descendant coverage remains a
+//!   separate observation; it is not a probability distribution over founders.
+//! - **Deterministic provenance exports**: Versioned schema (`scriptbots.lineage-fitness.v2`),
 //!   database path, latest tick, and deterministic sort orders.
 
 #![allow(clippy::cast_precision_loss)]
@@ -23,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use scriptbots_core::ancestry::AncestryGraph;
+use scriptbots_core::AgentUid;
+use scriptbots_core::ancestry::{AncestryError, AncestryGraph};
 use scriptbots_storage::{PersistedAncestryBirth, rebuild_ancestry};
 use serde::{Deserialize, Serialize};
 
@@ -32,8 +34,17 @@ use crate::{
     AnalyticsError, ReaderCtx, Report, ReportOutput, ReportParams, base_output, log_report_stage,
 };
 
-/// Stable schema identifier for the lineage fitness report.
-pub const LINEAGE_FITNESS_SCHEMA_ID_V1: &str = "scriptbots.lineage-fitness.v1";
+/// V2 separates overlapping descendant coverage from fractional pedigree ancestry.
+///
+/// Shannon/Simpson diversity and maximum founder dominance use pedigree shares,
+/// not the overlapping coverage fractions used by V1. Maximum generation depth
+/// now follows the longest retained DAG path, independent of traversal order.
+pub const LINEAGE_FITNESS_SCHEMA_VERSION: u32 = 2;
+
+/// Stable schema identifier for the lineage fitness report's V2 payload.
+pub const LINEAGE_FITNESS_SCHEMA_ID_V2: &str = "scriptbots.lineage-fitness.v2";
+
+const PEDIGREE_DIVERSITY_BASIS: &str = "equal_parent_pedigree_share_v1";
 
 /// Accounting reconciliation between persisted storage records and the reconstructed graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -50,10 +61,14 @@ pub struct LineageRunReconciliation {
     pub founder_count: usize,
     /// Number of founder roots that are currently alive themselves.
     pub living_founders: usize,
-    /// Sum of living contribution shares across all founders.
+    /// Sum of overlapping living-descendant coverage fractions; may exceed one.
     pub total_contribution_share: f64,
-    /// Whether the total living contribution share reconciles (>= 1.0 if living > 0, 0.0 if empty).
+    /// Whether coverage accounts for at least one founder per living agent (zero if empty).
     pub contribution_share_reconciled: bool,
+    /// Sum of fractional pedigree shares across all founders (one if living, zero if empty).
+    pub total_pedigree_share: f64,
+    /// Whether the pedigree shares conserve the living population's ancestry mass.
+    pub pedigree_share_reconciled: bool,
 }
 
 /// Statistical summary of descendant lifespans with uncertainty.
@@ -88,7 +103,7 @@ pub struct FounderLineageRecord {
     pub founder_uid: u64,
     /// Simulation tick at which the founder entered the world.
     pub birth_tick: u64,
-    /// Typed origin of the founder (e.g., "seeded", "born", "floorrespawn").
+    /// Typed origin of the founder ("seeded", "born", or "injected").
     pub origin: String,
     /// Simulation tick at which the founder died, if dead.
     pub death_tick: Option<u64>,
@@ -108,8 +123,17 @@ pub struct FounderLineageRecord {
     pub living_descendants: usize,
     /// Total living lineage members (living descendants + founder if alive).
     pub living_lineage_members: usize,
-    /// Share of the total living population represented by this founder lineage.
+    /// Fraction of living agents descended from this founder, including the founder if alive.
+    ///
+    /// Sexual descendants can belong to several founder lineages, so these coverage fractions
+    /// may sum to more than one. They are not the weights used by the diversity indices.
     pub contribution_share: f64,
+    /// Mean fractional pedigree ancestry from this founder across all living agents.
+    ///
+    /// A root starts with its own ancestry, a one-parent child inherits that parent's shares,
+    /// and a two-parent child averages the parents' shares. This describes the recorded
+    /// genealogy, not measured genome fractions or the realized crossover of individual loci.
+    pub pedigree_share: f64,
     /// Maximum lineage depth (generations past founder) reached by any descendant.
     pub max_generation_depth: u32,
     /// Descendant lifespan distribution and uncertainty summary, when descendants exist.
@@ -138,6 +162,8 @@ pub struct GenerationMetricRow {
 /// Numerical explanation of measured evolutionary change and demographic turnover.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EvolutionaryChangeExplanation {
+    /// Versioned weighting rule used for diversity and maximum founder dominance.
+    pub diversity_basis: String,
     /// Generation dynamics progression across all observed generations.
     pub generations: Vec<GenerationMetricRow>,
     /// Number of founder lineages with zero living members.
@@ -146,24 +172,24 @@ pub struct EvolutionaryChangeExplanation {
     pub surviving_lineages: usize,
     /// Lineage turnover rate: fraction of founder lineages that went extinct (`extinct / total`).
     pub turnover_rate: f64,
-    /// Shannon diversity index of the living population across founder lineages (-sum(p ln p)).
+    /// Shannon diversity of fractional pedigree shares (-sum(p ln p)); zero if empty.
     pub shannon_diversity: f64,
-    /// Simpson diversity index (1 - sum(p^2)).
+    /// Simpson diversity of fractional pedigree shares (1 - sum(p^2)); zero if empty.
     pub simpson_diversity: f64,
-    /// Dominance: maximum contribution share among all founder lineages.
+    /// Maximum fractional pedigree share among founders; zero if empty.
     pub max_founder_dominance: f64,
 }
 
 /// Machine-readable payload for `lineage-fitness`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LineageFitnessMachine {
-    /// Schema identifier ([`LINEAGE_FITNESS_SCHEMA_ID_V1`]).
+    /// Schema identifier ([`LINEAGE_FITNESS_SCHEMA_ID_V2`]).
     pub schema: String,
     /// Latest simulation tick observed in the run database.
     pub latest_tick: u64,
     /// Full run reconciliation accounting.
     pub reconciliation: LineageRunReconciliation,
-    /// Detailed founder lineage records, sorted by contribution share descending.
+    /// Detailed founder lineage records, sorted by pedigree share descending.
     pub founders: Vec<FounderLineageRecord>,
     /// Multi-generation dynamics and evolutionary turnover explanation.
     pub evolutionary_change: EvolutionaryChangeExplanation,
@@ -224,9 +250,10 @@ impl Report for LineageFitness {
             }
         }
 
+        let pedigree_shares = compute_pedigree_shares(&graph, &births, living_agents)?;
         let founder_records = compute_founder_records(
             &graph,
-            &roots,
+            &pedigree_shares,
             latest_tick,
             living_agents,
             resamples,
@@ -240,6 +267,14 @@ impl Report for LineageFitness {
         } else {
             total_share.abs() < 1e-4
         };
+        let total_pedigree_share: f64 = founder_records.iter().map(|f| f.pedigree_share).sum();
+        let expected_pedigree_share = if living_agents == 0 { 0.0 } else { 1.0 };
+        // Every transfer is nonnegative and every parent split is an exact binary half.
+        // This bound allows accumulated f64 addition error across the retained graph,
+        // without renormalizing away a missing founder or missing parent.
+        let pedigree_tolerance = f64::EPSILON * (births.len().max(1) as f64) * 8.0;
+        let pedigree_share_reconciled =
+            (total_pedigree_share - expected_pedigree_share).abs() <= pedigree_tolerance;
 
         let reconciliation = LineageRunReconciliation {
             total_arrivals,
@@ -250,6 +285,8 @@ impl Report for LineageFitness {
             living_founders,
             total_contribution_share: total_share,
             contribution_share_reconciled,
+            total_pedigree_share,
+            pedigree_share_reconciled,
         };
 
         let generation_metrics = compute_generation_metrics(&graph, &births, latest_tick);
@@ -266,7 +303,7 @@ impl Report for LineageFitness {
         );
 
         let machine = LineageFitnessMachine {
-            schema: LINEAGE_FITNESS_SCHEMA_ID_V1.to_owned(),
+            schema: LINEAGE_FITNESS_SCHEMA_ID_V2.to_owned(),
             latest_tick,
             reconciliation,
             founders: founder_records,
@@ -274,32 +311,92 @@ impl Report for LineageFitness {
         };
 
         let row_count = machine.founders.len();
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             row_count,
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = LINEAGE_FITNESS_SCHEMA_VERSION;
         log_report_stage("compute_and_render", &compute_started, row_count);
         Ok(output)
     }
 }
 
+/// Push one unit per living agent backwards through its pedigree. Processing each
+/// child before either parent yields all founder weights in one graph pass, rather
+/// than retaining a founder-by-agent matrix or enumerating every ancestral path.
+fn compute_pedigree_shares(
+    graph: &AncestryGraph,
+    births: &[PersistedAncestryBirth],
+    living_agents: usize,
+) -> Result<BTreeMap<AgentUid, f64>, AnalyticsError> {
+    let mut ordered = births
+        .iter()
+        .map(|birth| {
+            graph
+                .node(birth.agent_uid)
+                .ok_or(AncestryError::UnknownAgent(birth.agent_uid))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ordered.sort_unstable_by_key(|node| (node.birth_tick, node.uid));
+    let mut mass = BTreeMap::new();
+    for node in &ordered {
+        if node.pruned {
+            return Err(AnalyticsError::Storage(
+                scriptbots_storage::StorageError::InvalidData {
+                    context: "analytics.lineage_fitness.pedigree",
+                    reason: format!(
+                        "complete ancestry is unavailable for pruned uid {}",
+                        node.uid.0
+                    ),
+                },
+            ));
+        }
+        mass.insert(node.uid, if node.death_tick.is_none() { 1.0 } else { 0.0 });
+    }
+    let mut shares = BTreeMap::new();
+    for node in ordered.into_iter().rev() {
+        let ancestry_mass = mass
+            .remove(&node.uid)
+            .ok_or(AncestryError::UnknownAgent(node.uid))?;
+        let parent_count = node.parents.iter().flatten().count();
+        if parent_count == 0 {
+            let share = if living_agents == 0 {
+                0.0
+            } else {
+                ancestry_mass / living_agents as f64
+            };
+            shares.insert(node.uid, share);
+            continue;
+        }
+        let inherited_mass = ancestry_mass / parent_count as f64;
+        for parent in node.parents.into_iter().flatten() {
+            let parent_mass = mass.get_mut(&parent).ok_or(AncestryError::UnknownParent {
+                child: node.uid,
+                parent,
+            })?;
+            *parent_mass += inherited_mass;
+        }
+    }
+    Ok(shares)
+}
+
 fn compute_founder_records(
     graph: &AncestryGraph,
-    roots: &[scriptbots_core::AgentUid],
+    pedigree_shares: &BTreeMap<AgentUid, f64>,
     latest_tick: u64,
     living_agents: usize,
     resamples: usize,
     seed: u64,
     confidence: f64,
 ) -> Result<Vec<FounderLineageRecord>, AnalyticsError> {
-    let mut founder_records = Vec::with_capacity(roots.len());
-    for &founder_uid in roots {
-        let Some(node) = graph.node(founder_uid) else {
-            continue;
-        };
+    let mut founder_records = Vec::with_capacity(pedigree_shares.len());
+    for (&founder_uid, &pedigree_share) in pedigree_shares {
+        let node = graph
+            .node(founder_uid)
+            .ok_or(AncestryError::UnknownAgent(founder_uid))?;
         let birth_tick = node.birth_tick.0;
         let death_tick = node.death_tick.map(|t| t.0);
         let is_living = death_tick.is_none() && !node.pruned;
@@ -312,42 +409,29 @@ fn compute_founder_records(
         let censored = is_living;
         let direct_offspring_count = node.children.len();
 
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![(founder_uid, 0u32)];
+        let depths = graph.descendant_depths(founder_uid)?;
         let mut living_descendants = 0usize;
-        let mut max_depth = 0u32;
         let mut descendant_lifespans = Vec::new();
         let mut censored_descendants = 0usize;
 
-        while let Some((curr, depth)) = stack.pop() {
-            if !visited.insert(curr) {
+        for &curr in depths.keys() {
+            if curr == founder_uid {
                 continue;
             }
-            max_depth = max_depth.max(depth);
-
-            if curr == founder_uid {
-                for &child in &node.children {
-                    stack.push((child, 1));
-                }
-            } else if let Some(curr_node) = graph.node(curr) {
-                let curr_birth = curr_node.birth_tick.0;
-                let curr_lifespan = curr_node.death_tick.map_or_else(
-                    || {
-                        censored_descendants += 1;
-                        living_descendants += 1;
-                        latest_tick.saturating_sub(curr_birth) as f64
-                    },
-                    |dt| dt.0.saturating_sub(curr_birth) as f64,
-                );
-                descendant_lifespans.push(curr_lifespan);
-
-                for &child in &curr_node.children {
-                    stack.push((child, depth + 1));
-                }
-            }
+            let curr_node = graph.node(curr).ok_or(AncestryError::UnknownAgent(curr))?;
+            let curr_birth = curr_node.birth_tick.0;
+            let curr_lifespan = curr_node.death_tick.map_or_else(
+                || {
+                    censored_descendants += 1;
+                    living_descendants += 1;
+                    latest_tick.saturating_sub(curr_birth) as f64
+                },
+                |dt| dt.0.saturating_sub(curr_birth) as f64,
+            );
+            descendant_lifespans.push(curr_lifespan);
         }
 
-        let total_descendants = visited.len().saturating_sub(1);
+        let total_descendants = depths.len().saturating_sub(1);
         let living_lineage_members = living_descendants + usize::from(is_living);
         let contribution_share = if living_agents > 0 {
             living_lineage_members as f64 / living_agents as f64
@@ -363,7 +447,7 @@ fn compute_founder_records(
             confidence,
         )?;
 
-        let origin_str = format!("{:?}", node.origin).to_lowercase();
+        let origin_str = node.origin.as_str().to_owned();
 
         founder_records.push(FounderLineageRecord {
             founder_uid: founder_uid.0,
@@ -379,15 +463,16 @@ fn compute_founder_records(
             living_descendants,
             living_lineage_members,
             contribution_share,
-            max_generation_depth: max_depth,
+            pedigree_share,
+            max_generation_depth: depths.values().copied().max().unwrap_or(0),
             descendant_lifespan,
         });
     }
 
     founder_records.sort_by(|a, b| {
-        b.contribution_share
-            .partial_cmp(&a.contribution_share)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.pedigree_share
+            .total_cmp(&a.pedigree_share)
+            .then_with(|| b.contribution_share.total_cmp(&a.contribution_share))
             .then_with(|| b.living_lineage_members.cmp(&a.living_lineage_members))
             .then_with(|| b.total_descendants.cmp(&a.total_descendants))
             .then_with(|| a.founder_uid.cmp(&b.founder_uid))
@@ -535,8 +620,8 @@ fn compute_evolutionary_turnover(
         } else {
             surviving_count += 1;
         }
-        if f.contribution_share > max_dominance {
-            max_dominance = f.contribution_share;
+        if f.pedigree_share > max_dominance {
+            max_dominance = f.pedigree_share;
         }
     }
 
@@ -548,17 +633,21 @@ fn compute_evolutionary_turnover(
 
     let shannon_diversity = founder_records
         .iter()
-        .filter(|f| f.contribution_share > 0.0)
-        .map(|f| -f.contribution_share * f.contribution_share.ln())
+        .filter(|f| f.pedigree_share > 0.0)
+        .map(|f| -f.pedigree_share * f.pedigree_share.ln())
         .sum::<f64>();
 
-    let simpson_diversity = 1.0
-        - founder_records
+    let simpson_diversity = if surviving_count == 0 {
+        0.0
+    } else {
+        1.0 - founder_records
             .iter()
-            .map(|f| f.contribution_share.powi(2))
-            .sum::<f64>();
+            .map(|f| f.pedigree_share.powi(2))
+            .sum::<f64>()
+    };
 
     EvolutionaryChangeExplanation {
+        diversity_basis: PEDIGREE_DIVERSITY_BASIS.to_owned(),
         generations,
         extinct_lineages: extinct_count,
         surviving_lineages: surviving_count,
@@ -595,12 +684,26 @@ fn render_markdown(
     );
     let _ = writeln!(
         md,
-        "- **Demographic Diversity**: Shannon H' = {:.4} | Simpson D = {:.4} | Turnover = {:.2}% ({} / {} extinct)\n",
+        "- **Pedigree Diversity**: Shannon H' = {:.4} | Simpson D = {:.4} | Turnover = {:.2}% ({} / {} extinct)\n",
         evolutionary_change.shannon_diversity,
         evolutionary_change.simpson_diversity,
         evolutionary_change.turnover_rate * 100.0,
         evolutionary_change.extinct_lineages,
         reconciliation.founder_count
+    );
+    let _ = writeln!(
+        md,
+        "Pedigree shares average recorded ancestry across living agents: a one-parent child inherits that parent's shares; a two-parent child averages its parents' shares. These are genealogical weights, not measured genome fractions. Descendant coverage can overlap across founders and is reported separately.\n"
+    );
+    let _ = writeln!(
+        md,
+        "- **Pedigree mass**: {:.6} ({})\n",
+        reconciliation.total_pedigree_share,
+        if reconciliation.pedigree_share_reconciled {
+            "RECONCILED"
+        } else {
+            "BREACH"
+        },
     );
 
     let _ = writeln!(md, "## Founder Lineage Fitness\n");
@@ -609,9 +712,9 @@ fn render_markdown(
     } else {
         let _ = writeln!(
             md,
-            "| Founder UID | Origin | Direct Offspring | Total Desc | Living Desc | Living Members | Share (%) | Max Gen | Mean Lifespan (ticks) | 95% Bootstrap CI | Censored |"
+            "| Founder UID | Origin | Direct Offspring | Total Desc | Living Desc | Living Members | Coverage (%) | Pedigree Share (%) | Max Gen | Mean Lifespan (ticks) | 95% Bootstrap CI | Censored |"
         );
-        let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|");
+        let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|---|");
 
         let display_limit = top_founders.unwrap_or(founder_records.len());
         for f in founder_records.iter().take(display_limit) {
@@ -628,7 +731,7 @@ fn render_markdown(
 
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {:.2}% | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {:.2}% | {:.2}% | {} | {} | {} | {} |",
                 f.founder_uid,
                 f.origin,
                 f.direct_offspring_count,
@@ -636,6 +739,7 @@ fn render_markdown(
                 f.living_descendants,
                 f.living_lineage_members,
                 f.contribution_share * 100.0,
+                f.pedigree_share * 100.0,
                 f.max_generation_depth,
                 mean_str,
                 ci_str,

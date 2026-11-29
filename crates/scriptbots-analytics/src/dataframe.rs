@@ -19,7 +19,7 @@
     clippy::format_push_string
 )]
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ use fp_types::Scalar;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
+use scriptbots_core::ancestry::AncestryError;
 use scriptbots_storage::export_pipeline::{
     AGENT_ARROW_SCHEMA, ArrowColumnSpec, ArrowDataType, EVENT_ARROW_SCHEMA, EXPORT_PAGE_ROWS,
     ExportTablePage, LINEAGE_ARROW_SCHEMA, METRIC_ARROW_SCHEMA, RUN_ARROW_SCHEMA,
@@ -48,7 +49,7 @@ use scriptbots_storage::export_pipeline::{
 use scriptbots_storage::{
     AgentExportRow, EventExportRow, ExportFormat as StorageExportFormat, ExportProvenance,
     ExportTable, LineageExportRow, MetricExportRow, RunExportRow, StorageError, StorageReader,
-    export_storage_table,
+    export_storage_table, rebuild_ancestry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +59,9 @@ pub enum DataFrameError {
     /// Failure originating in storage reader or SQL queries.
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
+    /// Persisted births do not form a complete, temporally ordered ancestry DAG.
+    #[error("Ancestry error: {0}")]
+    Ancestry(#[from] AncestryError),
     /// Arrow record batch or schema failure.
     #[error("Arrow error: {0}")]
     Arrow(#[from] arrow::error::ArrowError),
@@ -1342,62 +1346,24 @@ pub fn summarize_run(
         }
     }
 
-    // 4. Lineage aggregates: join parent-child edges to compute founder contribution
-    let mut parent_to_children: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut all_children = HashSet::new();
-    let mut all_parents = HashSet::new();
-
-    visit_export_pages::<DataFrameError>(reader, ExportTable::Lineage, |page| {
-        let ExportTablePage::Lineage(rows) = page else {
-            return Err(DataFrameError::Verification(
-                "Expected lineage export page".into(),
-            ));
-        };
-        for edge in rows {
-            parent_to_children
-                .entry(edge.parent_agent_uid)
-                .or_default()
-                .push(edge.child_agent_uid);
-            all_children.insert(edge.child_agent_uid);
-            all_parents.insert(edge.parent_agent_uid);
-        }
-        Ok(())
-    })?;
-
-    // Founders: parents that were never children
-    let mut founders: Vec<u64> = all_parents
-        .iter()
-        .copied()
-        .filter(|p| !all_children.contains(p))
-        .collect();
-    founders.sort_unstable();
-
-    let mut founder_lineages = Vec::new();
-    for &f in &founders {
-        let direct = parent_to_children.get(&f).map_or(0, Vec::len);
-
-        // BFS to find total descendants and depth
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back((f, 0_u32));
-        let mut max_depth = 0_u32;
-
-        while let Some((curr, depth)) = queue.pop_front() {
-            if let Some(children) = parent_to_children.get(&curr) {
-                for &child in children {
-                    if visited.insert(child) {
-                        max_depth = max_depth.max(depth + 1);
-                        queue.push_back((child, depth + 1));
-                    }
-                }
-            }
-        }
-
+    // 4. Complete arrival records identify every founder, including roots with no
+    // offspring. Reuse the canonical DAG and its longest-path calculation: an
+    // edge-only reconstruction omits childless roots, while first-visit BFS gives
+    // shortest depths when sexual ancestry joins paths of different lengths.
+    // Deaths do not affect these lifetime descendant counts or depths.
+    let graph = rebuild_ancestry(&reader.load_ancestry_births()?, &[])?;
+    let founders = graph.roots();
+    let mut founder_lineages = Vec::with_capacity(founders.len());
+    for founder in founders {
+        let depths = graph.descendant_depths(founder)?;
+        let node = graph
+            .node(founder)
+            .ok_or(AncestryError::UnknownAgent(founder))?;
         founder_lineages.push(FounderLineageAggregateRow {
-            founder_uid: f,
-            direct_offspring: direct,
-            total_descendants: visited.len(),
-            max_generation_depth: max_depth,
+            founder_uid: founder.0,
+            direct_offspring: node.children.len(),
+            total_descendants: depths.len().saturating_sub(1),
+            max_generation_depth: depths.values().copied().max().unwrap_or(0),
         });
     }
 
