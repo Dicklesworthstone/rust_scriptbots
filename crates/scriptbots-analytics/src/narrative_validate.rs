@@ -12,26 +12,29 @@ use std::time::Instant;
 use scriptbots_core::narrative::{
     METRIC_COMBAT, METRIC_ENERGY, METRIC_POPULATION, NarrativeInputV1,
 };
-use scriptbots_storage::{NarrativeInputBindingV1, PersistedRunEvent, StorageReader};
+use scriptbots_core::rng_domains::IslandId;
+use scriptbots_storage::{
+    IslandNarrativeInputBindingV1, NarrativeInputBindingV1, PersistedRunEvent, RunEventBindingV1,
+    StorageReader,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::certify::{self, CertificationParams};
 use crate::stats::{EffectSizeEstimator, StatsError};
 use crate::{
-    AnalyticsError, ReaderCtx, Report, ReportOutput, ReportParams, base_output, log_report_stage,
-    metric_stats_error, timeline_markdown_cell,
+    AnalyticsError, NARRATIVE_RECONSTRUCT_PAGE_SIZE, NarrativeInputPages,
+    NarrativeVerificationError, ReaderCtx, Report, ReportOutput, ReportParams, base_output,
+    log_report_stage, metric_stats_error, timeline_markdown_cell,
 };
 
+/// V4 binds selected-island statistics to that island's construction, inputs and events.
 /// V3 uses temporal blocks for both shift intervals and significance tests, and
 /// records their method, controls and exploratory interpretation.
 ///
 /// V2 introduced exact canonical tick windows and complete source binding. V1
 /// sampled a capped dashboard-metric tail and used sample counts as ticks.
 /// The `truncated` field describes event selection, not detector-input coverage.
-pub const NARRATIVE_VALIDATE_SCHEMA_VERSION: u32 = 3;
-
-/// Rows fetched at a time; the complete run is traversed without retaining it.
-const INPUT_READ_PAGE_SIZE: usize = 256;
+pub const NARRATIVE_VALIDATE_SCHEMA_VERSION: u32 = 4;
 
 /// Bound the retained before/after window independently of the run length.
 const MAX_WINDOW_TICKS: usize = 4_096;
@@ -49,6 +52,8 @@ pub struct NarrativeValidate;
 /// Machine-readable report payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NarrativeValidateMachine {
+    /// Explicitly selected archipelago island; absent for the single-world contract.
+    pub island_id: Option<IslandId>,
     /// Ticks per exact window: before `[tick-window, tick)`, after `[tick, tick+window)`.
     pub window: usize,
     /// Nominal Benjamini-Hochberg threshold across the selected events.
@@ -61,7 +66,7 @@ pub struct NarrativeValidateMachine {
     pub events_examined: usize,
     /// Number of selected events crossing the nominal Benjamini-Hochberg threshold.
     pub significant: usize,
-    /// Selected events with unsupported island/metric evidence or incomplete tick windows.
+    /// Selected events with unsupported metric evidence or incomplete tick windows.
     pub skipped: usize,
     /// True when older events were excluded by the requested event limit.
     ///
@@ -69,6 +74,9 @@ pub struct NarrativeValidateMachine {
     pub truncated: bool,
     /// Canonical source binding, absent only when no events were selected.
     pub input_binding: Option<NarrativeInputBindingV1>,
+    /// Effective island construction and complete stream provenance when selected.
+    /// Absent for single-world analysis or an empty event selection.
+    pub island_input_binding: Option<IslandNarrativeInputBindingV1>,
     /// Exact number of canonical inputs read across the complete finished run.
     pub inputs_read: u64,
     /// Number of bounded detector-input pages consumed.
@@ -80,6 +88,8 @@ pub struct NarrativeValidateMachine {
 /// Detailed certification results for a single evaluated narrative event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NarrativeValidateRow {
+    /// Island whose event and exact detector-input windows were analyzed.
+    pub island_id: IslandId,
     /// Simulation tick at which the detector fired.
     pub tick: u64,
     /// Classification of the narrative event.
@@ -129,6 +139,7 @@ struct ValidationEvidence {
     candidates: Vec<CandidateValidation>,
     skipped: usize,
     input_binding: Option<NarrativeInputBindingV1>,
+    island_input_binding: Option<IslandNarrativeInputBindingV1>,
     inputs_read: u64,
     input_pages: u64,
 }
@@ -136,6 +147,20 @@ struct ValidationEvidence {
 fn render_narrative_validate_markdown(machine: &NarrativeValidateMachine) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "# Narrative event statistical analysis\n");
+    if let Some(island) = machine.island_id {
+        let _ = writeln!(
+            md,
+            "Selected island: **{}**. Event selection and statistical windows are confined to this island.\n",
+            island.0
+        );
+    }
+    if let Some(binding) = &machine.island_input_binding {
+        let _ = writeln!(
+            md,
+            "Effective island configuration digest: `{}`.\n",
+            binding.island_config_digest
+        );
+    }
     let _ = writeln!(
         md,
         "> **Exploratory:** the detector selected these events from the same observations. The nominal Benjamini-Hochberg decisions do not correct for event selection or guarantee false-discovery control.\n"
@@ -177,7 +202,7 @@ fn render_narrative_validate_markdown(machine: &NarrativeValidateMachine) -> Str
     if machine.skipped > 0 {
         let _ = writeln!(
             md,
-            "_Skipped events lack a complete exact-tick window, belong to another island, or use a metric outside population, agents.energy, average_energy, and spike_hits._\n"
+            "_Skipped events lack a complete exact-tick window or use a metric outside population, agents.energy, average_energy, and spike_hits._\n"
         );
     }
 
@@ -191,14 +216,15 @@ fn render_narrative_validate_markdown(machine: &NarrativeValidateMachine) -> Str
 
     let _ = writeln!(
         md,
-        "| tick | kind | metric | shift | 95% block CI | block p | d | δ | BH threshold? | narrative |"
+        "| island | tick | kind | metric | shift | 95% block CI | block p | d | δ | BH threshold? | narrative |"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|");
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|");
 
     for row in &machine.events {
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {:+.4} | [{:.3}, {:.3}] | {:.4} | {:+.3} | {:+.3} | {} | {} |",
+            "| {} | {} | {} | {} | {:+.4} | [{:.3}, {:.3}] | {:.4} | {:+.3} | {:+.3} | {} | {} |",
+            row.island_id.0,
             row.tick,
             row.kind,
             timeline_markdown_cell(&row.metric),
@@ -216,7 +242,9 @@ fn render_narrative_validate_markdown(machine: &NarrativeValidateMachine) -> Str
     md
 }
 
-fn parse_params(params: &ReportParams) -> Result<(CertificationParams, usize), AnalyticsError> {
+fn parse_params(
+    params: &ReportParams,
+) -> Result<(CertificationParams, usize, Option<IslandId>), AnalyticsError> {
     params.validate_keys(&[
         "window",
         "fdr",
@@ -224,7 +252,20 @@ fn parse_params(params: &ReportParams) -> Result<(CertificationParams, usize), A
         "permutations",
         "block_len",
         "limit",
+        "island_id",
     ])?;
+
+    let island = params
+        .get_u64("island_id")?
+        .map(|id| {
+            u32::try_from(id)
+                .map(IslandId)
+                .map_err(|error| AnalyticsError::BadParam {
+                    name: "island_id".to_owned(),
+                    reason: error.to_string(),
+                })
+        })
+        .transpose()?;
 
     let window = params.get_usize("window")?.unwrap_or(30);
     if !(2..=MAX_WINDOW_TICKS).contains(&window) {
@@ -290,6 +331,7 @@ fn parse_params(params: &ReportParams) -> Result<(CertificationParams, usize), A
             seed: 0x5EED,
         },
         limit,
+        island,
     ))
 }
 
@@ -332,10 +374,11 @@ fn evaluate_window(
     run_event: &PersistedRunEvent,
     inputs: &VecDeque<NarrativeInputV1>,
     params: &CertificationParams,
+    island: IslandId,
 ) -> Result<Option<CandidateValidation>, AnalyticsError> {
-    // The V1 input stream has no island dimension. Never attach its evidence to
-    // an event from another world merely because the tick and metric match.
-    if run_event.identity().island().0 != 0 {
+    // Tick/metric equality is insufficient: the input source and event must
+    // belong to the same explicitly selected world.
+    if run_event.identity().island() != island {
         return Ok(None);
     }
     let event = run_event.record();
@@ -366,8 +409,13 @@ fn evaluate_window(
 fn evaluate_events(
     reader: &StorageReader,
     persisted_events: &[PersistedRunEvent],
+    event_binding: Option<&RunEventBindingV1>,
     cert_params: &CertificationParams,
+    island: Option<IslandId>,
 ) -> Result<ValidationEvidence, AnalyticsError> {
+    // Resolve configured island identity even for an empty event selection.
+    // An unknown island must not masquerade as a valid zero-event analysis.
+    let mut input_pages = NarrativeInputPages::new(reader, island)?;
     if persisted_events.is_empty() {
         return Ok(ValidationEvidence::default());
     }
@@ -379,9 +427,17 @@ fn evaluate_events(
     // missing stream, missing tick, duplicate, or corrupt contract must refuse
     // the report even when the affected tick lies outside a selected window.
     // Live detector history capacity does not limit the persisted evidence.
-    let mut page = reader.narrative_input_page_v1(None, INPUT_READ_PAGE_SIZE, 0)?;
+    let mut page = input_pages.next()?;
+    if let Some(binding) = event_binding
+        && (binding.run_id != page.binding.run_id
+            || binding.config_digest != page.binding.config_digest
+            || binding.manifest_digest != page.binding.manifest_digest)
+    {
+        return Err(NarrativeVerificationError::SourceBinding.into());
+    }
     let mut evidence = ValidationEvidence {
         input_binding: Some(page.binding.clone()),
+        island_input_binding: input_pages.island_binding.clone(),
         ..ValidationEvidence::default()
     };
     let input_capacity = cert_params.window * 2;
@@ -414,7 +470,12 @@ fn evaluate_events(
                 }
                 event_index += 1;
                 if last_tick == tick
-                    && let Some(candidate) = evaluate_window(run_event, &inputs, cert_params)?
+                    && let Some(candidate) = evaluate_window(
+                        run_event,
+                        &inputs,
+                        cert_params,
+                        island.unwrap_or(IslandId(0)),
+                    )?
                 {
                     evidence.candidates.push(candidate);
                 } else {
@@ -422,14 +483,65 @@ fn evaluate_events(
                 }
             }
         }
-        let Some(cursor) = page.next_after else {
+        if page.next_after.is_none() {
             break;
-        };
-        page = reader.narrative_input_page_v1(Some(&cursor), INPUT_READ_PAGE_SIZE, 0)?;
+        }
+        page = input_pages.next()?;
+        if evidence.input_binding.as_ref() != Some(&page.binding) {
+            return Err(NarrativeVerificationError::SourceBinding.into());
+        }
     }
     // Events at the end of a run have no complete after window; never shorten it.
     evidence.skipped += persisted_events.len() - event_index;
     Ok(evidence)
+}
+
+/// Keep the newest bounded event selection only after applying the island scope.
+/// A busy neighboring island cannot crowd this island's evidence out of the limit.
+fn selected_events(
+    reader: &StorageReader,
+    limit: usize,
+    island: Option<IslandId>,
+) -> Result<(Vec<PersistedRunEvent>, bool, Option<RunEventBindingV1>), AnalyticsError> {
+    let Some(island) = island else {
+        let mut events = reader.recent_run_events(limit + 1)?;
+        let truncated = events.len() > limit;
+        if truncated {
+            events.remove(0);
+        }
+        return Ok((events, truncated, None));
+    };
+    let mut page =
+        reader.island_run_event_page_v1(island, None, NARRATIVE_RECONSTRUCT_PAGE_SIZE)?;
+    let binding = page.binding.clone();
+    let mut retained = VecDeque::with_capacity(limit);
+    let mut truncated = false;
+    loop {
+        for event in page.events {
+            if event.identity().island() != island {
+                return Err(NarrativeVerificationError::SourceBinding.into());
+            }
+            if retained.len() == limit {
+                truncated = true;
+                retained.pop_front();
+            }
+            if limit != 0 {
+                retained.push_back(event);
+            }
+        }
+        let Some(cursor) = page.next_after else {
+            break;
+        };
+        page = reader.island_run_event_page_v1(
+            island,
+            Some(&cursor),
+            NARRATIVE_RECONSTRUCT_PAGE_SIZE,
+        )?;
+        if page.binding != binding {
+            return Err(NarrativeVerificationError::SourceBinding.into());
+        }
+    }
+    Ok((retained.into_iter().collect(), truncated, Some(binding)))
 }
 
 impl Report for NarrativeValidate {
@@ -438,19 +550,22 @@ impl Report for NarrativeValidate {
     }
 
     fn description(&self) -> &'static str {
-        "Exploratory block-resampled analysis of narrative events from exact per-tick evidence"
+        "Exploratory block-resampled analysis of narrative events from exact single-world or selected-island evidence"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let (cert_params, limit) = parse_params(params)?;
+        let (cert_params, limit, island) = parse_params(params)?;
 
         let read_started = Instant::now();
-        let mut persisted_events = cx.reader.recent_run_events(limit + 1)?;
-        let truncated = persisted_events.len() > limit;
-        if truncated {
-            persisted_events.remove(0);
-        }
-        let evidence = evaluate_events(&cx.reader, &persisted_events, &cert_params)?;
+        let (persisted_events, truncated, event_binding) =
+            selected_events(&cx.reader, limit, island)?;
+        let evidence = evaluate_events(
+            &cx.reader,
+            &persisted_events,
+            event_binding.as_ref(),
+            &cert_params,
+            island,
+        )?;
         log_report_stage("read", &read_started, persisted_events.len());
 
         let render_started = Instant::now();
@@ -465,6 +580,7 @@ impl Report for NarrativeValidate {
                 significant += 1;
             }
             rows.push(NarrativeValidateRow {
+                island_id: island.unwrap_or(IslandId(0)),
                 tick: candidate.tick,
                 kind: candidate.kind,
                 metric: candidate.metric,
@@ -482,6 +598,7 @@ impl Report for NarrativeValidate {
         }
 
         let machine = NarrativeValidateMachine {
+            island_id: island,
             window: cert_params.window,
             fdr: cert_params.fdr,
             block_len: cert_params.block_len,
@@ -491,6 +608,7 @@ impl Report for NarrativeValidate {
             skipped: evidence.skipped,
             truncated,
             input_binding: evidence.input_binding,
+            island_input_binding: evidence.island_input_binding,
             inputs_read: evidence.inputs_read,
             input_pages: evidence.input_pages,
             events: rows,
@@ -601,15 +719,25 @@ mod tests {
         let local: PersistedRunEvent = serde_json::from_value(payload.clone()).expect("local");
         let inputs = inputs_at(&[8, 9, 10, 11]);
         assert!(
-            evaluate_window(&local, &inputs, &params)
+            evaluate_window(&local, &inputs, &params, IslandId(0))
                 .expect("local evidence")
                 .is_some()
         );
         payload["identity"]["island"] = serde_json::json!(1);
         let foreign = serde_json::from_value(payload).expect("another island");
         assert!(
-            evaluate_window(&foreign, &inputs, &params)
+            evaluate_window(&foreign, &inputs, &params, IslandId(0))
                 .expect("unsupported island is skipped")
+                .is_none()
+        );
+        assert!(
+            evaluate_window(&foreign, &inputs, &params, IslandId(1))
+                .expect("selected island evidence")
+                .is_some()
+        );
+        assert!(
+            evaluate_window(&local, &inputs, &params, IslandId(1))
+                .expect("different island is skipped")
                 .is_none()
         );
     }
@@ -630,6 +758,9 @@ mod tests {
             "block_len=30",
             "limit=4096",
             "windwo=30",
+            "island_id=4294967296",
+            "island_id=-1",
+            "island_id=unknown",
         ] {
             let params = ReportParams::from_pairs([raw.to_owned()]).expect("key=value syntax");
             assert!(
@@ -648,14 +779,16 @@ mod tests {
             "permutations=100".to_owned(),
             "block_len=4".to_owned(),
             "limit=4095".to_owned(),
+            "island_id=4294967295".to_owned(),
         ])
         .expect("params");
-        let (cert, limit) = parse_params(&params).expect("valid controls");
+        let (cert, limit, island) = parse_params(&params).expect("valid controls");
         assert_eq!(cert.window, MAX_WINDOW_TICKS);
         assert_eq!(cert.fdr, 0.1);
         assert_eq!(cert.n_resamples, 100);
         assert_eq!(cert.n_permutations, 100);
         assert_eq!(cert.block_len, 4);
         assert_eq!(limit, 4095);
+        assert_eq!(island, Some(IslandId(u32::MAX)));
     }
 }

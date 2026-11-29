@@ -1668,14 +1668,42 @@ subjects and deterministic prose. The CLI writes requested reports before return
 a nonzero exit status on an observed difference. A quiet, complete input stream can
 verify with zero events; missing input evidence is a refusal.
 
-`--run-id` selects one run in a multi-run file. Verification currently requires a
-single-world input stream and refuses non-default islands. Input and event reads
+`--run-id` selects one run in a multi-run file. For an archipelago, select one
+island with `verify-narrative --island-id 7`, or compare every configured island
+independently with `verify-narrative --all-islands`. Without either selector,
+mixed-island input streams are refused. Input and event reads
 use 256-record pages; recorded history and event-ring capacities and pending sort
 entries are each limited to 65,536. Larger policies are refused rather than replayed
 with altered retention. These are record-count bounds, not a database-engine byte
 allocation or execution-time guarantee. Equality is an observed comparison with
 the current detector; it does not qualify scenario budgets, a historical source
 revision, or the full cross-platform narrative acceptance.
+
+### Statistical analysis of island narratives
+
+Analyze the exact before/after detector inputs around saved events, including an
+explicitly selected island in an archipelago:
+
+```bash
+sb-analyze runs/example.sqlite run narrative-validate --params window=30 --json statistics.json
+sb-analyze runs/islands.sqlite run narrative-validate --params island_id=7 --params window=30 --params limit=100 --json island-statistics.json
+```
+
+The version-4 report binds every statistical row to its island. Selected-island
+reports also retain the effective construction configuration digest and that
+island's complete input boundary. Event limits apply after island selection, so
+activity in another island cannot crowd out the requested evidence. Inputs and
+events are paged with bounded retained windows; missing input ticks anywhere in
+the selected stream cause a typed refusal. Unknown island IDs are refused even
+with `limit=0`. A zero limit deliberately performs no statistical analysis and
+does not claim to have checked detector-input continuity.
+
+Shift intervals and significance tests resample temporal blocks. The report
+records its window, block length, resampling counts and nominal
+Benjamini–Hochberg threshold. These are exploratory statistics for events chosen
+from the same observations, not a correction for detector selection or proof of
+causation. An incomplete window is reported as skipped rather than shortened or
+filled from another island.
 
 ### Streaming demographic and metric summaries
 
