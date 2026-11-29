@@ -747,6 +747,8 @@ fn renderer_plugins(
     logging: LoggingOwnership,
     serial_render: bool,
 ) -> bevy::app::PluginGroupBuilder {
+    let cpu_mesh_preparation = cfg!(target_os = "macos")
+        && env::var("SCRIPTBOTS_METAL_CPU_MESH_PREP").as_deref() == Ok("1");
     // The optional soundscape opens Kira only on an explicit user request.
     // Bevy's unrelated audio plugin would open a second device eagerly, even
     // when sound is off, so it remains disabled in both feature variants.
@@ -754,6 +756,7 @@ fn renderer_plugins(
         .set(bevy::pbr::PbrPlugin {
             // World uses forward rendering, including its depth/normal prepass.
             add_default_deferred_lighting_plugin: false,
+            use_gpu_instance_buffer_builder: !cpu_mesh_preparation,
             ..default()
         })
         .set(WindowPlugin {

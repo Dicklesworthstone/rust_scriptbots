@@ -7,6 +7,7 @@ use crate::{
 use bevy_app::{App, Plugin};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_platform::collections::HashSet;
+use bevy_platform::time::Instant;
 use bevy_utils::default;
 use bevy_window::{
     CompositeAlphaMode, PresentMode, PrimaryWindow, RawHandleWrapper, Window, WindowClosing,
@@ -14,6 +15,7 @@ use bevy_window::{
 use core::{
     num::NonZero,
     ops::{Deref, DerefMut},
+    time::Duration,
 };
 use tracing::{debug, warn};
 use wgpu::{
@@ -179,12 +181,37 @@ pub struct WindowSurfaces {
     surfaces: EntityHashMap<SurfaceData>,
     /// List of windows that we have already called the initial `configure_surface` for
     configured_windows: HashSet<Entity>,
+    drawable_acquisition_time: Option<Duration>,
 }
 
 impl WindowSurfaces {
+    /// Time the calls that acquire a surface texture for each render frame.
+    pub fn enable_drawable_timing(&mut self) {
+        self.drawable_acquisition_time = Some(Duration::ZERO);
+    }
+
+    /// Sum of surface-acquisition calls in the current frame, including retries.
+    pub fn drawable_acquisition_time(&self) -> Option<Duration> {
+        self.drawable_acquisition_time
+    }
+
     fn remove(&mut self, window: &Entity) {
         self.surfaces.remove(window);
         self.configured_windows.remove(window);
+    }
+}
+
+fn acquire_surface_texture(
+    surface: &wgpu::Surface<'_>,
+    elapsed: &mut Option<Duration>,
+) -> Result<wgpu::SurfaceTexture, wgpu::SurfaceError> {
+    if let Some(elapsed) = elapsed {
+        let start = Instant::now();
+        let result = surface.get_current_texture();
+        *elapsed += start.elapsed();
+        result
+    } else {
+        surface.get_current_texture()
     }
 }
 
@@ -215,8 +242,11 @@ pub fn prepare_windows(
     render_device: Res<RenderDevice>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
+    let window_surfaces = window_surfaces.deref_mut();
+    if let Some(elapsed) = &mut window_surfaces.drawable_acquisition_time {
+        *elapsed = Duration::ZERO;
+    }
     for window in windows.windows.values_mut() {
-        let window_surfaces = window_surfaces.deref_mut();
         let Some(surface_data) = window_surfaces.surfaces.get(&window.entity) else {
             continue;
         };
@@ -242,13 +272,16 @@ pub fn prepare_windows(
         };
 
         let surface = &surface_data.surface;
-        match surface.get_current_texture() {
+        match acquire_surface_texture(surface, &mut window_surfaces.drawable_acquisition_time) {
             Ok(frame) => {
                 window.set_swapchain_texture(frame);
             }
             Err(wgpu::SurfaceError::Outdated) => {
                 render_device.configure_surface(surface, &surface_data.configuration);
-                let frame = match surface.get_current_texture() {
+                let frame = match acquire_surface_texture(
+                    surface,
+                    &mut window_surfaces.drawable_acquisition_time,
+                ) {
                     Ok(frame) => frame,
                     Err(err) => {
                         // This is a common occurrence on X11 and Xwayland with NVIDIA drivers

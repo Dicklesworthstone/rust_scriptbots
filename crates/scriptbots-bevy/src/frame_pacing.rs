@@ -10,7 +10,7 @@ use bevy::render::{
     render_graph::{Node, NodeRunError, RenderGraph, RenderGraphContext, RenderLabel},
     render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor},
     renderer::{RenderContext, render_system},
-    view::prepare_windows,
+    view::WindowSurfaces,
 };
 
 const SLOW_FRAME: Duration = Duration::from_millis(60);
@@ -47,8 +47,6 @@ struct RenderTiming {
     frame: Frame,
     extracted: Instant,
     began: Instant,
-    drawable_start: Instant,
-    drawable: Duration,
     cameras_began: OnceLock<Instant>,
     cameras_done: OnceLock<Instant>,
     render_system_end: Instant,
@@ -84,6 +82,10 @@ pub(super) fn install(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
+    render
+        .world_mut()
+        .resource_mut::<WindowSurfaces>()
+        .enable_drawable_timing();
     {
         let mut graph = render.world_mut().resource_mut::<RenderGraph>();
         // Both markers are inside the graph. A system ordered only before
@@ -122,8 +124,6 @@ pub(super) fn install(app: &mut App) {
                 frame,
                 extracted,
                 began: extracted,
-                drawable_start: extracted,
-                drawable: Duration::ZERO,
                 cameras_began: OnceLock::new(),
                 cameras_done: OnceLock::new(),
                 render_system_end: extracted,
@@ -135,12 +135,6 @@ pub(super) fn install(app: &mut App) {
         Render,
         (
             mark_render_start.before(RenderSystems::ExtractCommands),
-            mark_drawable_start
-                .before(prepare_windows)
-                .in_set(RenderSystems::ManageViews),
-            mark_drawable_end
-                .after(prepare_windows)
-                .in_set(RenderSystems::ManageViews),
             mark_graph_end
                 .after(render_system)
                 .in_set(RenderSystems::Render),
@@ -210,14 +204,6 @@ fn mark_render_start(mut timing: ResMut<RenderTiming>) {
     timing.began = Instant::now();
 }
 
-fn mark_drawable_start(mut timing: ResMut<RenderTiming>) {
-    timing.drawable_start = Instant::now();
-}
-
-fn mark_drawable_end(mut timing: ResMut<RenderTiming>) {
-    timing.drawable = timing.drawable_start.elapsed();
-}
-
 fn mark_graph_end(mut timing: ResMut<RenderTiming>) {
     timing.render_system_end = Instant::now();
 }
@@ -225,6 +211,7 @@ fn mark_graph_end(mut timing: ResMut<RenderTiming>) {
 fn report_render_frame(
     timing: Res<RenderTiming>,
     pipelines: Res<PipelineCache>,
+    surfaces: Res<WindowSurfaces>,
     mut ready: Local<Vec<bool>>,
 ) {
     let scheduled = timing.began.duration_since(timing.extracted);
@@ -258,7 +245,7 @@ fn report_render_frame(
             focused = timing.frame.focused,
             queued_ms = millis(scheduled),
             render_ms = millis(rendering),
-            drawable_ms = millis(timing.drawable),
+            drawable_ms = millis(surfaces.drawable_acquisition_time().unwrap_or_default()),
             before_camera_ms = cameras_began.map(|start| millis(start.duration_since(timing.began))),
             camera_graph_ms = cameras_began
                 .zip(cameras_done)
