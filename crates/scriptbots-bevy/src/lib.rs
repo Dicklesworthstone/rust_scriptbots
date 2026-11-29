@@ -5919,6 +5919,7 @@ struct TerrainTileSample {
 #[derive(Default, Resource)]
 struct TerrainChunkRegistry {
     chunks: HashMap<TerrainChunkKey, TerrainChunkRecord>,
+    last_input: Option<TerrainSyncInput>,
     chunk_size: u32,
     height_scale: f32,
     food: FoodLayerPresentation,
@@ -9837,6 +9838,35 @@ fn same_terrain_albedo(a: &TerrainHeightSnapshot, b: &TerrainHeightSnapshot) -> 
         && same_terrain_except_daylight(a, b)
 }
 
+/// A normal samples one vertex beyond the chunk and the cubic height sampler
+/// reads a four-cell stencil around that vertex. Compare the coarse cells in
+/// that footprint before allocating or tessellating a replacement mesh.
+fn chunk_surface_unchanged(
+    previous: &TerrainHeightSnapshot,
+    current: &TerrainHeightSnapshot,
+    bounds: TerrainChunkBounds,
+) -> bool {
+    let halo = UVec2::splat(2);
+    let first = bounds.origin.saturating_sub(halo);
+    let last = (bounds.origin + bounds.size)
+        .saturating_add(halo)
+        .min(current.dims - UVec2::ONE);
+    (first.y..=last.y).all(|y| {
+        let row = current.index(first.x, y)..=current.index(last.x, y);
+        previous.kinds[row.clone()] == current.kinds[row.clone()]
+            && [
+                (&*previous.elevation, &*current.elevation),
+                (&previous.moisture[..], &current.moisture[..]),
+                (&previous.accent[..], &current.accent[..]),
+                (&previous.water_depth[..], &current.water_depth[..]),
+                (&previous.fertility[..], &current.fertility[..]),
+                (&previous.temperature[..], &current.temperature[..]),
+            ]
+            .iter()
+            .all(|(before, after)| before[row.clone()] == after[row.clone()])
+    })
+}
+
 // An opt-in visual study. These meshes are decorative: they are not food,
 // obstacles, or changes to the owner simulation. The deliberately small
 // camera window bounds the experiment while its appearance is evaluated.
@@ -10734,6 +10764,26 @@ fn terrain_chunk_colors(
     colors
 }
 
+fn refresh_chunk_daylight(
+    terrain: &TerrainHeightSnapshot,
+    chunk: &mut TerrainChunkRecord,
+    palette: ColorPaletteMode,
+    meshes: &mut Assets<Mesh>,
+) {
+    let colors = terrain_chunk_colors(terrain, chunk.bounds, palette);
+    if !matches!(
+        meshes.get(&chunk.mesh).and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_COLOR)),
+        Some(bevy_mesh::VertexAttributeValues::Float32x4(existing)) if existing == &colors
+    ) {
+        meshes
+            .get_mut(&chunk.mesh)
+            .expect("mesh checked before refreshing daylight")
+            .insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        // A later full build must refresh the stored signature.
+        chunk.daylight_colors_dirty = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_world(
     mut commands: Commands,
@@ -10746,7 +10796,6 @@ pub(crate) fn sync_world(
     mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
     probe_assets: Res<ReflectionProbeAssets>,
     accessibility: Res<AccessibilityState>,
-    mut last_terrain: Local<Option<TerrainSyncInput>>,
     mut appearance: Option<ResMut<AppearanceTable>>,
     mut appearance_materials: Option<ResMut<Assets<AppearanceMaterial>>>,
     mut appearance_buffers: Option<ResMut<Assets<ShaderStorageBuffer>>>,
@@ -10803,74 +10852,15 @@ pub(crate) fn sync_world(
     let selection_center = selection_bounds.map(|(min, max)| (min + max) * 0.5);
     let focus_point = selection_center.or(first_agent).unwrap_or(world_center);
 
-    // Daylight may change every tick while the terrain surface stays still.
-    // Avoid re-uploading the whole mesh until its albedo step changes.
-    let chunk_size = terrain_registry.chunk_size.max(1);
-    let dims = snapshot.terrain_height.dims;
-    let expected_chunks =
-        (dims.x.div_ceil(chunk_size) as usize).saturating_mul(dims.y.div_ceil(chunk_size) as usize);
-    let same_layout = last_terrain.as_ref().is_some_and(|previous| {
-        previous.world_size == snapshot.world_size
-            && previous.chunk_size == chunk_size
-            && previous.height_scale == terrain_registry.height_scale
-            && previous.palette == palette
-    }) && terrain_registry.chunks.len() == expected_chunks
-        && terrain_registry
-            .chunks
-            .values()
-            .all(|chunk| meshes.get(&chunk.mesh).is_some());
-    let same_substrate = same_layout
-        && last_terrain.as_ref().is_some_and(|previous| {
-            same_terrain_except_daylight(&previous.terrain, &snapshot.terrain_height)
-        });
-    let same_daylight_step = last_terrain.as_ref().is_some_and(|previous| {
-        daylight_color_step(previous.terrain.daylight)
-            == daylight_color_step(snapshot.terrain_height.daylight)
-    });
-    if same_substrate && same_daylight_step {
-        for chunk in terrain_registry.chunks.values_mut() {
-            chunk.last_tick = snapshot.tick;
-        }
-    } else if same_substrate {
-        for chunk in terrain_registry.chunks.values_mut() {
-            let colors = terrain_chunk_colors(&snapshot.terrain_height, chunk.bounds, palette);
-            let changed = !matches!(
-                meshes.get(&chunk.mesh).and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_COLOR)),
-                Some(bevy_mesh::VertexAttributeValues::Float32x4(existing)) if existing == &colors
-            );
-            if changed {
-                meshes
-                    .get_mut(&chunk.mesh)
-                    .expect("mesh checked above")
-                    .insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-                // A later full build must refresh the stored signature.
-                chunk.daylight_colors_dirty = true;
-            }
-            chunk.last_tick = snapshot.tick;
-        }
-        last_terrain
-            .as_mut()
-            .expect("cache checked above")
-            .terrain
-            .daylight = snapshot.terrain_height.daylight;
-    } else {
-        sync_terrain(
-            snapshot,
-            &mut commands,
-            &mut terrain_registry,
-            meshes.as_mut(),
-            terrain_materials.as_mut(),
-            probe_assets.as_ref(),
-            palette,
-        );
-        *last_terrain = Some(TerrainSyncInput {
-            terrain: snapshot.terrain_height.clone(),
-            world_size: snapshot.world_size,
-            chunk_size,
-            height_scale: terrain_registry.height_scale,
-            palette,
-        });
-    }
+    sync_terrain(
+        snapshot,
+        &mut commands,
+        &mut terrain_registry,
+        meshes.as_mut(),
+        terrain_materials.as_mut(),
+        probe_assets.as_ref(),
+        palette,
+    );
     let food_height_scale = terrain_registry.height_scale;
     sync_food_layer(
         snapshot,
@@ -13562,6 +13552,105 @@ mod adaptive_governor_tests {
             app.world().resource::<TerrainChunkRegistry>().chunks[&key].last_tick,
             1
         );
+    }
+
+    #[test]
+    fn sparse_terrain_edits_match_full_meshes_without_rewriting_distant_probes() {
+        let mut app = terrain_detail_app();
+        app.update();
+        let distant = TerrainChunkKey { x: 11, y: 0 };
+        let probe = app.world().resource::<TerrainChunkRegistry>().chunks[&distant]
+            .probe
+            .unwrap();
+        let before = app
+            .world()
+            .entity(probe)
+            .get_ref::<Transform>()
+            .unwrap()
+            .last_changed();
+        // The elevation edit also changes normals in a neighboring chunk.
+        // A simultaneous daylight change must recolor distant chunks too.
+        for daylight in [0.2, 0.7] {
+            {
+                let mut state = app.world_mut().resource_mut::<SnapshotState>();
+                let snapshot = state.latest.as_mut().unwrap();
+                let terrain = &mut snapshot.terrain_height;
+                let index = terrain.index(3, 0);
+                Arc::make_mut(&mut terrain.elevation)[index] += 0.3;
+                terrain.water_depth[index] += 0.2;
+                terrain.daylight = daylight;
+                snapshot.revision += 1;
+                snapshot.tick += 1;
+            }
+            app.update();
+            let world = app.world();
+            assert_eq!(
+                before,
+                world
+                    .entity(probe)
+                    .get_ref::<Transform>()
+                    .unwrap()
+                    .last_changed()
+            );
+            let snapshot = world.resource::<SnapshotState>().latest.as_ref().unwrap();
+            let registry = world.resource::<TerrainChunkRegistry>();
+            let meshes = world.resource::<Assets<Mesh>>();
+            for chunk in registry.chunks.values() {
+                let fresh =
+                    build_chunk_mesh(snapshot, chunk.bounds, registry.height_scale, chunk.palette);
+                let actual = meshes.get(&chunk.mesh).unwrap();
+                for attribute in [
+                    Mesh::ATTRIBUTE_POSITION,
+                    Mesh::ATTRIBUTE_NORMAL,
+                    Mesh::ATTRIBUTE_COLOR,
+                    Mesh::ATTRIBUTE_UV_1,
+                ] {
+                    assert_eq!(actual.attribute(attribute), fresh.mesh.attribute(attribute));
+                }
+                assert_eq!(chunk.last_tick, snapshot.tick);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_terrain_removes_chunk_entities_probes_meshes_and_materials() {
+        let mut app = terrain_detail_app();
+        app.update();
+        let removed: Vec<_> = app
+            .world()
+            .resource::<TerrainChunkRegistry>()
+            .chunks
+            .values()
+            .map(|chunk| {
+                (
+                    chunk.entity,
+                    chunk.probe.unwrap(),
+                    chunk.mesh.clone(),
+                    chunk.material.clone(),
+                )
+            })
+            .collect();
+        assert!(!removed.is_empty());
+        {
+            let mut state = app.world_mut().resource_mut::<SnapshotState>();
+            let snapshot = state.latest.as_mut().unwrap();
+            snapshot.terrain_height.dims = UVec2::ZERO;
+            snapshot.revision += 1;
+        }
+        app.update();
+        let world = app.world();
+        assert!(world.resource::<TerrainChunkRegistry>().chunks.is_empty());
+        for (entity, probe, mesh, material) in removed {
+            assert!(world.get_entity(entity).is_err());
+            assert!(world.get_entity(probe).is_err());
+            assert!(world.resource::<Assets<Mesh>>().get(&mesh).is_none());
+            assert!(
+                world
+                    .resource::<Assets<TerrainMaterial>>()
+                    .get(&material)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -24893,13 +24982,38 @@ fn sync_terrain(
     palette: ColorPaletteMode,
 ) {
     let dims = snapshot.terrain_height.dims;
-    if dims.x == 0 || dims.y == 0 {
-        return;
-    }
-
     let chunk_size = registry.chunk_size.max(1);
     let chunks_x = dims.x.div_ceil(chunk_size);
     let chunks_y = dims.y.div_ceil(chunk_size);
+    let mut previous = registry.last_input.as_mut().filter(|input| {
+        input.world_size == snapshot.world_size
+            && input.terrain.dims == dims
+            && input.terrain.cell_size == snapshot.terrain_height.cell_size
+            && input.chunk_size == chunk_size
+            && input.height_scale == registry.height_scale
+            && input.palette == palette
+    });
+    // A world tick often changes only the light. Preserve the whole-layer
+    // fast path, including recovery if a mesh or registry entry disappeared.
+    if let Some(input) = previous.as_deref_mut()
+        && registry.chunks.len() == (chunks_x as usize) * (chunks_y as usize)
+        && registry
+            .chunks
+            .values()
+            .all(|chunk| meshes.get(&chunk.mesh).is_some())
+        && same_terrain_except_daylight(&input.terrain, &snapshot.terrain_height)
+    {
+        for chunk in registry.chunks.values_mut() {
+            if daylight_color_step(input.terrain.daylight)
+                != daylight_color_step(snapshot.terrain_height.daylight)
+            {
+                refresh_chunk_daylight(&snapshot.terrain_height, chunk, palette, meshes);
+            }
+            chunk.last_tick = snapshot.tick;
+        }
+        input.terrain.daylight = snapshot.terrain_height.daylight;
+        return;
+    }
 
     let mut seen: HashSet<TerrainChunkKey> = HashSet::with_capacity((chunks_x * chunks_y) as usize);
 
@@ -24924,11 +25038,25 @@ fn sync_terrain(
 
             seen.insert(key);
 
+            if let Some(input) = previous.as_deref()
+                && let Some(record) = registry.chunks.get_mut(&key)
+                && meshes.get(&record.mesh).is_some()
+                && chunk_surface_unchanged(&input.terrain, &snapshot.terrain_height, bounds)
+            {
+                if daylight_color_step(input.terrain.daylight)
+                    != daylight_color_step(snapshot.terrain_height.daylight)
+                {
+                    refresh_chunk_daylight(&snapshot.terrain_height, record, palette, meshes);
+                }
+                record.last_tick = snapshot.tick;
+                continue;
+            }
             let built = build_chunk_mesh(snapshot, bounds, registry.height_scale, palette);
 
             match registry.chunks.get_mut(&key) {
                 Some(record) => {
-                    if record.palette != palette
+                    if previous.is_none()
+                        || record.palette != palette
                         || record.daylight_colors_dirty
                         // ubs:ignore[rust.security.constant-time-compare] — public terrain geometry/material digest for mesh cache invalidation, not authentication.
                         || record.signature != built.stats.signature
@@ -25039,6 +25167,13 @@ fn sync_terrain(
             }
         }
     }
+    registry.last_input = Some(TerrainSyncInput {
+        terrain: snapshot.terrain_height.clone(),
+        world_size: snapshot.world_size,
+        chunk_size,
+        height_scale: registry.height_scale,
+        palette,
+    });
 }
 
 fn create_chunk_material(stats: &TerrainChunkStats) -> StandardMaterial {
