@@ -3619,6 +3619,8 @@ pub struct NarrativeSearchQueryParams {
     pub limit: Option<usize>,
     /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
     pub run_id: Option<String>,
+    /// Restrict persisted results to one island; live memory has no island identity.
+    pub island_id: Option<u32>,
 }
 
 #[utoipa::path(
@@ -3643,6 +3645,7 @@ async fn get_narrative_search(
         to_tick: params.to,
         limit: params.limit,
         run_id: params.run_id,
+        island_id: params.island_id,
     };
     let hits = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_search(query)
@@ -3657,6 +3660,8 @@ pub struct NarrativeAroundQueryParams {
     pub window: Option<u64>,
     /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
     pub run_id: Option<String>,
+    /// Restrict persisted results to one island; live memory has no island identity.
+    pub island_id: Option<u32>,
 }
 
 #[utoipa::path(
@@ -3682,6 +3687,7 @@ async fn get_narrative_around(
         tick,
         window: params.window,
         run_id: params.run_id,
+        island_id: params.island_id,
     };
     let hits = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_around(query)
@@ -6292,7 +6298,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "narrative_search",
-        "Search simulation narrative events using full-text BM25 index or in-memory fallback",
+        "Search simulation narrative events across a run or within one island using full-text BM25 index or in-memory fallback",
         json!({
             "type": "object",
             "properties": {
@@ -6304,6 +6310,12 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                     "type": "string",
                     "pattern": "^[0-9a-f]{32}$",
                     "description": "Stored run ID; required for multi-run databases. Explicit selection never uses live memory."
+                },
+                "island_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": u32::MAX,
+                    "description": "Optional island ID; requires stored events. Omit to search every island in the selected run or unattributed live events."
                 },
                 "from_tick": {
                     "type": "integer",
@@ -6332,7 +6344,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "narrative_around",
-        "Retrieve a chronological window of simulation narrative events around a specific tick",
+        "Retrieve a chronological window of simulation narrative events across a run or within one island around a specific tick",
         json!({
             "type": "object",
             "properties": {
@@ -6345,6 +6357,12 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                     "type": "string",
                     "pattern": "^[0-9a-f]{32}$",
                     "description": "Stored run ID; required for multi-run databases. Explicit selection never uses live memory."
+                },
+                "island_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": u32::MAX,
+                    "description": "Optional island ID; requires stored events. Omit to include every island in the selected run or unattributed live events."
                 },
                 "window": {
                     "type": "integer",
@@ -14215,6 +14233,166 @@ mod tests {
             expected_tick += 1;
             assert_eq!(handle.status().unwrap().tick, expected_tick);
         }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real REST and MCP requests distinguish live narrative provenance, explicit island refusal and malformed selectors"
+    )]
+    async fn narrative_rest_and_mcp_preserve_unknown_live_island_identity() {
+        use scriptbots_core::{AgentData, Intervention, Region, narrative::EventKind};
+
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            closed: true,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            temperature_discomfort_rate: 0.0,
+            aging_health_decay_rate: 0.0,
+            spike_damage: 0.0,
+            spike_energy_cost: 0.0,
+            reproduction_energy_threshold: f32::MAX,
+            food_growth_rate: 0.0,
+            history_capacity: 16,
+            narrative_interval: 8,
+            persistence_interval: 0,
+            rng_seed: Some(42),
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .try_spawn_agent(AgentData {
+                health: 2.0,
+                ..AgentData::default()
+            })
+            .unwrap();
+        for _ in 0..8 {
+            world.step().unwrap();
+        }
+        world
+            .enqueue_intervention(Intervention::Meteor {
+                region: Region::All,
+                lethality: 10.0,
+                scorch: 0.0,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            world.step().unwrap();
+        }
+        let event = world
+            .narrative_events()
+            .iter()
+            .find(|event| event.kind == EventKind::Extinction)
+            .expect("actual extinction detector produced a live narrative")
+            .clone();
+        let owner = crate::control::tests::TestHost::spawn(world);
+        let reservation = ControlServerReservation::prepare(ControlServerConfig {
+            rest_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mcp_transport: McpTransportConfig::Disabled,
+            ..ControlServerConfig::default()
+        })
+        .unwrap();
+        let address = reservation.rest_address().unwrap();
+        let (server, _) = reservation.launch(owner.port.clone(), false).unwrap();
+        let handle = server.control_handle().unwrap();
+        let mcp = mcp_http_test_state(handle.clone(), ServerBuilder::new("narrative-island", "0"));
+        let initialized = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                "protocolVersion":"2024-11-05", "capabilities":{},
+                "clientInfo":{"name":"narrative-island", "version":"0"}}}),
+        )
+        .await;
+        assert!(initialized.get("error").is_none(), "{initialized}");
+
+        for (name, path, arguments) in [
+            (
+                "narrative_search",
+                "/api/narrative/search?q=population".to_owned(),
+                json!({"query":"population"}),
+            ),
+            (
+                "narrative_around",
+                format!("/api/narrative/around/{}?window=0", event.tick.0),
+                json!({"tick":event.tick.0, "window":0}),
+            ),
+        ] {
+            let response = http_get(address, &path);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let hits: Vec<NarrativeSearchHitDto> =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(hits.iter().any(|hit| {
+                hit.tick == event.tick.0
+                    && hit.kind == event.kind.as_str()
+                    && hit.metric == event.metric
+                    && hit.human_text == event.human_text
+            }));
+            assert!(hits.iter().all(|hit| hit.island_id.is_none()));
+            let response = map_policy_mcp_request(
+                &mcp,
+                json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
+                    "name":name, "arguments":arguments}}),
+            )
+            .await;
+            let mcp_hits: Vec<NarrativeSearchHitDto> = serde_json::from_str(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("MCP narrative result"),
+            )
+            .unwrap();
+            assert_eq!(mcp_hits, hits);
+
+            for island_id in [0, 7, u32::MAX] {
+                let mut selected = arguments.clone();
+                selected["island_id"] = json!(island_id);
+                let refusal = if name == "narrative_search" {
+                    handle.narrative_search(serde_json::from_value(selected.clone()).unwrap())
+                } else {
+                    handle.narrative_around(serde_json::from_value(selected.clone()).unwrap())
+                }
+                .expect_err("an explicit island must not borrow unattributed live events");
+                let ControlError::NarrativeSearch(
+                    crate::narrative_search::NarrativeSearchError::StorageUnavailable(diagnostic),
+                ) = refusal
+                else {
+                    panic!("island selection requires persistent provenance");
+                };
+                let response = http_get(address, &format!("{path}&island_id={island_id}"));
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                let body: Value =
+                    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["message"], diagnostic);
+                let response = map_policy_mcp_request(
+                    &mcp,
+                    json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{
+                        "name":name, "arguments":selected}}),
+                )
+                .await;
+                assert_mcp_handler_refusal(&response, &diagnostic);
+            }
+            for invalid in [json!(-1), json!(4_294_967_296_u64), json!(1.5)] {
+                let response = http_get(address, &format!("{path}&island_id={invalid}"));
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+                let mut invalid_arguments = arguments.clone();
+                invalid_arguments["island_id"] = invalid;
+                let response = map_policy_mcp_request(
+                    &mcp,
+                    json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{
+                        "name":name, "arguments":invalid_arguments}}),
+                )
+                .await;
+                assert_eq!(
+                    response["error"]["code"],
+                    i32::from(McpErrorCode::InvalidParams)
+                );
+            }
+        }
+        server.shutdown().unwrap();
     }
 
     /// The MCP roster README documents and that `ControlToolKind` dispatches.

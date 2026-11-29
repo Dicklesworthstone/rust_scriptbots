@@ -13052,12 +13052,15 @@ impl StorageReader {
                 reason: "page text byte limit must be nonzero".to_owned(),
             }));
         }
-        checked_i64("replay_event_range.page_text_byte_limit", page_text_byte_limit)
-            .map_err(E::from)?;
+        checked_i64(
+            "replay_event_range.page_text_byte_limit",
+            page_text_byte_limit,
+        )
+        .map_err(E::from)?;
         let first = encode_u64("replay_event_range.first_tick", first_tick).map_err(E::from)?;
         let last = encode_u64("replay_event_range.last_tick", last_tick).map_err(E::from)?;
-        let lookahead = checked_i64("replay_event_range.lookahead", record_limit + 1)
-            .map_err(E::from)?;
+        let lookahead =
+            checked_i64("replay_event_range.lookahead", record_limit + 1).map_err(E::from)?;
         let connection = self.finished_connection().map_err(E::from)?;
         // SQLite affinity and CHECK(tick >= 0) alone do not prove an INTEGER storage
         // class. Refuse malformed identities before range predicates can exclude them.
@@ -13097,8 +13100,8 @@ impl StorageReader {
                 )
                 .map_err(StorageError::from)
                 .map_err(E::from)?;
-            let metadata = replay_event_page_metadata(&rows, after, first, last)
-                .map_err(E::from)?;
+            let metadata =
+                replay_event_page_metadata(&rows, after, first, last).map_err(E::from)?;
             if metadata.is_empty() {
                 return Ok(());
             }
@@ -13111,7 +13114,8 @@ impl StorageReader {
                             context: "replay_event_range.page_text_byte_limit",
                             reason: format!(
                                 "event {:?} needs {} text bytes, exceeding the {page_text_byte_limit}-byte page budget",
-                                row.identity(), row.text_bytes
+                                row.identity(),
+                                row.text_bytes
                             ),
                         }));
                     }
@@ -13153,7 +13157,9 @@ impl StorageReader {
                     {
                         return Err(StorageError::InvalidData {
                             context: "replay_event_range.payload_identity",
-                            reason: format!("payload {identity:?} differs from its admitted metadata"),
+                            reason: format!(
+                                "payload {identity:?} differs from its admitted metadata"
+                            ),
                         });
                     }
                     let event = persisted_replay_event_from_query_row(row)?;
@@ -13215,18 +13221,18 @@ impl StorageReader {
         E: From<StorageError>,
     {
         let mut callback_error = None;
-        let result =
-            self.finished_connection()
-                .map_err(E::from)?
-                .query_with_params_for_each(sql, params, |row| {
-                    match decode_row(row).map_err(E::from).and_then(&mut visitor) {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            callback_error = Some(error);
-                            Err(FrankenError::Abort)
-                        }
+        let result = self
+            .finished_connection()
+            .map_err(E::from)?
+            .query_with_params_for_each(sql, params, |row| {
+                match decode_row(row).map_err(E::from).and_then(&mut visitor) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        callback_error = Some(error);
+                        Err(FrankenError::Abort)
                     }
-                });
+                }
+            });
         // Restore the original decode/consumer error only for our callback abort.
         // A separate engine failure (including read cleanup) must remain visible.
         match (result, callback_error) {
@@ -13281,7 +13287,9 @@ impl StorageReader {
             &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
         let [row] = rows.as_slice() else {
-            return Err(unavailable("expected one retained construction record".to_owned()));
+            return Err(unavailable(
+                "expected one retained construction record".to_owned(),
+            ));
         };
         let hash_bytes: Vec<u8> = decode(row, 0, "islands.config_hash")?;
         let hash_bytes: [u8; 8] = hash_bytes.try_into().map_err(|_| {
@@ -13291,13 +13299,17 @@ impl StorageReader {
         let config_json: String = decode(row, 1, "islands.config_json")?;
         let config: scriptbots_core::ScriptBotsConfig =
             serde_json::from_str(&config_json).map_err(|error| unavailable(error.to_string()))?;
-        config.validate().map_err(|error| unavailable(error.to_string()))?;
+        config
+            .validate()
+            .map_err(|error| unavailable(error.to_string()))?;
         let canonical =
             serde_json::to_vec(&config).map_err(|error| unavailable(error.to_string()))?;
         // The archipelago construction record uses this pinned FNV-1a64 byte walk.
-        let actual_hash = canonical.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+        let actual_hash = canonical
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
         if actual_hash != island_config_hash || canonical != config_json.as_bytes() {
             return Err(unavailable(
                 "effective configuration is noncanonical or disagrees with its construction hash"
@@ -13385,10 +13397,7 @@ impl StorageReader {
             } else {
                 NARRATIVE_INPUT_SELECT_AFTER
             };
-            let rows = connection.query_with_params(
-                query,
-                &parameters,
-            )?;
+            let rows = connection.query_with_params(query, &parameters)?;
             if rows.is_empty() {
                 break;
             }
@@ -13625,7 +13634,9 @@ impl StorageReader {
                 } else {
                     NARRATIVE_INPUT_SELECT_EXACT
                 };
-                let rows = self.finished_connection()?.query_with_params(query, &parameters)?;
+                let rows = self
+                    .finished_connection()?
+                    .query_with_params(query, &parameters)?;
                 let [row] = rows.as_slice() else {
                     return Err(
                         NarrativeInputStreamError::CursorNotFound { tick: cursor.tick }.into(),
@@ -13671,7 +13682,9 @@ impl StorageReader {
         } else {
             NARRATIVE_INPUT_SELECT_AFTER
         };
-        let rows = self.finished_connection()?.query_with_params(query, &parameters)?;
+        let rows = self
+            .finished_connection()?
+            .query_with_params(query, &parameters)?;
         let mut inputs = Vec::with_capacity(rows.len());
         let mut previous = after_tick;
         for row in &rows {
@@ -14761,7 +14774,10 @@ impl StorageReader {
     ) -> Result<RunEventPageV1, StorageError> {
         if after.is_some_and(|cursor| cursor.identity.island() != island) {
             return Err(RunEventStreamError::InvalidCursor {
-                reason: format!("event cursor does not belong to selected island {}", island.0),
+                reason: format!(
+                    "event cursor does not belong to selected island {}",
+                    island.0
+                ),
             }
             .into());
         }
@@ -14797,9 +14813,8 @@ impl StorageReader {
             manifest_digest,
         };
         let bound = checked_i64("run_event_page_v1.lookahead_limit", record_limit + 1)?;
-        let island_clause = island_filter.map_or_else(String::new, |id| {
-            format!("AND island_id = {}", id.0)
-        });
+        let island_clause =
+            island_filter.map_or_else(String::new, |id| format!("AND island_id = {}", id.0));
         let rows = if let Some(cursor) = after {
             if cursor.binding.run_id != binding.run_id {
                 return Err(RunEventStreamError::CursorRunMismatch {
@@ -14871,7 +14886,8 @@ impl StorageReader {
                 .into());
             }
             connection.query_with_params(
-                &format!("SELECT tick, kind, severity, magnitude, window_start, window_end,
+                &format!(
+                    "SELECT tick, kind, severity, magnitude, window_start, window_end,
                         metric, before_value, after_value, score, subject_ref, human_text,
                         schema_version, island_id
                  FROM run_events
@@ -14884,7 +14900,8 @@ impl StorageReader {
                          AND metric COLLATE BINARY = ?4 AND island_id > ?5))
                  ORDER BY tick ASC, kind COLLATE BINARY ASC,
                           metric COLLATE BINARY ASC, island_id ASC
-                 LIMIT ?6"),
+                 LIMIT ?6"
+                ),
                 &[
                     sqlite_run_id(self.run_id),
                     tick.into(),
@@ -14896,14 +14913,16 @@ impl StorageReader {
             )?
         } else {
             connection.query_with_params(
-                &format!("SELECT tick, kind, severity, magnitude, window_start, window_end,
+                &format!(
+                    "SELECT tick, kind, severity, magnitude, window_start, window_end,
                         metric, before_value, after_value, score, subject_ref, human_text,
                         schema_version, island_id
                  FROM run_events
                  WHERE run_id = ?1 {island_clause}
                  ORDER BY tick ASC, kind COLLATE BINARY ASC,
                           metric COLLATE BINARY ASC, island_id ASC
-                 LIMIT ?2"),
+                 LIMIT ?2"
+                ),
                 &[sqlite_run_id(self.run_id), bound.into()],
             )?
         };
@@ -15007,26 +15026,41 @@ impl StorageReader {
         if configured.is_empty() || configured.len() > scriptbots_runtime::MAX_ISLANDS {
             return Err(StorageError::InvalidData {
                 context: "archipelago narrative membership",
-                reason: format!("expected between 1 and {} configured islands", scriptbots_runtime::MAX_ISLANDS),
+                reason: format!(
+                    "expected between 1 and {} configured islands",
+                    scriptbots_runtime::MAX_ISLANDS
+                ),
             });
         }
-        let ids = configured.iter().map(|row| {
-            checked_u32("islands.island_id", decode(row, 0, "islands.island_id")?).map(IslandId)
-        }).collect::<Result<Vec<_>, StorageError>>()?;
+        let ids = configured
+            .iter()
+            .map(|row| {
+                checked_u32("islands.island_id", decode(row, 0, "islands.island_id")?).map(IslandId)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
         let recorded = connection.query_with_params(
             "SELECT island_id FROM tick_summaries WHERE run_id = ?1
              UNION SELECT island_id FROM replay_events WHERE run_id = ?1 AND event_type = ?2
              UNION SELECT island_id FROM run_events WHERE run_id = ?1
              ORDER BY island_id LIMIT ?3",
-            &[sqlite_run_id(self.run_id), NARRATIVE_INPUT_EVENT_TYPE.into(), limit.into()],
+            &[
+                sqlite_run_id(self.run_id),
+                NARRATIVE_INPUT_EVENT_TYPE.into(),
+                limit.into(),
+            ],
         )?;
         for row in &recorded {
-            let island = IslandId(checked_u32("narrative island", decode(row, 0, "island_id")?)?);
+            let island = IslandId(checked_u32(
+                "narrative island",
+                decode(row, 0, "island_id")?,
+            )?);
             if ids.binary_search(&island).is_err() {
                 return Err(NarrativeInputStreamError::IslandUnavailable {
                     island,
-                    reason: "recorded narrative evidence has no island construction record".to_owned(),
-                }.into());
+                    reason: "recorded narrative evidence has no island construction record"
+                        .to_owned(),
+                }
+                .into());
             }
         }
         Ok(ids)
@@ -15322,7 +15356,8 @@ impl StorageReader {
     ///
     /// The optional tick range is half-open (`start..end`). Results are ordered by ascending
     /// BM25 score (SQLite FTS5 assigns lower scores to better matches), followed by the
-    /// canonical `(tick, kind, metric)` identity as a deterministic tie-break. `limit` is
+    /// canonical `(tick, kind, metric, island_id)` identity as a deterministic tie-break.
+    /// When `island` is selected, its predicate is applied before the result limit. `limit` is
     /// capped by the storage-wide 4096-row page ceiling. BM25 statistics cover the complete
     /// database corpus, even though returned rows are scoped to this reader's run, so scores are
     /// stable only while that database is unchanged and must not be compared across databases.
@@ -15333,6 +15368,7 @@ impl StorageReader {
         query: &str,
         tick_range: Option<(u64, u64)>,
         limit: usize,
+        island: Option<IslandId>,
     ) -> Result<Vec<NarrativeHit>, StorageError> {
         let started = Instant::now();
         let match_query = narrative_match_query(query)?;
@@ -15352,6 +15388,7 @@ impl StorageReader {
             run_id = %self.run_id,
             query_bytes = query.len(),
             tick_range = ?tick_range,
+            island = ?island,
             limit
         );
         let _entered = span.enter();
@@ -15379,14 +15416,16 @@ impl StorageReader {
                AND events.run_id = ?2
                AND (?3 IS NULL OR events.tick >= ?3)
                AND (?4 IS NULL OR events.tick < ?4)
+               AND (?5 IS NULL OR events.island_id = ?5)
              ORDER BY bm25(run_events_fts) ASC,
                       events.tick ASC, events.kind ASC, events.metric ASC, events.island_id ASC
-             LIMIT ?5",
+             LIMIT ?6",
             &[
                 match_query.as_str().into(),
                 sqlite_run_id(self.run_id),
                 start_tick,
                 end_tick,
+                island.map_or(SqliteValue::Null, |id| i64::from(id.0).into()),
                 bound.into(),
             ],
         )?;
@@ -15418,11 +15457,13 @@ impl StorageReader {
     /// This is a relational tick scan rather than an FTS query, so returned hits have no BM25
     /// rank. The inclusive window is saturated at zero and `i64::MAX`. A window containing more
     /// than [`MAX_STORAGE_QUERY_PAGE`] rows returns a typed refusal instead of silently
-    /// truncating the chronology.
+    /// truncating the chronology. An optional island selection is applied before checking
+    /// the density limit, so events on other islands cannot crowd out the selected history.
     pub fn narrative_around_tick(
         &self,
         tick: u64,
         window: u64,
+        island: Option<IslandId>,
     ) -> Result<Vec<NarrativeHit>, StorageError> {
         let started = Instant::now();
         checked_narrative_tick("center", tick)?;
@@ -15437,7 +15478,8 @@ impl StorageReader {
             "storage.narrative_around_tick",
             run_id = %self.run_id,
             tick,
-            window
+            window,
+            island = ?island
         );
         let _entered = span.enter();
         let rows = self.connection()?.query_with_params(
@@ -15446,12 +15488,14 @@ impl StorageReader {
                     schema_version, island_id
              FROM run_events
              WHERE run_id = ?1 AND tick >= ?2 AND tick <= ?3
+               AND (?4 IS NULL OR island_id = ?4)
              ORDER BY tick ASC, kind ASC, metric ASC, island_id ASC
-             LIMIT ?4",
+             LIMIT ?5",
             &[
                 sqlite_run_id(self.run_id),
                 start_tick.into(),
                 end_tick.into(),
+                island.map_or(SqliteValue::Null, |id| i64::from(id.0).into()),
                 probe_limit.into(),
             ],
         )?;
@@ -23391,13 +23435,13 @@ impl Storage {
             let mut snapshots = Vec::with_capacity(ordered.len());
             let mut total_agents = 0usize;
             for (island, payload) in &ordered {
-                total_agents = total_agents.checked_add(payload.summary.agent_count).ok_or(
-                    StorageError::InvalidData {
+                total_agents = total_agents
+                    .checked_add(payload.summary.agent_count)
+                    .ok_or(StorageError::InvalidData {
                         context: "analytics.agent_count",
                         reason: "archipelago population total exceeds the platform count range"
                             .to_owned(),
-                    },
-                )?;
+                    })?;
                 snapshots.push(IslandSnapshot {
                     island_id: island.0,
                     label: Arc::from(format!("Island {}", island.0)),
@@ -23439,7 +23483,8 @@ impl Storage {
         let (receipt, newly_admitted) = self.stage_outbox(tick, &fused)?;
         if newly_admitted {
             if let Some(pending) = pending_analytics {
-                self.pending_barrier_analytics.insert(receipt.batch_id, pending);
+                self.pending_barrier_analytics
+                    .insert(receipt.batch_id, pending);
             }
             self.enqueue_staged(receipt.batch_id, fused)?;
         }
@@ -24542,7 +24587,8 @@ impl Storage {
                 if self.buffered_outbox_ids.first() != Some(&span.batch_id) {
                     return Err(StorageError::InvalidData {
                         context: "storage.flush_prefix",
-                        reason: "oldest row span does not match the oldest admitted batch".to_owned(),
+                        reason: "oldest row span does not match the oldest admitted batch"
+                            .to_owned(),
                     });
                 }
                 (span, 1)
@@ -25098,10 +25144,13 @@ impl Storage {
                 "tick_summaries.agent_count",
                 decode(&row, 1, "tick_summaries.agent_count")?,
             )?;
-            agent_count = agent_count.checked_add(count).ok_or(StorageError::InvalidData {
-                context: "analytics.agent_count",
-                reason: "archipelago population total exceeds the platform count range".to_owned(),
-            })?;
+            agent_count = agent_count
+                .checked_add(count)
+                .ok_or(StorageError::InvalidData {
+                    context: "analytics.agent_count",
+                    reason: "archipelago population total exceeds the platform count range"
+                        .to_owned(),
+                })?;
             let history_rows = self.connection()?.query_with_params(
                 "SELECT agent_count
                  FROM tick_summaries
@@ -28725,9 +28774,7 @@ fn storage_worker(
                 // One batch per notification preserves command interleaving. Keep the
                 // notification slot occupied until finalization releases the original
                 // permits, so a retry storm cannot queue a chain of drain transactions.
-                if let Err(error) =
-                    flush_one_worker_storage(&mut storage, &mut state, &analytics)
-                {
+                if let Err(error) = flush_one_worker_storage(&mut storage, &mut state, &analytics) {
                     analytics.publish_worker_error(&error, true);
                     storage.abandon_after_error();
                     return Some(error);
@@ -34586,7 +34633,15 @@ mod tests {
         let reader = StorageReader::open_finished_for_run(&path.to_string_lossy(), run_id)?;
         let rows = reader.finished_connection()?.query_with_params(
             REPLAY_EVENT_RANGE_METADATA,
-            &[sqlite_run_id(run_id), 0.into(), 0.into(), (-1).into(), 0.into(), 0.into(), 2.into()],
+            &[
+                sqlite_run_id(run_id),
+                0.into(),
+                0.into(),
+                (-1).into(),
+                0.into(),
+                0.into(),
+                2.into(),
+            ],
         )?;
         assert_eq!(rows.len(), 1);
         let bytes = replay_event_page_metadata(&rows, (-1, 0, 0), 0, 0)?[0].text_bytes;
@@ -34629,7 +34684,10 @@ mod tests {
             Err(VisitError::Storage(error)) => return Err(error.into()),
             other => panic!("consumer refusal was not preserved: {other:?}"),
         }
-        assert_eq!(visits, 2, "no later callback may run after consumer refusal");
+        assert_eq!(
+            visits, 2,
+            "no later callback may run after consumer refusal"
+        );
 
         // The real schema prevents duplicate primary keys. Feed the production metadata
         // validator a real-file UNION ALL query to prove that page-size-one lookahead
@@ -34667,14 +34725,30 @@ mod tests {
             visits += 1;
             Ok::<_, StorageError>(())
         });
-        assert!(matches!(corrupt, Err(StorageError::ReplayParse { tick: 3, seq: 1, .. })));
-        assert_eq!(visits, 2, "the corrupt payload itself must not reach the visitor");
+        assert!(matches!(
+            corrupt,
+            Err(StorageError::ReplayParse {
+                tick: 3,
+                seq: 1,
+                ..
+            })
+        ));
+        assert_eq!(
+            visits, 2,
+            "the corrupt payload itself must not reach the visitor"
+        );
         let mut suffix = Vec::new();
         reader.visit_finished_replay_event_range(7, 7, 1, 1024, |event| {
             suffix.push(event);
             Ok::<_, StorageError>(())
         })?;
-        assert_eq!(suffix, expected.into_iter().filter(|event| event.tick == 7).collect::<Vec<_>>());
+        assert_eq!(
+            suffix,
+            expected
+                .into_iter()
+                .filter(|event| event.tick == 7)
+                .collect::<Vec<_>>()
+        );
         reader.close()?;
 
         let connection = Connection::open_existing(path_string.as_ref())?;
@@ -34692,7 +34766,10 @@ mod tests {
             }),
             "replay_event_range.page_text_byte_limit",
         );
-        assert_eq!(visits, 0, "oversized invalid JSON must refuse on metadata alone");
+        assert_eq!(
+            visits, 0,
+            "oversized invalid JSON must refuse on metadata alone"
+        );
         reader.close()?;
 
         let connection = Connection::open_existing(path_string.as_ref())?;
@@ -34711,7 +34788,10 @@ mod tests {
             }),
             "replay_event_range.identity",
         );
-        assert_eq!(visits, 0, "an invalid tick must not vanish outside a range predicate");
+        assert_eq!(
+            visits, 0,
+            "an invalid tick must not vanish outside a range predicate"
+        );
         reader.close()?;
         Ok(())
     }
@@ -36527,7 +36607,7 @@ mod tests {
             assert_eq!(event.identity().island().0, u32::try_from(island)?);
             assert_eq!(event.record(), &batches[island].narrative_events[0]);
         }
-        let hits = reader.search_narrative("population", None, 10)?;
+        let hits = reader.search_narrative("population", None, 10, None)?;
         assert_eq!(
             hits.len(),
             2,
@@ -36540,7 +36620,35 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(reader.narrative_around_tick(1, 0)?.len(), 2);
+        assert_eq!(reader.narrative_around_tick(1, 0, None)?.len(), 2);
+        for island in [IslandId(0), IslandId(1)] {
+            let scoped = reader.search_narrative("population", Some((1, 2)), 1, Some(island))?;
+            assert_eq!(
+                scoped.len(),
+                1,
+                "island scope must precede the result limit"
+            );
+            assert_eq!(scoped[0].event().identity().island(), island);
+            assert_eq!(
+                scoped[0].event().record(),
+                &batches[island.0 as usize].narrative_events[0]
+            );
+            let around = reader.narrative_around_tick(1, 0, Some(island))?;
+            assert_eq!(around.len(), 1);
+            assert_eq!(around[0].event().identity(), scoped[0].event().identity());
+            assert_eq!(around[0].event().record(), scoped[0].event().record());
+            assert!(around[0].rank().is_none());
+        }
+        assert!(
+            reader
+                .search_narrative("population", None, 10, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
+        assert!(
+            reader
+                .narrative_around_tick(1, 0, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
         let interactions = reader.connection()?.query(
             "SELECT i.island_id, i.value, e.position_x FROM interactions i
              JOIN replay_events e ON e.run_id = i.run_id AND e.island_id = i.island_id
@@ -36577,6 +36685,73 @@ mod tests {
                 "{error}"
             );
         }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn narrative_island_scope_precedes_search_and_window_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("narrative-island-density");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let mut storage = Storage::create_unattributed_file_with_thresholds(path, 1, 1, 1, 1)?;
+        let event = EventRecord {
+            schema_version: EVENT_RECORD_SCHEMA_VERSION,
+            tick: Tick(1),
+            kind: EventKind::PopulationBoom,
+            severity: 0.5,
+            magnitude: 1.0,
+            window: (0, 1),
+            metric: "zz.selected".to_owned(),
+            before: 1.0,
+            after: 2.0,
+            score: 1.0,
+            subject: None,
+            human_text: "population grew on this island".to_owned(),
+        };
+        let mut crowded = sample_narrative_batch(1, 1.0, 1, 8);
+        crowded.narrative_events = (0..=MAX_STORAGE_QUERY_PAGE)
+            .map(|index| EventRecord {
+                metric: format!("crowded.{index:04}"),
+                ..event.clone()
+            })
+            .collect();
+        let mut selected = sample_narrative_batch(1, 1.0, 1, 8);
+        selected.narrative_events.push(event.clone());
+        storage.persist_barrier(&[(IslandId(0), &crowded), (IslandId(7), &selected)])?;
+        storage.flush()?;
+        storage.close()?;
+
+        let reader = StorageReader::open(path)?;
+        let search = reader.search_narrative("population", None, 1, Some(IslandId(7)))?;
+        assert_eq!(
+            search.len(),
+            1,
+            "neighboring matches must not consume the result limit"
+        );
+        assert_eq!(search[0].event().identity().island(), IslandId(7));
+        assert_eq!(search[0].event().record(), &event);
+        let around = reader.narrative_around_tick(1, 0, Some(IslandId(7)))?;
+        assert_eq!(
+            around.len(),
+            1,
+            "neighboring events must not consume the density budget"
+        );
+        assert_eq!(around[0].event().identity(), search[0].event().identity());
+        assert_eq!(around[0].event().record(), &event);
+        for island in [None, Some(IslandId(0))] {
+            assert!(matches!(
+                reader.narrative_around_tick(1, 0, island),
+                Err(StorageError::NarrativeQuery(
+                    NarrativeQueryError::AroundWindowTooDense { max }
+                )) if max == MAX_STORAGE_QUERY_PAGE
+            ));
+        }
+        assert!(
+            reader
+                .narrative_around_tick(1, 0, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
         reader.close()?;
         Ok(())
     }
@@ -42883,7 +43058,10 @@ mod tests {
         assert!(matches!(
             reader.island_narrative_inputs(IslandId(99)),
             Err(StorageError::NarrativeInputStream(
-                NarrativeInputStreamError::IslandUnavailable { island: IslandId(99), .. }
+                NarrativeInputStreamError::IslandUnavailable {
+                    island: IslandId(99),
+                    ..
+                }
             ))
         ));
         for (id, terminal, energy) in [(0, 5, 1.0), (7, 7, 7.0)] {
@@ -42922,15 +43100,24 @@ mod tests {
         }
         let short = reader.island_narrative_inputs(IslandId(0))?;
         let long = reader.island_narrative_inputs(IslandId(7))?;
-        let cursor = short.page_v1(None, 1, 0)?.next_after.ok_or("forward cursor")?;
+        let cursor = short
+            .page_v1(None, 1, 0)?
+            .next_after
+            .ok_or("forward cursor")?;
         let encoded = serde_json::to_vec(&cursor)?;
         let decoded: IslandNarrativeInputCursorV1 = serde_json::from_slice(&encoded)?;
         assert_eq!(cursor, decoded);
-        assert_eq!(short.page_v1(Some(&decoded), 1, 0)?.inputs[0].input.tick, Tick(2));
+        assert_eq!(
+            short.page_v1(Some(&decoded), 1, 0)?.inputs[0].input.tick,
+            Tick(2)
+        );
         assert!(matches!(
             long.page_v1(Some(&cursor), 1, 0),
             Err(StorageError::NarrativeInputStream(
-                NarrativeInputStreamError::CursorIslandMismatch { island: IslandId(7), tick: 1 }
+                NarrativeInputStreamError::CursorIslandMismatch {
+                    island: IslandId(7),
+                    tick: 1
+                }
             ))
         ));
         let mut forged = cursor.clone();
@@ -42968,7 +43155,11 @@ mod tests {
         assert!(matches!(
             short.page_v1(None, 1, 6),
             Err(StorageError::NarrativeInputStream(
-                NarrativeInputStreamError::InsufficientHistory { available: 5, required: 6, .. }
+                NarrativeInputStreamError::InsufficientHistory {
+                    available: 5,
+                    required: 6,
+                    ..
+                }
             ))
         ));
         drop(short);
@@ -42992,7 +43183,11 @@ mod tests {
             ))
         ));
         assert_eq!(
-            reader.island_narrative_inputs(IslandId(0))?.page_v1(None, 1, 0)?.inputs.len(),
+            reader
+                .island_narrative_inputs(IslandId(0))?
+                .page_v1(None, 1, 0)?
+                .inputs
+                .len(),
             1
         );
         reader.close()?;
@@ -43009,11 +43204,19 @@ mod tests {
         assert!(matches!(
             selected.page_v1(None, 1, 0),
             Err(StorageError::NarrativeInputStream(
-                NarrativeInputStreamError::TickGap { expected: 3, actual: 4, .. }
+                NarrativeInputStreamError::TickGap {
+                    expected: 3,
+                    actual: 4,
+                    ..
+                }
             ))
         ));
         assert_eq!(
-            reader.island_narrative_inputs(IslandId(0))?.page_v1(None, 5, 0)?.inputs.len(),
+            reader
+                .island_narrative_inputs(IslandId(0))?
+                .page_v1(None, 5, 0)?
+                .inputs
+                .len(),
             5,
             "another island's healthy input stream cannot fill the selected island's gap"
         );
@@ -44608,7 +44811,9 @@ mod tests {
         assert_eq!(preceding_commands.len(), commands[..2].len());
         let reader = StorageReader::open_finished_for_run(&path_text, receipt.run_id)?;
         assert_eq!(reader.load_checkpoints()?, vec![receipt.record.clone()]);
-        let selected = reader.load_checkpoint("host-cut")?.expect("retained host cut");
+        let selected = reader
+            .load_checkpoint("host-cut")?
+            .expect("retained host cut");
         assert_eq!(selected, receipt.record);
         assert_eq!(selected.host_checkpoint()?.encode()?, checkpoint.encode()?);
         assert_eq!(reader.persistence_watermarks()?, receipt.watermarks);
@@ -45710,12 +45915,18 @@ mod tests {
             );
         }
         assert_eq!(
-            reader.load_latest_checkpoint_before(2)?.unwrap().checkpoint_id,
+            reader
+                .load_latest_checkpoint_before(2)?
+                .unwrap()
+                .checkpoint_id,
             "one-high",
             "the greater ordinal must win at the same tick"
         );
         assert_eq!(reader.load_latest_checkpoint()?.as_ref(), inventory.last());
-        assert_eq!(reader.load_checkpoint("same'cut")?.as_ref(), inventory.first());
+        assert_eq!(
+            reader.load_checkpoint("same'cut")?.as_ref(),
+            inventory.first()
+        );
         assert!(reader.load_checkpoint("absent")?.is_none());
         assert!(reader.load_checkpoint("same'cut' OR 1=1 --")?.is_none());
         reader.close()?;
@@ -45737,7 +45948,10 @@ mod tests {
         connection.close()?;
 
         let reader = StorageReader::open_finished_for_run(&path_text, first_run)?;
-        assert_eq!(reader.load_checkpoint("same'cut")?.as_ref(), inventory.first());
+        assert_eq!(
+            reader.load_checkpoint("same'cut")?.as_ref(),
+            inventory.first()
+        );
         assert_eq!(
             reader.load_latest_checkpoint_before(2)?.as_ref(),
             Some(&inventory[2])
@@ -48079,7 +48293,10 @@ mod tests {
         let executing = rx.try_recv()?;
         assert!(matches!(&executing, StorageCommand::DrainBudgetPressure(_)));
         sink.request_budget_pressure_drain();
-        assert!(rx.is_empty(), "an executing drain must still occupy the slot");
+        assert!(
+            rx.is_empty(),
+            "an executing drain must still occupy the slot"
+        );
         drop(executing);
         assert!(!sink.budget_pressure_pending.load(Ordering::SeqCst));
 
@@ -48116,12 +48333,19 @@ mod tests {
         let admitted = pipeline.submit_with_receipt(&first)?;
         pipeline.drop_metrics_table_for_test()?;
         let pause = pipeline.pause_worker_for_test()?;
-        let refusal = pipeline.submit(&second).expect_err("byte pressure must refuse the new batch");
-        assert!(matches!(refusal, StorageError::InFlightBytesExhausted { tick: 92, .. }));
+        let refusal = pipeline
+            .submit(&second)
+            .expect_err("byte pressure must refuse the new batch");
+        assert!(matches!(
+            refusal,
+            StorageError::InFlightBytesExhausted { tick: 92, .. }
+        ));
         assert_eq!(pipeline.inflight_bytes(), bytes);
         pause.release();
 
-        let error = pipeline.shutdown().expect_err("the pressure drain must fail closed");
+        let error = pipeline
+            .shutdown()
+            .expect_err("the pressure drain must fail closed");
         let StorageError::Worker(worker_error) = error else {
             panic!("expected the original worker error");
         };
@@ -49600,7 +49824,10 @@ mod tests {
         let committed = analytics.snapshot();
         assert_eq!(committed.committed_tick, Some(33));
         assert_eq!(committed.committed_agent_count, Some(363));
-        assert_eq!(committed.islands[0].sparkline.len(), ISLAND_SPARKLINE_CAPACITY);
+        assert_eq!(
+            committed.islands[0].sparkline.len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
         assert_eq!(committed.islands[0].sparkline[0], 2.0);
         assert_eq!(committed.islands[1].sparkline[0], 20.0);
 
@@ -49627,8 +49854,14 @@ mod tests {
             &[sqlite_run_id(storage.run_id)],
         )?;
         assert_eq!(decode::<i64>(&row, 0, "test.max_tick")?, 33);
-        assert_eq!(storage.island_sparklines[&0].len(), ISLAND_SPARKLINE_CAPACITY);
-        assert_eq!(storage.island_sparklines[&1].len(), ISLAND_SPARKLINE_CAPACITY);
+        assert_eq!(
+            storage.island_sparklines[&0].len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
+        assert_eq!(
+            storage.island_sparklines[&1].len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
         let admitted = storage.persistence_watermarks()?.admitted;
         assert_ne!(admitted, committed.watermarks.applied);
         storage.abandon_after_error();
@@ -49646,10 +49879,18 @@ mod tests {
         assert_eq!(restored.islands[1].island_id, 1);
         assert_eq!(restored.islands[1].agent_count, 29);
         let expected_zero: Vec<f32> = (3..=33).map(|count| count as f32).chain([13.0]).collect();
-        let expected_one: Vec<f32> =
-            (3..=33).map(|count| (count * 10) as f32).chain([29.0]).collect();
-        assert_eq!(restored.islands[0].sparkline.as_ref(), expected_zero.as_slice());
-        assert_eq!(restored.islands[1].sparkline.as_ref(), expected_one.as_slice());
+        let expected_one: Vec<f32> = (3..=33)
+            .map(|count| (count * 10) as f32)
+            .chain([29.0])
+            .collect();
+        assert_eq!(
+            restored.islands[0].sparkline.as_ref(),
+            expected_zero.as_slice()
+        );
+        assert_eq!(
+            restored.islands[1].sparkline.as_ref(),
+            expected_one.as_slice()
+        );
         recovered.shutdown()?;
         Ok(())
     }

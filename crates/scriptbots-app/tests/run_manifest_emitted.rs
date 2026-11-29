@@ -1510,15 +1510,34 @@ fn explicit_sense_parity_report_failures_are_pre_storage_even_with_approximate_o
             if malformed {
                 std::fs::write(&path, b"not a parity report").expect("malformed input fixture");
             }
-            let output = launch_with(&dir, &[], &[
-                "--sense-backend", backend, "--allow-approximate-sense",
-                "--sense-parity-report", path.to_str().unwrap(),
-            ]);
-            assert!(!output.status.success(), "invalid explicit evidence was accepted");
+            let output = launch_with(
+                &dir,
+                &[],
+                &[
+                    "--sense-backend",
+                    backend,
+                    "--allow-approximate-sense",
+                    "--sense-parity-report",
+                    path.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                !output.status.success(),
+                "invalid explicit evidence was accepted"
+            );
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("cannot load --sense-parity-report"), "{stderr}");
-            assert!(!dir.join("run.sqlite").exists(), "invalid evidence must precede database creation");
-            assert!(!dir.join("run.manifest.json").exists(), "invalid evidence must precede manifest creation");
+            assert!(
+                stderr.contains("cannot load --sense-parity-report"),
+                "{stderr}"
+            );
+            assert!(
+                !dir.join("run.sqlite").exists(),
+                "invalid evidence must precede database creation"
+            );
+            assert!(
+                !dir.join("run.manifest.json").exists(),
+                "invalid evidence must precede manifest creation"
+            );
         }
     }
 }

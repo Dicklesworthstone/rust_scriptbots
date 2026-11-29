@@ -530,7 +530,7 @@ fn narrative_events_recover_as_byte_identical_typed_records_with_stable_identiti
             .map(|event| event.into_parts())
             .collect::<Vec<_>>();
         let recovered_search = reader
-            .search_narrative("seed", None, 64)
+            .search_narrative("seed", None, 64, None)
             .expect("recovered events are indexed in the same applied transaction");
         assert_eq!(
             recovered_search.len(),
@@ -683,7 +683,7 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
     let reader_a = StorageReader::open_for_run(path_str, run_a).expect("run A reader opens");
     let started = Instant::now();
     let drought = reader_a
-        .search_narrative("drought", None, 16)
+        .search_narrative("drought", None, 16, None)
         .expect("literal drought search");
     let elapsed = started.elapsed();
     assert_eq!(drought.len(), 2, "run B must not leak into run A results");
@@ -699,7 +699,7 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
         "BM25 results are not ordered best-first: {drought:?}"
     );
     let repeated = reader_a
-        .search_narrative("drought", None, 16)
+        .search_narrative("drought", None, 16, None)
         .expect("repeat search");
     assert_eq!(
         drought
@@ -714,38 +714,38 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
     );
     assert_eq!(
         reader_a
-            .search_narrative("drought", None, 1)
+            .search_narrative("drought", None, 1, None)
             .expect("limited search")
             .len(),
         1
     );
     assert!(
         reader_a
-            .search_narrative("drought", None, 0)
+            .search_narrative("drought", None, 0, None)
             .expect("zero-result limit")
             .is_empty()
     );
     assert_eq!(
         reader_a
-            .search_narrative("drought", Some((base + 2, base + 4)), 16)
+            .search_narrative("drought", Some((base + 2, base + 4)), 16, None)
             .expect("tick-filtered search")
             .len(),
         1
     );
     let unicode = reader_a
-        .search_narrative("cafe", None, 16)
+        .search_narrative("cafe", None, 16, None)
         .expect("unicode61 diacritic-normalized search");
     assert_eq!(unicode.len(), 1);
     assert_eq!(unicode[0].human_text(), "clima café recovered energy");
     assert_eq!(
         reader_a
-            .search_narrative("café", None, 16)
+            .search_narrative("café", None, 16, None)
             .expect("non-ASCII literal query")
             .len(),
         1
     );
     let ties = reader_a
-        .search_narrative("tie token", None, 16)
+        .search_narrative("tie token", None, 16, None)
         .expect("equal-score tie search");
     assert_eq!(ties.len(), 2);
     assert_eq!(ties[0].rank(), ties[1].rank());
@@ -754,57 +754,57 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
         "equal BM25 scores must use canonical identity order"
     );
     let quoted = reader_a
-        .search_narrative("literal OR quote \"danger\"", None, 16)
+        .search_narrative("literal OR quote \"danger\"", None, 16, None)
         .expect("quoted operator-like input remains literal");
     assert_eq!(quoted.len(), 1);
     assert!(
         reader_a
-            .search_narrative("drought' OR 1=1 --", None, 16)
+            .search_narrative("drought' OR 1=1 --", None, 16, None)
             .expect("SQL-shaped text remains a bound literal")
             .is_empty()
     );
     assert!(matches!(
-        reader_a.search_narrative("   ", None, 16),
+        reader_a.search_narrative("   ", None, 16, None),
         Err(StorageError::NarrativeQuery(NarrativeQueryError::Empty))
     ));
     assert!(matches!(
-        reader_a.search_narrative(&"x".repeat(1_025), None, 16),
+        reader_a.search_narrative(&"x".repeat(1_025), None, 16, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::TooLong { .. }
         ))
     ));
     assert!(matches!(
-        reader_a.search_narrative(&format!("needle{}", " ".repeat(1_025)), None, 16),
+        reader_a.search_narrative(&format!("needle{}", " ".repeat(1_025)), None, 16, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::TooLong { .. }
         ))
     ));
     assert!(matches!(
-        reader_a.search_narrative("nul\0byte", None, 16),
+        reader_a.search_narrative("nul\0byte", None, 16, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::ContainsNul
         ))
     ));
     assert!(matches!(
-        reader_a.search_narrative("drought", Some((base, base)), 16),
+        reader_a.search_narrative("drought", Some((base, base)), 16, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::InvalidTickRange { .. }
         ))
     ));
     assert!(matches!(
-        reader_a.search_narrative("drought", Some((base + 1, base)), 16),
+        reader_a.search_narrative("drought", Some((base + 1, base)), 16, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::InvalidTickRange { .. }
         ))
     ));
     assert!(matches!(
-        reader_a.search_narrative("drought", None, 4_097),
+        reader_a.search_narrative("drought", None, 4_097, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::LimitTooLarge { .. }
         ))
     ));
     let around = reader_a
-        .narrative_around_tick(base + 1, 1)
+        .narrative_around_tick(base + 1, 1, None)
         .expect("bounded tick window");
     assert_eq!(around.len(), 3);
     assert_eq!(
@@ -819,7 +819,7 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
     assert!(around.iter().all(|hit| hit.rank().is_none()));
     assert_eq!(
         reader_a
-            .narrative_around_tick(0, u64::MAX)
+            .narrative_around_tick(0, u64::MAX, None)
             .expect("saturated tick window")
             .len(),
         events.len(),
@@ -829,7 +829,7 @@ fn narrative_search_is_ranked_bounded_literal_and_run_scoped() {
 
     let reader_b = StorageReader::open_for_run(path_str, run_b).expect("run B reader opens");
     let run_b_hits = reader_b
-        .search_narrative("drought", None, 16)
+        .search_narrative("drought", None, 16, None)
         .expect("run B search");
     assert_eq!(run_b_hits.len(), 1);
     assert_eq!(run_b_hits[0].human_text(), "drought belongs only to run B");
@@ -900,7 +900,7 @@ fn narrative_search_records_10k_event_latency_distribution() {
 
     let reader = StorageReader::open_for_run(path_str, run_id).expect("10k reader opens");
     let warmup = reader
-        .search_narrative("latency needle", None, 256)
+        .search_narrative("latency needle", None, 256, None)
         .expect("10k search warmup");
     assert_eq!(warmup.len(), 100);
     let expected = warmup
@@ -911,7 +911,7 @@ fn narrative_search_records_10k_event_latency_distribution() {
     for sample in 0..SAMPLE_COUNT {
         let started = Instant::now();
         let hits = reader
-            .search_narrative("latency needle", None, 256)
+            .search_narrative("latency needle", None, 256, None)
             .expect("10k timed search");
         let elapsed = started.elapsed();
         assert_eq!(
@@ -939,7 +939,7 @@ fn narrative_search_records_10k_event_latency_distribution() {
         p95.as_micros()
     );
     assert!(matches!(
-        reader.narrative_around_tick(EVENT_COUNT / 2, EVENT_COUNT),
+        reader.narrative_around_tick(EVENT_COUNT / 2, EVENT_COUNT, None),
         Err(StorageError::NarrativeQuery(
             NarrativeQueryError::AroundWindowTooDense { max: 4_096 }
         ))

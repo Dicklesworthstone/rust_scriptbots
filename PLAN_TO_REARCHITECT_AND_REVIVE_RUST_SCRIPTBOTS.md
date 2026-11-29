@@ -2,6 +2,29 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Island-aware narrative investigation (2026-11-29):**
+[Source implemented and independently reviewed; native acceptance pending — Codex;
+functional contribution to `bd-16g.5`]
+
+Narrative search and tick windows accept optional island selection throughout
+storage, the shared facade, CLI, REST and MCP. Stored results preserve island
+and metric identity. Scope is applied before result limits and window-density
+refusals, while BM25 statistics remain database-wide. Explicit island selection
+requires stored evidence, including island zero and zero-result searches; bare
+live snapshots retain unknown island identity rather than fabricating it.
+
+Regression source covers same-tick events on distinct islands, filtering before
+limits, a dense neighboring island, run-plus-island isolation and common
+transport behavior. After the execution host recovered, DSR passed scoped
+formatting for all eleven Rust files changed by this contribution and the GPU
+workflow below, plus whitespace checks. Full-workspace formatting reports
+differences in 25 files outside these changes. Workspace check, Clippy and six
+focused test commands stop before compilation because pinned `rust-xcb` revision
+`ae3b2cd080e78173223038ccbebdc644eaf4a9ad` is absent from the offline cache.
+The bounded UBS scan timed out after 90 seconds without a completed report.
+No native test pass or clean scanner result is claimed. These functional
+integrations do not close the broader archipelago or scientific acceptance criteria.
+
 **Usable GPU parity qualification (2026-11-29):**
 [Source implemented and independently reviewed; native acceptance pending —
 Codex; functional contribution to `bd-16g.15.3`]
@@ -15,11 +38,11 @@ Missing or malformed explicit inputs refuse startup even with approximate opt-in
 
 Regression source covers command parsing, diagnostic retention, no-adapter/output
 refusals, retained report loading and actual application pre-storage rejection.
-The DSR native baseline stopped before compilation because pinned `rust-xcb`
-revision `ae3b2cd0` was uncached. The execution host then became unavailable before
-post-change formatting, UBS, check, Clippy or tests could run. This contribution
-is source-reviewed only; no native execution, hardware certification, scaling
-qualification or original GPU acceptance is claimed. The original bead stays open.
+The execution host initially became unavailable after the native baseline stopped
+at the uncached pinned `rust-xcb` revision. After recovery, scoped formatting and
+whitespace checks passed; the combined validation limitations are recorded above.
+No native execution, hardware certification, scaling qualification or original
+GPU acceptance is claimed. The original bead stays open.
 
 **Complete comparison families in native Lab workflows (2026-11-29):**
 [Source implementation contribution to `bd-2z0.12.2`; native qualification pending]

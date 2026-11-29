@@ -1645,7 +1645,7 @@ order by kind;
 
 JSON replay payloads are validated by ScriptBots and stored as ordinary `TEXT`. Integer flags are decoded at the storage boundary into Rust booleans.
 
-### Search narratives from a selected run
+### Search narratives from a selected run and island
 
 `control_cli narrative search` reads the stored full-text index, and
 `control_cli narrative around` reads a chronological window. Select a run in a
@@ -1654,19 +1654,31 @@ multi-run database with its canonical 32-character lowercase hexadecimal ID:
 ```bash
 control_cli narrative search population --db runs/example.sqlite --run-id 00000000000000000000000000000001 --from-tick 100 --to-tick 500 --limit 32 --json
 control_cli narrative around 250 --db runs/example.sqlite --run-id 00000000000000000000000000000001 --window 50 --json
+control_cli narrative search population --db runs/archipelago.sqlite --island-id 7 --limit 32 --json
 ```
 
-Replace the example ID with the retained run's actual ID. Omit `--db` to query
-the running service; `--run-id` is forwarded in that mode too. REST accepts
-`run_id` on `GET /api/narrative/search` and
-`GET /api/narrative/around/{tick}`. MCP tools `narrative_search` and
-`narrative_around` accept the same optional `run_id` string.
+Replace the example run and island IDs with retained identities. Omit `--db`
+to query the running service; `--run-id` and `--island-id` are forwarded in that
+mode too. REST accepts optional `run_id` and `island_id` parameters on
+`GET /api/narrative/search` and `GET /api/narrative/around/{tick}`.
+MCP tools `narrative_search` and `narrative_around` accept the same selectors:
+a run ID string and an unsigned 32-bit island number.
 
-An omitted selector is accepted for a single-run database. A multi-run database
-requires a selection; an unknown or malformed ID is an error. Explicit run
-selection always requires accessible stored evidence and never falls back to
-the live event ring. Search `limit: 0` still verifies an explicitly selected
-run; an around-query `window: 0` selects the exact tick.
+An omitted run selector is accepted for a single-run database. A multi-run
+database requires a run selection; an unknown or malformed run ID is an error.
+Omitting the island searches every island in the selected run. An unknown but
+valid island number returns no matches. Island filtering happens before the
+search limit and before the around-window density ceiling, so neighboring islands
+cannot consume the selected island's result budget. BM25 scores still use
+database-wide corpus statistics.
+
+Stored results retain `island_id` and `metric` alongside tick, kind, severity,
+text and optional rank. Table output displays both identity fields. An unscoped
+live-snapshot result retains its metric and reports an unknown island, because
+the bare event ring does not carry that identity. Explicit run or island selection
+always requires accessible stored evidence and never falls back to that ring,
+including island `0` and search `limit: 0`. An around-query `window: 0` selects
+the exact tick.
 
 ### Offline narrative timelines
 

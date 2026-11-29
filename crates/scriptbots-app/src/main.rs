@@ -7479,29 +7479,44 @@ mod tests {
     fn sense_parity_report_is_an_explicit_immutable_startup_input() {
         let directory = tempdir().unwrap();
         let report_path = directory.path().join("retained.json");
-        let mut payload: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../ci/fixtures/sense_lane_parity.json"
-        ))
-        .unwrap();
+        let mut payload: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ci/fixtures/sense_lane_parity.json"))
+                .unwrap();
         // The historical software report predates this required observation field.
         // This constructed diagnostic exercises input loading, not certification.
         payload["sensor_values_compared"] = serde_json::json!(0);
         let expected: SenseLaneParityReport = serde_json::from_value(payload).unwrap();
         expected.save_to_file(&report_path).unwrap();
         let cli = AppCli::try_parse_from([
-            "scriptbots-app", "--sense-backend", "auto", "--sense-parity-report",
+            "scriptbots-app",
+            "--sense-backend",
+            "auto",
+            "--sense-parity-report",
             report_path.to_str().unwrap(),
         ])
         .unwrap();
         let retained = load_sense_parity_report(&cli).unwrap().unwrap();
         assert_eq!(retained, expected);
         fs::write(&report_path, b"changed after startup input load").unwrap();
-        assert_eq!(retained, expected, "probe and initialized device share one retained value");
-        assert!(retained.certified_evidence_for_adapter(&selection_control_adapter()).is_none());
-        assert!(load_sense_parity_report(&cli).is_err(), "a later load must observe the malformed file");
+        assert_eq!(
+            retained, expected,
+            "probe and initialized device share one retained value"
+        );
+        assert!(
+            retained
+                .certified_evidence_for_adapter(&selection_control_adapter())
+                .is_none()
+        );
+        assert!(
+            load_sense_parity_report(&cli).is_err(),
+            "a later load must observe the malformed file"
+        );
 
         let cpu = AppCli::try_parse_from([
-            "scriptbots-app", "--sense-backend", "cpu", "--sense-parity-report",
+            "scriptbots-app",
+            "--sense-backend",
+            "cpu",
+            "--sense-parity-report",
             report_path.to_str().unwrap(),
         ])
         .unwrap();
@@ -7519,15 +7534,22 @@ mod tests {
             }
             for backend in ["gpu", "auto"] {
                 let cli = AppCli::try_parse_from([
-                    "scriptbots-app", "--sense-backend", backend, "--allow-approximate-sense",
-                    "--sense-parity-report", path.to_str().unwrap(),
+                    "scriptbots-app",
+                    "--sense-backend",
+                    backend,
+                    "--allow-approximate-sense",
+                    "--sense-parity-report",
+                    path.to_str().unwrap(),
                 ])
                 .unwrap();
                 let error = match resolve_sense_config(&cli) {
                     Ok(_) => panic!("invalid explicit report must refuse before adapter selection"),
                     Err(error) => error.to_string(),
                 };
-                assert!(error.contains("cannot load --sense-parity-report"), "{error}");
+                assert!(
+                    error.contains("cannot load --sense-parity-report"),
+                    "{error}"
+                );
             }
         }
     }
@@ -9315,8 +9337,8 @@ mod tests {
     #[serial]
     fn native_journal_deadline_is_bounded_and_cli_overrides_environment() {
         with_clean_config_env(|| {
-            let defaults = AppCli::try_parse_from(["scriptbots-app"])
-                .expect("default native launch options");
+            let defaults =
+                AppCli::try_parse_from(["scriptbots-app"]).expect("default native launch options");
             assert_eq!(
                 native_channel_options(&defaults).journal_stall_timeout,
                 Some(std::time::Duration::from_secs(180))

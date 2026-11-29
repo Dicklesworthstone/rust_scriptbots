@@ -3,9 +3,9 @@
 //! Exposes bounded full-text (FTS5 + BM25) search and chronological tick window
 //! retrieval across all scriptbots-app surfaces: CLI, REST, FastMCP, and the TUI rail.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use scriptbots_core::narrative::EventRecord;
+use scriptbots_core::{narrative::EventRecord, rng_domains::IslandId};
 use scriptbots_storage::{NarrativeHit, RunId, StorageError, StorageReader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,6 +40,9 @@ pub struct NarrativeSearchQuery {
     /// Required for multi-run databases; an explicit selection never uses live memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Optional island within the stored run. An explicit selection requires storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_id: Option<u32>,
 }
 
 /// Input parameters for a chronological narrative window query around a tick.
@@ -54,6 +57,9 @@ pub struct NarrativeAroundQuery {
     /// Required for multi-run databases; an explicit selection never uses live memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Optional island within the stored run. Live snapshots do not carry island identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_id: Option<u32>,
 }
 
 /// Standardized event hit DTO returned uniformly by REST, MCP, and CLI surfaces.
@@ -63,6 +69,11 @@ pub struct NarrativeSearchHitDto {
     pub tick: u64,
     /// Categorical event kind string (e.g. "population_crash", "extinction").
     pub kind: String,
+    /// Detector metric, which distinguishes events with the same tick and kind.
+    pub metric: String,
+    /// Persisted source island; unknown for an unscoped live snapshot.
+    #[serde(default)]
+    pub island_id: Option<u32>,
     /// Detector severity score in [0.0, 1.0].
     pub severity: f32,
     /// Deterministic templated narrative prose describing the event.
@@ -77,6 +88,8 @@ impl From<NarrativeHit> for NarrativeSearchHitDto {
         Self {
             tick: hit.tick().0,
             kind: hit.kind().as_str().to_string(),
+            metric: hit.event().identity().metric().to_string(),
+            island_id: Some(hit.event().identity().island().0),
             severity: hit.severity(),
             human_text: hit.human_text().to_string(),
             score: hit.rank(),
@@ -89,6 +102,8 @@ impl From<&EventRecord> for NarrativeSearchHitDto {
         Self {
             tick: record.tick.0,
             kind: record.kind.as_str().to_string(),
+            metric: record.metric.clone(),
+            island_id: None,
             severity: record.severity,
             human_text: record.human_text.clone(),
             score: None,
@@ -207,10 +222,11 @@ pub fn validate_around_query(
     Ok((query.tick, window, run_id))
 }
 
-/// Bind all storage reads to the requested run before considering any memory fallback.
+/// Bind reads to the requested stored scope before considering any memory fallback.
 fn open_narrative_reader(
     database_path: Option<&Path>,
     run_id: Option<RunId>,
+    island: Option<IslandId>,
 ) -> Result<Option<StorageReader>, NarrativeSearchError> {
     if let Some(db_path) = database_path.filter(|path| path.exists()) {
         let path_str = db_path.to_str().ok_or_else(|| {
@@ -230,7 +246,23 @@ fn open_narrative_reader(
             "selected run {run_id} requires an accessible database; live snapshot events cannot satisfy a stored-run query"
         )));
     }
+    if let Some(island) = island {
+        return Err(NarrativeSearchError::StorageUnavailable(format!(
+            "selected island {} requires an accessible database; live snapshot events do not carry island identity",
+            island.0
+        )));
+    }
     Ok(None)
+}
+
+fn sort_by_event_identity(hits: &mut [NarrativeSearchHitDto]) {
+    hits.sort_by(|a, b| {
+        a.tick
+            .cmp(&b.tick)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.metric.cmp(&b.metric))
+            .then_with(|| a.island_id.cmp(&b.island_id))
+    });
 }
 
 /// Execute a full-text search against the storage reader or in-memory fallback.
@@ -240,12 +272,13 @@ pub fn execute_narrative_search(
     query: NarrativeSearchQuery,
 ) -> Result<Vec<NarrativeSearchHitDto>, NarrativeSearchError> {
     let (clean_query, tick_range, limit, run_id) = validate_search_query(&query)?;
-    if limit == 0 && run_id.is_none() {
+    let island = query.island_id.map(IslandId);
+    if limit == 0 && run_id.is_none() && island.is_none() {
         return Ok(Vec::new());
     }
 
-    if let Some(reader) = open_narrative_reader(database_path, run_id)? {
-        let hits = reader.search_narrative(&clean_query, tick_range, limit)?;
+    if let Some(reader) = open_narrative_reader(database_path, run_id, island)? {
+        let hits = reader.search_narrative(&clean_query, tick_range, limit, island)?;
         let dtos = hits.into_iter().map(NarrativeSearchHitDto::from).collect();
         return Ok(dtos);
     }
@@ -253,20 +286,40 @@ pub fn execute_narrative_search(
     if let Some(events) = snapshot_events {
         let needle = clean_query.to_lowercase();
         let (start, end) = tick_range.unwrap_or((0, u64::MAX));
-        let mut matching: Vec<NarrativeSearchHitDto> = events
+        // Retain only the earliest page, then allocate DTOs. The original position
+        // distinguishes duplicate identities and preserves their stable snapshot order.
+        let mut matching = BTreeMap::new();
+        for (index, event) in events
             .iter()
-            .filter(|e| e.tick.0 >= start && e.tick.0 < end)
-            .filter(|e| e.human_text.to_lowercase().contains(&needle))
-            .take(limit)
-            .map(|e| NarrativeSearchHitDto {
-                tick: e.tick.0,
-                kind: e.kind.as_str().to_string(),
-                severity: e.severity,
-                human_text: e.human_text.clone(),
+            .enumerate()
+            .filter(|(_, event)| event.tick.0 >= start && event.tick.0 < end)
+            .filter(|(_, event)| event.human_text.to_lowercase().contains(&needle))
+        {
+            let identity = (
+                event.tick.0,
+                event.kind.as_str(),
+                event.metric.as_str(),
+                index,
+            );
+            if matching.len() == limit
+                && matching
+                    .last_key_value()
+                    .is_some_and(|(last, _)| identity >= *last)
+            {
+                continue;
+            }
+            matching.insert(identity, event);
+            if matching.len() > limit {
+                let _ = matching.pop_last();
+            }
+        }
+        let matching = matching
+            .into_values()
+            .map(|event| NarrativeSearchHitDto {
                 score: Some(1.0),
+                ..NarrativeSearchHitDto::from(event)
             })
             .collect();
-        matching.sort_by(|a, b| a.tick.cmp(&b.tick).then_with(|| a.kind.cmp(&b.kind)));
         return Ok(matching);
     }
 
@@ -282,9 +335,10 @@ pub fn execute_narrative_around(
     query: NarrativeAroundQuery,
 ) -> Result<Vec<NarrativeSearchHitDto>, NarrativeSearchError> {
     let (center_tick, window, run_id) = validate_around_query(&query)?;
+    let island = query.island_id.map(IslandId);
 
-    if let Some(reader) = open_narrative_reader(database_path, run_id)? {
-        let hits = reader.narrative_around_tick(center_tick, window)?;
+    if let Some(reader) = open_narrative_reader(database_path, run_id, island)? {
+        let hits = reader.narrative_around_tick(center_tick, window, island)?;
         let dtos = hits.into_iter().map(NarrativeSearchHitDto::from).collect();
         return Ok(dtos);
     }
@@ -295,15 +349,9 @@ pub fn execute_narrative_around(
         let mut matching: Vec<NarrativeSearchHitDto> = events
             .iter()
             .filter(|e| e.tick.0 >= start && e.tick.0 <= end)
-            .map(|e| NarrativeSearchHitDto {
-                tick: e.tick.0,
-                kind: e.kind.as_str().to_string(),
-                severity: e.severity,
-                human_text: e.human_text.clone(),
-                score: None,
-            })
+            .map(NarrativeSearchHitDto::from)
             .collect();
-        matching.sort_by(|a, b| a.tick.cmp(&b.tick).then_with(|| a.kind.cmp(&b.kind)));
+        sort_by_event_identity(&mut matching);
         return Ok(matching);
     }
 
@@ -319,18 +367,21 @@ pub fn format_hits_table(hits: &[NarrativeSearchHitDto]) -> String {
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<10} {:<20} {:<10} {:<8} {}\n",
-        "TICK", "KIND", "SEVERITY", "SCORE", "TEXT"
+        "{:<10} {:<10} {:<20} {:<20} {:<10} {:<8} {}\n",
+        "TICK", "ISLAND", "KIND", "METRIC", "SEVERITY", "SCORE", "TEXT"
     ));
     out.push_str(&format!(
-        "{:<10} {:<20} {:<10} {:<8} {}\n",
-        "----", "----", "--------", "-----", "----"
+        "{:<10} {:<10} {:<20} {:<20} {:<10} {:<8} {}\n",
+        "----", "------", "----", "------", "--------", "-----", "----"
     ));
     for hit in hits {
         let score_str = hit.score.map_or("-".to_string(), |s| format!("{s:.3}"));
+        let island_str = hit
+            .island_id
+            .map_or_else(|| "-".to_string(), |id| id.to_string());
         out.push_str(&format!(
-            "{:<10} {:<20} {:<10.2} {:<8} {}\n",
-            hit.tick, hit.kind, hit.severity, score_str, hit.human_text
+            "{:<10} {:<10} {:<20} {:<20} {:<10.2} {:<8} {}\n",
+            hit.tick, island_str, hit.kind, hit.metric, hit.severity, score_str, hit.human_text
         ));
     }
     out
@@ -350,6 +401,7 @@ mod tests {
             to_tick: None,
             limit: None,
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&empty),
@@ -362,6 +414,7 @@ mod tests {
             to_tick: None,
             limit: None,
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&ws),
@@ -377,6 +430,7 @@ mod tests {
             to_tick: None,
             limit: None,
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&overlong),
@@ -392,6 +446,7 @@ mod tests {
             to_tick: None,
             limit: None,
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&nul),
@@ -407,6 +462,7 @@ mod tests {
             to_tick: Some(50),
             limit: None,
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&invalid),
@@ -422,6 +478,7 @@ mod tests {
             to_tick: None,
             limit: Some(MAX_NARRATIVE_PAGE_LIMIT + 1),
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_search_query(&oversized),
@@ -434,6 +491,7 @@ mod tests {
             to_tick: None,
             limit: Some(10),
             run_id: None,
+            island_id: None,
         };
         let (q, range, limit, run_id) = validate_search_query(&normal).expect("valid query");
         assert_eq!(q, "population");
@@ -448,6 +506,7 @@ mod tests {
             tick: 50,
             window: Some(MAX_NARRATIVE_AROUND_WINDOW + 1),
             run_id: None,
+            island_id: None,
         };
         assert!(matches!(
             validate_around_query(&oversized),
@@ -458,6 +517,7 @@ mod tests {
             tick: 100,
             window: Some(50),
             run_id: None,
+            island_id: None,
         };
         let (center, win, run_id) = validate_around_query(&normal).expect("valid around query");
         assert_eq!(center, 100);
@@ -480,6 +540,7 @@ mod tests {
                 to_tick: None,
                 limit: Some(0),
                 run_id: Some(run_id.into()),
+                island_id: None,
             };
             assert!(matches!(
                 validate_search_query(&search),
@@ -489,6 +550,7 @@ mod tests {
                 tick: 10,
                 window: None,
                 run_id: Some(run_id.into()),
+                island_id: None,
             };
             assert!(matches!(
                 validate_around_query(&around),
@@ -535,6 +597,7 @@ mod tests {
                         to_tick: None,
                         limit,
                         run_id: Some(RunId::new(1).to_string()),
+                        island_id: None,
                     },
                 );
                 assert!(matches!(
@@ -549,6 +612,7 @@ mod tests {
                     tick: 10,
                     window: None,
                     run_id: Some(RunId::new(1).to_string()),
+                    island_id: None,
                 },
             );
             assert!(matches!(
@@ -560,6 +624,206 @@ mod tests {
             !missing.exists(),
             "queries must not create a missing database"
         );
+    }
+
+    #[test]
+    fn selected_narrative_islands_never_fall_back_to_live_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("unavailable.sqlite");
+        let events = [EventRecord {
+            schema_version: 1,
+            tick: Tick(10),
+            kind: EventKind::PopulationCrash,
+            severity: 0.5,
+            magnitude: 1.0,
+            window: (0, 10),
+            metric: "population".into(),
+            before: 2.0,
+            after: 1.0,
+            score: 1.0,
+            subject: None,
+            human_text: "population crash in live memory".into(),
+        }];
+        for path in [None, Some(missing.as_path())] {
+            for island_id in [0, 7, u32::MAX] {
+                for limit in [Some(0), None] {
+                    let error = execute_narrative_search(
+                        path,
+                        Some(&events),
+                        NarrativeSearchQuery {
+                            query: "population".into(),
+                            from_tick: None,
+                            to_tick: None,
+                            limit,
+                            run_id: None,
+                            island_id: Some(island_id),
+                        },
+                    )
+                    .expect_err("island-scoped search requires persisted identity");
+                    assert!(
+                        matches!(&error, NarrativeSearchError::StorageUnavailable(_)),
+                        "{error}"
+                    );
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("selected island {island_id}")),
+                        "{error}"
+                    );
+                }
+                let error = execute_narrative_around(
+                    path,
+                    Some(&events),
+                    NarrativeAroundQuery {
+                        tick: 10,
+                        window: Some(0),
+                        run_id: None,
+                        island_id: Some(island_id),
+                    },
+                )
+                .expect_err("island-scoped window requires persisted identity");
+                assert!(
+                    matches!(&error, NarrativeSearchError::StorageUnavailable(_)),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("island identity"), "{error}");
+            }
+        }
+        assert!(
+            !missing.exists(),
+            "queries must not create a missing database"
+        );
+    }
+
+    #[test]
+    fn narrative_island_selectors_preserve_unsigned_identity() {
+        for island_id in [0, 7, u32::MAX] {
+            let search: NarrativeSearchQuery = serde_json::from_value(serde_json::json!({
+                "query": "population", "island_id": island_id
+            }))
+            .unwrap();
+            let around: NarrativeAroundQuery = serde_json::from_value(serde_json::json!({
+                "tick": 10, "island_id": island_id
+            }))
+            .unwrap();
+            assert_eq!(search.island_id, Some(island_id));
+            assert_eq!(around.island_id, Some(island_id));
+        }
+        let search: NarrativeSearchQuery =
+            serde_json::from_value(serde_json::json!({"query": "population"})).unwrap();
+        let around: NarrativeAroundQuery =
+            serde_json::from_value(serde_json::json!({"tick": 10})).unwrap();
+        assert_eq!(search.island_id, None);
+        assert_eq!(around.island_id, None);
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+            serde_json::json!(1.5),
+            serde_json::json!("7"),
+        ] {
+            assert!(
+                serde_json::from_value::<NarrativeSearchQuery>(serde_json::json!({
+                    "query": "population", "island_id": invalid.clone()
+                }))
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<NarrativeAroundQuery>(serde_json::json!({
+                    "tick": 10, "island_id": invalid
+                }))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn live_narrative_identity_retains_metric_without_inventing_an_island() {
+        let later_metric = EventRecord {
+            schema_version: 1,
+            tick: Tick(10),
+            kind: EventKind::PopulationCrash,
+            severity: 0.5,
+            magnitude: 1.0,
+            window: (0, 10),
+            metric: "population.zeta".into(),
+            before: 2.0,
+            after: 1.0,
+            score: 1.0,
+            subject: None,
+            human_text: "population crash in live memory".into(),
+        };
+        let earlier_metric = EventRecord {
+            metric: "population.alpha".into(),
+            ..later_metric.clone()
+        };
+        let events = [later_metric, earlier_metric];
+        let search = execute_narrative_search(
+            None,
+            Some(&events),
+            NarrativeSearchQuery {
+                query: "population".into(),
+                from_tick: None,
+                to_tick: None,
+                limit: Some(1),
+                run_id: None,
+                island_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].metric, "population.alpha");
+        assert_eq!(search[0].island_id, None);
+        let around = execute_narrative_around(
+            None,
+            Some(&events),
+            NarrativeAroundQuery {
+                tick: 10,
+                window: Some(0),
+                run_id: None,
+                island_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            around
+                .iter()
+                .map(|hit| hit.metric.as_str())
+                .collect::<Vec<_>>(),
+            ["population.alpha", "population.zeta"]
+        );
+        assert!(around.iter().all(|hit| hit.island_id.is_none()));
+        let json = serde_json::to_value(&around).unwrap();
+        assert_eq!(json[0]["island_id"], serde_json::Value::Null);
+        assert_eq!(json[0]["metric"], "population.alpha");
+        let table = format_hits_table(&around);
+        assert!(table.contains("ISLAND"));
+        assert!(table.contains("METRIC"));
+        for row in table.lines().skip(2) {
+            assert_eq!(row.split_whitespace().nth(1), Some("-"));
+        }
+
+        let duplicate = EventRecord {
+            human_text: "population crash with the same live identity".into(),
+            ..events[1].clone()
+        };
+        let duplicated = [events[0].clone(), events[1].clone(), duplicate];
+        let page = execute_narrative_search(
+            None,
+            Some(&duplicated),
+            NarrativeSearchQuery {
+                query: "population".into(),
+                from_tick: None,
+                to_tick: None,
+                limit: Some(2),
+                run_id: None,
+                island_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.len(), 2, "equal identities must not be deduplicated");
+        assert!(page.iter().all(|hit| hit.metric == "population.alpha"));
+        assert_eq!(page[0].human_text, duplicated[1].human_text);
+        assert_eq!(page[1].human_text, duplicated[2].human_text);
     }
 
     #[test]
@@ -619,12 +883,15 @@ mod tests {
                 to_tick: None,
                 limit: None,
                 run_id: None,
+                island_id: None,
             },
         )
         .expect("in-memory search");
         assert_eq!(search_res.len(), 1);
         assert_eq!(search_res[0].tick, 10);
         assert_eq!(search_res[0].kind, "population_boom");
+        assert_eq!(search_res[0].metric, "population");
+        assert_eq!(search_res[0].island_id, None);
 
         // Search for "population" with tick range [20, 60)
         let search_range = execute_narrative_search(
@@ -636,6 +903,7 @@ mod tests {
                 to_tick: Some(60),
                 limit: Some(10),
                 run_id: None,
+                island_id: None,
             },
         )
         .expect("in-memory search with range");
@@ -651,6 +919,7 @@ mod tests {
                 tick: 20,
                 window: Some(10),
                 run_id: None,
+                island_id: None,
             },
         )
         .expect("in-memory around");

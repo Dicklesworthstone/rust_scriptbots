@@ -28,11 +28,12 @@ use scriptbots_app::{
 use scriptbots_core::{
     PersistenceBatch, ScriptBotsConfig, Tick, TickSummary, WorldState,
     narrative::{EventKind, EventRecord},
+    rng_domains::IslandId,
 };
 use scriptbots_runtime::{
     HostCoreOptions, HostSessionId, VolatileJournal, channel::ChannelHostOptions,
 };
-use scriptbots_storage::{RunId, RunManifestRecord, StoragePipeline, StorageReader};
+use scriptbots_storage::{RunId, RunManifestRecord, Storage, StoragePipeline, StorageReader};
 use serde_json::Value;
 use serial_test::serial;
 
@@ -189,6 +190,32 @@ fn make_event(tick: u64, kind: EventKind, severity: f32, text: &str) -> EventRec
     }
 }
 
+fn narrative_batch(tick: u64, narrative_events: Vec<EventRecord>) -> PersistenceBatch {
+    PersistenceBatch {
+        summary: TickSummary {
+            tick: Tick(tick),
+            agent_count: 50,
+            births: 0,
+            deaths: 0,
+            total_energy: 500.0,
+            average_energy: 10.0,
+            average_health: 1.0,
+            max_age: 100,
+            spike_hits: 0,
+        },
+        epoch: 0,
+        closed: false,
+        metrics: Vec::new(),
+        events: Vec::new(),
+        agents: Vec::new(),
+        births: Vec::new(),
+        deaths: Vec::new(),
+        replay_events: Vec::new(),
+        narrative_events,
+        genomes: Vec::new(),
+    }
+}
+
 fn setup_narrative_fixture() -> NarrativeFixture {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let db_path = tempdir.path().join("narrative_e2e.sqlite");
@@ -236,29 +263,7 @@ fn setup_narrative_fixture() -> NarrativeFixture {
 
         for event in events {
             let tick = event.tick.0;
-            let batch = PersistenceBatch {
-                summary: TickSummary {
-                    tick: Tick(tick),
-                    agent_count: 50,
-                    births: 0,
-                    deaths: 0,
-                    total_energy: 500.0,
-                    average_energy: 10.0,
-                    average_health: 1.0,
-                    max_age: 100,
-                    spike_hits: 0,
-                },
-                epoch: 0,
-                closed: false,
-                metrics: Vec::new(),
-                events: Vec::new(),
-                agents: Vec::new(),
-                births: Vec::new(),
-                deaths: Vec::new(),
-                replay_events: Vec::new(),
-                narrative_events: vec![event],
-                genomes: Vec::new(),
-            };
+            let batch = narrative_batch(tick, vec![event]);
             pipeline.submit(&batch).expect("batch admitted");
         }
 
@@ -266,7 +271,43 @@ fn setup_narrative_fixture() -> NarrativeFixture {
         assert!(receipt.committed_tick.is_some(), "database must be flushed");
     }
 
-    // Now start the control server attached to this database
+    launch_narrative_fixture(tempdir, db_path)
+}
+
+fn setup_island_narrative_fixture() -> NarrativeFixture {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let db_path = tempdir.path().join("narrative_islands_e2e.sqlite");
+    let mut storage = Storage::create_unattributed_file_with_thresholds(
+        db_path.to_str().expect("database path"),
+        1_000,
+        1_000,
+        1_000,
+        1_000,
+    )
+    .expect("island storage");
+    let batches = [0.2, 0.7].map(|severity| {
+        let population = make_event(
+            10,
+            EventKind::PopulationCrash,
+            severity,
+            "population crash shared across islands",
+        );
+        let energy = EventRecord {
+            metric: "population.energy".into(),
+            ..population.clone()
+        };
+        narrative_batch(10, vec![population, energy])
+    });
+    storage
+        .persist_barrier(&[(IslandId(0), &batches[0]), (IslandId(7), &batches[1])])
+        .expect("persist the complete same-tick island barrier");
+    storage.flush().expect("flush island events");
+    storage.close().expect("close island writer");
+    launch_narrative_fixture(tempdir, db_path)
+}
+
+fn launch_narrative_fixture(tempdir: tempfile::TempDir, db_path: PathBuf) -> NarrativeFixture {
+    // Start the control server attached to the fully persisted fixture.
     let mut world = WorldState::new(ScriptBotsConfig {
         world_width: 64,
         world_height: 64,
@@ -336,6 +377,7 @@ fn test_narrative_search_cross_surface_parity_and_ordering() {
             to_tick: None,
             limit: None,
             run_id: None,
+            island_id: None,
         },
     )
     .expect("direct facade search");
@@ -344,6 +386,8 @@ fn test_narrative_search_cross_surface_parity_and_ordering() {
     assert_eq!(direct_hits[0].kind, "population_crash");
     assert_eq!(direct_hits[1].tick, 50);
     assert_eq!(direct_hits[1].kind, "population_boom");
+    assert!(direct_hits.iter().all(|hit| hit.island_id == Some(0)));
+    assert!(direct_hits.iter().all(|hit| hit.metric == "population"));
 
     // 2. REST search for "population"
     let (status, body) = http_request(
@@ -488,6 +532,7 @@ fn test_narrative_around_cross_surface_parity() {
             tick: 20,
             window: Some(15),
             run_id: None,
+            island_id: None,
         },
     )
     .expect("direct facade around");
@@ -788,6 +833,7 @@ fn run_selection_direct(
     fixture: &NarrativeFixture,
     search: bool,
     run_id: Option<&str>,
+    island_id: Option<u32>,
 ) -> std::result::Result<Vec<NarrativeSearchHitDto>, NarrativeSearchError> {
     let decoy = [make_event(
         10,
@@ -805,6 +851,7 @@ fn run_selection_direct(
                 to_tick: Some(11),
                 limit: Some(8),
                 run_id: run_id.map(str::to_owned),
+                island_id,
             },
         )
     } else {
@@ -815,12 +862,13 @@ fn run_selection_direct(
                 tick: 10,
                 window: Some(1),
                 run_id: run_id.map(str::to_owned),
+                island_id,
             },
         )
     }
 }
 
-fn run_selection_path(search: bool, run_id: Option<&str>) -> String {
+fn run_selection_path(search: bool, run_id: Option<&str>, island_id: Option<u32>) -> String {
     let mut path = if search {
         "/api/narrative/search?q=population&from=10&to=11&limit=8"
     } else {
@@ -831,10 +879,19 @@ fn run_selection_path(search: bool, run_id: Option<&str>) -> String {
         path.push_str("&run_id=");
         path.push_str(run_id);
     }
+    if let Some(island_id) = island_id {
+        path.push_str("&island_id=");
+        path.push_str(&island_id.to_string());
+    }
     path
 }
 
-fn run_selection_mcp(fixture: &NarrativeFixture, search: bool, run_id: Option<&str>) -> Value {
+fn run_selection_mcp(
+    fixture: &NarrativeFixture,
+    search: bool,
+    run_id: Option<&str>,
+    island_id: Option<u32>,
+) -> Value {
     let (name, mut arguments) = if search {
         (
             "narrative_search",
@@ -851,13 +908,16 @@ fn run_selection_mcp(fixture: &NarrativeFixture, search: bool, run_id: Option<&s
     if let Some(run_id) = run_id {
         arguments["run_id"] = serde_json::json!(run_id);
     }
+    if let Some(island_id) = island_id {
+        arguments["island_id"] = serde_json::json!(island_id);
+    }
     let (status, response) = mcp_json_rpc(
         fixture.mcp_addr,
         Some(401),
         "tools/call",
         Some(serde_json::json!({"name": name, "arguments": arguments})),
     )
-    .expect("MCP run selection request");
+    .expect("MCP narrative scope request");
     assert_eq!(
         status, 200,
         "MCP transport must return its JSON-RPC outcome"
@@ -869,6 +929,7 @@ fn run_selection_cli(
     fixture: &NarrativeFixture,
     search: bool,
     run_id: Option<&str>,
+    island_id: Option<u32>,
     local: bool,
 ) -> std::process::Output {
     let mut command = control_cli_cmd();
@@ -896,10 +957,58 @@ fn run_selection_cli(
     if let Some(run_id) = run_id {
         command.args(["--run-id", run_id]);
     }
+    if let Some(island_id) = island_id {
+        command.arg("--island-id").arg(island_id.to_string());
+    }
     command
         .arg("--json")
         .output()
-        .expect("CLI run selection request")
+        .expect("CLI narrative scope request")
+}
+
+fn assert_matching_narrative_surfaces(
+    fixture: &NarrativeFixture,
+    search: bool,
+    run_id: Option<&str>,
+    island_id: Option<u32>,
+) -> Vec<NarrativeSearchHitDto> {
+    let direct =
+        run_selection_direct(fixture, search, run_id, island_id).expect("selected stored scope");
+    assert!(direct.iter().all(|hit| hit.score.is_some() == search));
+    let (status, body) = http_request(
+        fixture.rest_addr,
+        "GET",
+        &run_selection_path(search, run_id, island_id),
+        &[],
+        None,
+    )
+    .expect("REST selected narrative scope");
+    assert_eq!(status, 200, "selected scope failed: {body}");
+    let rest: Vec<NarrativeSearchHitDto> = serde_json::from_str(&body).expect("REST selected hits");
+    assert_eq!(rest, direct, "REST must preserve the selected scope's rows");
+
+    let response = run_selection_mcp(fixture, search, run_id, island_id);
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("MCP selected scope failed: {response}"));
+    let mcp: Vec<NarrativeSearchHitDto> = serde_json::from_str(text).expect("MCP selected hits");
+    assert_eq!(mcp, direct, "MCP must preserve the selected scope's rows");
+
+    for local in [true, false] {
+        let output = run_selection_cli(fixture, search, run_id, island_id, local);
+        assert!(
+            output.status.success(),
+            "CLI local={local} selected scope failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hits: Vec<NarrativeSearchHitDto> =
+            serde_json::from_slice(&output.stdout).expect("CLI selected hits");
+        assert_eq!(
+            hits, direct,
+            "CLI local={local} must preserve the selected scope's rows"
+        );
+    }
+    direct
 }
 
 fn assert_selected_narrative_surfaces(
@@ -910,8 +1019,7 @@ fn assert_selected_narrative_surfaces(
     expected_severity: f32,
 ) {
     let run_id = run_id.to_string();
-    let selected = Some(run_id.as_str());
-    let direct = run_selection_direct(fixture, search, selected).expect("selected stored run");
+    let direct = assert_matching_narrative_surfaces(fixture, search, Some(&run_id), None);
     assert_eq!(
         direct.len(),
         1,
@@ -919,49 +1027,10 @@ fn assert_selected_narrative_surfaces(
     );
     assert_eq!(direct[0].tick, 10);
     assert_eq!(direct[0].kind, "population_crash");
+    assert_eq!(direct[0].metric, "population");
+    assert_eq!(direct[0].island_id, Some(0));
     assert_eq!(direct[0].human_text, expected_text);
     assert_eq!(direct[0].severity.to_bits(), expected_severity.to_bits());
-    assert_eq!(direct[0].score.is_some(), search);
-
-    let (status, body) = http_request(
-        fixture.rest_addr,
-        "GET",
-        &run_selection_path(search, selected),
-        &[],
-        None,
-    )
-    .expect("REST selected narrative run");
-    assert_eq!(status, 200, "selected run failed: {body}");
-    let rest: Vec<NarrativeSearchHitDto> = serde_json::from_str(&body).expect("REST selected hits");
-    assert_eq!(
-        rest, direct,
-        "REST must preserve the selected run's complete rows"
-    );
-
-    let response = run_selection_mcp(fixture, search, selected);
-    let text = response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("MCP selected run failed: {response}"));
-    let mcp: Vec<NarrativeSearchHitDto> = serde_json::from_str(text).expect("MCP selected hits");
-    assert_eq!(
-        mcp, direct,
-        "MCP must preserve the selected run's complete rows"
-    );
-
-    for local in [true, false] {
-        let output = run_selection_cli(fixture, search, selected, local);
-        assert!(
-            output.status.success(),
-            "CLI local={local} selected run failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let hits: Vec<NarrativeSearchHitDto> =
-            serde_json::from_slice(&output.stdout).expect("CLI selected hits");
-        assert_eq!(
-            hits, direct,
-            "CLI local={local} must preserve the selected run's rows"
-        );
-    }
 }
 
 fn assert_refused_narrative_surfaces(
@@ -971,13 +1040,13 @@ fn assert_refused_narrative_surfaces(
     expected_status: u16,
     expected_reason: &str,
 ) {
-    let direct = run_selection_direct(fixture, search, run_id)
+    let direct = run_selection_direct(fixture, search, run_id, None)
         .expect_err("invalid selection must not fall back to another run or live memory");
     assert!(direct.to_string().contains(expected_reason), "{direct}");
     let (status, body) = http_request(
         fixture.rest_addr,
         "GET",
-        &run_selection_path(search, run_id),
+        &run_selection_path(search, run_id, None),
         &[],
         None,
     )
@@ -985,7 +1054,7 @@ fn assert_refused_narrative_surfaces(
     assert_eq!(status, expected_status, "{body}");
     assert!(body.contains(expected_reason), "{body}");
 
-    let response = run_selection_mcp(fixture, search, run_id);
+    let response = run_selection_mcp(fixture, search, run_id, None);
     assert!(
         response["error"]["code"].is_number()
             || response["result"]["isError"] == true
@@ -997,7 +1066,7 @@ fn assert_refused_narrative_surfaces(
         assert!(response.to_string().contains(expected_reason), "{response}");
     }
     for local in [true, false] {
-        let output = run_selection_cli(fixture, search, run_id, local);
+        let output = run_selection_cli(fixture, search, run_id, None, local);
         assert!(
             !output.status.success(),
             "CLI local={local} must refuse this selection"
@@ -1048,11 +1117,95 @@ fn test_narrative_selected_runs_remain_isolated_across_all_surfaces() {
 }
 
 #[test]
+#[serial]
+fn test_narrative_islands_preserve_identity_across_all_surfaces() {
+    let fixture = setup_island_narrative_fixture();
+    let identities = |hits: &[NarrativeSearchHitDto]| {
+        let mut identities: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.metric.clone(), hit.island_id))
+            .collect();
+        identities.sort();
+        identities
+    };
+    let all_identities = vec![
+        ("population".to_owned(), Some(0)),
+        ("population".to_owned(), Some(7)),
+        ("population.energy".to_owned(), Some(0)),
+        ("population.energy".to_owned(), Some(7)),
+    ];
+    for search in [true, false] {
+        let all = assert_matching_narrative_surfaces(&fixture, search, None, None);
+        assert_eq!(identities(&all), all_identities);
+        assert!(
+            all.iter()
+                .all(|hit| hit.tick == 10 && hit.kind == "population_crash")
+        );
+        if !search {
+            assert_eq!(
+                all.iter()
+                    .map(|hit| (hit.metric.clone(), hit.island_id))
+                    .collect::<Vec<_>>(),
+                all_identities,
+                "chronological results must use complete event identity as the tie-break"
+            );
+        }
+        for (island_id, severity) in [(0, 0.2_f32), (7, 0.7_f32)] {
+            let selected =
+                assert_matching_narrative_surfaces(&fixture, search, None, Some(island_id));
+            assert_eq!(
+                identities(&selected),
+                vec![
+                    ("population".to_owned(), Some(island_id)),
+                    ("population.energy".to_owned(), Some(island_id)),
+                ]
+            );
+            assert!(
+                selected
+                    .iter()
+                    .all(|hit| hit.severity.to_bits() == severity.to_bits()),
+                "same-tick, same-kind events must retain their source island's payload"
+            );
+        }
+        assert!(
+            assert_matching_narrative_surfaces(&fixture, search, None, Some(u32::MAX)).is_empty(),
+            "unknown numeric islands are valid empty filters"
+        );
+    }
+
+    let (first, second) = append_second_narrative_run(&fixture);
+    let first = first.to_string();
+    let second = second.to_string();
+    for search in [true, false] {
+        let selected = assert_matching_narrative_surfaces(&fixture, search, Some(&first), Some(7));
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|hit| hit.island_id == Some(7)));
+        assert!(
+            assert_matching_narrative_surfaces(&fixture, search, Some(&second), Some(7)).is_empty(),
+            "an island from another run must not satisfy the selected run's query"
+        );
+        let selected = assert_matching_narrative_surfaces(&fixture, search, Some(&second), Some(0));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].island_id, Some(0));
+        assert_eq!(selected[0].metric, "population");
+        assert_eq!(
+            selected[0].human_text,
+            "Population crash isolated to second-run violet"
+        );
+        let error = run_selection_direct(&fixture, search, None, Some(7))
+            .expect_err("island selection must not choose a run implicitly");
+        assert!(error.to_string().contains("multiple runs"), "{error}");
+    }
+}
+
+#[test]
 fn test_formatters_table_and_json() {
     let hits = vec![
         NarrativeSearchHitDto {
             tick: 10,
             kind: "population_crash".into(),
+            metric: "population".into(),
+            island_id: Some(7),
             severity: 0.8,
             human_text: "Severe crash in colony alpha".into(),
             score: Some(-2.5),
@@ -1060,6 +1213,8 @@ fn test_formatters_table_and_json() {
         NarrativeSearchHitDto {
             tick: 50,
             kind: "boom".into(),
+            metric: "food.total".into(),
+            island_id: None,
             severity: 0.7,
             human_text: "Resource boom".into(),
             score: None,
@@ -1070,6 +1225,17 @@ fn test_formatters_table_and_json() {
     let table = format_hits_table(&hits);
     assert!(table.contains("TICK"));
     assert!(table.contains("KIND"));
+    assert!(table.contains("ISLAND"));
+    assert!(table.contains("METRIC"));
+    assert!(table.contains("food.total"));
+    assert_eq!(
+        table.lines().nth(2).unwrap().split_whitespace().nth(1),
+        Some("7")
+    );
+    assert_eq!(
+        table.lines().nth(3).unwrap().split_whitespace().nth(1),
+        Some("-")
+    );
     assert!(table.contains("SEVERITY"));
     assert!(table.contains("SCORE"));
     assert!(table.contains("TEXT"));

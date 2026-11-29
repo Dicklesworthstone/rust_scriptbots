@@ -957,7 +957,7 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
     let cx = ReaderCtx::open(&run_db).expect("reopen reader context");
     let hits = cx
         .reader
-        .search_narrative("drought", None, 10)
+        .search_narrative("drought", None, 10, None)
         .expect("search narrative for 'drought'");
     assert_eq!(hits.len(), 1, "drought search must find exactly 1 hit");
     assert_eq!(hits[0].tick(), Tick(100));

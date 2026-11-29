@@ -27,9 +27,8 @@ use scriptbots_app::control::{
     ApiSchemaDto, ArtifactMetadataDto, CheckpointBranchRequest, CheckpointBranchStatusDto,
     CheckpointCreateRequest, CheckpointMetadataDto, ExperimentBatchStatusDto,
     ExperimentComparisonDto, ExperimentComparisonFamilyDto, ExperimentCreateRequest,
-    ExperimentRunArtifactsDto, MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
-    MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
-    MAX_ARTIFACT_DOWNLOAD_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
+    ExperimentRunArtifactsDto, MAX_ARTIFACT_DOWNLOAD_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
+    MAX_EXPERIMENT_COMPARISON_CHALLENGERS, MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
     MAX_EXPERIMENT_RUN_ARTIFACT_BYTES, MAX_EXPERIMENT_RUN_ARTIFACTS,
     MAX_EXPERIMENT_RUN_ARTIFACTS_RESPONSE_BYTES, MAX_EXPERIMENT_RUN_TOTAL_ARTIFACT_BYTES,
     MAX_STEP_BATCH, MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_BYTES, MAX_STEP_BATCH_PAGE_SIZE,
@@ -420,6 +419,9 @@ enum NarrativeSubcommand {
         /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
         #[arg(long)]
         run_id: Option<String>,
+        /// Restrict persisted results to one island; requires --db or server storage.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
     /// Retrieve chronological event window around a specific tick.
     Around {
@@ -437,6 +439,9 @@ enum NarrativeSubcommand {
         /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
         #[arg(long)]
         run_id: Option<String>,
+        /// Restrict persisted results to one island; requires --db or server storage.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
 }
 
@@ -937,7 +942,10 @@ async fn experiment_request(
             let body = experiment_family_body(&baseline, &challengers, &metrics)?;
             let family = data_response_with_limit::<ExperimentComparisonFamilyDto>(
                 client
-                    .post(data_api_url(base_url, &["experiments", &id, "compare-family"])?)
+                    .post(data_api_url(
+                        base_url,
+                        &["experiments", &id, "compare-family"],
+                    )?)
                     .json(&body),
                 MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
             )
@@ -953,9 +961,7 @@ fn experiment_family_body(
     metrics: &[String],
 ) -> Result<Value> {
     if challengers.is_empty() || challengers.len() > MAX_EXPERIMENT_COMPARISON_CHALLENGERS {
-        bail!(
-            "choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants"
-        );
+        bail!("choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants");
     }
     if baseline.is_empty()
         || challengers.iter().enumerate().any(|(index, challenger)| {
@@ -3388,6 +3394,7 @@ async fn narrative_command(
             json,
             db,
             run_id,
+            island_id,
         } => {
             let hits: Vec<NarrativeSearchHitDto> = if let Some(ref db_path) = db {
                 let db_path = db_path.clone();
@@ -3404,6 +3411,7 @@ async fn narrative_command(
                                 to_tick,
                                 limit,
                                 run_id,
+                                island_id,
                             },
                         )
                     })
@@ -3416,6 +3424,9 @@ async fn narrative_command(
                 let mut req = client.get(url).query(&[("q", &query)]);
                 if let Some(run_id) = run_id {
                     req = req.query(&[("run_id", run_id)]);
+                }
+                if let Some(island_id) = island_id {
+                    req = req.query(&[("island_id", island_id)]);
                 }
                 if let Some(from) = from_tick {
                     let s = from.to_string();
@@ -3454,6 +3465,7 @@ async fn narrative_command(
             json,
             db,
             run_id,
+            island_id,
         } => {
             let hits: Vec<NarrativeSearchHitDto> = if let Some(ref db_path) = db {
                 let db_path = db_path.clone();
@@ -3468,6 +3480,7 @@ async fn narrative_command(
                                 tick,
                                 window,
                                 run_id,
+                                island_id,
                             },
                         )
                     })
@@ -3481,6 +3494,9 @@ async fn narrative_command(
                 let mut req = client.get(url);
                 if let Some(run_id) = run_id {
                     req = req.query(&[("run_id", run_id)]);
+                }
+                if let Some(island_id) = island_id {
+                    req = req.query(&[("island_id", island_id)]);
                 }
                 if let Some(w) = window {
                     let s = w.to_string();
@@ -3674,6 +3690,88 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn narrative_cli_accepts_island_selection_and_rejects_out_of_range_ids() {
+        for (operation, argument) in [("search", "population"), ("around", "10")] {
+            for (selector, expected) in [
+                (None, None),
+                (Some("0"), Some(0)),
+                (Some("4294967295"), Some(u32::MAX)),
+            ] {
+                let mut arguments = vec!["control", "narrative", operation, argument];
+                if let Some(selector) = selector {
+                    arguments.extend(["--island-id", selector]);
+                }
+                let parsed = Cli::try_parse_from(arguments).expect("narrative island selector");
+                let Command::Narrative { sub } = parsed.command else {
+                    panic!("narrative command expected");
+                };
+                let island_id = match sub {
+                    NarrativeSubcommand::Search { island_id, .. }
+                    | NarrativeSubcommand::Around { island_id, .. } => island_id,
+                };
+                assert_eq!(island_id, expected);
+            }
+            for invalid in ["-1", "4294967296", "1.5", "island-a"] {
+                assert!(
+                    Cli::try_parse_from([
+                        "control",
+                        "narrative",
+                        operation,
+                        argument,
+                        "--island-id",
+                        invalid,
+                    ])
+                    .is_err(),
+                    "invalid {operation} island selector {invalid}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn narrative_cli_http_preserves_run_and_island_selection() -> Result<()> {
+        let client = Client::new();
+        let run_id = "0123456789abcdef0123456789abcdef";
+        for (operation, argument, path) in [
+            ("search", "population", "/api/narrative/search"),
+            ("around", "10", "/api/narrative/around/10"),
+        ] {
+            for selector in [None, Some("0"), Some("4294967295")] {
+                let mut arguments = vec![
+                    "control",
+                    "narrative",
+                    operation,
+                    argument,
+                    "--run-id",
+                    run_id,
+                    "--json",
+                ];
+                if let Some(selector) = selector {
+                    arguments.extend(["--island-id", selector]);
+                }
+                let parsed = Cli::try_parse_from(arguments)?;
+                let Command::Narrative { sub } = parsed.command else {
+                    panic!("narrative command expected");
+                };
+                let (base, worker) = data_wire_peer("200 OK", b"[]".to_vec(), Some(2));
+                narrative_command(&client, &base, sub).await?;
+                let request = worker.join().expect("narrative wire peer")?;
+                let target = request.split_whitespace().nth(1).expect("HTTP target");
+                let url = reqwest::Url::parse(&format!("{base}{target}"))?;
+                assert_eq!(url.path(), path);
+                let query: std::collections::BTreeMap<_, _> =
+                    url.query_pairs().into_owned().collect();
+                assert_eq!(query.get("run_id").map(String::as_str), Some(run_id));
+                assert_eq!(query.get("island_id").map(String::as_str), selector);
+                if operation == "search" {
+                    assert_eq!(query.get("q").map(String::as_str), Some("population"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_branch_cli_exposes_bounded_history_create_status_and_cancel() {
         let parsed = Cli::try_parse_from([
             "control",
@@ -3783,14 +3881,28 @@ mod tests {
     #[test]
     fn experiment_cli_family_preserves_the_complete_requested_matrix() {
         let parsed = Cli::try_parse_from([
-            "control", "experiment", "compare-family", "study-1",
-            "--baseline", "mlp", "--challenger", "dwraon,assembly",
-            "--metric", "total_food,alive_agents",
+            "control",
+            "experiment",
+            "compare-family",
+            "study-1",
+            "--baseline",
+            "mlp",
+            "--challenger",
+            "dwraon,assembly",
+            "--metric",
+            "total_food,alive_agents",
         ])
         .expect("the complete family is one explicit CLI operation");
         let Command::Experiment {
-            sub: ExperimentSubcommand::CompareFamily { id, baseline, challengers, metrics },
-        } = parsed.command else {
+            sub:
+                ExperimentSubcommand::CompareFamily {
+                    id,
+                    baseline,
+                    challengers,
+                    metrics,
+                },
+        } = parsed.command
+        else {
             panic!("wrong command");
         };
         assert_eq!(id, "study-1");
@@ -3803,21 +3915,51 @@ mod tests {
             })
         );
         let repeated = Cli::try_parse_from([
-            "control", "experiment", "compare-family", "study-1",
-            "--baseline", "mlp", "--challenger", "dwraon", "--challenger", "assembly",
-            "--metric", "total_food", "--metric", "alive_agents",
+            "control",
+            "experiment",
+            "compare-family",
+            "study-1",
+            "--baseline",
+            "mlp",
+            "--challenger",
+            "dwraon",
+            "--challenger",
+            "assembly",
+            "--metric",
+            "total_food",
+            "--metric",
+            "alive_agents",
         ])
         .unwrap();
         assert!(matches!(repeated.command, Command::Experiment {
             sub: ExperimentSubcommand::CompareFamily { challengers, metrics, .. }
         } if challengers == ["dwraon", "assembly"] && metrics == ["total_food", "alive_agents"]));
-        assert!(Cli::try_parse_from([
-            "control", "experiment", "compare-family", "study-1", "--baseline", "mlp",
-        ]).is_err());
-        assert!(Cli::try_parse_from([
-            "control", "experiment", "compare-family", "study-1", "--baseline", "mlp",
-            "--challenger", "dwraon", "--metric", "invented_fitness",
-        ]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "control",
+                "experiment",
+                "compare-family",
+                "study-1",
+                "--baseline",
+                "mlp",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "control",
+                "experiment",
+                "compare-family",
+                "study-1",
+                "--baseline",
+                "mlp",
+                "--challenger",
+                "dwraon",
+                "--metric",
+                "invented_fitness",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -3828,7 +3970,9 @@ mod tests {
             vec!["baseline".into()],
             vec!["food".into(), "food".into()],
             vec![String::new()],
-            (0..=MAX_EXPERIMENT_COMPARISON_CHALLENGERS).map(|index| format!("arm-{index}")).collect(),
+            (0..=MAX_EXPERIMENT_COMPARISON_CHALLENGERS)
+                .map(|index| format!("arm-{index}"))
+                .collect(),
         ] {
             assert!(experiment_family_body("baseline", &challengers, &valid_metrics).is_err());
         }
@@ -3845,7 +3989,10 @@ mod tests {
         let at_cap = (0..MAX_EXPERIMENT_COMPARISON_CHALLENGERS)
             .map(|index| format!("arm-{index}"))
             .collect::<Vec<_>>();
-        let all_metrics = EXPERIMENT_ENDPOINT_METRICS.iter().map(|metric| (*metric).into()).collect::<Vec<_>>();
+        let all_metrics = EXPERIMENT_ENDPOINT_METRICS
+            .iter()
+            .map(|metric| (*metric).into())
+            .collect::<Vec<_>>();
         assert!(experiment_family_body("baseline", &at_cap, &all_metrics).is_ok());
     }
 
@@ -4453,8 +4600,14 @@ mod tests {
         )
         .await?;
         assert_eq!(family["schema_version"], 1);
-        assert_eq!(family["challenger_variants"], serde_json::json!(["challenger"]));
-        assert_eq!(family["metrics"], serde_json::json!(["total_food", "alive_agents"]));
+        assert_eq!(
+            family["challenger_variants"],
+            serde_json::json!(["challenger"])
+        );
+        assert_eq!(
+            family["metrics"],
+            serde_json::json!(["total_food", "alive_agents"])
+        );
         assert_eq!(family["matched_seeds"], serde_json::json!([7, 11]));
         assert_eq!(family["endpoint_tick"], 2);
         assert_eq!(family["plan_digest"], completed["plan_digest"]);
