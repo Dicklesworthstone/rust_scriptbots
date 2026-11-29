@@ -427,7 +427,8 @@ mod tests {
             ..default()
         })
         .unwrap();
-        let host = HostCore::new(HostSessionId::new(81), world, HostCoreOptions::default()).unwrap();
+        let host =
+            HostCore::new(HostSessionId::new(81), world, HostCoreOptions::default()).unwrap();
         let hub = host.snapshot_hub();
         let (submit, _jobs) = sync_channel(1);
         let (result, results) = sync_channel(1);
@@ -467,12 +468,23 @@ mod tests {
             .world_mut()
             .spawn((DensityCell(0), BackgroundColor(Color::BLACK)))
             .id();
+        let spatial_range = app
+            .world_mut()
+            .spawn((
+                Bar {
+                    series: Series::SpatialRange,
+                    index: 0,
+                },
+                Node::default(),
+            ))
+            .id();
         let deliver = |count| {
             let mut data = telemetry::Observatory::read(&hub.latest(), 60);
             data.population = 2;
             data.diets = [count, 2 - count, 0];
             data.density.fill(0);
             data.density[0] = count;
+            data.analysis.spatial_diet = None;
             result
                 .send(Projection {
                     window: 60,
@@ -489,13 +501,25 @@ mod tests {
                     .get_ref::<BackgroundColor>()
                     .unwrap()
                     .last_changed(),
+                world
+                    .entity(spatial_range)
+                    .get_ref::<Node>()
+                    .unwrap()
+                    .last_changed(),
             )
         };
 
         deliver(1);
         app.update();
         let drawn = stamps(app.world());
-        assert_eq!(app.world().get::<Node>(diet).unwrap().width, Val::Percent(50.0));
+        assert_eq!(
+            app.world().get::<Node>(diet).unwrap().width,
+            Val::Percent(50.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(spatial_range).unwrap().display,
+            Display::None
+        );
         deliver(1);
         app.update();
         assert_eq!(stamps(app.world()), drawn);
@@ -505,7 +529,11 @@ mod tests {
         let changed = stamps(app.world());
         assert_ne!(changed.0, drawn.0);
         assert_ne!(changed.1, drawn.1);
-        assert_eq!(app.world().get::<Node>(diet).unwrap().width, Val::Percent(0.0));
+        assert_eq!(changed.2, drawn.2);
+        assert_eq!(
+            app.world().get::<Node>(diet).unwrap().width,
+            Val::Percent(0.0)
+        );
         assert_eq!(
             *app.world().get::<BackgroundColor>(cell).unwrap(),
             BackgroundColor(Color::srgb(0.094, 0.148, 0.170))
@@ -1298,7 +1326,9 @@ fn refresh(
     }
     let Some(mut view) = view.take() else { return };
     let started = profile
-        .get_or_insert_with(|| std::env::var("SCRIPTBOTS_OBSERVATORY_PROFILE").as_deref() == Ok("1"))
+        .get_or_insert_with(|| {
+            std::env::var("SCRIPTBOTS_OBSERVATORY_PROFILE").as_deref() == Ok("1")
+        })
         .then(std::time::Instant::now);
     if is_lineages {
         state.watch = Some(std::mem::take(&mut view.watch));
@@ -1426,7 +1456,8 @@ fn refresh(
                     | Series::SpatialObserved => 0.0,
                 }
         }));
-        node.map_unchanged(|node| &mut node.height).set_if_neq(height);
+        node.map_unchanged(|node| &mut node.height)
+            .set_if_neq(height);
     }
     for (cell, mut background) in &mut cells {
         let intensity = fraction(view.density[cell.0], max_density).sqrt();
