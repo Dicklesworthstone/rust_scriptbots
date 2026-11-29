@@ -1,7 +1,7 @@
 use crate::{
+    Extract,
     render_resource::*,
     renderer::{RenderAdapter, RenderDevice, WgpuWrapper},
-    Extract,
 };
 use alloc::{borrow::Cow, sync::Arc};
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
@@ -234,6 +234,7 @@ pub struct PipelineCache {
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on wasm or without the `multi_threaded` feature.
     synchronous_pipeline_compilation: bool,
+    inline_blocking_render_pipelines: bool,
     startup_trace: Option<Instant>,
     #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
     defer_initial_queue: bool,
@@ -286,6 +287,12 @@ impl PipelineCache {
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
+            inline_blocking_render_pipelines: cfg!(all(
+                target_os = "macos",
+                feature = "multi_threaded"
+            )) && !synchronous_pipeline_compilation
+                && std::env::var("SCRIPTBOTS_METAL_COLD_PRIORITY").as_deref() == Ok("1")
+                && render_adapter.get_info().backend == wgpu::Backend::Metal,
             startup_trace: (cfg!(target_os = "macos")
                 && std::env::var("SCRIPTBOTS_METAL_PIPELINE_PROFILE").as_deref() == Ok("1"))
             .then(Instant::now),
@@ -395,7 +402,17 @@ impl PipelineCache {
             // Presentation can depend on this pipeline during the first
             // frame. Give it a head start over the other queued pipelines.
             let mut pipelines = mem::take(&mut self.pipelines);
-            self.process_pipeline(&mut pipelines[id.0], id.0);
+            // The caller is already waiting. A queued render pipeline can
+            // build here without competing for a worker behind background jobs.
+            let inline = self.inline_blocking_render_pipelines
+                && matches!(pipelines[id.0].state, CachedPipelineState::Queued);
+            if inline && self.startup_trace.is_some() {
+                tracing::info!(
+                    id = id.0,
+                    "Metal cold queue: building blocking pipeline inline"
+                );
+            }
+            self.process_pipeline(&mut pipelines[id.0], id.0, inline);
             self.pipelines = pipelines;
         }
 
@@ -516,6 +533,7 @@ impl PipelineCache {
         &mut self,
         id: CachedPipelineId,
         descriptor: RenderPipelineDescriptor,
+        inline: bool,
     ) -> CachedPipelineState {
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
@@ -626,7 +644,7 @@ impl PipelineCache {
                 }
                 Ok(Pipeline::RenderPipeline(pipeline))
             },
-            self.synchronous_pipeline_compilation,
+            self.synchronous_pipeline_compilation || inline,
         )
     }
 
@@ -708,7 +726,7 @@ impl PipelineCache {
         let mut pipelines = mem::take(&mut self.pipelines);
 
         for id in waiting_pipelines {
-            self.process_pipeline(&mut pipelines[id], id);
+            self.process_pipeline(&mut pipelines[id], id, false);
         }
 
         self.pipelines = pipelines;
@@ -724,12 +742,12 @@ impl PipelineCache {
         self.pipelines.append(pending);
     }
 
-    fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
+    fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize, inline: bool) {
         match &mut cached_pipeline.state {
             CachedPipelineState::Queued => {
                 cached_pipeline.state = match &cached_pipeline.descriptor {
                     PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
-                        self.start_create_render_pipeline(id, *descriptor.clone())
+                        self.start_create_render_pipeline(id, *descriptor.clone(), inline)
                     }
                     PipelineDescriptor::ComputePipelineDescriptor(descriptor) => {
                         self.start_create_compute_pipeline(id, *descriptor.clone())
