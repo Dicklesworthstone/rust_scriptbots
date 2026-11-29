@@ -238,6 +238,7 @@ pub struct PipelineCache {
     startup_trace: Option<Instant>,
     #[cfg(all(target_os = "macos", feature = "multi_threaded"))]
     defer_initial_queue: bool,
+    metal_startup_batches: u8,
 }
 
 impl PipelineCache {
@@ -300,6 +301,15 @@ impl PipelineCache {
             defer_initial_queue: !synchronous_pipeline_compilation
                 && std::env::var("SCRIPTBOTS_METAL_DEFER_INITIAL_QUEUE").as_deref() == Ok("1")
                 && render_adapter.get_info().backend == wgpu::Backend::Metal,
+            metal_startup_batches: if cfg!(all(target_os = "macos", feature = "multi_threaded"))
+                && !synchronous_pipeline_compilation
+                && std::env::var("SCRIPTBOTS_METAL_STARTUP_ORDER").as_deref() != Ok("0")
+                && render_adapter.get_info().backend == wgpu::Backend::Metal
+            {
+                3
+            } else {
+                0
+            },
         }
     }
 
@@ -721,15 +731,49 @@ impl PipelineCache {
     ///
     /// [`RenderSystems::Render`]: crate::RenderSystems::Render
     pub fn process_queue(&mut self) {
+        self.process_queue_inner(false);
+    }
+
+    fn process_queue_inner(&mut self, order_startup: bool) -> bool {
         self.register_new_pipelines();
         let waiting_pipelines = mem::take(&mut self.waiting_pipelines);
         let mut pipelines = mem::take(&mut self.pipelines);
 
-        for id in waiting_pipelines {
-            self.process_pipeline(&mut pipelines[id], id, false);
-        }
+        let started = order_startup
+            && waiting_pipelines
+                .iter()
+                .any(|&id| matches!(pipelines[id].state, CachedPipelineState::Queued));
+        if started {
+            let mut ordered: Vec<_> = waiting_pipelines.into_iter().collect();
+            ordered.sort_unstable_by_key(|&id| (startup_priority(&pipelines[id]), id));
 
+            // Leave later specializations a chance to reach the compiler before
+            // a whole frame's nonessential work enters the shared task pool.
+            const STARTS_PER_BATCH: usize = 20;
+            let mut dispatched = 0;
+            let mut deferred = 0;
+            for id in ordered {
+                let pipeline = &mut pipelines[id];
+                if matches!(pipeline.state, CachedPipelineState::Queued) {
+                    if dispatched == STARTS_PER_BATCH {
+                        self.waiting_pipelines.insert(id);
+                        deferred += 1;
+                        continue;
+                    }
+                    dispatched += 1;
+                }
+                self.process_pipeline(pipeline, id, false);
+            }
+            if self.startup_trace.is_some() {
+                tracing::info!(dispatched, deferred, "Metal startup pipeline batch");
+            }
+        } else {
+            for id in waiting_pipelines {
+                self.process_pipeline(&mut pipelines[id], id, false);
+            }
+        }
         self.pipelines = pipelines;
+        started
     }
 
     fn register_new_pipelines(&mut self) {
@@ -810,7 +854,10 @@ impl PipelineCache {
             );
             return;
         }
-        cache.process_queue();
+        let order_startup = cache.metal_startup_batches > 0;
+        if cache.process_queue_inner(order_startup) {
+            cache.metal_startup_batches -= 1;
+        }
     }
 
     pub(crate) fn extract_shaders(
@@ -840,6 +887,29 @@ impl PipelineCache {
                 }
             }
         }
+    }
+}
+
+fn startup_priority(pipeline: &CachedPipeline) -> u8 {
+    if !matches!(pipeline.state, CachedPipelineState::Queued) {
+        // Harvest completions and retries before spending the dispatch budget.
+        return 0;
+    }
+    match &pipeline.descriptor {
+        PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
+            match descriptor.label.as_deref() {
+                Some(
+                    "ui_pipeline"
+                    | "pbr_opaque_mesh_pipeline"
+                    | "pbr_alpha_blend_mesh_pipeline"
+                    | "tonemapping pipeline"
+                    | "skybox_pipeline",
+                ) => 1,
+                Some("pbr_prepass_pipeline") => 2,
+                _ => 3,
+            }
+        }
+        PipelineDescriptor::ComputePipelineDescriptor(_) => 2,
     }
 }
 
