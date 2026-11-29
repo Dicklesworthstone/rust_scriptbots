@@ -26,7 +26,9 @@ use reqwest::{Client, StatusCode};
 use scriptbots_app::control::{
     ApiSchemaDto, ArtifactMetadataDto, CheckpointBranchRequest, CheckpointBranchStatusDto,
     CheckpointCreateRequest, CheckpointMetadataDto, ExperimentBatchStatusDto,
-    ExperimentComparisonDto, ExperimentCreateRequest, ExperimentRunArtifactsDto,
+    ExperimentComparisonDto, ExperimentComparisonFamilyDto, ExperimentCreateRequest,
+    ExperimentRunArtifactsDto, MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
+    MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
     MAX_ARTIFACT_DOWNLOAD_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
     MAX_EXPERIMENT_RUN_ARTIFACT_BYTES, MAX_EXPERIMENT_RUN_ARTIFACTS,
     MAX_EXPERIMENT_RUN_ARTIFACTS_RESPONSE_BYTES, MAX_EXPERIMENT_RUN_TOTAL_ARTIFACT_BYTES,
@@ -310,6 +312,19 @@ enum ExperimentSubcommand {
         /// Canonical final-state metric; a larger value is not a fitness verdict.
         #[arg(long, default_value = "alive_agents", value_parser = clap::builder::PossibleValuesParser::new(EXPERIMENT_ENDPOINT_METRICS))]
         metric: String,
+    },
+    /// Compare one complete arm-by-endpoint family with joint statistical correction.
+    CompareFamily {
+        id: String,
+        #[arg(long)]
+        baseline: String,
+        /// One to seven distinct arms; repeat the flag or separate names with commas.
+        #[arg(long = "challenger", required = true, num_args = 1.., value_delimiter = ',')]
+        challengers: Vec<String>,
+        /// Final-state endpoints in report order; repeat or separate with commas.
+        #[arg(long = "metric", default_value = "alive_agents", num_args = 1.., value_delimiter = ',',
+            value_parser = clap::builder::PossibleValuesParser::new(EXPERIMENT_ENDPOINT_METRICS))]
+        metrics: Vec<String>,
     },
 }
 
@@ -913,7 +928,65 @@ async fn experiment_request(
             )
             .await
         }
+        ExperimentSubcommand::CompareFamily {
+            id,
+            baseline,
+            challengers,
+            metrics,
+        } => {
+            let body = experiment_family_body(&baseline, &challengers, &metrics)?;
+            let family = data_response_with_limit::<ExperimentComparisonFamilyDto>(
+                client
+                    .post(data_api_url(base_url, &["experiments", &id, "compare-family"])?)
+                    .json(&body),
+                MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
+            )
+            .await?;
+            Ok(serde_json::to_value(family)?)
+        }
     }
+}
+
+fn experiment_family_body(
+    baseline: &str,
+    challengers: &[String],
+    metrics: &[String],
+) -> Result<Value> {
+    if challengers.is_empty() || challengers.len() > MAX_EXPERIMENT_COMPARISON_CHALLENGERS {
+        bail!(
+            "choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants"
+        );
+    }
+    if baseline.is_empty()
+        || challengers.iter().enumerate().any(|(index, challenger)| {
+            challenger.is_empty()
+                || challenger == baseline
+                || challengers[..index].contains(challenger)
+        })
+    {
+        bail!("comparison family requires distinct, nonempty baseline and challenger variants");
+    }
+    if metrics.is_empty()
+        || metrics.len() > EXPERIMENT_ENDPOINT_METRICS.len()
+        || metrics.iter().enumerate().any(|(index, metric)| {
+            !EXPERIMENT_ENDPOINT_METRICS.contains(&metric.as_str())
+                || metrics[..index].contains(metric)
+        })
+    {
+        bail!(
+            "choose distinct endpoint metrics from {}",
+            EXPERIMENT_ENDPOINT_METRICS.join(", ")
+        );
+    }
+    let body = serde_json::json!({
+        "baseline_variant": baseline,
+        "challenger_variants": challengers,
+        "metrics": metrics,
+    });
+    if serde_json::to_vec(&body)?.len() > 4096 {
+        bail!("comparison family request exceeds the API's 4096-byte limit");
+    }
+    Ok(body)
 }
 
 async fn checkpoint_request(
@@ -3708,6 +3781,75 @@ mod tests {
     }
 
     #[test]
+    fn experiment_cli_family_preserves_the_complete_requested_matrix() {
+        let parsed = Cli::try_parse_from([
+            "control", "experiment", "compare-family", "study-1",
+            "--baseline", "mlp", "--challenger", "dwraon,assembly",
+            "--metric", "total_food,alive_agents",
+        ])
+        .expect("the complete family is one explicit CLI operation");
+        let Command::Experiment {
+            sub: ExperimentSubcommand::CompareFamily { id, baseline, challengers, metrics },
+        } = parsed.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(id, "study-1");
+        assert_eq!(
+            experiment_family_body(&baseline, &challengers, &metrics).unwrap(),
+            serde_json::json!({
+                "baseline_variant": "mlp",
+                "challenger_variants": ["dwraon", "assembly"],
+                "metrics": ["total_food", "alive_agents"],
+            })
+        );
+        let repeated = Cli::try_parse_from([
+            "control", "experiment", "compare-family", "study-1",
+            "--baseline", "mlp", "--challenger", "dwraon", "--challenger", "assembly",
+            "--metric", "total_food", "--metric", "alive_agents",
+        ])
+        .unwrap();
+        assert!(matches!(repeated.command, Command::Experiment {
+            sub: ExperimentSubcommand::CompareFamily { challengers, metrics, .. }
+        } if challengers == ["dwraon", "assembly"] && metrics == ["total_food", "alive_agents"]));
+        assert!(Cli::try_parse_from([
+            "control", "experiment", "compare-family", "study-1", "--baseline", "mlp",
+        ]).is_err());
+        assert!(Cli::try_parse_from([
+            "control", "experiment", "compare-family", "study-1", "--baseline", "mlp",
+            "--challenger", "dwraon", "--metric", "invented_fitness",
+        ]).is_err());
+    }
+
+    #[test]
+    fn experiment_cli_family_refuses_duplicate_or_oversized_families_before_http() {
+        let valid_metrics = vec!["total_food".to_owned()];
+        for challengers in [
+            Vec::new(),
+            vec!["baseline".into()],
+            vec!["food".into(), "food".into()],
+            vec![String::new()],
+            (0..=MAX_EXPERIMENT_COMPARISON_CHALLENGERS).map(|index| format!("arm-{index}")).collect(),
+        ] {
+            assert!(experiment_family_body("baseline", &challengers, &valid_metrics).is_err());
+        }
+        let challengers = vec!["food".to_owned()];
+        for metrics in [
+            Vec::new(),
+            vec!["total_food".into(), "total_food".into()],
+            vec!["invented_fitness".into()],
+        ] {
+            assert!(experiment_family_body("baseline", &challengers, &metrics).is_err());
+        }
+        assert!(experiment_family_body("", &challengers, &valid_metrics).is_err());
+        assert!(experiment_family_body(&"b".repeat(4096), &challengers, &valid_metrics).is_err());
+        let at_cap = (0..MAX_EXPERIMENT_COMPARISON_CHALLENGERS)
+            .map(|index| format!("arm-{index}"))
+            .collect::<Vec<_>>();
+        let all_metrics = EXPERIMENT_ENDPOINT_METRICS.iter().map(|metric| (*metric).into()).collect::<Vec<_>>();
+        assert!(experiment_family_body("baseline", &at_cap, &all_metrics).is_ok());
+    }
+
+    #[test]
     fn experiment_cli_exposes_lifecycle_and_canonical_metric_choices() {
         for action in ["status", "cancel", "resume"] {
             assert!(Cli::try_parse_from(["control", "experiment", action, "study-1"]).is_ok());
@@ -4298,6 +4440,29 @@ mod tests {
         assert_eq!(comparison["mean_difference"], 0.0);
         assert_eq!(comparison["plan_digest"], completed["plan_digest"]);
         assert_eq!(comparison["descriptive_only"], false);
+        let family = experiment_request(
+            &client,
+            &server.base_url,
+            ExperimentSubcommand::CompareFamily {
+                id: "cli-study".into(),
+                baseline: "baseline".into(),
+                challengers: vec!["challenger".into()],
+                metrics: vec!["total_food".into(), "alive_agents".into()],
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(family["schema_version"], 1);
+        assert_eq!(family["challenger_variants"], serde_json::json!(["challenger"]));
+        assert_eq!(family["metrics"], serde_json::json!(["total_food", "alive_agents"]));
+        assert_eq!(family["matched_seeds"], serde_json::json!([7, 11]));
+        assert_eq!(family["endpoint_tick"], 2);
+        assert_eq!(family["plan_digest"], completed["plan_digest"]);
+        assert_eq!(family["status_generation"], completed["generation"]);
+        assert_eq!(family["params"]["correction"], "benjamini_hochberg");
+        assert_eq!(family["comparisons"].as_array().unwrap().len(), 2);
+        assert_eq!(family["comparisons"][0]["metric"], "total_food");
+        assert_eq!(family["comparisons"][1]["metric"], "alive_agents");
         assert_completed_run_download(&client, &server, root.path(), &completed).await?;
         assert!(
             experiment_request(

@@ -2553,6 +2553,22 @@ curl -s -X POST http://127.0.0.1:8088/api/v1/experiments/food-sweep/compare-fami
   -d '{"baseline_variant":"control","challenger_variants":["low-food","high-food"],"metrics":["alive_agents","total_food"]}'
 ```
 
+The control CLI sends the same complete family in one request and prints its
+versioned report, including the joint correction and common provenance:
+
+```bash
+cargo run -p scriptbots-app --bin control_cli -- experiment compare-family food-sweep \
+  --baseline control --challenger low-food,high-food \
+  --metric alive_agents,total_food
+
+```
+
+Repeat the `--challenger` or `--metric` flag instead of commas if preferred.
+The CLI preserves the requested order, rejects duplicate or oversized families
+before HTTP, and bounds the complete successful response to 256 KiB. Omitting
+`--metric` selects `alive_agents`; it never silently splits a family into
+separate pairwise analyses.
+
 MCP `experiment_compare_family` accepts the same fields plus `experiment_id`.
 The versioned response contains every challenger-by-metric cell in requested
 order, the exact shared seed cohort, endpoint tick, plan digest, observed status

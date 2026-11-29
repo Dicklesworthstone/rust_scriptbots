@@ -2,6 +2,22 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Complete comparison families through the control CLI (2026-11-29):**
+[Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
+
+`control_cli experiment compare-family` now submits one explicit baseline,
+one to seven challenger arms and one to eight endpoints to the existing verified
+family-analysis service. Requested order, joint correction, exact seed cohort,
+source generation, analysis parameters and inference procedure are preserved in
+the printed report. Duplicate selections and requests beyond 4 KiB refuse before
+HTTP; successful responses are bounded to the service's 256 KiB contract.
+
+Parser/boundary regressions and the actual-server CLI integration are authored.
+The pinned DSR native-test attempt was interrupted during dependency retrieval
+before compilation after shared disk exhaustion; the execution host subsequently
+became unavailable. No new Rust test, compiler, Clippy or formatting pass is claimed.
+The original scientific and complete product acceptance criteria remain open.
+
 **Native owner journal progress deadline (2026-11-28):**
 [Source implementation contribution to `bd-2z0.4.11`; native qualification pending]
 
