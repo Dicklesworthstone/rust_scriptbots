@@ -115,7 +115,10 @@ fn host_observations(result: &Result<HostThreadReceipt>) -> Option<&HostThreadRe
 }
 
 fn staged_interventions_at_stop(receipt: &HostThreadReceipt) -> Option<usize> {
-    if receipt.run.outcome != ChannelRunOutcome::Stopped {
+    if !matches!(
+        receipt.run.outcome,
+        ChannelRunOutcome::Stopped | ChannelRunOutcome::ControllerDisconnected
+    ) {
         return None;
     }
     match receipt.final_digest {
@@ -1248,9 +1251,11 @@ fn close_runtime_regions(
             });
             let sense_summary = SenseRunSummary::from_host_result(&host_result);
             let finalization = host_result.and_then(|receipt| {
-                // An explicit Shutdown leaves the next tick's interventions
-                // staged in the journal. There is no digest for that boundary,
-                // but storage still owes the full committed prefix.
+                // Ordered shutdown leaves the next tick's interventions
+                // staged in the journal. This includes closing the last UI
+                // controller, which requests the owner's fail-safe shutdown.
+                // No digest exists for that boundary, but storage still
+                // owes the full committed prefix.
                 if staged_interventions_at_stop(&receipt).is_none() {
                     receipt
                         .final_digest
@@ -7484,7 +7489,7 @@ mod tests {
         use scriptbots_runtime::{ApplicationState, CommandEnvelope, CommandId, HostCommand};
         use std::time::Duration;
 
-        for durable in [false, true] {
+        for (durable, explicit_stop) in [(false, true), (true, false)] {
             let directory = tempdir()?;
             let database = directory.path().join("staged.sqlite");
             let path = database.to_str().expect("temporary UTF-8 path");
@@ -7551,10 +7556,12 @@ mod tests {
             }
             let before = port.snapshot_hub().latest();
             assert!(before.applied_interventions.is_empty());
-            port.submit(CommandEnvelope::new(
-                CommandId::new(2),
-                HostCommand::Shutdown,
-            ))?;
+            if explicit_stop {
+                port.submit(CommandEnvelope::new(
+                    CommandId::new(2),
+                    HostCommand::Shutdown,
+                ))?;
+            }
             drop(port);
             let teardown = close_runtime_regions(None, host, pipeline, None);
             assert_eq!(
