@@ -2,6 +2,30 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Native owner journal progress deadline (2026-11-28):**
+[Source implementation contribution to `bd-2z0.4.11`; native qualification pending]
+
+The channel-owned native host can bound its oldest outstanding journal obligation,
+including repeated queue-full refusals before an adapter accepts the batch. Only
+the owner's required commitment clears that obligation. The budget starts at the
+first owner observation after work is created, using actual channel time even while
+a full-checkpoint request freezes scientific time; unrelated
+traffic and weaker receipts cannot renew it. Expiry closes admission and stops the
+owner without rewriting pending command evidence as a storage failure or commitment,
+and an earlier scientific fault retains its original cause.
+
+Native application startup and checkpoint continuation select a 180-second default,
+configurable from one second through one day. Bootstrap and storage-operation
+deadlines remain separate. This policy cannot interrupt an already executing
+synchronous call, recreate unadmitted data after owner teardown, or resolve an
+already committed event ring whose reader history is unavailable.
+
+Injected-time runtime and actual-owner application regressions are authored.
+Native compilation, tests, Clippy and formatting remain unverified after repeated
+execution-host loss during toolchain preparation. The unchanged starting browser
+suite passed 523 tests through DSR; that baseline does not validate this Rust change.
+The complete runtime, persistence and checkpoint acceptance criteria stay open.
+
 **Persistence liveness and scientific analytics (2026-11-28):**
 [Source implemented and independently reviewed; native acceptance pending —
 Codex; contributions to `bd-w1oi`, `bd-2z0.11.9`, `bd-16g.2.9` and `bd-16g.5`]

@@ -77,7 +77,18 @@ use tracing::{debug, info, warn};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const DEFAULT_CHECKPOINT_INTERVAL: u64 = 1_000;
+const DEFAULT_JOURNAL_STALL_TIMEOUT_SECS: u64 = 180;
+const MAX_JOURNAL_STALL_TIMEOUT_SECS: u64 = 86_400;
 const LIVE_RUN_POLICY: &str = "operator-controlled-until-stop-v1";
+
+fn native_channel_options(cli: &AppCli) -> ChannelHostOptions {
+    ChannelHostOptions {
+        journal_stall_timeout: Some(std::time::Duration::from_secs(
+            cli.journal_stall_timeout_secs,
+        )),
+        ..ChannelHostOptions::default()
+    }
+}
 
 #[cfg(test)]
 type SharedPersistenceAdmission = Arc<Mutex<PersistenceAdmissionSession>>;
@@ -978,7 +989,7 @@ fn main() -> Result<()> {
             },
             ..Default::default()
         },
-        ChannelHostOptions::default(),
+        native_channel_options(&cli),
         bootstrap,
     ) {
         Ok(host) => host,
@@ -2471,7 +2482,7 @@ fn continue_host_checkpoint_cli(
             world,
             persistence,
             Box::new(journal),
-            ChannelHostOptions::default(),
+            native_channel_options(cli),
             ticks,
         )
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused owner startup"))
@@ -4719,6 +4730,19 @@ struct AppCli {
         default_value_t = DEFAULT_CHECKPOINT_INTERVAL
     )]
     checkpoint_interval: u64,
+    /// Maximum observed wait for the oldest journal batch's required commitment.
+    ///
+    /// The budget starts at the first owner observation after work is created.
+    /// A stalled journal faults the host without claiming unresolved work committed.
+    /// This bounds observed progress; it cannot cancel a synchronous storage call.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS",
+        default_value_t = DEFAULT_JOURNAL_STALL_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_JOURNAL_STALL_TIMEOUT_SECS)
+    )]
+    journal_stall_timeout_secs: u64,
     /// Save a complete owner checkpoint after bootstrap and retire without closing its host session.
     #[arg(long, value_name = "CHECKPOINT_ID", conflicts_with_all = [
         "continue_host_db", "replay_db", "recover_storage", "report_archipelago",
@@ -9199,6 +9223,57 @@ mod tests {
 
     #[test]
     #[serial]
+    fn native_journal_deadline_is_bounded_and_cli_overrides_environment() {
+        with_clean_config_env(|| {
+            let defaults = AppCli::try_parse_from(["scriptbots-app"])
+                .expect("default native launch options");
+            assert_eq!(
+                native_channel_options(&defaults).journal_stall_timeout,
+                Some(std::time::Duration::from_secs(180))
+            );
+            // SAFETY: this serial parser test holds the shared environment lock.
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS", "91");
+            }
+            let from_environment = AppCli::try_parse_from(["scriptbots-app"])
+                .expect("environment supplies a native progress budget");
+            assert_eq!(
+                native_channel_options(&from_environment).journal_stall_timeout,
+                Some(std::time::Duration::from_secs(91))
+            );
+            for seconds in ["1", "7", "86400"] {
+                let explicit = AppCli::try_parse_from([
+                    "scriptbots-app",
+                    "--journal-stall-timeout-secs",
+                    seconds,
+                ])
+                .expect("positive bounded explicit deadline overrides the environment");
+                assert_eq!(
+                    native_channel_options(&explicit).journal_stall_timeout,
+                    Some(std::time::Duration::from_secs(seconds.parse().unwrap()))
+                );
+            }
+            for seconds in ["0", "-1", "86401", "18446744073709551615", "1.5"] {
+                assert!(
+                    AppCli::try_parse_from([
+                        "scriptbots-app",
+                        "--journal-stall-timeout-secs",
+                        seconds,
+                    ])
+                    .is_err(),
+                    "unbounded or invalid journal deadline {seconds}"
+                );
+            }
+            // SAFETY: this serial parser test still holds the shared environment lock.
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS", "0");
+            }
+            assert!(AppCli::try_parse_from(["scriptbots-app"]).is_err());
+        });
+    }
+
+    #[test]
+    #[serial]
     fn host_checkpoint_cli_accepts_its_modes_and_refuses_competing_or_ignored_flags() {
         with_clean_config_env(|| {
             let launch_variables = [
@@ -10415,8 +10490,9 @@ activation = "Sigmoid"
     /// scenario. Tests that need deterministic provenance clear all of them: an ambient brain
     /// preset changes the population recipe, while an ambient configuration value adds a
     /// digest-recorded layer statement.
-    const CONFIG_ENV_VARS: [&str; 25] = [
+    const CONFIG_ENV_VARS: [&str; 26] = [
         "SCRIPTBOTS_BRAIN",
+        "SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS",
         "SCRIPTBOTS_CONFIG_OVERRIDES",
         "SCRIPTBOTS_NEUROFLOW_ENABLED",
         "SCRIPTBOTS_NEUROFLOW_HIDDEN",

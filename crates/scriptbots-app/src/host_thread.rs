@@ -1043,6 +1043,89 @@ mod tests {
         assert!(receipt.run.drives > 0);
     }
 
+    /// No batch reaches admission, so an adapter's accepted-receipt timeout
+    /// cannot protect this boundary. The native owner must bound its own wait.
+    struct FullJournal;
+
+    impl JournalPort for FullJournal {
+        fn try_admit(
+            &mut self,
+            batch: &std::sync::Arc<scriptbots_runtime::JournalBatch>,
+        ) -> scriptbots_runtime::JournalAdmission {
+            scriptbots_runtime::JournalAdmission::Full {
+                batch_id: batch.id(),
+                capacity: 1,
+            }
+        }
+
+        fn poll_receipts(&mut self, _limit: usize) -> Vec<scriptbots_runtime::JournalReceipt> {
+            Vec::new()
+        }
+
+        fn shutdown_commit_requirement(&self) -> ShutdownCommitRequirement {
+            ShutdownCommitRequirement::CommittedVolatile
+        }
+    }
+
+    #[test]
+    fn pre_admission_journal_stall_faults_the_owner_without_claiming_commitment() {
+        let (world, persistence) = world_and_session();
+        let host = HostThread::spawn(
+            HostSessionId::new(85),
+            world,
+            persistence,
+            Box::new(FullJournal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions {
+                journal_stall_timeout: Some(Duration::from_millis(50)),
+                maintenance_period: Duration::from_millis(5),
+                ..ChannelHostOptions::default()
+            },
+        )
+        .expect("paused owner starts before any journal work");
+        let mut port = host.port();
+        let command_id = CommandId::new(86);
+        port.submit(CommandEnvelope::new(command_id, HostCommand::Pause))
+            .expect("command reaches the real owner admission boundary");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.handle.is_finished() && Instant::now() < deadline {
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        assert!(
+            host.handle.is_finished(),
+            "the live owner must terminate even though no adapter receipt can time out"
+        );
+        let snapshot = port
+            .snapshot_after(None)
+            .expect("last published owner evidence")
+            .expect("the final snapshot remains visible after owner exit");
+        let Some(HostFault::Journal { failure, .. }) = snapshot.health.fault() else {
+            panic!("expected the owner journal fault: {:?}", snapshot.health);
+        };
+        assert_eq!(failure.code, "journal_stalled");
+        assert_eq!(snapshot.world.tick, 0);
+        let status = port
+            .command_status(command_id)
+            .expect("known command status remains queryable")
+            .expect("original admitted command remains on the bounded status board");
+        assert_eq!(status.journal(), &JournalState::Pending);
+        drop(port);
+        let error = host.join().expect_err("a stalled journal is a failed run");
+        let fault = error
+            .downcast_ref::<HostThreadFaultError>()
+            .expect("the application retains the typed owner failure and observations");
+        assert_eq!(fault.receipt.run.outcome, ChannelRunOutcome::Faulted);
+        assert_eq!(fault.receipt.snapshot.world.tick, 0);
+        assert_eq!(fault.receipt.required_persistence_tick, None);
+    }
+
     /// A sink that refuses every batch, as storage refuses one over its size budget.
     struct RefusingPersistence;
 
