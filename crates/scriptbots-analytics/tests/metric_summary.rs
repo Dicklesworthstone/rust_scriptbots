@@ -6,9 +6,13 @@
 //! summary — produces the hand-computed answers. A report that computed the right statistics over
 //! the wrong rows, or the wrong statistics over the right rows, would pass neither.
 
-use scriptbots_analytics::{ReaderCtx, Registry, ReportParams};
+use scriptbots_analytics::{AnalyticsError, ReaderCtx, Registry, ReportParams};
+use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::{MetricSample, PersistenceBatch, Tick, TickSummary};
-use scriptbots_storage::Storage;
+use scriptbots_runtime::RunId;
+use scriptbots_storage::{
+    OpenFlags, RowExt, RunManifestRecord, Storage, StorageError, open_with_flags,
+};
 
 /// A tick batch carrying a set of named metric samples.
 const fn batch(tick: u64, metrics: Vec<MetricSample>) -> PersistenceBatch {
@@ -162,4 +166,133 @@ fn the_report_is_registered_and_listed() {
         listed.iter().any(|(name, _)| *name == "metric-summary"),
         "metric-summary is missing from the report registry: {listed:?}"
     );
+}
+
+#[test]
+fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("islands.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).expect("create island fixture");
+    for value in 1_u32..=5 {
+        let first = batch(
+            u64::from(value),
+            vec![MetricSample::new("probe", f64::from(value))],
+        );
+        let second = batch(
+            u64::from(value),
+            vec![MetricSample::new("probe", 100.0 + f64::from(value))],
+        );
+        storage
+            .persist_barrier(&[(IslandId(0), &first), (IslandId(7), &second)])
+            .expect("persist both populations at the same tick");
+    }
+    storage.flush().expect("flush islands");
+    storage.close().expect("close islands");
+
+    let connection = open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("SQL oracle");
+    let actual = connection
+        .query_row(
+            "SELECT COUNT(DISTINCT island_id), COUNT(*), MIN(value), MAX(value)
+             FROM metrics WHERE name = 'probe'",
+        )
+        .expect("query real island metrics");
+    assert_eq!(actual.get_typed::<i64>(0).unwrap(), 2);
+    assert_eq!(actual.get_typed::<i64>(1).unwrap(), 10);
+    assert_eq!(actual.get_typed::<f64>(2).unwrap().to_bits(), 1.0_f64.to_bits());
+    assert_eq!(actual.get_typed::<f64>(3).unwrap().to_bits(), 105.0_f64.to_bits());
+    connection.close_without_checkpoint().expect("close SQL oracle");
+
+    let cx = ReaderCtx::open(&path).expect("open real mixed-island recording");
+    let error = Registry::builtin()
+        .run("metric-summary", &cx, &ReportParams::default())
+        .expect_err("a pooled mean of 53 would describe neither island");
+    assert!(matches!(
+        error,
+        AnalyticsError::Storage(StorageError::InvalidData {
+            context: "recent_metrics.island_scope",
+            ref reason,
+        }) if reason.contains("explicit island-scoped readers")
+    ));
+}
+
+#[test]
+fn a_recent_metric_page_cannot_hide_older_foreign_island_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("sparse-islands.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).expect("create sparse islands");
+    storage
+        .persist_for_island(
+            &batch(1, vec![MetricSample::new("probe", 100.0)]),
+            IslandId(7),
+        )
+        .expect("persist older foreign population");
+    storage
+        .persist(&batch(9, vec![MetricSample::new("probe", 3.0)]))
+        .expect("persist newest island-zero population");
+    storage.flush().expect("flush");
+    storage.close().expect("close");
+
+    let cx = ReaderCtx::open(&path).expect("open recording");
+    assert!(matches!(
+        cx.reader.recent_metrics(1),
+        Err(StorageError::InvalidData {
+            context: "recent_metrics.island_scope",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn the_report_keeps_single_island_metrics_separate_from_other_runs() -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("runs.sqlite").display().to_string();
+    let single_run = RunId::new(101);
+    let foreign_run = RunId::new(202);
+    let mut storage = Storage::create_new_file_for_run(
+        &path,
+        RunManifestRecord::unattributed(single_run),
+    )
+    .expect("create single-island run");
+    for value in 1_u32..=5 {
+        storage
+            .persist(&batch(
+                u64::from(value),
+                vec![MetricSample::new("probe", f64::from(value))],
+            ))
+            .expect("persist single-island metrics");
+    }
+    storage.flush().expect("flush single-island run");
+    storage.close().expect("close single-island run");
+    let mut foreign = Storage::append_run(
+        &path,
+        RunManifestRecord::unattributed(foreign_run),
+    )
+    .expect("append independent foreign-island run");
+    foreign
+        .persist_for_island(
+            &batch(1, vec![MetricSample::new("probe", 100.0)]),
+            IslandId(7),
+        )
+        .expect("persist foreign-island metric");
+    foreign.flush().expect("flush foreign run");
+    foreign.close().expect("close foreign run");
+
+    let cx = ReaderCtx::open_for_run(&path, single_run).expect("select single-island run");
+    let output = Registry::builtin()
+        .run("metric-summary", &cx, &ReportParams::default())
+        .expect("another run's islands must not contaminate or block this run");
+    let probe = metric(&output.machine, "probe")?;
+    assert_eq!(probe["n"], 5);
+    assert_eq!(probe["mean"].as_f64().unwrap().to_bits(), 3.0_f64.to_bits());
+    cx.reader.close().expect("release finished-run lease");
+
+    let cx = ReaderCtx::open_for_run(&path, foreign_run).expect("select nonzero-island run");
+    assert!(matches!(
+        Registry::builtin().run("metric-summary", &cx, &ReportParams::default()),
+        Err(AnalyticsError::Storage(StorageError::InvalidData {
+            context: "recent_metrics.island_scope",
+            ..
+        }))
+    ));
+    Ok(())
 }

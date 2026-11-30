@@ -15600,12 +15600,17 @@ impl StorageReader {
         metrics_at_tick_for_run(self.connection()?, self.run_id, tick, limit)
     }
 
-    /// Read up to `limit` recent metric rows for the selected run.
+    /// Read up to `limit` recent metric rows for the selected island-zero run.
+    ///
+    /// This projection has no island identity. Refuse foreign-island science anywhere in the
+    /// selected run before limiting rows, rather than pooling different populations under
+    /// the same metric name or letting a recent page hide the ambiguous source.
     pub fn recent_metrics(&self, limit: usize) -> Result<Vec<PersistedMetric>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_metrics.limit", limit)?;
+        self.require_island_zero_science("recent_metrics.island_scope")?;
         let rows = self.connection()?.query_with_params(
             "SELECT tick, name, value
              FROM metrics
