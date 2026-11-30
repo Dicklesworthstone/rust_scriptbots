@@ -1645,6 +1645,46 @@ order by kind;
 
 JSON replay payloads are validated by ScriptBots and stored as ordinary `TEXT`. Integer flags are decoded at the storage boundary into Rust booleans.
 
+Scalar metric readers that omit island identity, including the `metric-summary`
+report, require island-zero scientific evidence for the selected run. They refuse
+a run containing nonzero-island science before applying the requested row limit,
+so a short recent page cannot silently pool or conceal another island. Other
+runs in the same database do not affect this check. Use readers that retain
+explicit island identity for archipelago evidence.
+
+### Discover recorded runs for narrative investigation
+
+Discover the stored identities and manifest metadata before choosing a narrative
+search scope:
+
+```bash
+control_cli narrative runs --db runs/study.sqlite --limit 16 --json
+control_cli narrative runs --limit 16 --json
+```
+
+The first command reads an existing database directly; the second reads the
+running service's configured database. Omit `--json` for a table. Pass the exact
+`next_cursor` from one JSON page as `--cursor` to request the next page. A null
+cursor marks the end observed by that request. The default page size is 16 and
+the maximum is 32. Invalid bounds or cursors refuse before file or network access.
+
+REST exposes `GET /api/narrative/runs?limit=16` with an optional `cursor`;
+MCP exposes `narrative_runs` with the same parameters. The response schema is
+`scriptbots.narrative-run-catalog.v1`. Each entry contains its canonical run ID,
+scenario and manifest versions, optional experiment/variant IDs, exact decimal
+launch time and the manifest's declared reproducibility flag. That flag does not
+certify replay or reproduction. Rows are ordered by descending launch time and
+run ID; the cursor uses both fields so equal launch times and newly appended
+runs do not shift an existing continuation.
+
+A catalog page reads stored metadata without selecting a run, advancing science,
+or using the live event ring. It does not establish that a run is finished,
+durable, or contains narrative events. Pages are separate observations of the
+database, rather than a frozen export. Responses are limited to 64 KiB and refuse
+oversized metadata pages without truncation; this output bound is not a SQL
+execution deadline. The existing `scriptbots-app runs list` offset catalog remains
+available for offline recovery workflows.
+
 ### Search narratives from a selected run and island
 
 `control_cli narrative search` reads the stored full-text index, and

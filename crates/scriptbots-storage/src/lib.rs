@@ -11290,6 +11290,40 @@ impl FinishedRunView<'_> {
     }
 }
 
+fn run_catalog_entries(
+    connection: &Connection,
+    rows: &[Row],
+) -> Result<Vec<RunCatalogEntry>, StorageError> {
+    rows.iter()
+        .map(|row| {
+            let run_id = decode_run_id(row, 0, "runs.run_id")?;
+            let progress_run_id: Option<String> = decode(row, 1, "storage_progress.run_id")?;
+            let progress_singleton: Option<i64> =
+                decode(row, 2, "storage_progress.singleton")?;
+            let run_id_text = run_id.to_string();
+            if progress_run_id.as_deref() != Some(run_id_text.as_str())
+                || progress_singleton != Some(1)
+            {
+                return Err(StorageError::InvalidData {
+                    context: "storage_progress",
+                    reason: format!("run {run_id} lacks a canonical singleton progress row"),
+                });
+            }
+            let manifest = load_run_manifest(connection, run_id)?;
+            Ok(RunCatalogEntry {
+                run_id,
+                manifest_schema_version: manifest.manifest_schema_version,
+                experiment_id: manifest.experiment_id,
+                variant_id: manifest.variant_id,
+                scenario_id: manifest.scenario_id,
+                scenario_version: manifest.scenario_version,
+                started_at_unix_ms: manifest.started_at_unix_ms,
+                reproducible: manifest.reproducible,
+            })
+        })
+        .collect()
+}
+
 impl StorageReader {
     /// Read one result-bounded page of validated run identities, newest launch first.
     ///
@@ -11323,42 +11357,82 @@ impl StorageReader {
                  LIMIT ?1 OFFSET ?2",
                 &[limit.into(), offset.into()],
             )?;
-            rows.iter()
-                .map(|row| {
-                    let run_id = decode_run_id(row, 0, "runs.run_id")?;
-                    let progress_run_id: Option<String> =
-                        decode(row, 1, "storage_progress.run_id")?;
-                    let progress_singleton: Option<i64> =
-                        decode(row, 2, "storage_progress.singleton")?;
-                    let run_id_text = run_id.to_string();
-                    if progress_run_id.as_deref() != Some(run_id_text.as_str())
-                        || progress_singleton != Some(1)
-                    {
-                        return Err(StorageError::InvalidData {
-                            context: "storage_progress",
-                            reason: format!(
-                                "run {run_id} lacks a canonical singleton progress row"
-                            ),
-                        });
-                    }
-                    let manifest = load_run_manifest(&connection, run_id)?;
-                    Ok(RunCatalogEntry {
-                        run_id,
-                        manifest_schema_version: manifest.manifest_schema_version,
-                        experiment_id: manifest.experiment_id,
-                        variant_id: manifest.variant_id,
-                        scenario_id: manifest.scenario_id,
-                        scenario_version: manifest.scenario_version,
-                        started_at_unix_ms: manifest.started_at_unix_ms,
-                        reproducible: manifest.reproducible,
-                    })
-                })
-                .collect::<Result<Vec<_>, StorageError>>()
+            run_catalog_entries(&connection, &rows)
         })();
         let close_result = connection
             .close_without_checkpoint()
             .map_err(StorageError::from);
         let entries = result?;
+        close_result?;
+        Ok(entries)
+    }
+
+    /// Read the next catalog page strictly before a recorded (start time, run ID) key.
+    ///
+    /// Keys use the same descending launch-time/run-ID order as [`Self::catalog_page`].
+    /// Newer launches therefore cannot shift an already-returned row into the next page.
+    /// Each call binds one existing file identity and reads schema, identities and validated
+    /// manifests in one read-only transaction. Separate pages are separate observations;
+    /// this is metadata discovery, not a claim that a run is finished or durable.
+    ///
+    /// The result shares the 4096-row storage ceiling. A caller needing lookahead must
+    /// request that extra row within the ceiling. This bound does not limit database time.
+    pub fn catalog_page_after(
+        path: &str,
+        before: Option<(u64, RunId)>,
+        limit: usize,
+    ) -> Result<Vec<RunCatalogEntry>, StorageError> {
+        validate_durable_storage_path(path)?;
+        let limit = checked_query_limit("run_catalog.limit", limit)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // A descriptor identity lease permits live readers without acquiring the writer's
+        // exclusive lock. The read transaction supplies this page's consistent observation.
+        let identity = ExistingStorageLease::open(path)?;
+        let connection = open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let result: Result<Vec<RunCatalogEntry>, StorageError> = (|| {
+            identity.bind_connection(&connection, path)?;
+            connection.execute("BEGIN DEFERRED")?;
+            Storage::validate_supported_existing_scriptbots_schema(&connection)?;
+            let rows = if let Some((started_at_unix_ms, run_id)) = before {
+                let started_at_hex = format!("{started_at_unix_ms:016x}");
+                connection.query_with_params(
+                    "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
+                     FROM runs
+                     LEFT JOIN storage_progress USING (run_id)
+                     WHERE runs.started_at_unix_ms_hex < ?1
+                        OR (runs.started_at_unix_ms_hex = ?1 AND runs.run_id < ?2)
+                     ORDER BY runs.started_at_unix_ms_hex DESC, runs.run_id DESC
+                     LIMIT ?3",
+                    &[
+                        started_at_hex.as_str().into(),
+                        sqlite_run_id(run_id),
+                        limit.into(),
+                    ],
+                )?
+            } else {
+                connection.query_with_params(
+                    "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
+                     FROM runs
+                     LEFT JOIN storage_progress USING (run_id)
+                     ORDER BY runs.started_at_unix_ms_hex DESC, runs.run_id DESC
+                     LIMIT ?1",
+                    &[limit.into()],
+                )?
+            };
+            let entries = run_catalog_entries(&connection, &rows)?;
+            identity.bind_connection(&connection, path)?;
+            Ok(entries)
+        })();
+        // Always release the read transaction and close without checkpointing, including
+        // refusals. Preserve the original validation error if BEGIN or a query failed.
+        let rollback_result = connection.execute("ROLLBACK").map_err(StorageError::from);
+        let close_result = connection
+            .close_without_checkpoint()
+            .map_err(StorageError::from);
+        let entries = result?;
+        rollback_result?;
         close_result?;
         Ok(entries)
     }
@@ -33450,6 +33524,139 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_keyset_pages_keep_ties_ordered_when_newer_runs_are_appended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-keyset-run-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let oldest = RunId::new(0x10);
+        let tied_low = RunId::new(0x20);
+        let tied_high = RunId::new(0x30);
+        let middle = RunId::new(0x40);
+        let newest = RunId::new(0x50);
+        Storage::create_new_file_for_run(
+            &path_string,
+            unattributed_manifest_at(oldest, 0),
+        )?
+        .close()?;
+        for (run_id, started_at) in [
+            (tied_low, u64::MAX - 1),
+            (middle, 42),
+            (tied_high, u64::MAX - 1),
+        ] {
+            Storage::append_run(&path_string, unattributed_manifest_at(run_id, started_at))?
+                .close()?;
+        }
+
+        let first = StorageReader::catalog_page_after(&path_string, None, 2)?;
+        assert_eq!(
+            first.iter().map(|entry| entry.run_id).collect::<Vec<_>>(),
+            vec![tied_high, tied_low]
+        );
+        assert!(first.iter().all(|entry| entry.started_at_unix_ms == u64::MAX - 1));
+        let boundary = first.last().expect("two tied runs");
+        let before = (boundary.started_at_unix_ms, boundary.run_id);
+
+        // Register another run between requests and leave its writer open. Catalog
+        // metadata may be observed without claiming finished-run or durable evidence.
+        let latest = Storage::append_run(
+            &path_string,
+            unattributed_manifest_at(newest, u64::MAX),
+        )?;
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 1)?[0].run_id,
+            newest
+        );
+        let second = StorageReader::catalog_page_after(&path_string, Some(before), 2)?;
+        assert_eq!(
+            second.iter().map(|entry| entry.run_id).collect::<Vec<_>>(),
+            vec![middle, oldest],
+            "an appended newer run must not shift a previously read row into this page"
+        );
+        let boundary = second.last().expect("last two runs");
+        assert!(
+            StorageReader::catalog_page_after(
+                &path_string,
+                Some((boundary.started_at_unix_ms, boundary.run_id)),
+                2,
+            )?
+            .is_empty()
+        );
+        latest.close()?;
+        assert_eq!(StorageReader::catalog_page_after(&path_string, None, 8)?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_keyset_pages_validate_selected_manifests_and_query_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let missing = temp_db_path("storage-keyset-missing");
+        let missing_string = missing.to_string_lossy().to_string();
+        assert!(StorageReader::catalog_page_after(&missing_string, None, 1).is_err());
+        assert!(!missing.exists(), "catalog discovery must never create a database");
+        assert!(matches!(
+            StorageReader::catalog_page_after(
+                &missing_string,
+                None,
+                MAX_STORAGE_QUERY_PAGE + 1,
+            ),
+            Err(StorageError::InvalidData {
+                context: "run_catalog.limit",
+                ..
+            })
+        ));
+
+        let invalid = temp_db_path("storage-keyset-invalid");
+        fs::write(&invalid, b"not a ScriptBots database")?;
+        let before = fs::read(&invalid)?;
+        assert!(
+            StorageReader::catalog_page_after(&invalid.to_string_lossy(), None, 1).is_err()
+        );
+        assert_eq!(fs::read(&invalid)?, before, "refused input must stay unchanged");
+
+        let path = temp_db_path("storage-keyset-validated-page");
+        let path_string = path.to_string_lossy().to_string();
+        let older = RunId::new(0x601);
+        let newer = RunId::new(0x602);
+        Storage::create_new_file_for_run(
+            &path_string,
+            unattributed_manifest_at(older, 601),
+        )?
+        .close()?;
+        Storage::append_run(&path_string, unattributed_manifest_at(newer, 602))?.close()?;
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute_with_params(
+            "UPDATE runs SET manifest_digest = 'blake3:tampered' WHERE run_id = ?1",
+            &[sqlite_run_id(older)],
+        )?;
+        connection.close()?;
+
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 1)?[0].run_id,
+            newer
+        );
+        assert!(matches!(
+            StorageReader::catalog_page_after(&path_string, Some((602, newer)), 1),
+            Err(StorageError::InvalidData {
+                context: "runs.manifest_digest",
+                ..
+            })
+        ));
+        #[cfg(unix)]
+        {
+            let alias = temp_db_path("storage-keyset-symlink");
+            std::os::unix::fs::symlink(&path, &alias)?;
+            assert!(matches!(
+                StorageReader::catalog_page_after(&alias.to_string_lossy(), None, 1),
+                Err(StorageError::InvalidData {
+                    context: "storage.recovery_path",
+                    ..
+                })
+            ));
+        }
         Ok(())
     }
 

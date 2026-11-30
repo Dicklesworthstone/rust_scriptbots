@@ -41,8 +41,10 @@ use scriptbots_app::{
     CommandStatusDto, ConfigPatchRequest, ConfigSnapshot, HydrologySnapshot, KnobApplyRequest,
     KnobEntry, KnobKind, KnobUpdate, STORAGE_SIDECAR_SUFFIXES, default_control_rest_base_url,
     narrative_search::{
-        NarrativeAroundQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
-        execute_narrative_around, execute_narrative_search, format_hits_table,
+        MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES, NARRATIVE_RUN_CATALOG_SCHEMA,
+        NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogQuery, NarrativeSearchHitDto,
+        NarrativeSearchQuery, execute_narrative_around, execute_narrative_run_catalog,
+        execute_narrative_search, format_hits_table, validate_run_catalog_query,
     },
 };
 use scriptbots_storage::{
@@ -397,6 +399,21 @@ enum ArtifactSubcommand {
 
 #[derive(Subcommand, Debug)]
 enum NarrativeSubcommand {
+    /// Discover recorded runs before selecting one for historical event queries.
+    Runs {
+        /// Maximum number of runs in this page (1..=32, default 16).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Exact next_cursor returned by the preceding page.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Emit the page and its continuation cursor as structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Query a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Full-text search over narrative events using BM25 ranking.
     Search {
         /// Query string to match against narrative events.
@@ -3380,12 +3397,133 @@ async fn intervene_command(
     .await
 }
 
+async fn narrative_runs(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativeRunCatalogQuery,
+) -> Result<NarrativeRunCatalogDto> {
+    // Refuse invalid bounds/cursors before opening a file or contacting a peer.
+    validate_run_catalog_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-runs".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_run_catalog(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-run catalog worker thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-run catalog thread panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client
+        .get(join_url(base_url, "/api/narrative/runs"))
+        .query(&query);
+    let page: NarrativeRunCatalogDto =
+        data_response_with_limit(request, MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES).await?;
+    if page.schema != NARRATIVE_RUN_CATALOG_SCHEMA {
+        bail!("unsupported recorded-run catalog response schema");
+    }
+    let (limit, _) = validate_run_catalog_query(&query)?;
+    if page.runs.len() > limit {
+        bail!("recorded-run catalog response exceeds the requested page size");
+    }
+    // Fixed-width canonical keys compare in the same order as storage's full-u64
+    // launch time and run ID. Refuse malformed or repeated pages before output.
+    let mut previous_cursor = query.cursor.clone();
+    let mut run_ids = BTreeSet::new();
+    for run in &page.runs {
+        if !run_ids.insert(run.run_id.as_str()) {
+            bail!("recorded-run catalog must contain distinct run identities");
+        }
+        let started = run
+            .started_at_unix_ms
+            .parse::<u64>()
+            .context("recorded-run catalog timestamp must be an unsigned decimal u64")?;
+        if started.to_string() != run.started_at_unix_ms {
+            bail!("recorded-run catalog timestamp must use canonical decimal notation");
+        }
+        let cursor = format!("{started:016x}:{}", run.run_id);
+        validate_run_catalog_query(&NarrativeRunCatalogQuery {
+            limit: None,
+            cursor: Some(cursor.clone()),
+        })?;
+        if previous_cursor
+            .as_ref()
+            .is_some_and(|previous| cursor.as_str() >= previous.as_str())
+        {
+            bail!("recorded-run catalog rows must be unique and strictly descending");
+        }
+        previous_cursor = Some(cursor);
+    }
+    if let Some(next_cursor) = &page.next_cursor {
+        validate_run_catalog_query(&NarrativeRunCatalogQuery {
+            limit: query.limit,
+            cursor: Some(next_cursor.clone()),
+        })?;
+        if page.runs.len() != limit
+            || previous_cursor.as_deref() != Some(next_cursor.as_str())
+        {
+            bail!("recorded-run catalog continuation must match the last row of a full page");
+        }
+    }
+    Ok(page)
+}
+
+fn format_narrative_runs(page: &NarrativeRunCatalogDto) -> String {
+    if page.runs.is_empty() {
+        return "No recorded runs on this page.\n".to_string();
+    }
+    let mut out = format!(
+        "{:<32} {:<16} {:<9} {:<24} {}\n",
+        "RUN ID", "STARTED (UNIX MS)", "DECLARED", "SCENARIO", "EXPERIMENT / VARIANT"
+    );
+    for run in &page.runs {
+        // Stored names are data, so keep terminal control characters escaped.
+        let scenario = run.scenario_id.escape_debug().to_string();
+        let experiment = run.experiment_id.as_deref().unwrap_or("-").escape_debug();
+        let variant = run.variant_id.as_deref().unwrap_or("-").escape_debug();
+        out.push_str(&format!(
+            "{:<32} {:<16} {:<9} {:<24} {} / {}\n",
+            run.run_id.escape_debug(),
+            run.started_at_unix_ms.escape_debug(),
+            run.reproducible_declared,
+            scenario,
+            experiment,
+            variant,
+        ));
+    }
+    out.push_str("DECLARED is the manifest's reproducibility flag, not replay verification.\n");
+    if let Some(cursor) = &page.next_cursor {
+        out.push_str(&format!("Next page: --cursor {}\n", cursor.escape_debug()));
+    }
+    out
+}
+
 async fn narrative_command(
     client: &Client,
     base_url: &str,
     sub: NarrativeSubcommand,
 ) -> Result<()> {
     match sub {
+        NarrativeSubcommand::Runs {
+            limit,
+            cursor,
+            json,
+            db,
+        } => {
+            let page = narrative_runs(
+                client,
+                base_url,
+                db,
+                NarrativeRunCatalogQuery { limit, cursor },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_runs(&page));
+            }
+        }
         NarrativeSubcommand::Search {
             query,
             from_tick,
@@ -3689,6 +3827,270 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    fn narrative_run_page_fixture() -> Value {
+        serde_json::json!({
+            "schema": "scriptbots.narrative-run-catalog.v1",
+            "runs": [{
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "manifest_schema_version": 1,
+                "experiment_id": "study",
+                "variant_id": "control",
+                "scenario_id": "meadow",
+                "scenario_version": 1,
+                "started_at_unix_ms": "41",
+                "reproducible_declared": false
+            }],
+            "next_cursor": null
+        })
+    }
+
+    #[test]
+    fn narrative_run_catalog_cli_keeps_explicit_page_and_database_selection() -> Result<()> {
+        let cursor = "000000000000002a:ffffffffffffffffffffffffffffffff";
+        let parsed = Cli::try_parse_from([
+            "control",
+            "narrative",
+            "runs",
+            "--limit",
+            "32",
+            "--cursor",
+            cursor,
+            "--db",
+            "recorded.sqlite",
+            "--json",
+        ])?;
+        let Command::Narrative {
+            sub: NarrativeSubcommand::Runs { limit, cursor: selected, db, json },
+        } = parsed.command
+        else {
+            panic!("recorded-run catalog command expected");
+        };
+        assert_eq!(limit, Some(32));
+        assert_eq!(selected.as_deref(), Some(cursor));
+        assert_eq!(db.as_deref(), Some(Path::new("recorded.sqlite")));
+        assert!(json);
+        let parsed = Cli::try_parse_from(["control", "narrative", "runs"])?;
+        assert!(matches!(
+            parsed.command,
+            Command::Narrative {
+                sub: NarrativeSubcommand::Runs {
+                    limit: None,
+                    cursor: None,
+                    db: None,
+                    json: false,
+                }
+            }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_refuses_invalid_inputs_before_io() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let client = Client::new();
+        for query in [
+            NarrativeRunCatalogQuery { limit: Some(0), cursor: None },
+            NarrativeRunCatalogQuery { limit: Some(33), cursor: None },
+            NarrativeRunCatalogQuery { limit: Some(1), cursor: Some("not-a-cursor".into()) },
+        ] {
+            for db in [None, Some(PathBuf::from("/not-opened-for-an-invalid-catalog-query"))] {
+                let error = narrative_runs(&client, &base, db, query.clone())
+                    .await
+                    .expect_err("invalid page must refuse before HTTP or file access");
+                assert!(
+                    !format!("{error:#}").contains("worker thread")
+                        && !format!("{error:#}").contains("request failed"),
+                    "{error:#}"
+                );
+            }
+        }
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_http_preserves_cursor_and_response_bounds() -> Result<()> {
+        let client = Client::new();
+        let cursor = "000000000000002a:ffffffffffffffffffffffffffffffff";
+        let expected = narrative_run_page_fixture();
+        let bytes = serde_json::to_vec(&expected)?;
+        let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+        let page = narrative_runs(
+            &client,
+            &base,
+            None,
+            NarrativeRunCatalogQuery { limit: Some(1), cursor: Some(cursor.into()) },
+        )
+        .await?;
+        assert_eq!(serde_json::to_value(page)?, expected);
+        let request = worker.join().expect("run catalog wire peer")?;
+        let target = request.split_whitespace().nth(1).expect("HTTP target");
+        let url = reqwest::Url::parse(&format!("{base}{target}"))?;
+        assert_eq!(url.path(), "/api/narrative/runs");
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("limit").map(String::as_str), Some("1"));
+        assert_eq!(query.get("cursor").map(String::as_str), Some(cursor));
+
+        let (base, worker) = data_wire_peer(
+            "200 OK",
+            b"{}".to_vec(),
+            Some(MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES + 1),
+        );
+        let error = narrative_runs(
+            &client,
+            &base,
+            None,
+            NarrativeRunCatalogQuery { limit: None, cursor: None },
+        )
+        .await
+        .expect_err("catalog client must enforce its smaller byte cap");
+        assert!(format!("{error:#}").contains("65536-byte client limit"));
+        worker.join().expect("oversized catalog wire peer")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_client_rejects_wrong_schema_and_page_shape() -> Result<()> {
+        let client = Client::new();
+        for mutation in [
+            "schema",
+            "rows",
+            "cursor",
+            "zero_id",
+            "uppercase_id",
+            "terminal_id",
+            "timestamp",
+            "overflow",
+            "continuation",
+        ] {
+            let mut body = narrative_run_page_fixture();
+            match mutation {
+                "schema" => body["schema"] = serde_json::json!("unsupported"),
+                "rows" => body["runs"] = serde_json::json!([body["runs"][0], body["runs"][0]]),
+                "cursor" => body["next_cursor"] = serde_json::json!("not-a-cursor"),
+                "zero_id" => {
+                    body["runs"][0]["run_id"] =
+                        serde_json::json!("00000000000000000000000000000000");
+                }
+                "uppercase_id" => {
+                    body["runs"][0]["run_id"] =
+                        serde_json::json!("0123456789ABCDEF0123456789ABCDEF");
+                }
+                "terminal_id" => {
+                    body["runs"][0]["run_id"] = serde_json::json!("\u{1b}[31m");
+                }
+                "timestamp" => body["runs"][0]["started_at_unix_ms"] = serde_json::json!("041"),
+                "overflow" => {
+                    body["runs"][0]["started_at_unix_ms"] =
+                        serde_json::json!("18446744073709551616");
+                }
+                "continuation" => {
+                    body["next_cursor"] = serde_json::json!(
+                        "0000000000000028:0123456789abcdef0123456789abcdef"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&body)?;
+            let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+            assert!(
+                narrative_runs(
+                    &client,
+                    &base,
+                    None,
+                    NarrativeRunCatalogQuery { limit: Some(1), cursor: None },
+                )
+                .await
+                .is_err(),
+                "invalid catalog {mutation} must not be displayed as a valid page"
+            );
+            worker.join().expect("invalid catalog wire peer")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_client_refuses_repeated_or_reordered_pages() -> Result<()> {
+        let client = Client::new();
+        for mutation in [
+            "duplicate",
+            "same_id_different_time",
+            "ascending",
+            "before_cursor",
+            "short_continuation",
+        ] {
+            let mut body = narrative_run_page_fixture();
+            let mut query = NarrativeRunCatalogQuery {
+                limit: Some(2),
+                cursor: None,
+            };
+            match mutation {
+                "duplicate" => {
+                    body["runs"] = serde_json::json!([body["runs"][0], body["runs"][0]]);
+                }
+                "same_id_different_time" => {
+                    let first = body["runs"][0].clone();
+                    let mut earlier = first.clone();
+                    earlier["started_at_unix_ms"] = serde_json::json!("40");
+                    body["runs"] = serde_json::json!([first, earlier]);
+                }
+                "ascending" => {
+                    let first = body["runs"][0].clone();
+                    let mut later = first.clone();
+                    later["started_at_unix_ms"] = serde_json::json!("42");
+                    body["runs"] = serde_json::json!([first, later]);
+                }
+                "before_cursor" => {
+                    query.cursor = Some(
+                        "0000000000000029:0123456789abcdef0123456789abcdef".into(),
+                    );
+                }
+                "short_continuation" => {
+                    body["next_cursor"] = serde_json::json!(
+                        "0000000000000029:0123456789abcdef0123456789abcdef"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&body)?;
+            let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+            assert!(
+                narrative_runs(&client, &base, None, query).await.is_err(),
+                "invalid catalog {mutation} must not be displayed as a valid page"
+            );
+            worker.join().expect("catalog ordering wire peer")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrative_run_catalog_table_preserves_ids_and_escapes_stored_names() -> Result<()> {
+        let mut body = narrative_run_page_fixture();
+        body["runs"][0]["scenario_id"] = serde_json::json!("meadow\n\u{1b}[31m");
+        body["next_cursor"] = serde_json::json!(
+            "0000000000000029:0123456789abcdef0123456789abcdef"
+        );
+        let page: NarrativeRunCatalogDto = serde_json::from_value(body)?;
+        let table = format_narrative_runs(&page);
+        assert!(table.contains("0123456789abcdef0123456789abcdef"));
+        assert!(table.contains("meadow\\n"));
+        assert!(!table.contains('\u{1b}'));
+        assert!(table.contains("not replay verification"));
+        assert!(table.contains("Next page: --cursor 0000000000000029:"));
+
+        let mut direct = page;
+        direct.runs[0].run_id = "\u{1b}[31m".into();
+        direct.runs[0].started_at_unix_ms = "\u{1b}[32m".into();
+        direct.next_cursor = Some("\u{1b}[33m".into());
+        assert!(!format_narrative_runs(&direct).contains('\u{1b}'));
+        Ok(())
+    }
+
     #[test]
     fn narrative_cli_accepts_island_selection_and_rejects_out_of_range_ids() {
         for (operation, argument) in [("search", "population"), ("around", "10")] {
@@ -3708,6 +4110,7 @@ mod tests {
                 let island_id = match sub {
                     NarrativeSubcommand::Search { island_id, .. }
                     | NarrativeSubcommand::Around { island_id, .. } => island_id,
+                    NarrativeSubcommand::Runs { .. } => panic!("event query expected"),
                 };
                 assert_eq!(island_id, expected);
             }

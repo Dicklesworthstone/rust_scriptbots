@@ -5617,6 +5617,7 @@ impl ControlHandle {
                 "artifacts_storage".into(),
                 "map_generation".into(),
                 "narrative_search".into(),
+                "narrative_run_catalog".into(),
             ],
         }
     }
@@ -5656,6 +5657,7 @@ impl ControlHandle {
                 "/api/v1/artifacts".into(),
                 "/api/v1/artifacts/{artifact_id}".into(),
                 "/api/v1/artifacts/{artifact_id}/download".into(),
+                "/api/narrative/runs".into(),
             ],
             mcp_tools: vec![
                 "list_presets".into(),
@@ -5676,6 +5678,7 @@ impl ControlHandle {
                 "intervene".into(),
                 "narrative_search".into(),
                 "narrative_around".into(),
+                "narrative_runs".into(),
                 "get_version".into(),
                 "get_schema".into(),
                 "experiment_create".into(),
@@ -5726,6 +5729,8 @@ impl ControlHandle {
                 "PaginatedArtifactsResponse".into(),
                 "CommandStatusDto".into(),
                 "SimulationStatusDto".into(),
+                "NarrativeRunCatalogDto".into(),
+                "NarrativeRunCatalogEntryDto".into(),
             ],
         }
     }
@@ -9035,6 +9040,19 @@ impl ControlHandle {
             }
         }
         Ok(events)
+    }
+
+    /// Discover stored run identities without borrowing live-world history.
+    ///
+    /// Transports execute this metadata read on the bounded data work lane.
+    pub fn narrative_runs(
+        &self,
+        query: crate::narrative_search::NarrativeRunCatalogQuery,
+    ) -> Result<crate::narrative_search::NarrativeRunCatalogDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_run_catalog(
+            self.database_path.as_deref(),
+            query,
+        )?)
     }
 
     /// Search narrative events using FrankenSQLite FTS5 full-text index with in-memory fallback.

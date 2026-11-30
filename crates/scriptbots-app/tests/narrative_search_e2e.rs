@@ -21,8 +21,9 @@ use scriptbots_app::{
     host_thread::HostThread,
     narrative_search::{
         MAX_NARRATIVE_PAGE_LIMIT, MAX_NARRATIVE_QUERY_BYTES, NarrativeAroundQuery,
-        NarrativeSearchError, NarrativeSearchHitDto, NarrativeSearchQuery,
-        execute_narrative_around, execute_narrative_search, format_hits_table,
+        NarrativeRunCatalogDto, NarrativeRunCatalogQuery, NarrativeSearchError,
+        NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
+        execute_narrative_run_catalog, execute_narrative_search, format_hits_table,
     },
 };
 use scriptbots_core::{
@@ -1080,6 +1081,180 @@ fn assert_refused_narrative_surfaces(
             serde_json::from_slice::<Vec<NarrativeSearchHitDto>>(&output.stdout).is_err(),
             "a refused CLI selection must not print success rows"
         );
+    }
+}
+
+fn catalog_page_across_all_surfaces(
+    fixture: &NarrativeFixture,
+    cursor: Option<&str>,
+) -> NarrativeRunCatalogDto {
+    let query = NarrativeRunCatalogQuery {
+        limit: Some(1),
+        cursor: cursor.map(str::to_owned),
+    };
+    let direct = execute_narrative_run_catalog(Some(&fixture.db_path), query)
+        .expect("discover runs without a preselected run identity");
+    let expected = serde_json::to_value(&direct).expect("catalog JSON");
+    let mut path = "/api/narrative/runs?limit=1".to_string();
+    if let Some(cursor) = cursor {
+        path.push_str("&cursor=");
+        path.push_str(cursor);
+    }
+    let (status, body) = http_request(fixture.rest_addr, "GET", &path, &[], None)
+        .expect("REST run discovery");
+    assert_eq!(status, 200, "catalog request failed: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("REST catalog page"),
+        expected,
+        "REST must expose the same manifest metadata and exact continuation"
+    );
+
+    let mut arguments = serde_json::json!({"limit": 1});
+    if let Some(cursor) = cursor {
+        arguments["cursor"] = serde_json::json!(cursor);
+    }
+    let (status, response) = mcp_json_rpc(
+        fixture.mcp_addr,
+        Some(if cursor.is_some() { 502 } else { 501 }),
+        "tools/call",
+        Some(serde_json::json!({"name": "narrative_runs", "arguments": arguments})),
+    )
+    .expect("MCP run discovery");
+    assert_eq!(status, 200);
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("MCP catalog request failed: {response}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("MCP catalog page"),
+        expected
+    );
+
+    for local in [true, false] {
+        let mut command = control_cli_cmd();
+        if !local {
+            command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+        }
+        command.args(["narrative", "runs", "--limit", "1", "--json"]);
+        if local {
+            command.arg("--db").arg(&fixture.db_path);
+        }
+        if let Some(cursor) = cursor {
+            command.args(["--cursor", cursor]);
+        }
+        let output = command.output().expect("CLI run discovery");
+        assert!(
+            output.status.success(),
+            "CLI local={local} catalog failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).expect("CLI catalog page"),
+            expected,
+            "CLI local={local} must preserve the exact stored-run page"
+        );
+    }
+    direct
+}
+
+#[test]
+#[serial]
+fn recorded_run_discovery_pages_feed_isolated_search_across_all_surfaces() {
+    let fixture = setup_narrative_fixture();
+    let (first, second) = append_second_narrative_run(&fixture);
+    let page_one = catalog_page_across_all_surfaces(&fixture, None);
+    assert_eq!(page_one.schema, "scriptbots.narrative-run-catalog.v1");
+    assert_eq!(page_one.runs.len(), 1);
+    let cursor = page_one.next_cursor.as_deref().expect("another retained run exists");
+    let page_two = catalog_page_across_all_surfaces(&fixture, Some(cursor));
+    assert_eq!(page_two.runs.len(), 1);
+    assert!(page_two.next_cursor.is_none(), "the second page is complete");
+    assert_ne!(page_one.runs[0].run_id, page_two.runs[0].run_id);
+    let discovered: std::collections::BTreeSet<_> = [
+        page_one.runs[0].run_id.clone(),
+        page_two.runs[0].run_id.clone(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        discovered,
+        [first.to_string(), second.to_string()].into_iter().collect()
+    );
+
+    for page in [page_one, page_two] {
+        let run_id: RunId = page.runs[0].run_id.parse().expect("canonical discovered run");
+        let (text, severity) = if run_id == first {
+            ("Catastrophic population crash: colony dwindled rapidly", 0.8)
+        } else {
+            ("Population crash isolated to second-run violet", 0.25)
+        };
+        assert_selected_narrative_surfaces(&fixture, true, run_id, text, severity);
+    }
+    // Discovery is not implicit selection: the original ambiguity refusal remains.
+    assert_refused_narrative_surfaces(&fixture, true, None, 500, "multiple runs");
+}
+
+#[test]
+#[serial]
+fn recorded_run_discovery_refuses_invalid_bounds_across_all_surfaces() {
+    let fixture = setup_narrative_fixture();
+    for (request_id, limit, cursor) in [
+        (601, 0, None),
+        (602, 33, None),
+        (603, 1, Some("not-a-cursor")),
+    ] {
+        assert!(
+            execute_narrative_run_catalog(
+                Some(&fixture.db_path),
+                NarrativeRunCatalogQuery {
+                    limit: Some(limit),
+                    cursor: cursor.map(str::to_owned),
+                },
+            )
+            .is_err()
+        );
+        let mut path = format!("/api/narrative/runs?limit={limit}");
+        let mut arguments = serde_json::json!({"limit": limit});
+        if let Some(cursor) = cursor {
+            path.push_str("&cursor=");
+            path.push_str(cursor);
+            arguments["cursor"] = serde_json::json!(cursor);
+        }
+        let (status, body) = http_request(fixture.rest_addr, "GET", &path, &[], None)
+            .expect("REST catalog refusal");
+        assert_eq!(status, 400, "invalid page must be a client error: {body}");
+        let (status, response) = mcp_json_rpc(
+            fixture.mcp_addr,
+            Some(request_id),
+            "tools/call",
+            Some(serde_json::json!({"name": "narrative_runs", "arguments": arguments})),
+        )
+        .expect("MCP catalog refusal");
+        assert_eq!(status, 200);
+        assert!(
+            response["result"]["isError"] == true
+                || response["result"]["is_error"] == true
+                || !response["error"].is_null(),
+            "MCP invalid page must refuse: {response}"
+        );
+        for local in [true, false] {
+            let mut command = control_cli_cmd();
+            if !local {
+                command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+            }
+            command.args(["narrative", "runs", "--json", "--limit", &limit.to_string()]);
+            if local {
+                command.arg("--db").arg(&fixture.db_path);
+            }
+            if let Some(cursor) = cursor {
+                command.args(["--cursor", cursor]);
+            }
+            let output = command.output().expect("CLI catalog refusal");
+            assert!(!output.status.success(), "invalid CLI page must refuse");
+            assert!(
+                serde_json::from_slice::<NarrativeRunCatalogDto>(&output.stdout).is_err(),
+                "a refused page must not print a successful catalog"
+            );
+        }
     }
 }
 

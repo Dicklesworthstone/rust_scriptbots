@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use scriptbots_core::{narrative::EventRecord, rng_domains::IslandId};
-use scriptbots_storage::{NarrativeHit, RunId, StorageError, StorageReader};
+use scriptbots_storage::{NarrativeHit, RunCatalogEntry, RunId, StorageError, StorageReader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::{IntoParams, ToSchema};
@@ -21,6 +21,78 @@ pub const DEFAULT_NARRATIVE_PAGE_LIMIT: usize = 32;
 pub const MAX_NARRATIVE_AROUND_WINDOW: u64 = 10_000;
 /// Default chronological half-window size when unspecified.
 pub const DEFAULT_NARRATIVE_AROUND_WINDOW: u64 = 100;
+
+/// Wire contract for discovery of stored run identities.
+pub const NARRATIVE_RUN_CATALOG_SCHEMA: &str = "scriptbots.narrative-run-catalog.v1";
+/// Maximum number of validated run identities returned by one request.
+pub const MAX_NARRATIVE_RUN_CATALOG_LIMIT: usize = 32;
+/// Default number of validated run identities returned by one request.
+pub const DEFAULT_NARRATIVE_RUN_CATALOG_LIMIT: usize = 16;
+/// Maximum serialized size of a complete catalog page, including escaped metadata.
+pub const MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES: usize = 65_536;
+
+/// Discover runs before selecting one for historical narrative investigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoParams)]
+#[serde(deny_unknown_fields)]
+pub struct NarrativeRunCatalogQuery {
+    /// Page size from 1 through 32, default 16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Exclusive descending key: 16 lowercase hex timestamp digits, ':', then run ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// Validated stored manifest metadata, without a completion or durability claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NarrativeRunCatalogEntryDto {
+    /// Canonical nonzero stored identity, as 32 lowercase hexadecimal characters.
+    pub run_id: String,
+    /// Version of the validated manifest representation stored for this run.
+    pub manifest_schema_version: u16,
+    /// Experiment identity declared by the stored manifest, when present.
+    pub experiment_id: Option<String>,
+    /// Experiment variant declared by the stored manifest, when present.
+    pub variant_id: Option<String>,
+    /// Scenario identity declared by the stored manifest.
+    pub scenario_id: String,
+    /// Scenario version declared by the stored manifest.
+    pub scenario_version: u16,
+    /// Exact unsigned decimal metadata; represented as text to avoid browser rounding.
+    pub started_at_unix_ms: String,
+    /// What the stored manifest declares, not a new independent reproduction check.
+    pub reproducible_declared: bool,
+}
+
+impl From<RunCatalogEntry> for NarrativeRunCatalogEntryDto {
+    fn from(entry: RunCatalogEntry) -> Self {
+        Self {
+            run_id: entry.run_id.to_string(),
+            manifest_schema_version: entry.manifest_schema_version,
+            experiment_id: entry.experiment_id,
+            variant_id: entry.variant_id,
+            scenario_id: entry.scenario_id,
+            scenario_version: entry.scenario_version,
+            started_at_unix_ms: entry.started_at_unix_ms.to_string(),
+            reproducible_declared: entry.reproducible,
+        }
+    }
+}
+
+/// A result-bounded observation of the attached database's validated run catalog.
+///
+/// Rows are newest launch first, with descending run ID resolving equal timestamps.
+/// Each request observes storage independently; this is not a frozen whole-catalog
+/// snapshot, and presence does not assert narrative events or completed science.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NarrativeRunCatalogDto {
+    /// Wire contract identifier for this catalog representation.
+    pub schema: String,
+    /// Validated manifest metadata in descending launch-time and run-ID order.
+    pub runs: Vec<NarrativeRunCatalogEntryDto>,
+    /// Present only after storage observed another row beyond the returned page.
+    pub next_cursor: Option<String>,
+}
 
 /// Input parameters for a full-text narrative search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoParams)]
@@ -138,6 +210,18 @@ pub enum NarrativeSearchError {
     #[error("run_id must be exactly 32 lowercase hexadecimal characters")]
     InvalidRunId,
 
+    #[error("run catalog limit {limit} must be between 1 and {max}")]
+    InvalidCatalogLimit { limit: usize, max: usize },
+
+    #[error("run catalog cursor must be 16 lowercase hex timestamp digits, ':', and a nonzero 32-digit lowercase hex run ID")]
+    InvalidCatalogCursor,
+
+    #[error("run catalog response is {bytes} bytes, exceeding {max}; request a smaller limit")]
+    CatalogResponseTooLarge { bytes: usize, max: usize },
+
+    #[error("unable to encode run catalog response: {0}")]
+    CatalogEncoding(String),
+
     #[error("storage unavailable for narrative search: {0}")]
     StorageUnavailable(String),
 
@@ -153,6 +237,98 @@ fn parse_selected_run(value: Option<&str>) -> Result<Option<RunId>, NarrativeSea
         .map(str::parse)
         .transpose()
         .map_err(|_| NarrativeSearchError::InvalidRunId)
+}
+
+/// Validate the run catalog request before opening a file or starting network work.
+pub fn validate_run_catalog_query(
+    query: &NarrativeRunCatalogQuery,
+) -> Result<(usize, Option<(u64, RunId)>), NarrativeSearchError> {
+    let limit = query.limit.unwrap_or(DEFAULT_NARRATIVE_RUN_CATALOG_LIMIT);
+    if !(1..=MAX_NARRATIVE_RUN_CATALOG_LIMIT).contains(&limit) {
+        return Err(NarrativeSearchError::InvalidCatalogLimit {
+            limit,
+            max: MAX_NARRATIVE_RUN_CATALOG_LIMIT,
+        });
+    }
+    let before = query
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            let bytes = cursor.as_bytes();
+            if bytes.len() != 49
+                || bytes[16] != b':'
+                || !bytes[..16]
+                    .iter()
+                    .chain(bytes[17..].iter())
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            {
+                return Err(NarrativeSearchError::InvalidCatalogCursor);
+            }
+            let started_at = u64::from_str_radix(&cursor[..16], 16)
+                .map_err(|_| NarrativeSearchError::InvalidCatalogCursor)?;
+            let run_id = cursor[17..]
+                .parse::<RunId>()
+                .map_err(|_| NarrativeSearchError::InvalidCatalogCursor)?;
+            if run_id.get() == 0 {
+                return Err(NarrativeSearchError::InvalidCatalogCursor);
+            }
+            Ok((started_at, run_id))
+        })
+        .transpose()?;
+    Ok((limit, before))
+}
+
+fn run_catalog_cursor(entry: &RunCatalogEntry) -> String {
+    format!("{:016x}:{}", entry.started_at_unix_ms, entry.run_id)
+}
+
+fn run_catalog_response(
+    mut entries: Vec<RunCatalogEntry>,
+    limit: usize,
+) -> Result<NarrativeRunCatalogDto, NarrativeSearchError> {
+    let next_cursor = if entries.len() > limit {
+        entries.truncate(limit);
+        entries.last().map(run_catalog_cursor)
+    } else {
+        None
+    };
+    let page = NarrativeRunCatalogDto {
+        schema: NARRATIVE_RUN_CATALOG_SCHEMA.to_owned(),
+        runs: entries.into_iter().map(NarrativeRunCatalogEntryDto::from).collect(),
+        next_cursor,
+    };
+    let bytes = serde_json::to_vec(&page)
+        .map_err(|error| NarrativeSearchError::CatalogEncoding(error.to_string()))?;
+    if bytes.len() > MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES {
+        return Err(NarrativeSearchError::CatalogResponseTooLarge {
+            bytes: bytes.len(),
+            max: MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES,
+        });
+    }
+    Ok(page)
+}
+
+/// Discover explicit stored run identities without selecting a live-world fallback.
+///
+/// This read-only metadata operation does not advance a world, acquire host
+/// ownership or qualify a run as finished. Call it on the existing bounded data
+/// work lane. The page and encoded-response caps do not impose a database deadline.
+pub fn execute_narrative_run_catalog(
+    database_path: Option<&Path>,
+    query: NarrativeRunCatalogQuery,
+) -> Result<NarrativeRunCatalogDto, NarrativeSearchError> {
+    let (limit, before) = validate_run_catalog_query(&query)?;
+    let path = database_path.filter(|path| path.is_file()).ok_or_else(|| {
+        NarrativeSearchError::StorageUnavailable(
+            "run discovery requires an accessible database file; live snapshots cannot identify retained runs"
+                .to_owned(),
+        )
+    })?;
+    let path = path.to_str().ok_or_else(|| {
+        NarrativeSearchError::StorageUnavailable("database path is not valid UTF-8".to_owned())
+    })?;
+    let entries = StorageReader::catalog_page_after(path, before, limit + 1)?;
+    run_catalog_response(entries, limit)
 }
 
 /// Validate search query parameters before hitting storage.
@@ -392,6 +568,128 @@ mod tests {
     use super::*;
     use scriptbots_core::Tick;
     use scriptbots_core::narrative::EventKind;
+
+    fn catalog_entry(run: u128, started_at_unix_ms: u64) -> RunCatalogEntry {
+        RunCatalogEntry {
+            run_id: RunId::new(run),
+            manifest_schema_version: 3,
+            experiment_id: Some("pressure-study".to_owned()),
+            variant_id: Some("baseline".to_owned()),
+            scenario_id: "meadow".to_owned(),
+            scenario_version: 1,
+            started_at_unix_ms,
+            reproducible: false,
+        }
+    }
+
+    #[test]
+    fn run_catalog_validates_limits_and_exact_cursor_before_storage() {
+        assert_eq!(
+            validate_run_catalog_query(&NarrativeRunCatalogQuery::default()).unwrap(),
+            (DEFAULT_NARRATIVE_RUN_CATALOG_LIMIT, None)
+        );
+        for limit in [0, MAX_NARRATIVE_RUN_CATALOG_LIMIT + 1, usize::MAX] {
+            assert!(matches!(
+                execute_narrative_run_catalog(
+                    None,
+                    NarrativeRunCatalogQuery { limit: Some(limit), cursor: None }
+                ),
+                Err(NarrativeSearchError::InvalidCatalogLimit { .. })
+            ));
+        }
+        let entry = catalog_entry(u128::MAX, u64::MAX);
+        let cursor = run_catalog_cursor(&entry);
+        assert_eq!(cursor, "ffffffffffffffff:ffffffffffffffffffffffffffffffff");
+        assert_eq!(
+            validate_run_catalog_query(&NarrativeRunCatalogQuery {
+                limit: Some(MAX_NARRATIVE_RUN_CATALOG_LIMIT),
+                cursor: Some(cursor),
+            }).unwrap(),
+            (MAX_NARRATIVE_RUN_CATALOG_LIMIT, Some((u64::MAX, entry.run_id)))
+        );
+        for cursor in [
+            "",
+            "0:00000000000000000000000000000001",
+            "0000000000000000:00000000000000000000000000000000",
+            "0000000000000000:0000000000000000000000000000000A",
+            "FFFFFFFFFFFFFFFF:00000000000000000000000000000001",
+            "0000000000000000/00000000000000000000000000000001",
+            "0000000000000000:00000000000000000000000000000001 ",
+            "000000000000000é:00000000000000000000000000000001",
+            "00000000000000é:00000000000000000000000000000001",
+        ] {
+            assert!(matches!(
+                execute_narrative_run_catalog(
+                    None,
+                    NarrativeRunCatalogQuery { limit: Some(1), cursor: Some(cursor.to_owned()) }
+                ),
+                Err(NarrativeSearchError::InvalidCatalogCursor)
+            ), "{cursor:?}");
+        }
+        assert!(serde_json::from_value::<NarrativeRunCatalogQuery>(
+            serde_json::json!({"offset": 0})
+        ).is_err(), "unknown paging semantics must not silently select page one");
+        assert!(matches!(
+            execute_narrative_run_catalog(None, NarrativeRunCatalogQuery::default()),
+            Err(NarrativeSearchError::StorageUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn run_catalog_response_keeps_exact_metadata_and_only_observed_continuations() {
+        let newest = catalog_entry(3, u64::MAX);
+        let same_time = catalog_entry(2, u64::MAX);
+        let oldest = catalog_entry(1, 0);
+        let page = run_catalog_response(
+            vec![newest.clone(), same_time.clone(), oldest.clone()],
+            2,
+        ).unwrap();
+        assert_eq!(page.schema, NARRATIVE_RUN_CATALOG_SCHEMA);
+        assert_eq!(page.runs.len(), 2);
+        assert_eq!(page.runs[0].run_id, newest.run_id.to_string());
+        assert_eq!(page.runs[1].run_id, same_time.run_id.to_string());
+        assert_eq!(page.runs[0].started_at_unix_ms, u64::MAX.to_string());
+        assert_eq!(page.runs[0].scenario_id, newest.scenario_id);
+        assert_eq!(page.runs[0].experiment_id, newest.experiment_id);
+        assert_eq!(page.runs[0].variant_id, newest.variant_id);
+        assert!(!page.runs[0].reproducible_declared);
+        assert_eq!(page.next_cursor, Some(run_catalog_cursor(&same_time)));
+        let json = serde_json::to_value(&page).unwrap();
+        assert!(json["runs"][0]["started_at_unix_ms"].is_string());
+        assert!(json["runs"][0].get("finished").is_none());
+        assert!(json["runs"][0].get("durable").is_none());
+
+        let exact = run_catalog_response(vec![newest, same_time], 2).unwrap();
+        assert_eq!(exact.next_cursor, None, "a full page alone does not prove another row");
+        let last = run_catalog_response(vec![oldest], 2).unwrap();
+        assert_eq!(last.runs[0].started_at_unix_ms, "0");
+        assert_eq!(last.next_cursor, None);
+        let empty = run_catalog_response(Vec::new(), 2).unwrap();
+        assert!(empty.runs.is_empty());
+        assert_eq!(empty.next_cursor, None);
+    }
+
+    #[test]
+    fn run_catalog_bounds_encoded_metadata_without_truncating_a_page() {
+        let mut entries = (1..=MAX_NARRATIVE_RUN_CATALOG_LIMIT)
+            .rev()
+            .map(|id| catalog_entry(id as u128, 1))
+            .collect::<Vec<_>>();
+        assert!(run_catalog_response(entries.clone(), entries.len()).is_ok());
+        // All labels are individually within storage's byte bound. Escaping is
+        // part of the actual transport size, so row count alone is insufficient.
+        for entry in &mut entries {
+            entry.scenario_id = "\"".repeat(512);
+            entry.experiment_id = Some("\\".repeat(512));
+            entry.variant_id = Some("\"".repeat(512));
+        }
+        assert!(matches!(
+            run_catalog_response(entries.clone(), entries.len()),
+            Err(NarrativeSearchError::CatalogResponseTooLarge { bytes, max })
+                if bytes > max && max == MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES
+        ));
+        assert!(run_catalog_response(entries, 1).is_ok());
+    }
 
     #[test]
     fn test_validate_search_query_empty_and_whitespace() {

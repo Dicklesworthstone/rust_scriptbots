@@ -55,7 +55,10 @@ use crate::control::{
     StepBatchEntryDto, StepBatchPhase, StepBatchSubmissionState, parse_intervention_command,
     parse_map_artifact,
 };
-use crate::narrative_search::{NarrativeAroundQuery, NarrativeSearchHitDto, NarrativeSearchQuery};
+use crate::narrative_search::{
+    NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
+    NarrativeRunCatalogQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
+};
 use crate::{ScenarioIdentityV0, ScenarioInterventionV1};
 use scriptbots_core::{
     AgentDebugInfo, AgentDebugQuery, AgentDebugSort, ConfigAuditEntry, Position, SelectionUpdate,
@@ -1720,6 +1723,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_events_tail,
         get_narrative_search,
         get_narrative_around,
+        get_narrative_runs,
         get_scoreboard,
         get_agents_debug,
         get_agent_inspection,
@@ -1796,6 +1800,8 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             TerminalScreenshotFormat,
             EventEntry,
             NarrativeSearchHitDto,
+            NarrativeRunCatalogDto,
+            NarrativeRunCatalogEntryDto,
             EventKind,
             DietClassDto,
             SelectionStateDto,
@@ -1997,6 +2003,12 @@ impl From<ControlError> for AppError {
                 }
                 crate::narrative_search::NarrativeSearchError::Storage(err) => {
                     Self::internal(err.to_string())
+                }
+                error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
+                    Self::service_unavailable(error.to_string())
+                }
+                crate::narrative_search::NarrativeSearchError::CatalogEncoding(message) => {
+                    Self::internal(message)
                 }
                 other => Self::bad_request(other.to_string()),
             },
@@ -3602,6 +3614,29 @@ async fn get_events_tail(
     })
     .await?;
     Ok(Json(events))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/narrative/runs",
+    tag = "control",
+    params(NarrativeRunCatalogQuery),
+    responses(
+        (status = 200, body = NarrativeRunCatalogDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_runs(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativeRunCatalogQuery>,
+) -> Result<Json<NarrativeRunCatalogDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_runs(query)
+    })
+    .await?;
+    Ok(Json(page))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -5801,6 +5836,7 @@ fn prepare_rest_server(
             "/api/v1/checkpoints/branches/{branch_id}/cancel",
             post(post_v1_checkpoint_branch_cancel),
         )
+        .route("/api/narrative/runs", get(get_narrative_runs))
         .route("/api/narrative/search", get(get_narrative_search))
         .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/v1/owner/status", get(get_v1_owner_status))
@@ -6292,6 +6328,31 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             "additionalProperties": false
         }),
         ControlToolKind::Intervene,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "narrative_runs",
+        "Discover validated stored run IDs for historical narrative queries; metadata alone does not establish events, completion or durability",
+        json!({
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_RUN_CATALOG_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_RUN_CATALOG_LIMIT
+                },
+                "cursor": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{16}:[0-9a-f]{32}$",
+                    "description": "Exclusive descending timestamp/run-ID key returned as next_cursor by the previous page"
+                }
+            },
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativeRuns,
         handle.clone(),
     );
 
@@ -7129,6 +7190,7 @@ enum ControlToolKind {
     Intervene,
     NarrativeSearch,
     NarrativeAround,
+    NarrativeRuns,
     GetVersion,
     GetSchema,
     ExperimentCreate,
@@ -7175,6 +7237,7 @@ impl ControlToolKind {
             "intervene" => Self::Intervene,
             "narrative_search" => Self::NarrativeSearch,
             "narrative_around" => Self::NarrativeAround,
+            "narrative_runs" => Self::NarrativeRuns,
             "get_version" => Self::GetVersion,
             "get_schema" => Self::GetSchema,
             "experiment_create" => Self::ExperimentCreate,
@@ -7226,6 +7289,7 @@ impl ControlToolKind {
             | Self::MapApply
             | Self::NarrativeSearch
             | Self::NarrativeAround
+            | Self::NarrativeRuns
             | Self::ExperimentCreate
             | Self::ExperimentList
             | Self::ExperimentStatus
@@ -7296,6 +7360,7 @@ impl ToolHandler for ControlTool {
                 | ControlToolKind::CheckpointBranchList
                 | ControlToolKind::CheckpointBranchStatus
                 | ControlToolKind::CheckpointBranchCancel
+                | ControlToolKind::NarrativeRuns
         ) && !arguments.is_object()
         {
             return Err(McpError::new(
@@ -7599,6 +7664,18 @@ impl ToolHandler for ControlTool {
                 let handle = self.handle.clone();
                 let status = run_control_mcp_sync(move || handle.intervene(cmd, id_key))?;
                 make_tool_result(status)
+            }
+            ControlToolKind::NarrativeRuns => {
+                let query: NarrativeRunCatalogQuery = serde_json::from_value(Value::Object(arguments))
+                    .map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_runs parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_runs(query))?;
+                make_tool_result(page)
             }
             ControlToolKind::NarrativeSearch => {
                 let query: NarrativeSearchQuery = serde_json::from_value(Value::Object(arguments))
@@ -8016,6 +8093,12 @@ fn map_control_error(err: ControlError) -> McpError {
             }
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
+            }
+            error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
+                McpError::new(McpErrorCode::ToolExecutionError, error.to_string())
+            }
+            crate::narrative_search::NarrativeSearchError::CatalogEncoding(message) => {
+                McpError::new(McpErrorCode::InternalError, message)
             }
             other => McpError::new(McpErrorCode::InvalidParams, other.to_string()),
         },
@@ -9241,6 +9324,7 @@ mod tests {
                 reqwest::Method::GET,
                 "/api/v1/checkpoints/branches/missing/artifacts",
             ),
+            (reqwest::Method::GET, "/api/narrative/runs"),
             (reqwest::Method::GET, "/api/narrative/search?q=population"),
             (reqwest::Method::GET, "/api/narrative/around/42?window=0"),
             (reqwest::Method::GET, "/api/v1/artifacts"),
@@ -11837,6 +11921,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn narrative_runs_mcp_rejects_malformed_arguments_before_storage_access() {
+        let (handle, _host) = handle();
+        let tool = ControlTool {
+            handle,
+            kind: ControlToolKind::NarrativeRuns,
+            name: "narrative_runs".into(),
+            description: "Discover stored runs".into(),
+            schema: json!({"type": "object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        for arguments in [
+            json!(null),
+            json!([]),
+            json!(false),
+            json!({"limit": 0}),
+            json!({"limit": 33}),
+            json!({"limit": "16"}),
+            json!({"cursor": "invalid"}),
+            json!({"offset": 0}),
+        ] {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(
+                !error.message.contains("storage unavailable"),
+                "{arguments}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn experiment_run_artifacts_mcp_rejects_malformed_arguments_before_catalog_access() {
         let root = tempfile::tempdir().unwrap();
         let (handle, _host) = handle();
@@ -14413,6 +14533,22 @@ mod tests {
                 .version()
                 .capabilities
                 .iter()
+                .any(|name| name == "narrative_run_catalog")
+        );
+        assert!(
+            discovery
+                .routes
+                .iter()
+                .any(|route| route == "/api/narrative/runs")
+        );
+        for schema in ["NarrativeRunCatalogDto", "NarrativeRunCatalogEntryDto"] {
+            assert!(discovery.schemas.iter().any(|name| name == schema));
+        }
+        assert!(
+            control
+                .version()
+                .capabilities
+                .iter()
                 .any(|name| name == "experiment_run_artifacts")
         );
         assert!(
@@ -14449,6 +14585,7 @@ mod tests {
             "map_apply",
             "narrative_search",
             "narrative_around",
+            "narrative_runs",
             "get_version",
             "get_schema",
             "experiment_create",
