@@ -6048,6 +6048,45 @@ pub struct RunEventCursorV1 {
     pub event_digest: String,
 }
 
+/// Optional selection applied before navigation and row limits on a saved timeline.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventSelection {
+    /// First included tick, or the start of the run.
+    pub from_tick: Option<u64>,
+    /// First excluded tick, or the end of the run.
+    pub to_tick: Option<u64>,
+    /// Source island, or all islands in the selected run.
+    pub island_id: Option<IslandId>,
+}
+
+impl RunEventSelection {
+    fn sql(self) -> Result<String, StorageError> {
+        use std::fmt::Write as _;
+
+        if let (Some(start), Some(end)) = (self.from_tick, self.to_tick)
+            && start >= end
+        {
+            return Err(NarrativeQueryError::InvalidTickRange { start, end }.into());
+        }
+        // Only checked integer values enter these optional predicates. Omitting
+        // unused predicates preserves the planner's indexed tick-range query.
+        let mut clause = String::new();
+        if let Some(start) = self.from_tick {
+            let tick = checked_narrative_tick("from_tick", start)?;
+            let _ = write!(clause, " AND tick >= {tick}");
+        }
+        if let Some(end) = self.to_tick {
+            let tick = checked_narrative_tick("to_tick", end)?;
+            let _ = write!(clause, " AND tick < {tick}");
+        }
+        if let Some(id) = self.island_id {
+            let _ = write!(clause, " AND island_id = {}", id.0);
+        }
+        Ok(clause)
+    }
+}
+
 /// One bounded chronological page of complete narrative events, across all islands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14761,7 +14800,7 @@ impl StorageReader {
         after: Option<&RunEventCursorV1>,
         record_limit: usize,
     ) -> Result<RunEventPageV1, StorageError> {
-        self.run_event_page_for_scope(after, record_limit, None)
+        self.selected_run_event_page(after, record_limit, RunEventSelection::default())
     }
 
     /// Read one island's saved events in canonical order on the finished-run lease.
@@ -14772,27 +14811,27 @@ impl StorageReader {
         after: Option<&RunEventCursorV1>,
         record_limit: usize,
     ) -> Result<RunEventPageV1, StorageError> {
-        if after.is_some_and(|cursor| cursor.identity.island() != island) {
-            return Err(RunEventStreamError::InvalidCursor {
-                reason: format!(
-                    "event cursor does not belong to selected island {}",
-                    island.0
-                ),
-            }
-            .into());
-        }
-        self.run_event_page_for_scope(after, record_limit, Some(island))
+        self.selected_run_event_page(
+            after,
+            record_limit,
+            RunEventSelection {
+                island_id: Some(island),
+                ..Default::default()
+            },
+        )
     }
 
+    /// Page forward within one tick range and island selection on the finished-run lease.
+    /// The exclusive cursor must identify a retained event inside this selection.
     #[allow(
         clippy::too_many_lines,
         reason = "both scopes share complete cursor validation and typed row decoding"
     )]
-    fn run_event_page_for_scope(
+    pub fn selected_run_event_page(
         &self,
         after: Option<&RunEventCursorV1>,
         record_limit: usize,
-        island_filter: Option<IslandId>,
+        selection: RunEventSelection,
     ) -> Result<RunEventPageV1, StorageError> {
         if record_limit == 0 || record_limit > MAX_STORAGE_QUERY_PAGE {
             return Err(RunEventStreamError::InvalidPageSize {
@@ -14813,9 +14852,21 @@ impl StorageReader {
             manifest_digest,
         };
         let bound = checked_i64("run_event_page_v1.lookahead_limit", record_limit + 1)?;
-        let island_clause =
-            island_filter.map_or_else(String::new, |id| format!("AND island_id = {}", id.0));
+        let selection_clause = selection.sql()?;
         let rows = if let Some(cursor) = after {
+            let tick = cursor.identity.tick().0;
+            if selection
+                .island_id
+                .is_some_and(|id| cursor.identity.island() != id)
+                || selection.from_tick.is_some_and(|start| tick < start)
+                || selection.to_tick.is_some_and(|end| tick >= end)
+            {
+                return Err(RunEventStreamError::InvalidCursor {
+                    reason: "event cursor does not belong to selected island or tick range"
+                        .to_owned(),
+                }
+                .into());
+            }
             if cursor.binding.run_id != binding.run_id {
                 return Err(RunEventStreamError::CursorRunMismatch {
                     expected: binding.run_id,
@@ -14891,7 +14942,7 @@ impl StorageReader {
                         metric, before_value, after_value, score, subject_ref, human_text,
                         schema_version, island_id
                  FROM run_events
-                 WHERE run_id = ?1 {island_clause} AND (
+                 WHERE run_id = ?1 {selection_clause} AND (
                      tick > ?2
                      OR (tick = ?2 AND kind COLLATE BINARY > ?3)
                      OR (tick = ?2 AND kind COLLATE BINARY = ?3
@@ -14918,7 +14969,7 @@ impl StorageReader {
                         metric, before_value, after_value, score, subject_ref, human_text,
                         schema_version, island_id
                  FROM run_events
-                 WHERE run_id = ?1 {island_clause}
+                 WHERE run_id = ?1 {selection_clause}
                  ORDER BY tick ASC, kind COLLATE BINARY ASC,
                           metric COLLATE BINARY ASC, island_id ASC
                  LIMIT ?2"
@@ -14968,18 +15019,31 @@ impl StorageReader {
     /// are validated before any record escapes, including schema, typed kind/subject,
     /// numeric evidence, and strict identity monotonicity.
     pub fn recent_run_events(&self, limit: usize) -> Result<Vec<PersistedRunEvent>, StorageError> {
+        self.recent_selected_run_events(limit, RunEventSelection::default())
+    }
+
+    /// Return the newest matching records in canonical order, applying both tick
+    /// bounds and island identity before selecting the bounded window.
+    pub fn recent_selected_run_events(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+    ) -> Result<Vec<PersistedRunEvent>, StorageError> {
+        let selection_clause = selection.sql()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_run_events.limit", limit)?;
         let rows = self.connection()?.query_with_params(
-            "SELECT tick, kind, severity, magnitude, window_start, window_end,
+            &format!(
+                "SELECT tick, kind, severity, magnitude, window_start, window_end,
                     metric, before_value, after_value, score, subject_ref, human_text,
                     schema_version, island_id
              FROM run_events
-             WHERE run_id = ?1
+             WHERE run_id = ?1 {selection_clause}
              ORDER BY tick DESC, kind DESC, metric DESC, island_id DESC
-             LIMIT ?2",
+             LIMIT ?2"
+            ),
             &[sqlite_run_id(self.run_id), bound.into()],
         )?;
 

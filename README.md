@@ -1688,16 +1688,32 @@ evidence:
 
 ```bash
 sb-analyze runs/example.sqlite run narrative-timeline --params limit=100 --json narrative.json --md narrative.md
+sb-analyze runs/islands.sqlite run narrative-timeline --params island_id=7 --params from_tick=100 --params to_tick=500 --params page=first --params limit=100 --json page1.json
 sb-analyze runs/example.sqlite run replay-timeline --params limit=100 --json replay.json
 ```
 
-`narrative-timeline` uses report schema **2** and reads the typed `run_events` stream.
+`narrative-timeline` uses report schema **3** and reads the typed `run_events` stream.
 Each JSON event contains `identity` and the complete `record`; `run_id` identifies the
 selected run. Its newest bounded page is returned in canonical chronological order.
 `event_counts_scope: "returned_page"` makes the kind-count coverage explicit, and
 `truncated_to` is set only after an additional stored event was observed. The default
 limit is 1,024; the maximum is 4,095, leaving one SQL row for that truncation check.
 An empty stream and an explicitly requested zero-length page are reported separately.
+
+Use either or both tick bounds to select history. `from_tick` is inclusive and
+`to_tick` is exclusive. The query applies the island and tick filters before
+the limit, including the lookahead used to detect more events. With
+`page=first`, the report starts at the earliest matching event and requires a
+positive limit. Each nonfinal forward page includes `machine.next_page`, which
+retains its selection and exact last event identity, including the island. To
+continue the example above, use the same database and run:
+
+```bash
+sb-analyze runs/islands.sqlite run narrative-timeline --params "page=$(jq -c '.machine.next_page' page1.json)" --params limit=100 --json page2.json
+```
+
+A null `next_page` ends forward traversal. Each continuation checks the saved
+run, configuration, manifest and complete cursor event before reading more rows.
 
 The former low-level replay payload remains available through `replay-timeline` at
 schema **1**, including whole-run replay-kind counts and individual replay records.

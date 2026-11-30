@@ -811,13 +811,16 @@ fn narrative_timeline_distinguishes_empty_evidence_and_rejects_bad_limits() {
     assert_eq!(
         serde_json::to_value(&output).expect("schema"),
         json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "report": "narrative-timeline",
             "db_path": path,
             "latest_tick": 3,
             "row_count": 0,
             "machine": {
                 "run_id": cx.reader.run_id().to_string(),
+                "selection": {"island_id": null, "from_tick": null, "to_tick": null},
+                "page_mode": "newest",
+                "next_page": null,
                 "event_counts_scope": "returned_page",
                 "event_counts": [],
                 "events": [],
@@ -841,6 +844,109 @@ fn narrative_timeline_distinguishes_empty_evidence_and_rejects_bad_limits() {
             "invalid parameter was accepted: {invalid}"
         );
     }
+}
+
+#[test]
+fn narrative_timeline_reaches_old_events_and_pages_same_tick_island_collisions() {
+    use scriptbots_core::rng_domains::IslandId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("island-history.sqlite")
+        .display()
+        .to_string();
+    let mut storage = Storage::create_unattributed_file(&path).unwrap();
+    for tick in 1..=4 {
+        let mut records = batch(tick, 1, 1.0);
+        records.narrative_events.push(narrative_event(
+            tick,
+            EventKind::PopulationBoom,
+            "population",
+        ));
+        if tick == 2 {
+            records.narrative_events.push(narrative_event(
+                tick,
+                EventKind::EnergyRecovery,
+                "average_energy",
+            ));
+        }
+        storage
+            .persist_barrier(&[(IslandId(0), &records), (IslandId(7), &records)])
+            .unwrap();
+    }
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let cx = ReaderCtx::open(&path).unwrap();
+    let registry = Registry::builtin();
+    let run = |pairs: Vec<String>| {
+        registry.run(
+            "narrative-timeline",
+            &cx,
+            &ReportParams::from_pairs(pairs).unwrap(),
+        )
+    };
+    let args = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let scope = args(&["from_tick=2", "to_tick=3"]);
+    let newest = run([scope.clone(), args(&["limit=1", "island_id=0"])].concat()).unwrap();
+    assert_eq!(
+        newest.machine["events"][0]["identity"],
+        json!({
+            "tick":2,"kind":"population_boom","metric":"population","island":0
+        })
+    );
+    assert_eq!(newest.machine["truncated_to"], 1);
+    let mut page = run([scope, args(&["page=first", "limit=1"])].concat()).unwrap();
+    let mut identities = Vec::new();
+    for index in 0..4 {
+        assert_eq!(
+            page.machine["selection"],
+            json!({"from_tick":2,"to_tick":3,"island_id":null})
+        );
+        assert_eq!(page.machine["page_mode"], "forward");
+        assert_eq!(page.row_count, 1);
+        let id = &page.machine["events"][0]["identity"];
+        assert_eq!(id["tick"], 2);
+        identities.push((
+            id["kind"].as_str().unwrap().to_owned(),
+            id["island"].as_u64().unwrap(),
+        ));
+        let token = &page.machine["next_page"];
+        if index == 3 {
+            assert!(token.is_null(), "tick three lies outside this selection");
+        } else {
+            assert!(token.is_object());
+            let next = format!("page={token}");
+            assert!(run(vec![next.clone(), "island_id=0".to_owned()]).is_err());
+            if index == 0 {
+                let mut stale = token.clone();
+                stale["after"]["event_digest"] = json!("stale");
+                assert!(run(vec![format!("page={stale}")]).is_err());
+            }
+            page = run(vec![next, "limit=1".to_owned()]).unwrap();
+        }
+    }
+    assert_eq!(
+        identities,
+        [
+            ("energy_recovery".to_owned(), 0),
+            ("energy_recovery".to_owned(), 7),
+            ("population_boom".to_owned(), 0),
+            ("population_boom".to_owned(), 7),
+        ]
+    );
+    assert!(run(args(&["from_tick=2", "to_tick=2"])).is_err());
+    assert!(run(args(&["page=first", "limit=0"])).is_err());
+    assert!(run(args(&["to_tick=18446744073709551615"])).is_err());
+    let empty = run(args(&["from_tick=8", "page=first"])).unwrap();
+    assert_eq!(empty.row_count, 0);
+    assert!(empty.machine["next_page"].is_null());
 }
 
 #[test]

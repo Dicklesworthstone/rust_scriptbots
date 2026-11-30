@@ -36,7 +36,7 @@ use scriptbots_storage::{
     NarrativeInputPageV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
     PersistedAgentObservation, PersistedInteraction, PersistedInteractionCapture, PersistedMetric,
     PersistedRunEvent, PersistenceBatchId, RunEventBindingV1, RunEventCursorV1, RunEventIdentity,
-    RunManifestRecord, StorageError, StorageReader,
+    RunEventSelection, RunManifestRecord, StorageError, StorageReader,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +120,8 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 /// V2 preserves complete narrative identities and records, identifies the selected
 /// run, and explicitly scopes kind counts to the returned page. The original
 /// low-level replay stream remains available as the `replay-timeline` report.
-pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 2;
+/// V3 records the island/tick selection and the continuation for chronological pages.
+pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 3;
 
 /// Low-level replay timeline with explicit island-scoped event identities.
 ///
@@ -4395,9 +4396,7 @@ impl Report for NarrativeReconstruct {
                     })
             })
             .transpose()?;
-        let mut limit_params = params.clone();
-        limit_params.0.remove("island_id");
-        let limit = timeline_limit(&limit_params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
+        let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
         let read_started = Instant::now();
         let machine = reconstruct_narrative(&cx.reader, limit, island)?;
         log_report_stage("reconstruct", &read_started, machine.events.len());
@@ -4662,10 +4661,91 @@ struct NarrativeTimeline;
 #[derive(Debug, Serialize)]
 struct NarrativeTimelineMachine {
     run_id: String,
+    selection: RunEventSelection,
+    page_mode: &'static str,
+    next_page: Option<TimelineContinuation>,
     event_counts_scope: &'static str,
     event_counts: Vec<(String, u64)>,
     events: Vec<PersistedRunEvent>,
     truncated_to: Option<usize>,
+}
+
+/// Continue with the original selection and revalidate the exact retained row.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineContinuation {
+    selection: RunEventSelection,
+    after: RunEventCursorV1,
+}
+
+fn saved_timeline_page(
+    reader: &StorageReader,
+    params: &ReportParams,
+) -> Result<NarrativeTimelineMachine, AnalyticsError> {
+    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
+    let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
+    let mut selection = RunEventSelection {
+        island_id: params
+            .get("island_id")
+            .map(|id| {
+                id.parse::<u32>()
+                    .map(IslandId)
+                    .map_err(|err| AnalyticsError::BadParam {
+                        name: "island_id".to_owned(),
+                        reason: err.to_string(),
+                    })
+            })
+            .transpose()?,
+        from_tick: params.get_u64("from_tick")?,
+        to_tick: params.get_u64("to_tick")?,
+    };
+    let (events, truncated_to, next_page, page_mode) = if let Some(page) = params.get("page") {
+        let after = if page == "first" {
+            None
+        } else {
+            if selection != RunEventSelection::default() {
+                return Err(AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: "a continuation already specifies its tick range and island".to_owned(),
+                });
+            }
+            let continuation: TimelineContinuation =
+                serde_json::from_str(page).map_err(|error| AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            selection = continuation.selection;
+            Some(continuation.after)
+        };
+        let page = reader.selected_run_event_page(after.as_ref(), limit, selection)?;
+        let next_page = page
+            .next_after
+            .map(|after| TimelineContinuation { selection, after });
+        (page.events, None, next_page, "forward")
+    } else {
+        let mut events = reader.recent_selected_run_events(limit + 1, selection)?;
+        let truncated_to = (events.len() > limit).then_some(limit);
+        if truncated_to.is_some() {
+            events.remove(0);
+        }
+        (events, truncated_to, None, "newest")
+    };
+    let mut counts = BTreeMap::new();
+    for event in &events {
+        *counts
+            .entry(event.record().kind.as_str().to_owned())
+            .or_insert(0_u64) += 1;
+    }
+    Ok(NarrativeTimelineMachine {
+        run_id: reader.run_id().to_string(),
+        selection,
+        page_mode,
+        next_page,
+        events,
+        truncated_to,
+        event_counts_scope: "returned_page",
+        event_counts: counts.into_iter().collect(),
+    })
 }
 
 impl Report for NarrativeTimeline {
@@ -4678,39 +4758,27 @@ impl Report for NarrativeTimeline {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
         let read_started = Instant::now();
-        let mut events = cx.reader.recent_run_events(limit + 1)?;
-        let truncated_to = (events.len() > limit).then_some(limit);
-        if truncated_to.is_some() {
-            // The reader returns the newest window chronologically, so the
-            // extra look-ahead row is the oldest, not the newest narrative.
-            events.remove(0);
-        }
-        log_report_stage("read", &read_started, events.len());
+        let machine = saved_timeline_page(&cx.reader, params)?;
+        log_report_stage("read", &read_started, machine.events.len());
 
         let render_started = Instant::now();
-        let mut counts = BTreeMap::new();
-        for event in &events {
-            *counts.entry(event.record().kind.as_str()).or_insert(0_u64) += 1;
-        }
-        let machine = NarrativeTimelineMachine {
-            run_id: cx.reader.run_id().to_string(),
-            event_counts_scope: "returned_page",
-            event_counts: counts
-                .into_iter()
-                .map(|(kind, count)| (kind.to_owned(), count))
-                .collect(),
-            events,
-            truncated_to,
-        };
         let mut md = String::from("# Narrative timeline\n\n");
         let _ = writeln!(md, "Run: `{}`\n", machine.run_id);
+        if let Some(island) = machine.selection.island_id {
+            let _ = writeln!(md, "Selected island: **{}**.\n", island.0);
+        }
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before tick {to} (exclusive).\n");
+        }
         if machine.events.is_empty() {
             let message = if machine.truncated_to.is_some() {
                 "_Narrative events are present; limit=0 requested an empty page._"
             } else {
-                "_No narrative events persisted in this run._"
+                "_No narrative events matched this page of the selected history._"
             };
             let _ = writeln!(md, "{message}");
         } else {
@@ -4737,6 +4805,12 @@ impl Report for NarrativeTimeline {
             let _ = writeln!(
                 md,
                 "\n_Showing the newest {count} events; older events are omitted. Kind counts describe this page only._"
+            );
+        }
+        if machine.next_page.is_some() {
+            let _ = writeln!(
+                md,
+                "\n_More matching events follow. Pass the JSON report's `machine.next_page` as the next `page` parameter._"
             );
         }
         let mut output = base_output(
@@ -4791,6 +4865,7 @@ impl Report for ReplayTimeline {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["limit"])?;
         let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
         let read_started = Instant::now();
         let counts = cx.reader.replay_event_counts()?;
@@ -4858,7 +4933,6 @@ impl Report for ReplayTimeline {
 }
 
 fn timeline_limit(params: &ReportParams, maximum: usize) -> Result<usize, AnalyticsError> {
-    params.validate_keys(&["limit"])?;
     let limit = params
         .get_usize("limit")?
         .unwrap_or(NARRATIVE_TIMELINE_DEFAULT_LIMIT);
