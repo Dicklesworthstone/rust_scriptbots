@@ -232,6 +232,7 @@ function investigationHarness() {
     return { children: [], value: "", textContent: "",
       addEventListener: (type, fn) => listeners.set(type, fn),
       fire(type) { listeners.get(type)?.({ preventDefault() {} }); },
+      querySelector(selector) { return selector === 'button[type="submit"]' ? (this.submit ??= element()) : null; },
       append(el) { this.children.push(el); }, replaceChildren() { this.children = []; } };
   };
   const fields = new Map();
@@ -245,9 +246,25 @@ function investigationHarness() {
   const request = (kind, args) => new Promise((resolve, reject) => calls.push({ kind, args, resolve, reject }));
   const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args),
     narrativeRuns: (args) => request("runs", args) };
-  const investigation = bindNarrativeInvestigation(view);
+  const timers = new Map();
+  let nextTimer = 0;
+  const investigation = bindNarrativeInvestigation(view, {
+    scheduleTimeout(callback, milliseconds) {
+      const id = ++nextTimer;
+      timers.set(id, { callback, milliseconds });
+      return id;
+    },
+    cancelTimeout(id) { timers.delete(id); },
+  });
   investigation.setSource(client, SESSION);
-  return { view, client, investigation, field, calls };
+  return { view, client, investigation, field, calls, timers,
+    expireReads() {
+      for (const [id, timer] of Array.from(timers)) {
+        timers.delete(id);
+        assert.equal(timer.milliseconds, 15_000);
+        timer.callback();
+      }
+    } };
 }
 
 const historicalHit = { tick: "9007199254740993", island_id: 7, kind: "extinction",
@@ -452,8 +469,12 @@ test("new scopes, disconnected owners and stale row clicks cannot republish old 
   field("island").fire("input");
   assert.equal(calls[0].args.signal.aborted, true);
   field("search-form").fire("submit");
-  calls[1].resolve([{ ...historicalHit, island_id: 0 }]);
+  assert.equal(calls.length, 1, "new scope cannot replace a still-running cancelled read");
   calls[0].reject(new Error("old source failure"));
+  await flush();
+  assert.doesNotMatch(field("search-status").textContent, /old source failure/);
+  field("search-form").fire("submit");
+  calls[1].resolve([{ ...historicalHit, island_id: 0 }]);
   await flush();
   const hit = field("search-results").children[0];
   assert.match(field("search-status").textContent, /island 0/);
@@ -472,6 +493,133 @@ test("new scopes, disconnected owners and stale row clicks cannot republish old 
   view.open = false;
   view.fire("toggle");
   assert.equal(calls[3].args.signal.aborted, true);
+});
+
+test("repeated searches retain one actual read and edited scopes wait for cancellation to finish", async () => {
+  const { field, calls, timers } = investigationHarness();
+  const submit = field("search-form").querySelector('button[type="submit"]');
+  field("query").value = "extinction";
+  field("search-form").fire("submit");
+  for (let i = 0; i < 100; i++) field("search-form").fire("submit");
+  assert.equal(calls.length, 1);
+  assert.equal(submit.disabled, true);
+  assert.equal(calls[0].args.signal.aborted, false, "duplicate submit must not invalidate the accepted search");
+  field("query").value = "recovery";
+  field("query").fire("input");
+  for (let i = 0; i < 100; i++) field("search-form").fire("submit");
+  assert.equal(calls.length, 1, "ignored abort must not accumulate HTTP reads");
+  assert.equal(calls[0].args.signal.aborted, true);
+  assert.equal(submit.disabled, true);
+  assert.match(field("search-status").textContent, /Cancelling.*outstanding read.*submit the current inputs/);
+  calls[0].resolve([historicalHit]);
+  await flush();
+  assert.equal(field("search-results").children.length, 0);
+  assert.equal(submit.disabled, false);
+  assert.equal(calls.length, 1, "a cancelled search never queues an automatic replacement");
+  assert.equal(timers.size, 0);
+  field("search-form").fire("submit");
+  assert.equal(calls[1].args.query, "recovery");
+  calls[1].resolve([{ ...historicalHit, kind: "recovery", human_text: "Recovered population." }]);
+  await flush();
+  assert.match(field("search-results").children[0].textContent, /Recovered population/);
+  assert.equal(timers.size, 0);
+});
+
+test("search and context each hold their slot across reconnect and panel closure until the old reads settle", async () => {
+  const { view, investigation, client, field, calls } = investigationHarness();
+  field("search-form").fire("submit");
+  field("center").value = "10";
+  field("context-form").fire("submit");
+  assert.deepEqual(calls.map((call) => call.kind), ["search", "around"]);
+  investigation.setSource(null, null);
+  assert.ok(calls.every((call) => call.args.signal.aborted));
+  investigation.setSource(client, "42");
+  for (let i = 0; i < 100; i++) {
+    field("search-form").fire("submit");
+    field("context-form").fire("submit");
+  }
+  assert.equal(calls.length, 2, "replacement owner inherits both occupied operation slots");
+  calls[0].resolve([historicalHit]);
+  calls[1].reject(new Error("old owner is gone"));
+  await flush();
+  assert.equal(field("search-results").children.length, 0);
+  assert.equal(field("context-results").children.length, 0);
+  assert.doesNotMatch(field("context-status").textContent, /old owner/);
+  field("search-form").fire("submit");
+  field("context-form").fire("submit");
+  assert.equal(calls[2].args.sessionId, "42");
+  assert.equal(calls[3].args.sessionId, "42");
+  view.open = false;
+  view.fire("toggle");
+  assert.equal(calls[2].args.signal.aborted, true);
+  assert.equal(calls[3].args.signal.aborted, true);
+  calls[2].resolve([historicalHit]);
+  calls[3].resolve([historicalHit]);
+  await flush();
+  field("search-form").fire("submit");
+  field("context-form").fire("submit");
+  assert.equal(calls.length, 4, "closed panels refuse even programmatic submissions");
+  for (const id of ["search-form", "context-form"]) {
+    assert.equal(field(id).querySelector('button[type="submit"]').disabled, true);
+  }
+  view.open = true;
+  view.fire("toggle");
+  for (const id of ["search-form", "context-form"]) {
+    assert.equal(field(id).querySelector('button[type="submit"]').disabled, false);
+  }
+  field("context-form").fire("submit");
+  calls[4].resolve([]);
+  await flush();
+  assert.match(field("context-status").textContent, /0 events returned/);
+});
+
+test("timed-out investigation reads visibly request cancellation without freeing slots or accepting late rows", async () => {
+  const { field, calls, expireReads, timers } = investigationHarness();
+  field("search-form").fire("submit");
+  field("context-form").fire("submit");
+  expireReads();
+  assert.ok(calls.every((call) => call.args.signal.aborted));
+  for (const lane of ["search", "context"]) {
+    assert.match(field(`${lane}-status`).textContent, /took too long.*outstanding read to finish/);
+    assert.equal(field(`${lane}-form`).querySelector('button[type="submit"]').disabled, true);
+    for (let i = 0; i < 100; i++) field(`${lane}-form`).fire("submit");
+  }
+  assert.equal(calls.length, 2, "a timeout is not evidence that its underlying read has stopped");
+  calls[0].resolve([historicalHit]);
+  calls[1].reject(new Error("transport aborted"));
+  await flush();
+  for (const lane of ["search", "context"]) {
+    assert.equal(field(`${lane}-results`).children.length, 0);
+    assert.match(field(`${lane}-status`).textContent, /timed out.*Submit.*retry/);
+    assert.equal(field(`${lane}-form`).querySelector('button[type="submit"]').disabled, false);
+  }
+  assert.equal(timers.size, 0);
+  assert.equal(calls.length, 2, "retry remains explicit");
+  field("search-form").fire("submit");
+  calls[2].resolve([historicalHit]);
+  await flush();
+  assert.match(field("search-results").children[0].textContent, /Original detector text/);
+});
+
+test("context row actions cannot change the active request's center while it is still running", async () => {
+  const { field, calls } = investigationHarness();
+  field("search-form").fire("submit");
+  calls[0].resolve([historicalHit, { ...historicalHit, tick: "9007199254740994" }]);
+  await flush();
+  const rows = field("search-results").children;
+  rows[0].children[0].fire("click");
+  for (let i = 0; i < 100; i++) rows[1].children[0].fire("click");
+  assert.equal(calls.length, 2);
+  assert.equal(field("center").value, historicalHit.tick);
+  assert.equal(calls[1].args.signal.aborted, false);
+  calls[1].resolve([{ ...historicalHit, score: null }]);
+  await flush();
+  rows[1].children[0].fire("click");
+  assert.equal(calls.length, 3);
+  assert.equal(field("center").value, "9007199254740994");
+  assert.equal(calls[2].args.tick, "9007199254740994");
+  calls[2].resolve([]);
+  await flush();
 });
 
 test("timeline renderer names its exact observation, preserves canonical text, and distinguishes gaps from display retention", () => {

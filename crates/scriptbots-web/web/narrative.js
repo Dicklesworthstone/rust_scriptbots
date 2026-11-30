@@ -4,6 +4,7 @@ import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalo
 // never submit controls, drive the owner clock, or reconstruct detector prose.
 export const NARRATIVE_ROW_LIMIT = 48;
 const REFRESH_MS = 250;
+const INVESTIGATION_TIMEOUT_MS = 15_000;
 const IDENTITY_FIELDS = ["sessionId", "publicationRevision", "scientificRevision",
   "controlRevision", "configRevision", "tick"];
 const encoder = new TextEncoder();
@@ -188,15 +189,30 @@ export class NarrativeController {
 function setText(element, text) { if (element && element.textContent !== text) element.textContent = text; }
 
 /** Search server history independently of live stream ordinals and checkpoint replay. */
-export function bindNarrativeInvestigation(panel) {
+export function bindNarrativeInvestigation(panel, {
+  scheduleTimeout = setTimeout, cancelTimeout = clearTimeout,
+} = {}) {
   if (!panel) return { setSource() {} };
   const field = (id) => panel.querySelector(`#narrative-${id}`);
   const value = (id) => field(id).value.trim();
   const document = panel.ownerDocument;
   let client = null, sessionId = null;
-  const search = { status: field("search-status"), list: field("search-results") };
-  const context = { status: field("context-status"), list: field("context-results") };
+  const search = { status: field("search-status"), list: field("search-results"), generation: 0,
+    submit: field("search-form").querySelector('button[type="submit"]') };
+  const context = { status: field("context-status"), list: field("context-results"), generation: 0,
+    submit: field("context-form").querySelector('button[type="submit"]') };
   const catalog = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
+  const ready = () => client && sessionId !== null && panel.open && !panel.hidden;
+  function renderReadState(view) {
+    if (view.submit) view.submit.disabled = !ready() || !!view.request;
+    if (!view.request) return;
+    const request = view.request;
+    view.status.textContent = request.timedOut
+      ? "The query took too long; cancellation was requested. Waiting for the outstanding read to finish before another query can start."
+      : request.generation !== view.generation
+        ? "Cancelling the previous query. Waiting for the outstanding read to finish; then submit the current inputs again."
+        : `Reading ${describeScope(request.query)}…`;
+  }
   function renderScope() {
     const runId = value("run");
     const observed = catalog.chosen?.run_id === runId;
@@ -280,11 +296,15 @@ export function bindNarrativeInvestigation(panel) {
     }
   }
   function clear(view) {
-    view.request?.abort();
-    view.request = null;
+    view.generation += 1;
+    view.request?.abort.abort();
     view.result = null;
     view.list.replaceChildren();
     view.status.textContent = "";
+    // Cancellation invalidates the result, not the outstanding operation. A
+    // replaced owner, closing panel or edited form cannot open another slot
+    // until the original read actually settles, even when it ignores abort.
+    renderReadState(view);
   }
   function invalidate() { clear(search); clear(context); }
   function describeScope(query) {
@@ -314,7 +334,7 @@ export function bindNarrativeInvestigation(panel) {
       const rank = row.score == null ? "" : ` · score ${row.score}`;
       li.textContent = `Tick ${row.tick} · ${source} · ${row.kind} · ${row.metric} · severity ${row.severity}${rank}: ${row.human_text}`;
       if (view === search) li.append(button("Show context", () => {
-        if (view.result !== result) return;
+        if (view.result !== result || context.request || !ready()) return;
         field("center").value = row.tick;
         void run(context, { runId: query.runId,
           islandId: row.island_id == null ? query.islandId : String(row.island_id),
@@ -330,23 +350,40 @@ export function bindNarrativeInvestigation(panel) {
     }
   }
   async function run(view, query) {
-    if (!client || sessionId === null) return;
+    if (!ready()) return;
+    if (view.request) { renderReadState(view); return; }
     clear(view);
     if (view === search) clear(context);
-    const request = new AbortController();
+    const request = { abort: new AbortController(), generation: view.generation,
+      client, sessionId, query, timedOut: false };
     view.request = request;
-    view.status.textContent = `Reading ${describeScope(query)}…`;
-    try {
-      const options = { ...query, sessionId, signal: request.signal };
-      const rows = await (view === search ? client.searchNarrative(options) : client.narrativeAround(options));
+    const timeout = scheduleTimeout(() => {
       if (view.request !== request) return;
+      request.timedOut = true;
+      request.abort.abort();
+      renderReadState(view);
+    }, INVESTIGATION_TIMEOUT_MS);
+    const current = () => view.request === request && request.generation === view.generation && !request.timedOut;
+    renderReadState(view);
+    try {
+      const options = { ...query, sessionId: request.sessionId, signal: request.abort.signal };
+      const rows = await (view === search ? request.client.searchNarrative(options) : request.client.narrativeAround(options));
+      if (!current()) return;
       const result = { query, rows };
       view.result = result;
       renderPage(view, result, 0);
     } catch (error) {
-      if (view.request === request) view.status.textContent = `Query unavailable: ${String(error?.message || error).slice(0, 512)}`;
+      if (current()) view.status.textContent = `Query unavailable: ${String(error?.message || error).slice(0, 512)}`;
     } finally {
-      if (view.request === request) view.request = null;
+      cancelTimeout(timeout);
+      if (view.request === request) {
+        view.request = null;
+        if (request.generation !== view.generation || request.timedOut) {
+          view.status.textContent = ready()
+            ? `The previous query ${request.timedOut ? "timed out" : "was cancelled"}. Submit the current inputs to retry.` : "";
+        }
+      }
+      renderReadState(view);
     }
   }
   const scope = () => ({ runId: value("run"), islandId: value("island") });
@@ -383,6 +420,8 @@ export function bindNarrativeInvestigation(panel) {
   panel.addEventListener("toggle", () => {
     if (!panel.open) { invalidate(); resetCatalog(); }
     else renderCatalog();
+    renderReadState(search);
+    renderReadState(context);
   });
   return { setSource(nextClient, nextSession) {
     if (client === nextClient && sessionId === nextSession) return;
@@ -392,6 +431,8 @@ export function bindNarrativeInvestigation(panel) {
     panel.hidden = !client || sessionId === null;
     field("query-controls").disabled = panel.hidden;
     resetCatalog();
+    renderReadState(search);
+    renderReadState(context);
   } };
 }
 
