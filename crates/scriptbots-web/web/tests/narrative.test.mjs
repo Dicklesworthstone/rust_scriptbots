@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NarrativeController, NARRATIVE_ROW_LIMIT, renderNarrative, validateNarrativePage } from "../narrative.js";
+import { NarrativeController, NARRATIVE_ROW_LIMIT, bindNarrativeInvestigation, renderNarrative, validateNarrativePage } from "../narrative.js";
 
 const SESSION = "340282366920938463463374607431768211450";
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -224,6 +224,94 @@ function panel() {
   fields.set("#remote-events", element());
   return { dataset: {}, ownerDocument: { createElement: element }, querySelector: (key) => fields.get(key) };
 }
+
+function investigationHarness() {
+  const element = () => {
+    const listeners = new Map();
+    return { children: [], value: "", textContent: "",
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      fire(type) { listeners.get(type)?.({ preventDefault() {} }); },
+      append(el) { this.children.push(el); }, replaceChildren() { this.children = []; } };
+  };
+  const fields = new Map();
+  const field = (id) => {
+    if (!fields.has(id)) fields.set(id, element());
+    return fields.get(id);
+  };
+  const view = Object.assign(element(), { open: true, hidden: true,
+    ownerDocument: { createElement: element }, querySelector: (selector) => field(selector.slice(11)) });
+  const calls = [];
+  const request = (kind, args) => new Promise((resolve, reject) => calls.push({ kind, args, resolve, reject }));
+  const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args) };
+  const investigation = bindNarrativeInvestigation(view);
+  investigation.setSource(client, SESSION);
+  return { view, client, investigation, field, calls };
+}
+
+const historicalHit = { tick: "9007199254740993", island_id: 7, kind: "extinction",
+  metric: "population", severity: 1, score: -0.2, human_text: "<b>Original detector text</b>" };
+
+test("server search keeps the recorded scope and exact tick when opening chronological context", async () => {
+  const { view, field, calls } = investigationHarness();
+  assert.equal(view.hidden, false);
+  field("run").value = "a".repeat(32);
+  field("query").value = "extinction";
+  field("from").value = "9007199254740992";
+  field("window").value = "20";
+  field("search-form").fire("submit");
+  assert.equal(calls[0].args.sessionId, SESSION);
+  assert.equal(calls[0].args.fromTick, "9007199254740992");
+  assert.equal(calls[0].args.islandId, "");
+  calls[0].resolve([historicalHit]);
+  await flush();
+  const hit = field("search-results").children[0];
+  assert.match(hit.textContent, /island 7.*population.*<b>Original detector text/);
+  hit.children[0].fire("click");
+  const around = calls[1];
+  assert.equal(around.kind, "around");
+  assert.equal(around.args.runId, calls[0].args.runId);
+  assert.equal(around.args.islandId, "7");
+  assert.equal(around.args.tick, historicalHit.tick);
+  assert.equal(around.args.window, "20");
+  around.resolve(Array.from({ length: 50 }, (_, i) => ({ ...historicalHit, tick: String(i + 1), score: null })));
+  await flush();
+  assert.match(field("context-status").textContent, /island 7.*Showing 1–48/);
+  const rows = field("context-results").children;
+  assert.equal(rows.length, 49);
+  rows.at(-1).children[0].fire("click");
+  assert.match(field("context-status").textContent, /Showing 49–50/);
+  assert.equal(field("context-results").children[0].children.length, 0, "historical windows cannot invoke live replay");
+  assert.equal(field("search-results").children[0], hit);
+});
+
+test("new scopes, disconnected owners and stale row clicks cannot republish old search evidence", async () => {
+  const { view, investigation, field, client, calls } = investigationHarness();
+  field("search-form").fire("submit");
+  field("island").value = "0";
+  field("island").fire("input");
+  assert.equal(calls[0].args.signal.aborted, true);
+  field("search-form").fire("submit");
+  calls[1].resolve([{ ...historicalHit, island_id: 0 }]);
+  calls[0].reject(new Error("old source failure"));
+  await flush();
+  const hit = field("search-results").children[0];
+  assert.match(field("search-status").textContent, /island 0/);
+  hit.children[0].fire("click");
+  investigation.setSource(null, null);
+  assert.equal(view.hidden, true);
+  assert.equal(calls[2].args.signal.aborted, true);
+  investigation.setSource(client, "42");
+  calls[2].resolve([historicalHit]);
+  await flush();
+  hit.children[0].fire("click");
+  assert.equal(calls.length, 3);
+  assert.equal(field("context-results").children.length, 0);
+  assert.equal(field("search-results").children.length, 0);
+  field("context-form").fire("submit");
+  view.open = false;
+  view.fire("toggle");
+  assert.equal(calls[3].args.signal.aborted, true);
+});
 
 test("timeline renderer names its exact observation, preserves canonical text, and distinguishes gaps from display retention", () => {
   const view = panel();

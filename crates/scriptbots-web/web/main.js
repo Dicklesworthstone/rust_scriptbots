@@ -9,7 +9,7 @@ import { InspectionController, pickAgent, renderInspector, renderInspectorSource
 import { GenomeInspectionController, renderGenomeInspector, renderGenomeSource } from "./genome.js";
 import { attachLocalStudy } from "./local-study-view.js";
 import { InterventionController, renderInterventions, validateInterventionAction } from "./interventions.js";
-import { NarrativeController, renderNarrative, renderNarrativeSource } from "./narrative.js";
+import { NarrativeController, bindNarrativeInvestigation, renderNarrative, renderNarrativeSource } from "./narrative.js";
 import { validateContinuationBrains, validateLaunchInfo, launchInfoText, renderBuildComparison } from "./recipes.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment } from "./checkpoint-lab.js";
 import { ExperimentController } from "./experiments.js";
@@ -636,6 +636,11 @@ renderStudyTrajectories(labTrajectoryPanel, checkpointLab.trajectoryModel);
 startLabPolling();
 
 const narrativePanel = document.getElementById("narrative-timeline");
+const narrativeInvestigation = bindNarrativeInvestigation(document.getElementById("narrative-investigation"));
+function updateNarrativeInvestigation() {
+  const session = remoteMode && remoteConnected && !document.hidden && remoteFrame?.identity.sessionId;
+  narrativeInvestigation.setSource(session ? remoteClient : null, session || null);
+}
 function reviewNarrativeEvent(event) {
   if (!canReviewNarrativeEvent(checkpointLab) || event.sessionId !== checkpointLab.source.sessionId) return;
   checkpointLabPanel.open = true;
@@ -652,7 +657,10 @@ const narrative = new NarrativeController({
   onChange: (controller) => renderNarrative(narrativePanel, controller, reviewNarrativeEvent),
   onFrame: (controller) => renderNarrativeSource(narrativePanel, controller),
 });
-const updateNarrativeVisibility = () => narrative.setEnabled(!document.hidden);
+const updateNarrativeVisibility = () => {
+  narrative.setEnabled(!document.hidden);
+  updateNarrativeInvestigation();
+};
 updateNarrativeVisibility();
 document.addEventListener("visibilitychange", updateNarrativeVisibility);
 document.getElementById("narrative-refresh")?.addEventListener("click", () => { void narrative.refresh(true); });
@@ -1429,6 +1437,7 @@ function receiveRemoteFrame(frame) {
       checkpointLab.reset("The connected host changed; choose a checkpoint from the new session.");
     }
     remoteFrame = browserFrame;
+    updateNarrativeInvestigation();
     if (frame.coalescedPublications !== "0") {
       remoteStatus.textContent = `Connected — latest publication ${frame.identity.publicationRevision}; skipped ${frame.coalescedPublications} intermediate publications.`;
     }
@@ -1453,6 +1462,7 @@ function receiveRemoteState(state) {
     lastPaintedFrame = null;
     lastPaintedLiveFrame = null;
   }
+  updateNarrativeInvestigation();
   remoteStatus.dataset.state = state.state;
   remoteStatus.textContent = state.message || state.state;
   if (["disconnected", "error", "session_changed"].includes(state.state) && hadFrame) {
@@ -1545,6 +1555,7 @@ function connectRemote() {
     presentationGeneration += 1;
     lastPaintedLiveFrame = null;
     narrative.reset("remote");
+    updateNarrativeInvestigation();
     inspector.reset();
     brainInspector.reset();
     genomeInspector.reset();
@@ -1589,6 +1600,7 @@ function returnToLocalSimulation() {
   presentationGeneration += 1;
   lastPaintedLiveFrame = null;
   narrative.reset("local");
+  updateNarrativeInvestigation();
   inspector.reset();
   brainInspector.reset();
   genomeInspector.reset();
@@ -1970,6 +1982,7 @@ window.addEventListener("pagehide", () => {
   cancelWorldDrag();
   browserRecovery?.setEnabled(false);
   narrative.setEnabled(false);
+  narrativeInvestigation.setSource(null, null);
   checkpointLab.setEnabled(false);
   experiments.setEnabled(false);
   if (experimentExportUrl) URL.revokeObjectURL(experimentExportUrl);

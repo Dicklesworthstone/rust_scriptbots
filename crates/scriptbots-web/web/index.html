@@ -325,7 +325,7 @@
 
         #remote-command-history { width: 100%; min-width: 0; box-sizing: border-box; }
 
-        #remote-events {
+        #remote-events, #narrative-search-results, #narrative-context-results {
             max-height: 20rem;
             overflow: auto;
             margin: 0;
@@ -336,7 +336,9 @@
         #narrative-timeline { border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem; }
         #narrative-timeline p { margin: 0; font-size: 0.75rem; overflow-wrap: anywhere; }
         #narrative-gap { color: #fbbf24; }
-        #remote-events li { margin: 0.5rem 0; overflow-wrap: anywhere; }
+        #remote-events li, #narrative-investigation li { margin: 0.5rem 0; overflow-wrap: anywhere; }
+        #narrative-investigation li button { margin-left: 0.4rem; }
+        #narrative-query-controls { min-width: 0; margin-top: 0.5rem; }
         #narrative-event-actions { border: 0; padding: 0; margin: 0; min-width: 0; }
         #remote-events button { text-align: left; width: 100%; }
         #narrative-timeline:not([data-mode="remote"]) #narrative-replay-help { display: none; }
@@ -955,6 +957,33 @@
                 <fieldset id="narrative-event-actions" aria-label="Scientific events" disabled>
                     <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
                 </fieldset>
+                <details id="narrative-investigation" hidden>
+                    <summary>Search server narratives</summary>
+                    <fieldset id="narrative-query-controls" class="controls">
+                        <legend>Event source</legend>
+                        <label>Stored run ID (optional)
+                            <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits">
+                        </label>
+                        <label>Island (optional)
+                            <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
+                        </label>
+                        <form id="narrative-search-form" class="controls">
+                            <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
+                            <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>
+                            <label>Before tick (exclusive) <input id="narrative-to" type="text" inputmode="numeric" maxlength="20"></label>
+                            <button type="submit">Search events</button>
+                        </form>
+                        <p id="narrative-search-status" role="status"></p>
+                        <ul id="narrative-search-results" aria-label="Search matches"></ul>
+                        <form id="narrative-context-form" class="controls">
+                            <label>Center tick <input id="narrative-center" type="text" inputmode="numeric" maxlength="20" required></label>
+                            <label>Ticks on either side <input id="narrative-window" type="text" inputmode="numeric" maxlength="5" value="100"></label>
+                            <button type="submit">Show events around tick</button>
+                        </form>
+                        <p id="narrative-context-status" role="status"></p>
+                        <ol id="narrative-context-results" aria-label="Events in chronological order"></ol>
+                    </fieldset>
+                </details>
             </section>
             <details id="intervention-toolbox" class="controls">
                 <summary>Scientific intervention toolbox</summary>

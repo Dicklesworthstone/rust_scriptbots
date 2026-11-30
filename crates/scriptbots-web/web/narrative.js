@@ -187,6 +187,107 @@ export class NarrativeController {
 
 function setText(element, text) { if (element && element.textContent !== text) element.textContent = text; }
 
+/** Search server history independently of live stream ordinals and checkpoint replay. */
+export function bindNarrativeInvestigation(panel) {
+  if (!panel) return { setSource() {} };
+  const field = (id) => panel.querySelector(`#narrative-${id}`);
+  const value = (id) => field(id).value.trim();
+  const document = panel.ownerDocument;
+  let client = null, sessionId = null;
+  const search = { status: field("search-status"), list: field("search-results") };
+  const context = { status: field("context-status"), list: field("context-results") };
+  function clear(view) {
+    view.request?.abort();
+    view.request = null;
+    view.result = null;
+    view.list.replaceChildren();
+    view.status.textContent = "";
+  }
+  function invalidate() { clear(search); clear(context); }
+  function describeScope(query) {
+    return `${query.runId ? `run ${query.runId}` : "server default run"} · ${query.islandId !== "" ? `island ${query.islandId}` : "all available islands"}`;
+  }
+  function button(label, action) {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = label;
+    element.addEventListener("click", action);
+    return element;
+  }
+  function renderPage(view, result, page) {
+    if (view.result !== result) return;
+    const { rows, query } = result;
+    const first = page * NARRATIVE_ROW_LIMIT;
+    const chunk = rows.slice(first, first + NARRATIVE_ROW_LIMIT);
+    const description = view === search
+      ? `Search “${query.query}”${query.fromTick ? ` from ${query.fromTick}` : ""}${query.toTick ? ` before ${query.toTick}` : ""}`
+      : `Around tick ${query.tick} ± ${query.window || "100"}`;
+    view.status.textContent = `${description} · ${describeScope(query)} · ${rows.length} events returned.`
+      + (rows.length > NARRATIVE_ROW_LIMIT ? ` Showing ${first + 1}–${first + chunk.length}.` : "");
+    view.list.replaceChildren();
+    for (const row of chunk) {
+      const li = document.createElement("li");
+      const source = row.island_id == null ? "island unknown" : `island ${row.island_id}`;
+      const rank = row.score == null ? "" : ` · score ${row.score}`;
+      li.textContent = `Tick ${row.tick} · ${source} · ${row.kind} · ${row.metric} · severity ${row.severity}${rank}: ${row.human_text}`;
+      if (view === search) li.append(button("Show context", () => {
+        if (view.result !== result) return;
+        field("center").value = row.tick;
+        void run(context, { runId: query.runId,
+          islandId: row.island_id == null ? query.islandId : String(row.island_id),
+          tick: row.tick, window: value("window") });
+      }));
+      view.list.append(li);
+    }
+    if (rows.length > NARRATIVE_ROW_LIMIT) {
+      const pager = document.createElement("li");
+      if (first > 0) pager.append(button("Previous events", () => renderPage(view, result, page - 1)));
+      if (first + chunk.length < rows.length) pager.append(button("Next events", () => renderPage(view, result, page + 1)));
+      view.list.append(pager);
+    }
+  }
+  async function run(view, query) {
+    if (!client || sessionId === null) return;
+    clear(view);
+    if (view === search) clear(context);
+    const request = new AbortController();
+    view.request = request;
+    view.status.textContent = `Reading ${describeScope(query)}…`;
+    try {
+      const options = { ...query, sessionId, signal: request.signal };
+      const rows = await (view === search ? client.searchNarrative(options) : client.narrativeAround(options));
+      if (view.request !== request) return;
+      const result = { query, rows };
+      view.result = result;
+      renderPage(view, result, 0);
+    } catch (error) {
+      if (view.request === request) view.status.textContent = `Query unavailable: ${String(error?.message || error).slice(0, 512)}`;
+    } finally {
+      if (view.request === request) view.request = null;
+    }
+  }
+  const scope = () => ({ runId: value("run"), islandId: value("island") });
+  field("search-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void run(search, { ...scope(), query: value("query"), fromTick: value("from"), toTick: value("to") });
+  });
+  field("context-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void run(context, { ...scope(), tick: value("center"), window: value("window") });
+  });
+  for (const id of ["query", "run", "island", "from", "to"]) field(id).addEventListener("input", invalidate);
+  for (const id of ["center", "window"]) field(id).addEventListener("input", () => clear(context));
+  panel.addEventListener("toggle", () => { if (!panel.open) invalidate(); });
+  return { setSource(nextClient, nextSession) {
+    if (client === nextClient && sessionId === nextSession) return;
+    invalidate();
+    client = nextClient;
+    sessionId = nextSession;
+    panel.hidden = !client || sessionId === null;
+    field("query-controls").disabled = panel.hidden;
+  } };
+}
+
 export function renderNarrativeSource(panel, controller) {
   if (!panel) return;
   const page = controller.pageIdentity, world = controller.frameIdentity;
