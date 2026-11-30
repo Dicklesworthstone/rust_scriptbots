@@ -1,4 +1,5 @@
-import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog } from "./remote.js";
+import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
+  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog } from "./remote.js";
 
 // Narrative reads consume the same canonical pages as the remote stream. They
 // never submit controls, drive the owner clock, or reconstruct detector prose.
@@ -202,6 +203,7 @@ export function bindNarrativeInvestigation(panel, {
   const context = { status: field("context-status"), list: field("context-results"), generation: 0,
     submit: field("context-form").querySelector('button[type="submit"]') };
   const catalog = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
+  const islands = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
   const ready = () => client && sessionId !== null && panel.open && !panel.hidden;
   function renderReadState(view) {
     if (view.submit) view.submit.disabled = !ready() || !!view.request;
@@ -219,6 +221,11 @@ export function bindNarrativeInvestigation(panel, {
     field("run-scope").textContent = runId
       ? `Search source: stored run ${runId}.${observed ? " Chosen from this server's stored manifests." : " Queries verify this entered ID against the connected database."}`
       : "A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.";
+    const islandId = value("island");
+    const chosen = islands.chosen?.runId === runId && String(islands.chosen.island.island_id) === islandId;
+    field("island-scope").textContent = islandId === ""
+      ? "A blank island includes all available islands in the selected run."
+      : `Search island: ${islandId}.${chosen ? " Chosen from this run's retained evidence." : " This entered ID has not been chosen from the current island catalog."}`;
   }
   function renderCatalog() {
     const select = field("runs-select"), page = catalog.page;
@@ -263,6 +270,95 @@ export function bindNarrativeInvestigation(panel, {
         + " This describes the saved manifest; it does not confirm completion, recorded events or replay verification.";
     } else field("runs-detail").textContent = "";
     renderScope();
+  }
+  function renderIslands() {
+    const runId = value("run"), page = islands.page?.run_id === runId ? islands.page : null;
+    const exactRun = /^[0-9a-f]{32}$/.test(runId) && runId !== "0".repeat(32);
+    const select = field("islands-select");
+    if (islands.renderedPage !== page) {
+      const selected = select.value;
+      select.replaceChildren();
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = page ? (page.islands.length ? "Choose a recorded island" : "No recorded islands on this page")
+        : "Discover islands in the selected run";
+      select.append(placeholder);
+      for (const island of page?.islands ?? []) {
+        const option = document.createElement("option");
+        option.value = String(island.island_id);
+        option.textContent = `Island ${island.island_id}${island.label ? ` · ${island.label}` : ""}`;
+        select.append(option);
+      }
+      select.value = page?.islands.some((island) => String(island.island_id) === selected) ? selected : "";
+      islands.renderedPage = page;
+    }
+    const selected = page?.islands.find((island) => String(island.island_id) === select.value);
+    for (const [id, available] of [
+      ["islands-refresh", exactRun], ["islands-first", exactRun && islands.cursor !== null],
+      ["islands-next", exactRun && page?.truncated], ["islands-select", !!page?.islands.length],
+      ["islands-use", !!selected],
+    ]) field(id).disabled = !ready() || !!islands.request || !available;
+    let message = !exactRun ? "Choose or enter an exact stored run ID to discover its islands."
+      : page ? `${page.islands.length} recorded island${page.islands.length === 1 ? "" : "s"} on this page for run ${page.run_id}.`
+        + (page.truncated ? " More islands are available." : " No further page was reported.")
+        : "Discover islands to see which populations have retained evidence in this run.";
+    if (islands.request) message = islands.request.timedOut
+      ? "Island discovery took too long; cancellation was requested. Waiting for the outstanding read to finish before retrying."
+      : islands.request.generation === islands.generation
+        ? `Reading recorded islands for run ${islands.request.runId}…` : "Cancelling the previous island read…";
+    else if (islands.error) message = `Recorded islands unavailable: ${islands.error}.${page ? " Previous page retained; refresh to retry." : ""}`;
+    field("islands-status").textContent = message;
+    field("islands-detail").textContent = selected
+      ? `Run ${page.run_id} · island ${selected.island_id}${selected.label ? ` · ${selected.label}` : ""}.`
+        + ` Configuration ${selected.configured ? "recorded" : "not recorded"}; population summaries ${selected.tick_count}; metric rows ${selected.metric_count}; narrative events ${selected.narrative_count}.`
+        + (selected.first_tick === null ? " No tick observations are retained." : ` Observed ticks ${selected.first_tick}–${selected.last_tick}.`)
+        + " Retained counts do not establish a complete history, a finished run or replay verification."
+      : "";
+    renderScope();
+  }
+  function resetIslands() {
+    islands.generation += 1;
+    islands.request?.abort.abort();
+    islands.page = null;
+    islands.cursor = null;
+    islands.error = null;
+    islands.chosen = null;
+    // A replaced run or owner cannot free a read still occupying the transport.
+    renderIslands();
+  }
+  async function loadIslands(afterIslandId = null) {
+    const runId = value("run");
+    if (!ready() || islands.request || !/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)) return;
+    const request = { abort: new AbortController(), generation: islands.generation, client, sessionId, runId, timedOut: false };
+    islands.request = request;
+    islands.error = null;
+    renderIslands();
+    const current = () => request.generation === islands.generation && request.runId === value("run")
+      && request.client === client && request.sessionId === sessionId && ready() && !request.timedOut;
+    const timeout = scheduleTimeout(() => {
+      if (islands.request !== request) return;
+      request.timedOut = true;
+      request.abort.abort();
+      renderIslands();
+    }, 15_000);
+    try {
+      const result = await request.client.narrativeIslands({ sessionId: request.sessionId, runId,
+        afterIslandId, limit: NARRATIVE_ISLAND_PAGE_SIZE, signal: request.abort.signal });
+      if (!current()) return;
+      islands.page = validateNarrativeIslandCatalog(result, { runId, afterIslandId, limit: NARRATIVE_ISLAND_PAGE_SIZE });
+      islands.cursor = afterIslandId;
+    } catch (error) {
+      if (current()) islands.error = String(error?.message || error).slice(0, 512);
+    } finally {
+      cancelTimeout(timeout);
+      if (islands.request === request) {
+        islands.request = null;
+        if (request.timedOut && request.generation === islands.generation) {
+          islands.error = "The previous read timed out; refresh explicitly to retry";
+        }
+      }
+      renderIslands();
+    }
   }
   function resetCatalog() {
     catalog.generation += 1;
@@ -395,12 +491,13 @@ export function bindNarrativeInvestigation(panel, {
     event.preventDefault();
     void run(context, { ...scope(), tick: value("center"), window: value("window") });
   });
-  for (const id of ["query", "island", "from", "to"]) field(id).addEventListener("input", invalidate);
+  for (const id of ["query", "from", "to"]) field(id).addEventListener("input", invalidate);
+  field("island").addEventListener("input", () => { invalidate(); islands.chosen = null; renderScope(); });
   for (const id of ["center", "window"]) field(id).addEventListener("input", () => clear(context));
   field("run").addEventListener("input", () => {
     invalidate();
     catalog.chosen = null;
-    renderScope();
+    resetIslands();
   });
   field("runs-select").addEventListener("change", renderCatalog);
   field("runs-refresh").addEventListener("click", () => { void loadRuns(); });
@@ -415,11 +512,26 @@ export function bindNarrativeInvestigation(panel, {
     invalidate();
     field("run").value = run.run_id;
     catalog.chosen = run;
+    resetIslands();
+  });
+  field("islands-select").addEventListener("change", renderIslands);
+  field("islands-refresh").addEventListener("click", () => { void loadIslands(); });
+  field("islands-first").addEventListener("click", () => { void loadIslands(); });
+  field("islands-next").addEventListener("click", () => {
+    if (islands.page?.run_id === value("run") && islands.page.truncated) void loadIslands(islands.page.next_after_island_id);
+  });
+  field("islands-use").addEventListener("click", () => {
+    if (!ready() || islands.request || islands.page?.run_id !== value("run")) return;
+    const island = islands.page.islands.find((island) => String(island.island_id) === field("islands-select").value);
+    if (!island) return;
+    invalidate();
+    field("island").value = String(island.island_id);
+    islands.chosen = { runId: islands.page.run_id, island };
     renderScope();
   });
   panel.addEventListener("toggle", () => {
-    if (!panel.open) { invalidate(); resetCatalog(); }
-    else renderCatalog();
+    if (!panel.open) { invalidate(); resetCatalog(); resetIslands(); }
+    else { renderCatalog(); renderIslands(); }
     renderReadState(search);
     renderReadState(context);
   });
@@ -431,6 +543,7 @@ export function bindNarrativeInvestigation(panel, {
     panel.hidden = !client || sessionId === null;
     field("query-controls").disabled = panel.hidden;
     resetCatalog();
+    resetIslands();
     renderReadState(search);
     renderReadState(context);
   } };

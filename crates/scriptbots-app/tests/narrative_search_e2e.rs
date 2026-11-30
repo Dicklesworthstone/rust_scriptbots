@@ -21,9 +21,11 @@ use scriptbots_app::{
     host_thread::HostThread,
     narrative_search::{
         MAX_NARRATIVE_PAGE_LIMIT, MAX_NARRATIVE_QUERY_BYTES, NarrativeAroundQuery,
+        NarrativeIslandCatalogDto, NarrativeIslandCatalogQuery,
         NarrativeRunCatalogDto, NarrativeRunCatalogQuery, NarrativeSearchError,
         NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
-        execute_narrative_run_catalog, execute_narrative_search, format_hits_table,
+        execute_narrative_island_catalog, execute_narrative_run_catalog,
+        execute_narrative_search, format_hits_table,
     },
 };
 use scriptbots_core::{
@@ -1430,4 +1432,147 @@ fn test_formatters_table_and_json() {
     let deserialized: Vec<NarrativeSearchHitDto> =
         serde_json::from_str(&json_str).expect("deserialize json");
     assert_eq!(deserialized, hits);
+}
+
+fn island_catalog_across_all_surfaces(
+    fixture: &NarrativeFixture,
+    run_id: RunId,
+    after_island_id: Option<u32>,
+) -> NarrativeIslandCatalogDto {
+    let query = NarrativeIslandCatalogQuery {
+        run_id: Some(run_id.to_string()),
+        after_island_id,
+        limit: Some(1),
+    };
+    let direct = execute_narrative_island_catalog(Some(&fixture.db_path), query.clone())
+        .expect("discover configured and observed islands in the selected run");
+    let expected = serde_json::to_value(&direct).expect("island catalog JSON");
+    let mut path = format!("/api/narrative/islands?run_id={run_id}&limit=1");
+    if let Some(after) = after_island_id {
+        path.push_str(&format!("&after_island_id={after}"));
+    }
+    let (status, body) = http_request(fixture.rest_addr, "GET", &path, &[], None)
+        .expect("REST island discovery");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).expect("REST island page"), expected);
+
+    let (_, response) = mcp_json_rpc(
+        fixture.mcp_addr,
+        Some(701),
+        "tools/call",
+        Some(serde_json::json!({
+            "name": "narrative_islands",
+            "arguments": serde_json::to_value(query).expect("island query")
+        })),
+    ).expect("MCP island discovery");
+    let text = response["result"]["content"][0]["text"].as_str()
+        .unwrap_or_else(|| panic!("MCP island request failed: {response}"));
+    assert_eq!(serde_json::from_str::<Value>(text).expect("MCP island page"), expected);
+
+    for local in [true, false] {
+        let mut command = control_cli_cmd();
+        if !local {
+            command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+        }
+        command.args(["narrative", "islands", "--run-id", &run_id.to_string(),
+            "--limit", "1", "--json"]);
+        if local {
+            command.arg("--db").arg(&fixture.db_path);
+        }
+        if let Some(after) = after_island_id {
+            command.args(["--after-island-id", &after.to_string()]);
+        }
+        let output = command.output().expect("CLI island discovery");
+        assert!(output.status.success(), "CLI local={local}: {}",
+            String::from_utf8_lossy(&output.stderr));
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).expect("CLI island page"),
+            expected, "CLI local={local}");
+    }
+    direct
+}
+
+#[test]
+#[serial]
+fn recorded_islands_page_into_exact_narrative_scope_across_all_surfaces() {
+    let fixture = setup_island_narrative_fixture();
+    let (first, second) = append_second_narrative_run(&fixture);
+    let page_one = island_catalog_across_all_surfaces(&fixture, first, None);
+    assert_eq!(page_one.schema, "scriptbots.narrative-island-catalog.v1");
+    assert_eq!(page_one.run_id, first.to_string());
+    assert_eq!(page_one.islands.len(), 1);
+    assert_eq!(page_one.islands[0].island_id, 0);
+    assert_eq!(page_one.islands[0].tick_count, "1");
+    assert_eq!(page_one.islands[0].narrative_count, "2");
+    assert_eq!(page_one.islands[0].first_tick.as_deref(), Some("10"));
+    assert_eq!(page_one.islands[0].last_tick.as_deref(), Some("10"));
+    assert!(!page_one.islands[0].configured);
+    assert_eq!(page_one.islands[0].label, None);
+    assert!(page_one.truncated);
+    assert_eq!(page_one.next_after_island_id, Some(0));
+
+    let page_two = island_catalog_across_all_surfaces(
+        &fixture, first, page_one.next_after_island_id,
+    );
+    assert_eq!(page_two.islands.len(), 1);
+    assert_eq!(page_two.islands[0].island_id, 7);
+    assert_eq!(page_two.islands[0].narrative_count, "2");
+    assert!(!page_two.truncated, "an exactly full last page has no continuation");
+    assert_eq!(page_two.next_after_island_id, None);
+    for page in [page_one, page_two] {
+        let hits = run_selection_direct(
+            &fixture, true, Some(&page.run_id), Some(page.islands[0].island_id),
+        ).expect("use the observed island identity to select actual narrative evidence");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.island_id == Some(page.islands[0].island_id)));
+        let expected_severity = if page.islands[0].island_id == 0 { 0.2 } else { 0.7 };
+        assert!(hits.iter().all(|hit| hit.severity == expected_severity));
+    }
+
+    let other_run = island_catalog_across_all_surfaces(&fixture, second, None);
+    assert_eq!(other_run.run_id, second.to_string());
+    assert_eq!(other_run.islands.len(), 1);
+    assert_eq!(other_run.islands[0].island_id, 0);
+    assert_eq!(other_run.islands[0].narrative_count, "1");
+    assert!(!other_run.truncated);
+    let end = island_catalog_across_all_surfaces(&fixture, first, Some(u32::MAX));
+    assert!(end.islands.is_empty());
+    assert!(!end.truncated);
+    assert!(execute_narrative_island_catalog(
+        Some(&fixture.db_path), NarrativeIslandCatalogQuery::default(),
+    ).is_err(), "discovering islands must not implicitly select one of multiple runs");
+}
+
+#[test]
+#[serial]
+fn island_discovery_refuses_malformed_scope_through_rest_mcp_and_cli() {
+    let fixture = setup_narrative_fixture();
+    for (query, arguments, cli_args) in [
+        ("limit=0", serde_json::json!({"limit": 0}), vec!["--limit", "0"]),
+        ("limit=65", serde_json::json!({"limit": 65}), vec!["--limit", "65"]),
+        ("after_island_id=-1", serde_json::json!({"after_island_id": -1}),
+            vec!["--after-island-id", "-1"]),
+        ("run_id=wrong", serde_json::json!({"run_id": "wrong"}), vec!["--run-id", "wrong"]),
+    ] {
+        let (status, body) = http_request(fixture.rest_addr, "GET",
+            &format!("/api/narrative/islands?{query}"), &[], None).expect("REST refusal");
+        assert_eq!(status, 400, "{body}");
+        let (_, response) = mcp_json_rpc(
+            fixture.mcp_addr, Some(702), "tools/call",
+            Some(serde_json::json!({"name": "narrative_islands", "arguments": arguments})),
+        ).expect("MCP refusal");
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        for local in [true, false] {
+            let mut command = control_cli_cmd();
+            if !local {
+                command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+            }
+            command.args(["narrative", "islands", "--json"]).args(&cli_args);
+            if local {
+                command.arg("--db").arg(&fixture.db_path);
+            }
+            let output = command.output().expect("CLI refusal");
+            assert!(!output.status.success());
+            assert!(serde_json::from_slice::<NarrativeIslandCatalogDto>(&output.stdout).is_err());
+        }
+    }
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { NarrativeController, NARRATIVE_ROW_LIMIT, bindNarrativeInvestigation, renderNarrative, validateNarrativePage } from "../narrative.js";
-import { NARRATIVE_RUN_PAGE_SIZE } from "../remote.js";
+import { NARRATIVE_RUN_PAGE_SIZE, NARRATIVE_ISLAND_PAGE_SIZE } from "../remote.js";
 
 const SESSION = "340282366920938463463374607431768211450";
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -245,7 +245,7 @@ function investigationHarness() {
   const calls = [];
   const request = (kind, args) => new Promise((resolve, reject) => calls.push({ kind, args, resolve, reject }));
   const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args),
-    narrativeRuns: (args) => request("runs", args) };
+    narrativeRuns: (args) => request("runs", args), narrativeIslands: (args) => request("islands", args) };
   const timers = new Map();
   let nextTimer = 0;
   const investigation = bindNarrativeInvestigation(view, {
@@ -281,6 +281,176 @@ function storedRunPage(runs, more = false) {
   return { schema: "scriptbots.narrative-run-catalog.v1", runs, next_cursor: more
     ? BigInt(last.started_at_unix_ms).toString(16).padStart(16, "0") + ":" + last.run_id : null };
 }
+
+function storedIsland(island_id = 0, changes = {}) {
+  return { island_id, label: "<b>Meadow</b>", configured: true, tick_count: "9007199254740993",
+    metric_count: "18446744073709551615", narrative_count: "1", first_tick: "0", last_tick: "9007199254741000", ...changes };
+}
+
+function storedIslandPage(islands, { run_id = storedRun().run_id, more = false } = {}) {
+  return { schema: "scriptbots.narrative-island-catalog.v1", run_id, islands, truncated: more,
+    next_after_island_id: more ? islands.at(-1).island_id : null };
+}
+
+test("island discovery requires an explicit run and changes the search only after an explicit island choice", async () => {
+  const { field, calls } = investigationHarness();
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 0, "a default live source cannot silently choose a stored run");
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("island").value = "9";
+  field("query").value = "extinction";
+  field("islands-refresh").fire("click");
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 1, "discovery retains one actual request slot");
+  assert.equal(calls[0].kind, "islands");
+  assert.deepEqual({ ...calls[0].args, signal: undefined }, {
+    sessionId: SESSION, runId: storedRun().run_id, afterIslandId: null, limit: NARRATIVE_ISLAND_PAGE_SIZE, signal: undefined,
+  });
+  calls[0].resolve(storedIslandPage([storedIsland(0), storedIsland(7, { configured: false, label: null })]));
+  await flush();
+  assert.equal(field("islands-select").value, "", "the first island is never selected implicitly");
+  assert.equal(field("islands-use").disabled, true);
+  assert.equal(field("island").value, "9");
+  field("islands-select").value = "0";
+  field("islands-select").fire("change");
+  assert.equal(field("islands-use").disabled, false, "island zero is a real selection");
+  assert.match(field("islands-detail").textContent, /<b>Meadow<\/b>/);
+  assert.match(field("islands-detail").textContent, /9007199254740993/);
+  assert.match(field("islands-detail").textContent, /18446744073709551615/);
+  assert.match(field("islands-detail").textContent, /do not establish a complete history/);
+  assert.equal(calls.length, 1, "browsing and selecting metadata never searches or mutates the owner");
+  field("islands-use").fire("click");
+  assert.equal(field("island").value, "0");
+  assert.equal(field("run").value, storedRun().run_id);
+  assert.match(field("island-scope").textContent, /Chosen from this run/);
+  field("search-form").fire("submit");
+  assert.equal(calls[1].args.islandId, "0");
+  assert.equal(calls[1].args.runId, storedRun().run_id);
+  calls[1].resolve([]);
+  await flush();
+});
+
+test("island pagination replaces bounded pages and preserves the explicitly chosen search island", async () => {
+  const { field, calls } = investigationHarness();
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("islands-refresh").fire("click");
+  const first = storedIslandPage(Array.from({ length: NARRATIVE_ISLAND_PAGE_SIZE }, (_, index) => storedIsland(index)), { more: true });
+  calls[0].resolve(first);
+  await flush();
+  field("islands-select").value = "0";
+  field("islands-select").fire("change");
+  field("islands-use").fire("click");
+  field("islands-next").fire("click");
+  assert.equal(calls[1].args.afterIslandId, NARRATIVE_ISLAND_PAGE_SIZE - 1);
+  calls[1].resolve(storedIslandPage([storedIsland(0xffffffff, { tick_count: "0", metric_count: "0", narrative_count: "0", first_tick: null, last_tick: null })]));
+  await flush();
+  assert.equal(field("islands-select").children.length, 2);
+  assert.equal(field("islands-select").value, "");
+  assert.equal(field("islands-next").disabled, true);
+  assert.equal(field("islands-first").disabled, false);
+  assert.equal(field("island").value, "0");
+  field("islands-select").value = "4294967295";
+  field("islands-select").fire("change");
+  assert.match(field("islands-detail").textContent, /No tick observations are retained/);
+  assert.match(field("islands-detail").textContent, /Configuration recorded/);
+  field("islands-use").fire("click");
+  assert.equal(field("island").value, "4294967295");
+  field("islands-next").fire("click");
+  assert.equal(calls.length, 2);
+  field("islands-first").fire("click");
+  assert.equal(calls[2].args.afterIslandId, null);
+  calls[2].resolve(first);
+  await flush();
+  assert.equal(field("islands-select").children.length, NARRATIVE_ISLAND_PAGE_SIZE + 1);
+  assert.equal(field("island").value, "4294967295");
+});
+
+test("island discovery fences run edits, owner replacement and panel closure while preserving the pending read bound", async () => {
+  const { field, calls, view, investigation, client } = investigationHarness();
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("islands-refresh").fire("click");
+  field("run").value = storedRun(1).run_id;
+  field("run").fire("input");
+  assert.equal(calls[0].args.signal.aborted, true);
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 1);
+  calls[0].resolve(storedIslandPage([storedIsland()]));
+  await flush();
+  assert.equal(field("islands-select").children.length, 1);
+  field("islands-refresh").fire("click");
+  assert.equal(calls[1].args.runId, storedRun(1).run_id);
+  investigation.setSource(client, "42");
+  assert.equal(calls[1].args.signal.aborted, true);
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 2);
+  calls[1].reject(new Error("old owner's failure"));
+  await flush();
+  assert.doesNotMatch(field("islands-status").textContent, /old owner's failure/);
+  field("islands-refresh").fire("click");
+  assert.equal(calls[2].args.sessionId, "42");
+  view.open = false;
+  view.fire("toggle");
+  assert.equal(calls[2].args.signal.aborted, true);
+  view.open = true;
+  view.fire("toggle");
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 3);
+  calls[2].resolve(storedIslandPage([storedIsland(7)], { run_id: storedRun(1).run_id }));
+  await flush();
+  assert.equal(field("islands-select").children.length, 1);
+});
+
+test("invalid island pages cannot replace reviewed evidence or a manually entered scope", async () => {
+  const { field, calls } = investigationHarness();
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("islands-refresh").fire("click");
+  calls[0].resolve(storedIslandPage([storedIsland(7)]));
+  await flush();
+  field("island").value = "8";
+  field("island").fire("input");
+  field("islands-refresh").fire("click");
+  calls[1].resolve(storedIslandPage([storedIsland(8)], { run_id: storedRun(1).run_id }));
+  await flush();
+  assert.match(field("islands-status").textContent, /unavailable.*Previous page retained/);
+  assert.equal(field("islands-select").children[1].value, "7");
+  assert.equal(field("island").value, "8");
+  field("islands-select").value = "8";
+  field("islands-use").fire("click");
+  assert.equal(field("island").value, "8", "an injected option cannot claim catalog evidence");
+  assert.doesNotMatch(field("island-scope").textContent, /Chosen from this run/);
+  field("run").value = storedRun(1).run_id;
+  field("run").fire("input");
+  assert.equal(field("islands-select").children.length, 1);
+  assert.equal(field("islands-use").disabled, true);
+});
+
+test("timed-out island discovery keeps its slot until completion and requires an explicit retry", async () => {
+  const { field, calls, timers, expireReads } = investigationHarness();
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("islands-refresh").fire("click");
+  assert.equal(timers.size, 1);
+  expireReads();
+  assert.equal(calls[0].args.signal.aborted, true);
+  assert.match(field("islands-status").textContent, /Waiting for the outstanding read/);
+  field("islands-refresh").fire("click");
+  assert.equal(calls.length, 1);
+  calls[0].resolve(storedIslandPage([storedIsland()]));
+  await flush();
+  assert.equal(field("islands-select").children.length, 1);
+  assert.match(field("islands-status").textContent, /timed out.*refresh explicitly/);
+  assert.equal(calls.length, 1, "expiry never auto-retries");
+  field("islands-refresh").fire("click");
+  calls[1].resolve(storedIslandPage([]));
+  await flush();
+  assert.match(field("islands-status").textContent, /0 recorded islands/);
+  assert.equal(field("islands-use").disabled, true);
+  assert.equal(timers.size, 0);
+});
 
 test("run discovery leaves the query unchanged until the user explicitly applies a catalog selection", async () => {
   const { field, calls } = investigationHarness();

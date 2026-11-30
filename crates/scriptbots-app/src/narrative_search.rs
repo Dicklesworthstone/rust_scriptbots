@@ -6,7 +6,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 use scriptbots_core::{narrative::EventRecord, rng_domains::IslandId};
-use scriptbots_storage::{NarrativeHit, RunCatalogEntry, RunId, StorageError, StorageReader};
+use scriptbots_storage::{
+    IslandCatalogPage, NarrativeHit, RunCatalogEntry, RunId, StorageError, StorageReader,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::{IntoParams, ToSchema};
@@ -92,6 +94,92 @@ pub struct NarrativeRunCatalogDto {
     pub runs: Vec<NarrativeRunCatalogEntryDto>,
     /// Present only after storage observed another row beyond the returned page.
     pub next_cursor: Option<String>,
+}
+
+/// Wire contract for discovering recorded islands within one selected run.
+pub const NARRATIVE_ISLAND_CATALOG_SCHEMA: &str = "scriptbots.narrative-island-catalog.v1";
+/// Maximum identities returned in an island page; aligned with the runtime capacity.
+pub const MAX_NARRATIVE_ISLAND_CATALOG_LIMIT: usize = scriptbots_runtime::MAX_ISLANDS;
+/// Default number of recorded islands returned by one request.
+pub const DEFAULT_NARRATIVE_ISLAND_CATALOG_LIMIT: usize = 16;
+/// Maximum encoded island catalog response, including escaped labels.
+pub const MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES: usize = 65_536;
+
+/// Discover recorded island identities without loading their full configurations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoParams)]
+#[serde(deny_unknown_fields)]
+pub struct NarrativeIslandCatalogQuery {
+    /// Exact stored run ID; required when the attached database has multiple runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Exclusive ascending island ID returned by the preceding page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_island_id: Option<u32>,
+    /// Number of islands to return, from 1 through the runtime island capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Retained metadata and row counts for one island; counts do not certify durability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NarrativeIslandCatalogEntryDto {
+    /// Exact unsigned identity of the recorded island.
+    pub island_id: u32,
+    /// Recorded configuration label, bounded to 512 UTF-8 bytes, when available.
+    pub label: Option<String>,
+    /// Whether an island configuration record is retained.
+    pub configured: bool,
+    /// Exact decimal count of retained tick summary rows, not elapsed simulation ticks.
+    pub tick_count: String,
+    /// Exact decimal count of retained metric rows.
+    pub metric_count: String,
+    /// Exact decimal count of retained narrative rows.
+    pub narrative_count: String,
+    /// Earliest observed tick across retained summaries, metrics and narrative rows.
+    pub first_tick: Option<String>,
+    /// Latest observed tick across the same retained evidence.
+    pub last_tick: Option<String>,
+}
+
+/// One transaction's bounded observation, ordered by ascending island ID.
+/// Separate page requests can observe changes in a live database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NarrativeIslandCatalogDto {
+    /// Versioned wire contract identifier.
+    pub schema: String,
+    /// Actual selected stored run, as canonical nonzero lowercase hexadecimal.
+    pub run_id: String,
+    /// Recorded identities and evidence, ordered by ascending island ID.
+    pub islands: Vec<NarrativeIslandCatalogEntryDto>,
+    /// Last returned identity, present only when another row was observed.
+    pub next_after_island_id: Option<u32>,
+    /// Whether a lookahead row proved that this page omitted later identities.
+    pub truncated: bool,
+}
+
+impl From<IslandCatalogPage> for NarrativeIslandCatalogDto {
+    fn from(page: IslandCatalogPage) -> Self {
+        Self {
+            schema: NARRATIVE_ISLAND_CATALOG_SCHEMA.to_owned(),
+            run_id: page.run_id.to_string(),
+            islands: page
+                .islands
+                .into_iter()
+                .map(|entry| NarrativeIslandCatalogEntryDto {
+                    island_id: entry.island_id.0,
+                    label: entry.label,
+                    configured: entry.configured,
+                    tick_count: entry.tick_count.to_string(),
+                    metric_count: entry.metric_count.to_string(),
+                    narrative_count: entry.narrative_count.to_string(),
+                    first_tick: entry.first_tick.map(|tick| tick.to_string()),
+                    last_tick: entry.last_tick.map(|tick| tick.to_string()),
+                })
+                .collect(),
+            next_after_island_id: page.next_after_island_id.map(|island| island.0),
+            truncated: page.truncated,
+        }
+    }
 }
 
 /// Input parameters for a full-text narrative search.
@@ -213,6 +301,12 @@ pub enum NarrativeSearchError {
     #[error("run catalog limit {limit} must be between 1 and {max}")]
     InvalidCatalogLimit { limit: usize, max: usize },
 
+    #[error("island catalog limit {limit} must be between 1 and {max}")]
+    InvalidIslandCatalogLimit { limit: usize, max: usize },
+
+    #[error("invalid island catalog response: {0}")]
+    InvalidIslandCatalogResponse(String),
+
     #[error("run catalog cursor must be 16 lowercase hex timestamp digits, ':', and a nonzero 32-digit lowercase hex run ID")]
     InvalidCatalogCursor,
 
@@ -329,6 +423,121 @@ pub fn execute_narrative_run_catalog(
     })?;
     let entries = StorageReader::catalog_page_after(path, before, limit + 1)?;
     run_catalog_response(entries, limit)
+}
+
+/// Validate island selection before any file or network access.
+pub fn validate_island_catalog_query(
+    query: &NarrativeIslandCatalogQuery,
+) -> Result<(usize, Option<RunId>), NarrativeSearchError> {
+    let limit = query.limit.unwrap_or(DEFAULT_NARRATIVE_ISLAND_CATALOG_LIMIT);
+    if !(1..=MAX_NARRATIVE_ISLAND_CATALOG_LIMIT).contains(&limit) {
+        return Err(NarrativeSearchError::InvalidIslandCatalogLimit {
+            limit,
+            max: MAX_NARRATIVE_ISLAND_CATALOG_LIMIT,
+        });
+    }
+    let run_id = parse_selected_run(query.run_id.as_deref())?;
+    if run_id.is_some_and(|run| run.get() == 0) {
+        return Err(NarrativeSearchError::InvalidRunId);
+    }
+    Ok((limit, run_id))
+}
+
+/// Check the same scope, ordering and continuation contract for local and remote pages.
+pub fn validate_island_catalog_response(
+    page: &NarrativeIslandCatalogDto,
+    query: &NarrativeIslandCatalogQuery,
+) -> Result<(), NarrativeSearchError> {
+    let (limit, selected_run) = validate_island_catalog_query(query)?;
+    let invalid = |reason: &str| {
+        NarrativeSearchError::InvalidIslandCatalogResponse(reason.to_owned())
+    };
+    let run = page
+        .run_id
+        .parse::<RunId>()
+        .map_err(|_| invalid("malformed run identity"))?;
+    if run.get() == 0 || selected_run.is_some_and(|selected| selected != run) {
+        return Err(invalid("page belongs to a different or zero run"));
+    }
+    if page.schema != NARRATIVE_ISLAND_CATALOG_SCHEMA || page.islands.len() > limit {
+        return Err(invalid("unsupported schema or excessive page length"));
+    }
+    let mut previous = query.after_island_id;
+    for entry in &page.islands {
+        if previous.is_some_and(|id| entry.island_id <= id) {
+            return Err(invalid("island identities repeat, are unordered or precede the cursor"));
+        }
+        previous = Some(entry.island_id);
+        if entry.configured != entry.label.is_some()
+            || entry.label.as_ref().is_some_and(|label| {
+                label.len() > scriptbots_storage::MAX_ISLAND_CATALOG_LABEL_BYTES
+                    || label.chars().any(char::is_control)
+            })
+        {
+            return Err(invalid("island label is unbounded, contains controls or disagrees with configuration evidence"));
+        }
+        let decimal = |text: &str| -> Result<u64, NarrativeSearchError> {
+            let value = text
+                .parse::<u64>()
+                .map_err(|_| invalid("invalid decimal evidence"))?;
+            if value.to_string() != text {
+                return Err(invalid("noncanonical decimal evidence"));
+            }
+            Ok(value)
+        };
+        let counts = [
+            decimal(&entry.tick_count)?,
+            decimal(&entry.metric_count)?,
+            decimal(&entry.narrative_count)?,
+        ];
+        let observed = counts.into_iter().any(|count| count > 0);
+        let first = entry.first_tick.as_deref().map(decimal).transpose()?;
+        let last = entry.last_tick.as_deref().map(decimal).transpose()?;
+        if (!entry.configured && !observed)
+            || first.is_some() != observed
+            || last.is_some() != observed
+            || first.zip(last).is_some_and(|(first, last)| first > last)
+        {
+            return Err(invalid("identity or tick range has no consistent retained evidence"));
+        }
+    }
+    if page.truncated != page.next_after_island_id.is_some()
+        || (page.truncated
+            && (page.islands.len() != limit
+                || page.next_after_island_id != page.islands.last().map(|entry| entry.island_id)
+                || page.next_after_island_id == Some(u32::MAX)))
+    {
+        return Err(invalid("continuation is inconsistent with the observed page"));
+    }
+    let bytes = serde_json::to_vec(page)
+        .map_err(|error| NarrativeSearchError::CatalogEncoding(error.to_string()))?;
+    if bytes.len() > MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES {
+        return Err(NarrativeSearchError::CatalogResponseTooLarge {
+            bytes: bytes.len(),
+            max: MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Discover configured or observed islands in one run, without a live-memory fallback.
+/// Result limits and response caps do not impose a database execution deadline.
+pub fn execute_narrative_island_catalog(
+    database_path: Option<&Path>,
+    query: NarrativeIslandCatalogQuery,
+) -> Result<NarrativeIslandCatalogDto, NarrativeSearchError> {
+    let (limit, run_id) = validate_island_catalog_query(&query)?;
+    let reader = open_narrative_reader(database_path, run_id, None)?.ok_or_else(|| {
+        NarrativeSearchError::StorageUnavailable(
+            "island discovery requires a recorded database; live snapshots cannot identify retained islands"
+                .to_owned(),
+        )
+    })?;
+    let page = reader
+        .island_catalog(limit, query.after_island_id.map(IslandId))?
+        .into();
+    validate_island_catalog_response(&page, &query)?;
+    Ok(page)
 }
 
 /// Validate search query parameters before hitting storage.
@@ -568,6 +777,173 @@ mod tests {
     use super::*;
     use scriptbots_core::Tick;
     use scriptbots_core::narrative::EventKind;
+
+    #[test]
+    fn island_discovery_validates_before_storage_and_preserves_exact_evidence() {
+        for limit in [0, MAX_NARRATIVE_ISLAND_CATALOG_LIMIT + 1, usize::MAX] {
+            assert!(matches!(
+                execute_narrative_island_catalog(
+                    None,
+                    NarrativeIslandCatalogQuery { limit: Some(limit), ..Default::default() },
+                ),
+                Err(NarrativeSearchError::InvalidIslandCatalogLimit { .. })
+            ));
+        }
+        for run_id in [
+            "",
+            "1",
+            "00000000000000000000000000000000",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ] {
+            assert!(matches!(
+                execute_narrative_island_catalog(
+                    None,
+                    NarrativeIslandCatalogQuery {
+                        run_id: Some(run_id.to_owned()),
+                        ..Default::default()
+                    },
+                ),
+                Err(NarrativeSearchError::InvalidRunId)
+            ));
+        }
+        assert!(serde_json::from_value::<NarrativeIslandCatalogQuery>(
+            serde_json::json!({"offset": 0})
+        ).is_err());
+        assert!(matches!(
+            execute_narrative_island_catalog(None, NarrativeIslandCatalogQuery::default()),
+            Err(NarrativeSearchError::StorageUnavailable(_))
+        ));
+        let missing = tempfile::tempdir().unwrap();
+        let path = missing.path().join("absent.sqlite");
+        assert!(execute_narrative_island_catalog(
+            Some(&path), NarrativeIslandCatalogQuery::default()
+        ).is_err());
+        assert!(!path.exists());
+
+        let run_id = RunId::new(u128::MAX);
+        let page: NarrativeIslandCatalogDto = IslandCatalogPage {
+            run_id,
+            islands: vec![scriptbots_storage::IslandCatalogEntry {
+                island_id: IslandId(u32::MAX),
+                label: Some("meadow".to_owned()),
+                configured: true,
+                tick_count: u64::MAX,
+                metric_count: 0,
+                narrative_count: 1,
+                first_tick: Some(9_007_199_254_740_993),
+                last_tick: Some(u64::MAX),
+            }],
+            next_after_island_id: None,
+            truncated: false,
+        }.into();
+        assert_eq!(page.islands[0].tick_count, "18446744073709551615");
+        assert_eq!(page.islands[0].first_tick.as_deref(), Some("9007199254740993"));
+        assert_eq!(page.islands[0].last_tick.as_deref(), Some("18446744073709551615"));
+        assert!(validate_island_catalog_response(
+            &page,
+            &NarrativeIslandCatalogQuery {
+                run_id: Some(run_id.to_string()),
+                after_island_id: Some(7),
+                limit: Some(1),
+            },
+        ).is_ok());
+    }
+
+    #[test]
+    fn island_discovery_rejects_wrong_scope_fabricated_cursors_and_lossy_evidence() {
+        let query = NarrativeIslandCatalogQuery {
+            run_id: Some(RunId::new(1).to_string()),
+            after_island_id: Some(0),
+            limit: Some(1),
+        };
+        let good = NarrativeIslandCatalogDto {
+            schema: NARRATIVE_ISLAND_CATALOG_SCHEMA.to_owned(),
+            run_id: RunId::new(1).to_string(),
+            islands: vec![NarrativeIslandCatalogEntryDto {
+                island_id: 7,
+                label: None,
+                configured: false,
+                tick_count: "1".to_owned(),
+                metric_count: "0".to_owned(),
+                narrative_count: "0".to_owned(),
+                first_tick: Some("10".to_owned()),
+                last_tick: Some("10".to_owned()),
+            }],
+            next_after_island_id: Some(7),
+            truncated: true,
+        };
+        assert!(validate_island_catalog_response(&good, &query).is_ok());
+        let mutations: Vec<fn(&mut NarrativeIslandCatalogDto)> = vec![
+            |page| page.run_id = RunId::new(2).to_string(),
+            |page| page.schema.push_str("-unknown"),
+            |page| page.islands[0].island_id = 0,
+            |page| page.next_after_island_id = Some(8),
+            |page| page.truncated = false,
+            |page| page.islands.clear(),
+            |page| page.islands[0].tick_count = "01".to_owned(),
+            |page| page.islands[0].tick_count = "18446744073709551616".to_owned(),
+            |page| page.islands[0].first_tick = None,
+            |page| page.islands[0].last_tick = Some("9".to_owned()),
+            |page| {
+                page.islands[0].configured = true;
+                page.islands[0].label = Some("é".repeat(257));
+            },
+            |page| {
+                page.islands[0].configured = true;
+                page.islands[0].label = Some("bad\u{001b}label".to_owned());
+            },
+            |page| page.islands[0].label = Some("unconfigured label".to_owned()),
+        ];
+        for mutate in mutations {
+            let mut page = good.clone();
+            mutate(&mut page);
+            assert!(validate_island_catalog_response(&page, &query).is_err(), "{page:?}");
+        }
+        let mut known_empty = good;
+        known_empty.islands[0].configured = true;
+        known_empty.islands[0].label = Some("empty island".to_owned());
+        known_empty.islands[0].tick_count = "0".to_owned();
+        known_empty.islands[0].first_tick = None;
+        known_empty.islands[0].last_tick = None;
+        assert!(validate_island_catalog_response(&known_empty, &query).is_ok());
+        known_empty.islands[0].configured = false;
+        known_empty.islands[0].label = None;
+        assert!(validate_island_catalog_response(&known_empty, &query).is_err());
+    }
+
+    #[test]
+    fn island_catalog_bounds_escaped_response_bytes_without_shortening_evidence() {
+        let mut page = NarrativeIslandCatalogDto {
+            schema: NARRATIVE_ISLAND_CATALOG_SCHEMA.to_owned(),
+            run_id: RunId::new(1).to_string(),
+            islands: (0..MAX_NARRATIVE_ISLAND_CATALOG_LIMIT)
+                .map(|id| NarrativeIslandCatalogEntryDto {
+                    island_id: u32::try_from(id).unwrap(),
+                    label: Some("\"".repeat(scriptbots_storage::MAX_ISLAND_CATALOG_LABEL_BYTES)),
+                    configured: true,
+                    tick_count: "0".to_owned(),
+                    metric_count: "0".to_owned(),
+                    narrative_count: "0".to_owned(),
+                    first_tick: None,
+                    last_tick: None,
+                })
+                .collect(),
+            next_after_island_id: None,
+            truncated: false,
+        };
+        let query = NarrativeIslandCatalogQuery {
+            limit: Some(MAX_NARRATIVE_ISLAND_CATALOG_LIMIT),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_island_catalog_response(&page, &query),
+            Err(NarrativeSearchError::CatalogResponseTooLarge { bytes, max }) if bytes > max
+        ));
+        page.islands.truncate(DEFAULT_NARRATIVE_ISLAND_CATALOG_LIMIT);
+        assert!(validate_island_catalog_response(
+            &page, &NarrativeIslandCatalogQuery::default()
+        ).is_ok());
+    }
 
     fn catalog_entry(run: u128, started_at_unix_ms: u64) -> RunCatalogEntry {
         RunCatalogEntry {

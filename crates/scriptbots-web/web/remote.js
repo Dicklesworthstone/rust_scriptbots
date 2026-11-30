@@ -182,6 +182,61 @@ function labIdentifier(value) {
 export const NARRATIVE_RUN_PAGE_SIZE = 16;
 const MAX_NARRATIVE_RUN_PAGE_SIZE = 32;
 const MAX_NARRATIVE_RUN_CATALOG_BYTES = 64 * 1024;
+export const NARRATIVE_ISLAND_PAGE_SIZE = 16;
+const MAX_NARRATIVE_ISLAND_PAGE_SIZE = 64;
+const MAX_NARRATIVE_ISLAND_CATALOG_BYTES = 64 * 1024;
+
+function narrativeIslandCatalogRequest(runId, afterIslandId, limit) {
+  if (typeof runId !== "string" || !/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)) {
+    throw new Error("Choose an exact nonzero stored run ID before discovering islands");
+  }
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_ISLAND_PAGE_SIZE) {
+    throw new Error("Invalid bounded recorded-island page size");
+  }
+  if (afterIslandId !== null && (!Number.isInteger(afterIslandId) || afterIslandId < 0 || afterIslandId > 0xffffffff)) {
+    throw new Error("Invalid recorded-island cursor");
+  }
+}
+
+/** Retained evidence identifies an island without implying a completed or complete run. */
+export function validateNarrativeIslandCatalog(value, { runId, afterIslandId = null, limit = NARRATIVE_ISLAND_PAGE_SIZE } = {}) {
+  narrativeIslandCatalogRequest(runId, afterIslandId, limit);
+  if (value?.schema !== "scriptbots.narrative-island-catalog.v1" || value.run_id !== runId
+      || !Array.isArray(value.islands) || value.islands.length > limit || typeof value.truncated !== "boolean") {
+    throw new Error("Invalid recorded-island catalog source or page shape");
+  }
+  let previous = afterIslandId ?? -1;
+  const islands = value.islands.map((island) => {
+    if (!island || !Number.isInteger(island.island_id) || island.island_id < 0 || island.island_id > 0xffffffff
+        || island.island_id <= previous || typeof island.configured !== "boolean"
+        || (island.label !== null && (typeof island.label !== "string"
+          || encoder.encode(island.label).length > 512 || /\p{Cc}/u.test(island.label)))
+        || (island.configured !== (island.label !== null))) {
+      throw new Error("Invalid recorded-island metadata or ordering");
+    }
+    const counts = [island.tick_count, island.metric_count, island.narrative_count].map((count) => decimal(count));
+    const observed = counts.some((count) => count > 0n);
+    if (!island.configured && !observed) throw new Error("Recorded island has no retained evidence");
+    if (observed) {
+      if (island.first_tick === null || island.last_tick === null
+          || decimal(island.first_tick) > decimal(island.last_tick)) {
+        throw new Error("Recorded island has an invalid observed tick range");
+      }
+    } else if (island.first_tick !== null || island.last_tick !== null) {
+      throw new Error("Empty recorded island cannot assert an observed tick range");
+    }
+    previous = island.island_id;
+    return Object.freeze({ island_id: island.island_id, label: island.label, configured: island.configured,
+      tick_count: island.tick_count, metric_count: island.metric_count, narrative_count: island.narrative_count,
+      first_tick: island.first_tick, last_tick: island.last_tick });
+  });
+  if (value.truncated ? (islands.length !== limit || value.next_after_island_id !== previous || previous === 0xffffffff)
+    : value.next_after_island_id !== null) {
+    throw new Error("Recorded-island continuation disagrees with its observed page");
+  }
+  return Object.freeze({ schema: value.schema, run_id: runId, islands: Object.freeze(islands),
+    next_after_island_id: value.next_after_island_id, truncated: value.truncated });
+}
 
 function narrativeRunCursor(value) {
   if (typeof value !== "string" || !/^[0-9a-f]{16}:[0-9a-f]{32}$/.test(value)
@@ -1299,6 +1354,16 @@ export class RemoteStreamClient {
       query: { limit: String(limit), ...(cursor === null ? {} : { cursor }) }, signal,
     });
     return validateNarrativeRunCatalog(result, { cursor, limit });
+  }
+
+  /** Discover one explicit stored run's islands before choosing a search scope. */
+  async narrativeIslands({ sessionId, runId, afterIslandId = null, limit = NARRATIVE_ISLAND_PAGE_SIZE, signal } = {}) {
+    narrativeIslandCatalogRequest(runId, afterIslandId, limit);
+    const result = await this.labJson("/api/narrative/islands", sessionId, MAX_NARRATIVE_ISLAND_CATALOG_BYTES, {
+      query: { run_id: runId, limit: String(limit),
+        ...(afterIslandId === null ? {} : { after_island_id: String(afterIslandId) }) }, signal,
+    });
+    return validateNarrativeIslandCatalog(result, { runId, afterIslandId, limit });
   }
 
   /** A bounded search over the negotiated host's saved run or live narrative. */

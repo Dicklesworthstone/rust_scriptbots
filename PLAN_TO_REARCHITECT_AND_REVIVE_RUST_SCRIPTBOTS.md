@@ -2,6 +2,33 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Recorded-island discovery across product surfaces (2026-11-30):**
+[Source implemented and reviewed — Codex; contributions to `bd-16g.5`,
+`bd-urtp` and `bd-2z0.12.3`; execution qualification pending]
+
+A selected-run storage catalog now pages configured or observed island identities
+from narrow retained metadata, tick summaries, metrics and narrative events.
+The page includes bounded labels, exact row counts and observed tick range,
+with ascending seek continuation established by one-row lookahead. Scope,
+membership and evidence share one deferred read transaction. No full island
+configurations or live-memory fallback are loaded; output bounds do not claim
+SQL execution deadlines or completeness/durability.
+
+The same result reaches `control_cli narrative islands`, REST
+`/api/narrative/islands`, MCP `narrative_islands` and the browser's recorded-island
+picker. Counts/ticks use decimal strings across transports. The browser requires
+an explicit retained run, shows one bounded page and changes search scope only
+on the user's explicit apply action. Owner/run changes, closure and cancellation
+fence late results without freeing an unsettled request slot.
+
+Authored regressions cover storage paging and evidence, malformed/foreign
+responses, exact unsigned identities, explicit browser selection and cancellation,
+and direct/REST/MCP/local-and-remote-CLI parity over real recorded fixtures.
+Independent source review aligned wire validation across consumers. Native and
+browser execution, final formatting, Clippy and UBS remain unverified after host
+loss; no acceptance bead closure or successful full DSR result is claimed.
+
+
 **Island population and lifecycle investigation (2026-11-30):**
 [Source implemented — Codex; contributions to `bd-16g.5` and
 `bd-2z0.11.9`; native qualification pending]

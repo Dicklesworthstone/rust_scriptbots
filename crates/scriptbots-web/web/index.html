@@ -993,6 +993,18 @@
                         <label>Island (optional)
                             <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
                         </label>
+                        <p id="narrative-island-scope">A blank island includes all available islands in the selected run.</p>
+                        <h4>Recorded islands</h4>
+                        <p>Choose or enter a stored run above, then discover its islands and the evidence retained for each one. Loading a page does not change your search.</p>
+                        <button id="narrative-islands-refresh" type="button" disabled>Discover islands in this run</button>
+                        <button id="narrative-islands-first" type="button" disabled>First island page</button>
+                        <button id="narrative-islands-next" type="button" disabled>Next island page</button>
+                        <p id="narrative-islands-status" role="status" aria-live="polite">Choose a stored run to discover its islands.</p>
+                        <label>Island on this page
+                            <select id="narrative-islands-select" disabled><option value="">Choose a recorded island</option></select>
+                        </label>
+                        <p id="narrative-islands-detail"></p>
+                        <button id="narrative-islands-use" type="button" disabled>Use selected island for searches</button>
                         <form id="narrative-search-form" class="controls">
                             <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
                             <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>

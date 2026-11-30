@@ -41,11 +41,13 @@ use scriptbots_app::{
     CommandStatusDto, ConfigPatchRequest, ConfigSnapshot, HydrologySnapshot, KnobApplyRequest,
     KnobEntry, KnobKind, KnobUpdate, STORAGE_SIDECAR_SUFFIXES, default_control_rest_base_url,
     narrative_search::{
-        MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES, NARRATIVE_RUN_CATALOG_SCHEMA,
+        MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES, MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES,
+        NARRATIVE_RUN_CATALOG_SCHEMA, NarrativeIslandCatalogDto, NarrativeIslandCatalogQuery,
         NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogQuery,
         NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
-        execute_narrative_run_catalog, execute_narrative_search, format_hits_table,
-        validate_run_catalog_query,
+        execute_narrative_island_catalog, execute_narrative_run_catalog,
+        execute_narrative_search, format_hits_table, validate_island_catalog_query,
+        validate_island_catalog_response, validate_run_catalog_query,
     },
 };
 use scriptbots_core::rng_domains::IslandId;
@@ -417,6 +419,24 @@ enum NarrativeSubcommand {
         #[arg(long)]
         cursor: Option<String>,
         /// Emit the page and its continuation cursor as structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Query a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Discover recorded islands and their retained evidence before selecting one.
+    Islands {
+        /// Stored run ID; required when the database contains multiple runs.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Exclusive next_after_island_id returned by the preceding page.
+        #[arg(long)]
+        after_island_id: Option<u32>,
+        /// Maximum number of islands in this page (default 16, maximum 64).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Emit exact evidence counts, scope and continuation as structured JSON.
         #[arg(long)]
         json: bool,
         /// Query a recorded database directly without a running server.
@@ -3514,6 +3534,62 @@ async fn narrative_runs(
     Ok(page)
 }
 
+async fn narrative_islands(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativeIslandCatalogQuery,
+) -> Result<NarrativeIslandCatalogDto> {
+    validate_island_catalog_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-islands".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_island_catalog(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-island catalog worker thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-island catalog thread panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client
+        .get(join_url(base_url, "/api/narrative/islands"))
+        .query(&query);
+    let page: NarrativeIslandCatalogDto =
+        data_response_with_limit(request, MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES).await?;
+    validate_island_catalog_response(&page, &query)?;
+    Ok(page)
+}
+
+fn format_narrative_islands(page: &NarrativeIslandCatalogDto) -> String {
+    let mut out = format!("Recorded islands for run {}\n", page.run_id.escape_debug());
+    if page.islands.is_empty() {
+        out.push_str("No recorded islands on this page.\n");
+    } else {
+        out.push_str("ISLAND  CONFIGURED  TICK ROWS  METRIC ROWS  NARRATIVE ROWS  OBSERVED TICKS  LABEL\n");
+        for island in &page.islands {
+            out.push_str(&format!(
+                "{}  {}  {}  {}  {}  {}..{}  {}\n",
+                island.island_id,
+                island.configured,
+                island.tick_count.escape_debug(),
+                island.metric_count.escape_debug(),
+                island.narrative_count.escape_debug(),
+                island.first_tick.as_deref().unwrap_or("-").escape_debug(),
+                island.last_tick.as_deref().unwrap_or("-").escape_debug(),
+                island.label.as_deref().unwrap_or("-").escape_debug(),
+            ));
+        }
+    }
+    out.push_str("Counts describe retained rows; they do not certify completion or durability.\n");
+    if let Some(after) = page.next_after_island_id {
+        out.push_str(&format!(
+            "Next page: --run-id {} --after-island-id {after}\n",
+            page.run_id.escape_debug(),
+        ));
+    }
+    out
+}
+
 fn format_narrative_runs(page: &NarrativeRunCatalogDto) -> String {
     if page.runs.is_empty() {
         return "No recorded runs on this page.\n".to_string();
@@ -3550,6 +3626,19 @@ async fn narrative_command(
     sub: NarrativeSubcommand,
 ) -> Result<()> {
     match sub {
+        NarrativeSubcommand::Islands { run_id, after_island_id, limit, json, db } => {
+            let page = narrative_islands(
+                client,
+                base_url,
+                db,
+                NarrativeIslandCatalogQuery { run_id, after_island_id, limit },
+            ).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_islands(&page));
+            }
+        }
         NarrativeSubcommand::Runs {
             limit,
             cursor,

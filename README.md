@@ -1660,7 +1660,7 @@ control_cli export metrics --db runs/islands.sqlite --run-id "$RUN_ID" --island-
 Use the canonical run ID returned by run discovery; omit `--run-id` only when
 the database contains a single run. Island IDs are unsigned 32-bit integers.
 Explicit island zero is supported, and a requested island must have retained
-configuration, tick or metric evidence in that run. A recorded island with no
+configuration, tick, metric or narrative evidence in that run. A recorded island with no
 metrics produces an empty result; an unknown island is an error.
 
 Without an island selector, scalar readers still refuse any nonzero-island
@@ -1737,6 +1737,43 @@ database, rather than a frozen export. Responses are limited to 64 KiB and refus
 oversized metadata pages without truncation; this output bound is not a SQL
 execution deadline. The existing `scriptbots-app runs list` offset catalog remains
 available for offline recovery workflows.
+
+### Discover recorded islands before investigating a population
+
+After selecting a retained run, discover its configured or observed islands:
+
+```bash
+control_cli narrative islands --db runs/islands.sqlite --run-id "$RUN_ID" --limit 16 --json
+control_cli narrative islands --run-id "$RUN_ID" --after-island-id 7 --limit 16 --json
+```
+
+The first command reads an existing database; omit `--db` to use the connected
+service. Omit `--json` for an evidence table. The response always names the
+actual selected run. A multi-run database requires an explicit run ID.
+
+REST exposes `GET /api/narrative/islands` and MCP exposes `narrative_islands`,
+with `run_id`, `after_island_id` and `limit` parameters. The schema
+`scriptbots.narrative-island-catalog.v1` returns ascending island IDs, optional
+bounded configuration labels, configuration presence, retained tick-summary,
+metric and narrative row counts, and the observed first/last tick across those
+rows. Counts and ticks are exact decimal strings, including values beyond
+JavaScript's safe integer range. Configured islands with no observations remain
+visible with zero counts and no invented tick range.
+
+Pages default to 16 islands and permit at most 64. A non-null
+`next_after_island_id` is the last returned ID after a lookahead row proves
+there is another page; pass it unchanged to continue. Island zero and the full
+unsigned 32-bit range are supported. Pages read narrow retained evidence without
+loading full configurations. Each page is one read transaction; subsequent
+requests may observe newer storage. The 64 KiB response cap and row limits do
+not promise a database execution deadline or a complete/durable run.
+
+In the browser's narrative investigation panel, choose or enter an exact stored
+run, then use **Discover islands in this run**. Inspect a page's retained evidence and apply
+an island explicitly with **Use selected island for searches**. Browsing pages
+does not change the active search scope. Source changes and cancellation fence
+late replies, while an outstanding read retains its request slot until it
+settles.
 
 ### Search narratives from a selected run and island
 

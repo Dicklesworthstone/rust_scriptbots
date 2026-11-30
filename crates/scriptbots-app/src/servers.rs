@@ -56,7 +56,8 @@ use crate::control::{
     parse_map_artifact,
 };
 use crate::narrative_search::{
-    NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
+    NarrativeAroundQuery, NarrativeIslandCatalogDto, NarrativeIslandCatalogEntryDto,
+    NarrativeIslandCatalogQuery, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
     NarrativeRunCatalogQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
 };
 use crate::{ScenarioIdentityV0, ScenarioInterventionV1};
@@ -1724,6 +1725,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_narrative_search,
         get_narrative_around,
         get_narrative_runs,
+        get_narrative_islands,
         get_scoreboard,
         get_agents_debug,
         get_agent_inspection,
@@ -1802,6 +1804,8 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             NarrativeSearchHitDto,
             NarrativeRunCatalogDto,
             NarrativeRunCatalogEntryDto,
+            NarrativeIslandCatalogDto,
+            NarrativeIslandCatalogEntryDto,
             EventKind,
             DietClassDto,
             SelectionStateDto,
@@ -2007,7 +2011,8 @@ impl From<ControlError> for AppError {
                 error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
                     Self::service_unavailable(error.to_string())
                 }
-                crate::narrative_search::NarrativeSearchError::CatalogEncoding(message) => {
+                crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
+                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message) => {
                     Self::internal(message)
                 }
                 other => Self::bad_request(other.to_string()),
@@ -3634,6 +3639,29 @@ async fn get_narrative_runs(
 ) -> Result<Json<NarrativeRunCatalogDto>, AppError> {
     let page = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_runs(query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/narrative/islands",
+    tag = "control",
+    params(NarrativeIslandCatalogQuery),
+    responses(
+        (status = 200, body = NarrativeIslandCatalogDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_islands(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativeIslandCatalogQuery>,
+) -> Result<Json<NarrativeIslandCatalogDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_islands(query)
     })
     .await?;
     Ok(Json(page))
@@ -5837,6 +5865,7 @@ fn prepare_rest_server(
             post(post_v1_checkpoint_branch_cancel),
         )
         .route("/api/narrative/runs", get(get_narrative_runs))
+        .route("/api/narrative/islands", get(get_narrative_islands))
         .route("/api/narrative/search", get(get_narrative_search))
         .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/v1/owner/status", get(get_v1_owner_status))
@@ -6353,6 +6382,34 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             "additionalProperties": false
         }),
         ControlToolKind::NarrativeRuns,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "narrative_islands",
+        "Discover configured or observed islands in one recorded run, with retained row counts and tick ranges; this does not certify completion or durability",
+        json!({
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": "Canonical nonzero stored run ID; required for multi-run databases"
+                },
+                "after_island_id": {
+                    "type": "integer", "minimum": 0, "maximum": u32::MAX,
+                    "description": "Exclusive ascending island ID returned as next_after_island_id"
+                },
+                "limit": {
+                    "type": "integer", "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_ISLAND_CATALOG_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_ISLAND_CATALOG_LIMIT
+                }
+            },
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativeIslands,
         handle.clone(),
     );
 
@@ -7191,6 +7248,7 @@ enum ControlToolKind {
     NarrativeSearch,
     NarrativeAround,
     NarrativeRuns,
+    NarrativeIslands,
     GetVersion,
     GetSchema,
     ExperimentCreate,
@@ -7238,6 +7296,7 @@ impl ControlToolKind {
             "narrative_search" => Self::NarrativeSearch,
             "narrative_around" => Self::NarrativeAround,
             "narrative_runs" => Self::NarrativeRuns,
+            "narrative_islands" => Self::NarrativeIslands,
             "get_version" => Self::GetVersion,
             "get_schema" => Self::GetSchema,
             "experiment_create" => Self::ExperimentCreate,
@@ -7290,6 +7349,7 @@ impl ControlToolKind {
             | Self::NarrativeSearch
             | Self::NarrativeAround
             | Self::NarrativeRuns
+            | Self::NarrativeIslands
             | Self::ExperimentCreate
             | Self::ExperimentList
             | Self::ExperimentStatus
@@ -7361,6 +7421,7 @@ impl ToolHandler for ControlTool {
                 | ControlToolKind::CheckpointBranchStatus
                 | ControlToolKind::CheckpointBranchCancel
                 | ControlToolKind::NarrativeRuns
+                | ControlToolKind::NarrativeIslands
         ) && !arguments.is_object()
         {
             return Err(McpError::new(
@@ -7675,6 +7736,18 @@ impl ToolHandler for ControlTool {
                     })?;
                 let handle = self.handle.clone();
                 let page = run_control_mcp_sync(move || handle.narrative_runs(query))?;
+                make_tool_result(page)
+            }
+            ControlToolKind::NarrativeIslands => {
+                let query: NarrativeIslandCatalogQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_islands parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_islands(query))?;
                 make_tool_result(page)
             }
             ControlToolKind::NarrativeSearch => {
@@ -8097,7 +8170,8 @@ fn map_control_error(err: ControlError) -> McpError {
             error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
                 McpError::new(McpErrorCode::ToolExecutionError, error.to_string())
             }
-            crate::narrative_search::NarrativeSearchError::CatalogEncoding(message) => {
+            crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
+            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message) => {
                 McpError::new(McpErrorCode::InternalError, message)
             }
             other => McpError::new(McpErrorCode::InvalidParams, other.to_string()),
@@ -9325,6 +9399,7 @@ mod tests {
                 "/api/v1/checkpoints/branches/missing/artifacts",
             ),
             (reqwest::Method::GET, "/api/narrative/runs"),
+            (reqwest::Method::GET, "/api/narrative/islands"),
             (reqwest::Method::GET, "/api/narrative/search?q=population"),
             (reqwest::Method::GET, "/api/narrative/around/42?window=0"),
             (reqwest::Method::GET, "/api/v1/artifacts"),
@@ -11957,6 +12032,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn narrative_islands_mcp_rejects_malformed_scope_before_storage_access() {
+        let (handle, _host) = handle();
+        let tool = ControlTool {
+            handle,
+            kind: ControlToolKind::NarrativeIslands,
+            name: "narrative_islands".into(),
+            description: "Discover stored islands".into(),
+            schema: json!({"type": "object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        for arguments in [
+            json!(null),
+            json!([]),
+            json!(false),
+            json!({"limit": 0}),
+            json!({"limit": 65}),
+            json!({"limit": "16"}),
+            json!({"after_island_id": -1}),
+            json!({"after_island_id": 4_294_967_296_u64}),
+            json!({"run_id": "00000000000000000000000000000000"}),
+            json!({"run_id": "wrong"}),
+            json!({"offset": 0}),
+        ] {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams, "{arguments}: {error}");
+            assert!(!error.message.contains("storage unavailable"), "{arguments}: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn experiment_run_artifacts_mcp_rejects_malformed_arguments_before_catalog_access() {
         let root = tempfile::tempdir().unwrap();
         let (handle, _host) = handle();
@@ -14541,7 +14648,12 @@ mod tests {
                 .iter()
                 .any(|route| route == "/api/narrative/runs")
         );
-        for schema in ["NarrativeRunCatalogDto", "NarrativeRunCatalogEntryDto"] {
+        for schema in [
+            "NarrativeRunCatalogDto",
+            "NarrativeRunCatalogEntryDto",
+            "NarrativeIslandCatalogDto",
+            "NarrativeIslandCatalogEntryDto",
+        ] {
             assert!(discovery.schemas.iter().any(|name| name == schema));
         }
         assert!(
@@ -14586,6 +14698,7 @@ mod tests {
             "narrative_search",
             "narrative_around",
             "narrative_runs",
+            "narrative_islands",
             "get_version",
             "get_schema",
             "experiment_create",

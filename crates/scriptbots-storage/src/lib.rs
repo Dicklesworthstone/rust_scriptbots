@@ -6297,6 +6297,50 @@ pub struct RecentTickPage {
     pub ticks: Vec<PersistedTick>,
 }
 
+/// Maximum number of island entries returned by one discovery page.
+pub const MAX_ISLAND_CATALOG_PAGE: usize = scriptbots_runtime::MAX_ISLANDS;
+/// Maximum UTF-8 bytes retained for a configured island's display label.
+pub const MAX_ISLAND_CATALOG_LABEL_BYTES: usize = 512;
+
+/// Narrow retained evidence for one discoverable island; no configuration payload is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandCatalogEntry {
+    /// Island identity scoped to the page's selected run.
+    pub island_id: IslandId,
+    /// Exact configured label, absent when only scientific rows establish the island.
+    pub label: Option<String>,
+    /// Whether retained island-construction metadata exists.
+    pub configured: bool,
+    /// Count of retained summary rows, not elapsed scientific ticks.
+    pub tick_count: u64,
+    /// Count of retained scalar metric rows.
+    pub metric_count: u64,
+    /// Count of retained narrated event rows.
+    pub narrative_count: u64,
+    /// Earliest retained tick across summary, metric and narrated event rows.
+    pub first_tick: Option<u64>,
+    /// Latest retained tick across summary, metric and narrated event rows.
+    pub last_tick: Option<u64>,
+}
+
+/// A bounded current-view page of islands recorded in one selected run.
+///
+/// The continuation is an exclusive island-ID position. Each page has its own read transaction;
+/// live writes can change evidence between pages, so this is not a frozen multi-page snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandCatalogPage {
+    /// Selected run identity shared by every entry.
+    pub run_id: RunId,
+    /// Narrow entries in strictly ascending island-ID order.
+    pub islands: Vec<IslandCatalogEntry>,
+    /// Last returned island when an additional later island was actually observed.
+    pub next_after_island_id: Option<IslandId>,
+    /// Whether a lookahead island was omitted from this page.
+    pub truncated: bool,
+}
+
 /// Whole retained lifecycle ledger for one identified island within a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IslandLedgerSummary {
@@ -13968,6 +14012,7 @@ impl StorageReader {
             "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
              UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
              UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+             UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
              LIMIT 1",
             &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
         )?;
@@ -13975,7 +14020,7 @@ impl StorageReader {
             return Err(StorageError::InvalidData {
                 context,
                 reason: format!(
-                    "island {} has no retained configuration or metric/tick evidence in run {}",
+                    "island {} has no retained configuration or metric/tick/narrative evidence in run {}",
                     island_id.0, self.run_id
                 ),
             });
@@ -15281,6 +15326,167 @@ impl StorageReader {
         Ok(ids)
     }
 
+    /// Discover a bounded page of configured or scientifically observed islands in this run.
+    ///
+    /// The union includes configuration keys, tick summaries, metrics and narrated events.
+    /// Counts and observed tick bounds describe retained rows; configured-only islands remain
+    /// visible with zero counts and absent tick bounds. No full configuration JSON is loaded.
+    /// Scope, lookahead, labels and aggregate evidence share one deferred read transaction.
+    /// Labels are read as bounded BLOB prefixes so embedded NUL cannot conceal later bytes.
+    /// These limits bound returned data, not database execution time or internal engine work.
+    pub fn island_catalog(
+        &self,
+        limit: usize,
+        after_island_id: Option<IslandId>,
+    ) -> Result<IslandCatalogPage, StorageError> {
+        if limit == 0 || limit > MAX_ISLAND_CATALOG_PAGE {
+            return Err(StorageError::InvalidData {
+                context: "island_catalog.limit",
+                reason: format!("island page size must be within 1..={MAX_ISLAND_CATALOG_PAGE}"),
+            });
+        }
+        let bound = checked_query_limit("island_catalog.limit", limit)?;
+        let after = after_island_id.map_or(-1, |id| i64::from(id.0));
+        let label_probe = checked_i64(
+            "island_catalog.label",
+            MAX_ISLAND_CATALOG_LABEL_BYTES + 1,
+        )?;
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<IslandCatalogPage, StorageError> = (|| {
+            let rows = connection.query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id > ?2
+                 ORDER BY island_id ASC LIMIT ?3",
+                &[sqlite_run_id(self.run_id), after.into(), (bound + 1).into()],
+            )?;
+            let truncated = rows.len() > limit;
+            let mut ids = Vec::with_capacity(rows.len());
+            let mut previous = after;
+            for row in &rows {
+                let raw = decode::<i64>(row, 0, "island_catalog.island_id")?;
+                let id = IslandId(checked_u32("island_catalog.island_id", raw)?);
+                if raw <= previous {
+                    return Err(StorageError::InvalidData {
+                        context: "island_catalog.island_id",
+                        reason: "island keys must be unique, ascending and after the cursor".to_owned(),
+                    });
+                }
+                previous = raw;
+                ids.push(id);
+            }
+
+            let mut islands = Vec::with_capacity(ids.len().min(limit));
+            for island_id in ids.into_iter().take(limit) {
+                let parameters = [sqlite_run_id(self.run_id), i64::from(island_id.0).into()];
+                let labels = connection.query_with_params(
+                    "SELECT typeof(label), SUBSTR(CAST(label AS BLOB), 1, ?3)
+                     FROM islands WHERE run_id = ?1 AND island_id = ?2 LIMIT 2",
+                    &[parameters[0].clone(), parameters[1].clone(), label_probe.into()],
+                )?;
+                if labels.len() > 1 {
+                    return Err(StorageError::InvalidData {
+                        context: "island_catalog.label",
+                        reason: "duplicate island configuration key".to_owned(),
+                    });
+                }
+                let label = labels.first().map(|row| -> Result<String, StorageError> {
+                    let kind: String = decode(row, 0, "island_catalog.label_type")?;
+                    if kind != "text" {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: "configured label is not text".to_owned(),
+                        });
+                    }
+                    let bytes: Vec<u8> = decode(row, 1, "island_catalog.label")?;
+                    if bytes.len() > MAX_ISLAND_CATALOG_LABEL_BYTES {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: format!(
+                                "configured label exceeds {MAX_ISLAND_CATALOG_LABEL_BYTES} UTF-8 bytes"
+                            ),
+                        });
+                    }
+                    let label = String::from_utf8(bytes).map_err(|error| StorageError::InvalidData {
+                        context: "island_catalog.label",
+                        reason: format!("configured label is not UTF-8: {error}"),
+                    })?;
+                    if label.chars().any(char::is_control) {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: "configured label contains a control character".to_owned(),
+                        });
+                    }
+                    Ok(label)
+                }).transpose()?;
+                let evidence = |sql: &str| -> Result<(u64, Option<u64>, Option<u64>), StorageError> {
+                    let row = connection.query_row_with_params(sql, &parameters)?;
+                    let count = checked_u64(
+                        "island_catalog.count",
+                        decode(&row, 0, "island_catalog.count")?,
+                    )?;
+                    let first = decode::<Option<i64>>(&row, 1, "island_catalog.first_tick")?
+                        .map(|tick| checked_u64("island_catalog.first_tick", tick))
+                        .transpose()?;
+                    let last = decode::<Option<i64>>(&row, 2, "island_catalog.last_tick")?
+                        .map(|tick| checked_u64("island_catalog.last_tick", tick))
+                        .transpose()?;
+                    if (count == 0 && (first.is_some() || last.is_some()))
+                        || (count > 0 && (first.is_none() || last.is_none() || first > last))
+                    {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.tick_range",
+                            reason: "retained count and tick bounds disagree".to_owned(),
+                        });
+                    }
+                    Ok((count, first, last))
+                };
+                let ticks = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM tick_summaries
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                let metrics = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM metrics
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                let narrative = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM run_events
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                islands.push(IslandCatalogEntry {
+                    island_id,
+                    configured: label.is_some(),
+                    label,
+                    tick_count: ticks.0,
+                    metric_count: metrics.0,
+                    narrative_count: narrative.0,
+                    first_tick: [ticks.1, metrics.1, narrative.1].into_iter().flatten().min(),
+                    last_tick: [ticks.2, metrics.2, narrative.2].into_iter().flatten().max(),
+                });
+            }
+            let next_after_island_id = if truncated {
+                islands.last().map(|island| island.island_id)
+            } else {
+                None
+            };
+            connection.execute("COMMIT")?;
+            Ok(IslandCatalogPage {
+                run_id: self.run_id,
+                islands,
+                next_after_island_id,
+                truncated,
+            })
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused island catalog read");
+        }
+        result
+    }
+
     /// Read all configured archipelago islands recorded for this run.
     pub fn archipelago_islands(&self) -> Result<Vec<ArchipelagoIslandRecord>, StorageError> {
         let connection = self.connection()?;
@@ -15767,8 +15973,8 @@ impl StorageReader {
     /// Read the newest bounded metric page from one explicitly selected island.
     ///
     /// Without a selector the entire run must contain only island-zero science. With a
-    /// selector, including zero, retained island metadata, tick summaries or metrics must
-    /// establish that island's presence in this run. A missing island is refused rather than
+    /// selector, including zero, retained island metadata, summaries, metrics or narrated
+    /// events must establish that island's presence in this run. A missing island is refused rather than
     /// reported as an empty scientific population. A known island with no metrics is empty.
     ///
     /// Run and island filtering precede the row limit. One extra row determines whether
@@ -15873,7 +16079,7 @@ impl StorageReader {
     /// Read the newest summary page for one selected island, preserving its provenance.
     ///
     /// The default scope refuses any foreign-island science before applying the row limit.
-    /// Explicit selection requires retained island configuration, metric or tick evidence.
+    /// Explicit selection requires retained configuration, metric, tick or narrated evidence.
     /// Scope validation, lookahead and rows share one deferred read transaction. A known
     /// island with no summaries is empty; an unknown island is an error. Summary cadence is
     /// preserved, so this page is not a claim of complete per-tick simulation history.
@@ -35595,6 +35801,236 @@ mod tests {
         let reader = StorageReader::open_finished(&path_string)?;
         assert_eq!(reader.recent_tick_page(2, None)?.ticks.len(), 2);
         reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_catalog_pages_discover_configured_and_observed_evidence_without_pooling_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-island-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(801);
+        let other_run = RunId::new(802);
+        let mut storage = Storage::create_new_file_for_run(
+            &path_string,
+            RunManifestRecord::unattributed(run),
+        )?;
+        storage.persist(&sample_batch(3, 10.0))?;
+        storage.persist_for_island(&sample_batch(5, 70.0), IslandId(7))?;
+        storage.close()?;
+        let mut other = Storage::append_run(
+            &path_string,
+            RunManifestRecord::unattributed(other_run),
+        )?;
+        other.persist_for_island(&sample_batch(99, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        for (island, label) in [(0, "Meadow"), (42, "Configured, no observations")] {
+            connection.execute_with_params(
+                "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+                 VALUES (?1, ?2, ?3, X'0000000000000000', 'not parsed by discovery')",
+                &[sqlite_run_id(run), i64::from(island).into(), label.into()],
+            )?;
+        }
+        for tick in [2, 8] {
+            connection.execute_with_params(
+                "INSERT INTO metrics (run_id, island_id, tick, name, value)
+                 VALUES (?1, 20, ?2, 'observed-only', 1.0)",
+                &[sqlite_run_id(run), tick.into()],
+            )?;
+        }
+        let narrative_tick = 9_007_199_254_740_993_u64;
+        connection.execute_with_params(
+            "INSERT INTO run_events (
+                run_id, island_id, tick, kind, severity, magnitude, window_start, window_end,
+                metric, before_value, after_value, score, human_text, schema_version
+             ) VALUES (?1, ?2, ?3, 'population_boom', 0.5, 1.0, ?3, ?3,
+                'population', 1.0, 2.0, 1.0, 'retained narrative only', 1)",
+            &[
+                sqlite_run_id(run),
+                i64::from(u32::MAX).into(),
+                i64::try_from(narrative_tick)?.into(),
+            ],
+        )?;
+        connection.close()?;
+
+        let reader = StorageReader::open_for_run(&path_string, run)?;
+        let first = reader.island_catalog(2, None)?;
+        assert_eq!(first.run_id, run);
+        assert_eq!(first.islands.iter().map(|entry| entry.island_id.0).collect::<Vec<_>>(), [0, 7]);
+        assert_eq!(first.next_after_island_id, Some(IslandId(7)));
+        assert!(first.truncated);
+        assert_eq!(first.islands[0], IslandCatalogEntry {
+            island_id: IslandId(0),
+            label: Some("Meadow".to_owned()),
+            configured: true,
+            tick_count: 1,
+            metric_count: 3,
+            narrative_count: 0,
+            first_tick: Some(3),
+            last_tick: Some(3),
+        });
+        assert_eq!(first.islands[1].label, None);
+        assert!(!first.islands[1].configured);
+        assert_eq!(first.islands[1].first_tick, Some(5));
+        assert_eq!(first.islands[1].last_tick, Some(5));
+
+        let second = reader.island_catalog(2, first.next_after_island_id)?;
+        assert_eq!(second.islands.iter().map(|entry| entry.island_id.0).collect::<Vec<_>>(), [20, 42]);
+        assert!(second.truncated);
+        assert_eq!(second.next_after_island_id, Some(IslandId(42)));
+        assert_eq!(second.islands[0], IslandCatalogEntry {
+            island_id: IslandId(20),
+            label: None,
+            configured: false,
+            tick_count: 0,
+            metric_count: 2,
+            narrative_count: 0,
+            first_tick: Some(2),
+            last_tick: Some(8),
+        });
+        assert_eq!(second.islands[1].label.as_deref(), Some("Configured, no observations"));
+        assert!(second.islands[1].configured);
+        assert_eq!(second.islands[1].tick_count, 0);
+        assert_eq!(second.islands[1].metric_count, 0);
+        assert_eq!(second.islands[1].narrative_count, 0);
+        assert_eq!(second.islands[1].first_tick, None);
+        assert_eq!(second.islands[1].last_tick, None);
+
+        let last = reader.island_catalog(2, second.next_after_island_id)?;
+        assert!(!last.truncated);
+        assert_eq!(last.next_after_island_id, None);
+        assert_eq!(last.islands, vec![IslandCatalogEntry {
+            island_id: IslandId(u32::MAX),
+            label: None,
+            configured: false,
+            tick_count: 0,
+            metric_count: 0,
+            narrative_count: 1,
+            first_tick: Some(narrative_tick),
+            last_tick: Some(narrative_tick),
+        }]);
+        let all = reader.island_catalog(5, None)?;
+        assert_eq!(all.islands.len(), 5);
+        assert!(!all.truncated, "exact page capacity is not omitted evidence");
+        assert_eq!(all.next_after_island_id, None);
+        let capped = reader.island_catalog(4, None)?;
+        assert!(capped.truncated);
+        assert_eq!(capped.next_after_island_id, Some(IslandId(42)));
+        assert_eq!(reader.island_catalog(MAX_ISLAND_CATALOG_PAGE, None)?.islands, all.islands);
+        let empty = reader.island_catalog(1, Some(IslandId(u32::MAX)))?;
+        assert!(empty.islands.is_empty());
+        assert!(!empty.truncated);
+        assert_eq!(empty.next_after_island_id, None);
+
+        // Discovery must not offer an observed island that the scalar readers mislabel unknown.
+        let narrative_only = Some(IslandId(u32::MAX));
+        assert!(reader.recent_tick_page(1, narrative_only)?.ticks.is_empty());
+        assert!(reader.recent_metric_page(1, narrative_only)?.readings.is_empty());
+        assert_eq!(reader.island_ledger_summary(narrative_only)?.tick_count, 0);
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let other = StorageReader::open_for_run(&path_string, other_run)?;
+        let page = other.island_catalog(2, None)?;
+        assert_eq!(page.run_id, other_run);
+        assert!(!page.truncated);
+        assert_eq!(page.islands, vec![IslandCatalogEntry {
+            island_id: IslandId(7),
+            label: None,
+            configured: false,
+            tick_count: 1,
+            metric_count: 3,
+            narrative_count: 0,
+            first_tick: Some(99),
+            last_tick: Some(99),
+        }]);
+        other.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_catalog_bounds_utf8_labels_and_releases_refused_read_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-island-catalog-labels");
+        let path_string = path.to_string_lossy().to_string();
+        let storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        storage.connection()?.execute_with_params(
+            "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+             VALUES (?1, 7, 'valid label', X'0000000000000000', '{}')",
+            &[sqlite_run_id(run)],
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open(&path_string)?;
+        for limit in [0, MAX_ISLAND_CATALOG_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(reader.island_catalog(limit, None), "island_catalog.limit");
+        }
+        assert!(!reader.connection()?.in_transaction());
+        for label in ["é".repeat(256), String::new(), "Natural island 🌱".to_owned()] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                "UPDATE islands SET label = ?1 WHERE island_id = 7",
+                &[label.as_str().into()],
+            )?;
+            connection.close()?;
+            let page = reader.island_catalog(1, None)?;
+            assert_eq!(page.islands[0].label.as_deref(), Some(label.as_str()));
+            assert!(!page.truncated);
+            assert!(!reader.connection()?.in_transaction());
+        }
+        for label in [
+            "é".repeat(256) + "x",
+            "x".repeat(4_096),
+            "before\0after".to_owned(),
+            "line\nbreak".to_owned(),
+            "control\u{0085}label".to_owned(),
+        ] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                "UPDATE islands SET label = ?1 WHERE island_id = 7",
+                &[label.as_str().into()],
+            )?;
+            connection.close()?;
+            assert_invalid_data_context(reader.island_catalog(1, None), "island_catalog.label");
+            assert!(!reader.connection()?.in_transaction());
+        }
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE islands SET label = 'Recovered label' WHERE island_id = 7")?;
+        connection.close()?;
+        assert_eq!(
+            reader.island_catalog(1, None)?.islands[0].label.as_deref(),
+            Some("Recovered label")
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_island_catalog_rechecks_membership_after_an_exclusive_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-live-island-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let mut writer = Storage::create_unattributed_file(&path_string)?;
+        writer.persist(&sample_batch(1, 1.0))?;
+        writer.flush()?;
+        let reader = StorageReader::open(&path_string)?;
+        let first = reader.island_catalog(1, None)?;
+        assert_eq!(first.islands[0].island_id, IslandId(0));
+        assert!(!first.truncated);
+        writer.persist_for_island(&sample_batch(2, 7.0), IslandId(7))?;
+        writer.flush()?;
+        let updated = reader.island_catalog(1, None)?;
+        assert!(updated.truncated);
+        assert_eq!(updated.next_after_island_id, Some(IslandId(0)));
+        let next = reader.island_catalog(1, updated.next_after_island_id)?;
+        assert_eq!(next.islands[0].island_id, IslandId(7));
+        assert_eq!(next.islands[0].first_tick, Some(2));
+        assert!(!next.truncated);
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        writer.close()?;
         Ok(())
     }
 

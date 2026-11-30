@@ -6,7 +6,8 @@ import test from "node:test";
 import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, RemoteOwnerHttpError, STEP_BATCH_LIMITS,
   REMOTE_CONTROL_RECOVERY_LIMITS, parseRemoteControlRecovery, consumeRemoteFrame, validateRemoteOwnerStatus,
   validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault,
-  NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog } from "../remote.js";
+  NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
+  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog } from "../remote.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest } from "../experiment-protocol.js";
 import { EnvironmentRaster, environmentDescription } from "../renderers/environment.js";
 
@@ -2261,6 +2262,114 @@ function narrativeCatalogRun(overrides = {}) {
 function narrativeCatalog(runs, next_cursor = null) {
   return { schema: "scriptbots.narrative-run-catalog.v1", runs, next_cursor };
 }
+
+function narrativeIsland(island_id = 7, changes = {}) {
+  return { island_id, label: "Meadow", configured: true, tick_count: "9007199254740993",
+    metric_count: "18446744073709551615", narrative_count: "2", first_tick: "0", last_tick: "18446744073709551615",
+    ...changes };
+}
+
+function islandCatalog(islands, changes = {}) {
+  return { schema: "scriptbots.narrative-island-catalog.v1", run_id: "a".repeat(32), islands,
+    next_after_island_id: null, truncated: false, ...changes };
+}
+
+test("island discovery preserves exact counts, configured empty islands and full unsigned island identities", () => {
+  const input = islandCatalog([
+    narrativeIsland(0, { label: "", tick_count: "0", metric_count: "0", narrative_count: "0", first_tick: null, last_tick: null }),
+    narrativeIsland(7, { configured: false, label: null }), narrativeIsland(0xffffffff),
+  ]);
+  const page = validateNarrativeIslandCatalog(input, { runId: input.run_id });
+  assert.equal(page.islands[0].first_tick, null);
+  assert.equal(page.islands[0].configured, true);
+  assert.equal(page.islands[1].configured, false);
+  assert.equal(page.islands[1].tick_count, "9007199254740993");
+  assert.equal(page.islands[2].metric_count, "18446744073709551615");
+  assert.equal(page.islands[2].island_id, 0xffffffff);
+  assert.ok(Object.isFrozen(page) && Object.isFrozen(page.islands) && page.islands.every(Object.isFrozen));
+  input.islands[2].label = "replaced after validation";
+  assert.equal(page.islands[2].label, "Meadow");
+  assert.deepEqual(validateNarrativeIslandCatalog(islandCatalog([]), { runId: input.run_id }).islands, []);
+});
+
+test("island catalog rejects foreign sources, fabricated evidence and incorrect page continuations", () => {
+  const options = { runId: "a".repeat(32), limit: 2 };
+  for (const change of [
+    { island_id: -1 }, { island_id: 0x100000000 }, { island_id: "7" }, { island_id: 1.5 },
+    { configured: "true" }, { label: null }, { label: "x\n" }, { label: "é".repeat(257) },
+    { configured: false }, { tick_count: 9007199254740992 }, { metric_count: "01" },
+    { narrative_count: "18446744073709551616" }, { first_tick: null }, { first_tick: "11", last_tick: "10" },
+    { tick_count: "0", metric_count: "0", narrative_count: "0" },
+    { configured: false, label: null, tick_count: "0", metric_count: "0", narrative_count: "0", first_tick: null, last_tick: null },
+  ]) assert.throws(() => validateNarrativeIslandCatalog(islandCatalog([narrativeIsland(7, change)]), options));
+  for (const invalid of [
+    islandCatalog([narrativeIsland()], { run_id: "b".repeat(32) }),
+    islandCatalog([narrativeIsland()], { schema: "unknown" }),
+    islandCatalog([narrativeIsland()], { truncated: undefined }),
+    islandCatalog([narrativeIsland()], { next_after_island_id: undefined }),
+    islandCatalog([narrativeIsland(7), narrativeIsland(7)]),
+    islandCatalog([narrativeIsland(7), narrativeIsland(0)]),
+    islandCatalog([narrativeIsland(0), narrativeIsland(1), narrativeIsland(2)]),
+    islandCatalog([narrativeIsland(0)], { next_after_island_id: 0, truncated: true }),
+    islandCatalog([narrativeIsland(0), narrativeIsland(7)], { next_after_island_id: 6, truncated: true }),
+    islandCatalog([narrativeIsland(0), narrativeIsland(0xffffffff)], { next_after_island_id: 0xffffffff, truncated: true }),
+  ]) assert.throws(() => validateNarrativeIslandCatalog(invalid, options));
+  const page = islandCatalog([narrativeIsland(0), narrativeIsland(7)], { next_after_island_id: 7, truncated: true });
+  assert.equal(validateNarrativeIslandCatalog(page, options).next_after_island_id, 7);
+  assert.throws(() => validateNarrativeIslandCatalog(islandCatalog([narrativeIsland(7)]), { ...options, afterIslandId: 7 }), /ordering/);
+  assert.equal(validateNarrativeIslandCatalog(islandCatalog([narrativeIsland(8)]), { ...options, afterIslandId: 7 }).islands[0].island_id, 8);
+  assert.equal(validateNarrativeIslandCatalog(islandCatalog([narrativeIsland(0, { label: "é".repeat(256) })]), options).islands.length, 1);
+});
+
+test("island catalog HTTP preserves exact run, zero cursor, owner identity and bounded page inputs", async () => {
+  const original = globalThis.fetch, calls = [];
+  const { client, sessionId } = experimentTransport();
+  const runId = "a".repeat(32);
+  globalThis.fetch = async (url, options) => { calls.push([new URL(url), options]); return Response.json(islandCatalog([narrativeIsland()])); };
+  try {
+    const page = await client.narrativeIslands({ sessionId, runId, afterIslandId: 0 });
+    assert.equal(page.islands[0].island_id, 7);
+    assert.equal(calls[0][0].pathname, "/prefix/api/narrative/islands");
+    assert.deepEqual(Object.fromEntries(calls[0][0].searchParams), { run_id: runId, limit: String(NARRATIVE_ISLAND_PAGE_SIZE), after_island_id: "0" });
+    assert.equal(calls[0][1].headers["X-ScriptBots-Session"], sessionId);
+    assert.equal(calls[0][1].method, "GET");
+    assert.equal(calls[0][1].credentials, "omit");
+    await client.narrativeIslands({ sessionId, runId, limit: 64 });
+    assert.deepEqual(Object.fromEntries(calls[1][0].searchParams), { run_id: runId, limit: "64" });
+    const count = calls.length;
+    for (const patch of [
+      { runId: undefined }, { runId: "" }, { runId: "0".repeat(32) }, { runId: "A".repeat(32) },
+      { sessionId: "7" }, { limit: 0 }, { limit: 65 }, { limit: "16" },
+      { afterIslandId: -1 }, { afterIslandId: 0x100000000 }, { afterIslandId: "0" },
+    ]) await assert.rejects(client.narrativeIslands({ sessionId, runId, ...patch }));
+    assert.equal(calls.length, count, "malformed selectors refuse before network work");
+    globalThis.fetch = async () => { client.generation += 1; return Response.json(islandCatalog([])); };
+    await assert.rejects(client.narrativeIslands({ sessionId, runId }), /connection changed/);
+  } finally { globalThis.fetch = original; }
+});
+
+test("island catalog enforces byte caps and retains a real storage refusal", async () => {
+  const original = globalThis.fetch;
+  const { client, sessionId } = experimentTransport();
+  let cancelled = 0;
+  try {
+    for (const advertised of [false, true]) {
+      globalThis.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(65537)); },
+        cancel() { cancelled += 1; },
+      }), advertised ? { headers: { "content-length": "65537" } } : {});
+      await assert.rejects(client.narrativeIslands({ sessionId, runId: "a".repeat(32) }), /bound/);
+    }
+    assert.equal(cancelled, 2);
+    globalThis.fetch = async () => Response.json({ message: "retained run is unavailable" }, { status: 503 });
+    await assert.rejects(client.narrativeIslands({ sessionId, runId: "a".repeat(32) }), (error) => {
+      assert.ok(error instanceof RemoteOwnerHttpError);
+      assert.equal(error.status, 503);
+      assert.match(error.message, /retained run is unavailable/);
+      return true;
+    });
+  } finally { globalThis.fetch = original; }
+});
 
 test("stored-run catalog retains exact manifest provenance and validates keyset order across page boundaries", () => {
   const run = narrativeCatalogRun();

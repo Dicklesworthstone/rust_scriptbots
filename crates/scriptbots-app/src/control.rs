@@ -5618,6 +5618,7 @@ impl ControlHandle {
                 "map_generation".into(),
                 "narrative_search".into(),
                 "narrative_run_catalog".into(),
+                "narrative_island_catalog".into(),
             ],
         }
     }
@@ -5658,6 +5659,7 @@ impl ControlHandle {
                 "/api/v1/artifacts/{artifact_id}".into(),
                 "/api/v1/artifacts/{artifact_id}/download".into(),
                 "/api/narrative/runs".into(),
+                "/api/narrative/islands".into(),
             ],
             mcp_tools: vec![
                 "list_presets".into(),
@@ -5679,6 +5681,7 @@ impl ControlHandle {
                 "narrative_search".into(),
                 "narrative_around".into(),
                 "narrative_runs".into(),
+                "narrative_islands".into(),
                 "get_version".into(),
                 "get_schema".into(),
                 "experiment_create".into(),
@@ -5731,6 +5734,8 @@ impl ControlHandle {
                 "SimulationStatusDto".into(),
                 "NarrativeRunCatalogDto".into(),
                 "NarrativeRunCatalogEntryDto".into(),
+                "NarrativeIslandCatalogDto".into(),
+                "NarrativeIslandCatalogEntryDto".into(),
             ],
         }
     }
@@ -9050,6 +9055,17 @@ impl ControlHandle {
         query: crate::narrative_search::NarrativeRunCatalogQuery,
     ) -> Result<crate::narrative_search::NarrativeRunCatalogDto, ControlError> {
         Ok(crate::narrative_search::execute_narrative_run_catalog(
+            self.database_path.as_deref(),
+            query,
+        )?)
+    }
+
+    /// Discover recorded islands in the selected stored run on the bounded data lane.
+    pub fn narrative_islands(
+        &self,
+        query: crate::narrative_search::NarrativeIslandCatalogQuery,
+    ) -> Result<crate::narrative_search::NarrativeIslandCatalogDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_island_catalog(
             self.database_path.as_deref(),
             query,
         )?)
