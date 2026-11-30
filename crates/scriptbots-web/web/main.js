@@ -346,6 +346,7 @@ const labTrajectoryPanel = document.getElementById("lab-study-trajectories");
 let labDownloadUrl = null;
 let labPollTimer = null;
 const checkpointLab = new CheckpointLabController({
+  tabStorage: () => window.sessionStorage,
   list: (request, signal) => remoteClient.listCheckpoints({ ...request, signal }),
   listStudies: (request, signal) => remoteClient.listCheckpointBranches({ ...request, signal }),
   save: (request, signal) => remoteClient.saveCheckpoint(request, { signal }),
@@ -586,6 +587,7 @@ for (const [id, action] of [
   ["lab-history-next", () => checkpointLab.nextHistoryPage()],
   ["lab-checkpoint-save", () => checkpointLab.save()],
   ["lab-checkpoint-retry", () => checkpointLab.retrySave()],
+  ["lab-recovery-refresh", () => checkpointLab.refreshRecovery()],
   ["lab-checkpoint-review", () => checkpointLab.reviewSelected()],
   ["lab-replay-seek", () => checkpointLab.seekReplay()],
   ["lab-replay-back-ten", () => checkpointLab.stepReplayTick(-10)],
@@ -610,6 +612,14 @@ for (const [id, action] of [
   });
 }
 document.getElementById("lab-checkpoint-select")?.addEventListener("change", (event) => checkpointLab.select(event.target.value));
+document.getElementById("lab-recovery-select")?.addEventListener("change", (event) => checkpointLab.selectRecoveryReference(event.target.value));
+for (const [id, forget, description] of [
+  ["lab-checkpoint-forget", () => checkpointLab.forgetSave(), "the original checkpoint save"],
+  ["lab-branch-forget", () => checkpointLab.forgetLaunch(), "the original study"],
+  ["lab-recovery-forget", () => checkpointLab.forgetRecoveryReference(), "the selected original request"],
+]) document.getElementById(id)?.addEventListener("click", () => {
+  if (window.confirm(`Forget the retry reference for ${description}? It may already have run or may still finish. This does not cancel server work. Inspect retained checkpoints and studies before submitting another request.`)) forget();
+});
 document.getElementById("lab-replay-tick")?.addEventListener("input", (event) => checkpointLab.editReplayTick(event.target.value));
 document.getElementById("lab-replay-tick")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); void checkpointLab.seekReplay(); }

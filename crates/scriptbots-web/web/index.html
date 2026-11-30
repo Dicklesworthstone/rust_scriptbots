@@ -781,6 +781,16 @@
                 <summary>Saved-world experiments</summary>
                 <p id="lab-source" role="status">Connect to a remote server to save and study an evolved world.</p>
                 <p id="lab-notice" role="status" aria-live="polite" tabindex="-1"></p>
+                <p id="lab-recovery-warning" role="status" aria-live="polite"></p>
+                <details>
+                    <summary>Recover original requests</summary>
+                    <p>This tab retains unconfirmed saves and study requests across reloads. Reconnect to the same endpoint and owner session, then explicitly retry the original request. A host restart requires inspecting its retained checkpoints and studies; old requests are never sent to the new owner automatically.</p>
+                    <button id="lab-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+                    <label for="lab-recovery-select">Retained retry reference</label>
+                    <select id="lab-recovery-select" disabled><option value="">No reference selected</option></select>
+                    <p id="lab-recovery-detail" role="status" style="overflow-wrap: anywhere;"></p>
+                    <button id="lab-recovery-forget" type="button" disabled>Forget selected retry reference</button>
+                </details>
                 <h3>Reopen a retained study</h3>
                 <p>Find studies retained by this host, including after a reconnect or restart. Opening a study reads its status and available results.</p>
                 <div class="inspector-actions">
@@ -796,8 +806,10 @@
                 <div class="inspector-actions">
                     <button id="lab-checkpoint-save" type="button" disabled>Save server checkpoint</button>
                     <button id="lab-checkpoint-retry" type="button" disabled>Retry same save</button>
+                    <button id="lab-checkpoint-forget" type="button" disabled>Forget save retry reference</button>
                     <button id="lab-checkpoint-refresh" type="button" disabled>Refresh checkpoints</button>
                 </div>
+                <p id="lab-save-recovery" role="status" aria-live="polite" style="overflow-wrap: anywhere;"></p>
                 <label for="lab-checkpoint-select">Study source</label>
                 <select id="lab-checkpoint-select" disabled><option value="">No checkpoints loaded</option></select>
                 <div class="inspector-actions">
@@ -922,9 +934,11 @@
                 <p id="lab-branch-detail" role="status" aria-live="polite">No study launched in this view.</p>
                 <div class="inspector-actions">
                     <button id="lab-branch-retry" type="button" disabled>Retry same study request</button>
+                    <button id="lab-branch-forget" type="button" disabled>Forget study retry reference</button>
                     <button id="lab-branch-refresh" type="button" disabled>Refresh study status</button>
                     <button id="lab-branch-cancel" type="button" disabled>Cancel study</button>
                 </div>
+                <p id="lab-study-recovery" role="status" aria-live="polite" style="overflow-wrap: anywhere;"></p>
                 <h3>3. Inspect and reproduce the result</h3>
                 <p>The completed report compares observed outcomes and records its exact source. One saved trajectory is descriptive evidence; independent replication requires multiple starting seeds.</p>
                 <div class="inspector-actions">

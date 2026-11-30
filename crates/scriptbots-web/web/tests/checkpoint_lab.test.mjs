@@ -96,21 +96,54 @@ function artifactPage(items = [artifact()], changes = {}) {
   return { items, total: items.length, limit: CHECKPOINT_LAB_PAGE_SIZE, offset: 0, has_more: false, ...changes };
 }
 
-async function harness({ listStudies, parseReport, parseTrajectories, sessionId = SESSION } = {}) {
+async function harness({ listStudies, parseReport, parseTrajectories, sessionId = SESSION,
+  sourceToken = SOURCE, tabStorage } = {}) {
   let time = 0, nextId = 0;
   const queues = Object.fromEntries(["save", "review", "replay", "eventReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
   const services = Object.fromEntries(Object.keys(queues).map((kind) => [kind, (request, signal) => new Promise((resolve, reject) => {
     queues[kind].push({ request, signal, resolve, reject });
   })]));
   const reads = [];
-  const controller = new CheckpointLabController({ ...services, listStudies, parseReport, parseTrajectories,
+  const controller = new CheckpointLabController({ ...services, listStudies, parseReport, parseTrajectories, tabStorage,
     list: async (request) => { reads.push(request); return page(); },
     id: () => `browser-lab-${++nextId}`, now: () => time });
-  controller.observe(frame(sessionId), SOURCE);
+  controller.observe(frame(sessionId), sourceToken);
   controller.setEnabled(true);
   await flush();
   controller.select(checkpoint().checkpoint_id);
   return { controller, queues, reads, advance: (ms = 2000) => { time += ms; }, identities: () => nextId };
+}
+
+function recoveryStorage() {
+  const values = new Map(), events = [];
+  return {
+    values, events, failRead: false, failWrite: false, failRemove: false,
+    get length() { return values.size; },
+    key(index) { return [...values.keys()][index] ?? null; },
+    getItem(key) {
+      if (this.failRead) throw new Error("tab storage read denied");
+      return values.get(key) ?? null;
+    },
+    setItem(key, value) {
+      if (this.failWrite) throw new Error("tab storage quota exceeded");
+      values.set(key, value);
+      events.push({ kind: "write", key, value });
+    },
+    removeItem(key) {
+      if (this.failRemove) throw new Error("tab storage removal denied");
+      values.delete(key);
+      events.push({ kind: "remove", key });
+    },
+  };
+}
+
+function recoverySlot(kind, source = SOURCE, sessionId = SESSION) {
+  return `scriptbots.lab-${kind}-admission.v1:${JSON.stringify([source, sessionId])}`;
+}
+
+function recoveryRecord(kind, request, source = SOURCE, saved = checkpoint()) {
+  const value = kind === "save" ? { request } : { request, checkpoint: saved };
+  return JSON.stringify([JSON.stringify([source, request.sessionId]), value]);
 }
 
 async function launch(h, intervention = null) {
@@ -847,6 +880,568 @@ test("an uncertain save retains one immutable retry identity and forbids a fresh
   await retry;
   assert.equal(h.controller.saveState, "saved");
   assert.equal(h.identities(), 1);
+});
+
+test("checkpoint admission is saved before delivery and reload restores only its exact unconfirmed request", async () => {
+  const storage = recoveryStorage(), slot = recoverySlot("save");
+  const h = await harness({ tabStorage: () => storage });
+  const send = h.controller.services.save;
+  h.controller.services.save = (request, signal) => {
+    assert.equal(storage.getItem(slot), recoveryRecord("save", request), "retain the original before a response can be lost");
+    return send(request, signal);
+  };
+  const first = h.controller.save(), original = h.queues.save[0].request;
+  assert.equal(h.controller.canForgetSave, false, "a running request keeps its occupied slot");
+  h.queues.save[0].reject(new Error("response lost after the server saved the cut"));
+  await first;
+
+  const reloaded = await harness({ tabStorage: () => storage });
+  assert.equal(reloaded.queues.save.length, 0, "reloading must not submit the stored mutation");
+  assert.equal(reloaded.identities(), 0, "recovery must not replace the original retry key");
+  assert.equal(reloaded.controller.saveState, "unconfirmed");
+  assert.equal(reloaded.controller.saveReceipt, null, "tab data is not an observed save receipt");
+  assert.deepEqual(reloaded.controller.saveRequest, original);
+  assert.equal(Object.isFrozen(reloaded.controller.saveRequest), true);
+  assert.equal(reloaded.controller.canSave, false);
+  assert.equal(reloaded.controller.canRetrySave, true);
+  assert.equal(reloaded.controller.canForgetSave, true);
+  assert.equal(await reloaded.controller.save(), null);
+  const retry = reloaded.controller.retrySave();
+  assert.deepEqual(reloaded.queues.save[0].request, original);
+  reloaded.queues.save[0].resolve(checkpoint({ checkpoint_id: "original-saved-cut", tick: 120 }));
+  await retry;
+  assert.equal(reloaded.controller.saveReceipt.checkpoint_id, "original-saved-cut");
+  assert.equal(storage.getItem(slot), null, "only observed completion releases the saved original");
+  assert.equal(reloaded.identities(), 0);
+});
+
+test("study reload retains the exact original checkpoint, treatment and delay without inventing admission", async () => {
+  for (const delay of [0, 7]) {
+    const storage = recoveryStorage(), slot = recoverySlot("study");
+    const h = await harness({ tabStorage: () => storage });
+    const saved = checkpoint({ checkpoint_id: "source-before-reload", tick: 90 });
+    h.controller.page = page([saved]);
+    h.controller.select(saved.checkpoint_id);
+    const draft = { branchName: "retained_drought", ticks: 25, interventionDelayTicks: delay,
+      intervention: { type: "Drought", params: { region: null, duration_ticks: 5, growth_scale: 0.2 } } };
+    const send = h.controller.services.launch;
+    h.controller.services.launch = (request, signal) => {
+      assert.equal(storage.getItem(slot), recoveryRecord("study", request, SOURCE, saved));
+      return send(request, signal);
+    };
+    const first = h.controller.launch(draft), original = h.queues.launch[0].request;
+    draft.intervention.params.growth_scale = 0.8;
+    draft.interventionDelayTicks = 20;
+    h.queues.launch[0].reject(new Error("lost branch admission"));
+    await first;
+
+    const reloaded = await harness({ tabStorage: () => storage });
+    assert.equal(reloaded.queues.launch.length, 0);
+    assert.equal(reloaded.queues.status.length, 0, "an original request is not a known branch ID");
+    assert.equal(reloaded.controller.branchState, "unconfirmed");
+    assert.equal(reloaded.controller.branch.status, null);
+    assert.deepEqual(reloaded.controller.branch.request, original);
+    assert.deepEqual(reloaded.controller.branch.checkpoint, saved);
+    assert.equal(Object.isFrozen(reloaded.controller.branch.request.intervention.params), true);
+    assert.equal(Object.hasOwn(reloaded.controller.branch.request, "intervention_delay_ticks"), delay !== 0);
+    assert.equal(reloaded.controller.canLaunch, false);
+    assert.equal(reloaded.controller.canRetryLaunch, true);
+    assert.equal(reloaded.controller.canForgetLaunch, true);
+    const retry = reloaded.controller.retryLaunch();
+    assert.deepEqual(reloaded.queues.launch[0].request, original);
+    reloaded.queues.launch[0].resolve(status(original, saved));
+    await retry;
+    assert.equal(reloaded.controller.branch.status.source_tick, saved.tick);
+    assert.equal(reloaded.controller.branch.status.target_tick, saved.tick + 25);
+    assert.equal(storage.getItem(slot), null);
+    assert.equal(reloaded.identities(), 0);
+  }
+});
+
+test("pending saves survive owner changes and late results without releasing the occupied request slot", async () => {
+  const storage = recoveryStorage(), h = await harness({ tabStorage: () => storage });
+  const first = h.controller.save(), original = h.queues.save[0];
+  h.controller.reset();
+  h.controller.observe(frame("7"), "wss://other.example/api/ws/stream");
+  h.controller.setEnabled(true);
+  assert.equal(original.signal.aborted, true);
+  assert.equal(h.controller.busy, true);
+  assert.equal(h.controller.saveRequest, null);
+  assert.equal(await h.controller.save(), null, "source switching cannot multiply outstanding requests");
+  original.resolve(checkpoint({ checkpoint_id: "late-original-cut" }));
+  await first;
+  assert.equal(h.controller.saveReceipt, null);
+  assert.notEqual(storage.getItem(recoverySlot("save")), null, "a stale result cannot settle the original reference");
+
+  h.controller.observe(frame(), SOURCE);
+  await flush();
+  assert.equal(h.controller.saveState, "unconfirmed");
+  assert.deepEqual(h.controller.saveRequest, original.request);
+  assert.equal(h.queues.save.length, 1, "returning to the owner does not replay a save");
+  const retry = h.controller.retrySave();
+  assert.deepEqual(h.queues.save[1].request, original.request);
+  h.queues.save[1].resolve(checkpoint({ checkpoint_id: "late-original-cut" }));
+  await retry;
+  assert.equal(h.controller.saveReceipt.checkpoint_id, "late-original-cut");
+  assert.equal(storage.getItem(recoverySlot("save")), null);
+});
+
+test("saved requests stay scoped to the original endpoint and session across resets and reloads", async () => {
+  const storage = recoveryStorage(), h = await harness({ tabStorage: () => storage });
+  const first = h.controller.launch({ branchName: "original_owner", ticks: 20 });
+  const original = h.queues.launch[0].request;
+  h.queues.launch[0].reject(new Error("connection lost"));
+  await first;
+  const raw = storage.getItem(recoverySlot("study"));
+  for (const options of [{ sessionId: "7" }, { sourceToken: "wss://elsewhere.example/api/ws/stream" }]) {
+    const other = await harness({ ...options, tabStorage: () => storage });
+    assert.equal(other.controller.branch, null);
+    assert.equal(other.controller.canRetryLaunch, false);
+    assert.equal(await other.controller.retryLaunch(), null);
+    assert.equal(other.queues.launch.length, 0);
+    assert.equal(storage.getItem(recoverySlot("study")), raw);
+  }
+  h.controller.reset();
+  h.controller.observe(frame(), SOURCE);
+  h.controller.setEnabled(true);
+  await flush();
+  assert.deepEqual(h.controller.branch.request, original);
+  assert.equal(h.controller.branch.status, null);
+  assert.equal(h.controller.canRetryLaunch, true);
+  assert.equal(h.queues.launch.length, 1);
+});
+
+test("first-attempt refusals clear exact saved originals while an uncertain retry refusal retains them", async () => {
+  for (const kind of ["save", "study"]) {
+    const storage = recoveryStorage(), slot = recoverySlot(kind);
+    const h = await harness({ tabStorage: () => storage });
+    const start = () => kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "validation", ticks: 10 });
+    const queue = kind === "save" ? h.queues.save : h.queues.launch;
+    const rejected = start();
+    queue[0].reject(new RemoteOwnerHttpError(400, "validation refused before admission"));
+    await rejected;
+    assert.equal(storage.getItem(slot), null);
+    assert.equal(kind === "save" ? h.controller.saveState : h.controller.branchState, "refused");
+
+    const uncertain = start();
+    queue[1].reject(new Error("response lost"));
+    await uncertain;
+    const raw = storage.getItem(slot);
+    assert.notEqual(raw, null);
+    const reloaded = await harness({ tabStorage: () => storage });
+    const retry = kind === "save" ? reloaded.controller.retrySave() : reloaded.controller.retryLaunch();
+    const retries = kind === "save" ? reloaded.queues.save : reloaded.queues.launch;
+    retries[0].reject(new RemoteOwnerHttpError(400, "later rejection cannot account for the first attempt"));
+    await retry;
+    assert.equal(kind === "save" ? reloaded.controller.saveState : reloaded.controller.branchState, "unconfirmed");
+    assert.equal(storage.getItem(slot), raw);
+    assert.equal(kind === "save" ? reloaded.controller.canSave : reloaded.controller.canLaunch, false);
+  }
+});
+
+test("successful responses cannot erase a conflicting saved request and explicit forget does no network work", async () => {
+  for (const kind of ["save", "study"]) {
+    const storage = recoveryStorage(), slot = recoverySlot(kind);
+    const h = await harness({ tabStorage: () => storage });
+    const pending = kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "first", ticks: 20 });
+    const queue = kind === "save" ? h.queues.save : h.queues.launch;
+    const original = queue[0].request;
+    const replacement = { ...original, idempotency_key: "independently-retained-original" };
+    const conflict = recoveryRecord(kind, replacement);
+    storage.setItem(slot, conflict);
+    queue[0].resolve(kind === "save" ? checkpoint() : status(original));
+    await pending;
+    assert.equal(storage.getItem(slot), conflict, "a response settles only its own original request");
+    h.controller.refreshRecovery();
+    assert.equal(kind === "save" ? h.controller.canSave : h.controller.canLaunch, false);
+    const before = storage.events.length;
+    storage.setItem(slot, recoveryRecord(kind, { ...replacement, idempotency_key: "changed-after-review" }));
+    const forgotten = kind === "save" ? h.controller.forgetSave() : h.controller.forgetLaunch();
+    assert.equal(forgotten, false, "forget must compare the exact record the operator observed");
+    assert.equal(storage.events.slice(before).some((event) => event.kind === "remove"), false);
+    h.controller.refreshRecovery();
+    kind === "save" ? h.controller.forgetSave() : h.controller.forgetLaunch();
+    assert.equal(storage.getItem(slot), null);
+    assert.equal(queue.length, 1, "forgetting never repeats or cancels remote work");
+    assert.equal(h.queues.cancel.length, 0);
+  }
+});
+
+test("forgetting a selected conflicting storage reference preserves the different unconfirmed in-memory original", async () => {
+  for (const kind of ["save", "study"]) {
+    for (const corrupt of [false, true]) {
+      const storage = recoveryStorage(), slot = recoverySlot(kind);
+      const h = await harness({ tabStorage: () => storage });
+      const pending = kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "memory_original", ticks: 20 });
+      const queue = kind === "save" ? h.queues.save : h.queues.launch;
+      const original = queue[0].request;
+      queue[0].reject(new Error("the original may have been admitted"));
+      await pending;
+      const other = { ...original, idempotency_key: "different-stored-original" };
+      storage.setItem(slot, corrupt ? "corrupt stored reference" : recoveryRecord(kind, other));
+      h.controller.refreshRecovery();
+      const row = h.controller.recoveryReferences.find((entry) => entry.referenceId === slot);
+      assert.equal(row.valid, !corrupt);
+      if (!corrupt) assert.deepEqual(row.record.request, other);
+      h.controller.selectRecoveryReference(row.referenceId);
+      assert.equal(h.controller.forgetRecoveryReference(), true);
+      assert.equal(storage.getItem(slot), null, "only the selected conflicting stored value was forgotten");
+      assert.deepEqual(kind === "save" ? h.controller.saveRequest : h.controller.branch.request, original,
+        "forgetting stored B must not erase an unknown memory original A");
+      assert.equal(kind === "save" ? h.controller.saveState : h.controller.branchState, "unconfirmed");
+      assert.equal(kind === "save" ? h.controller.canRetrySave : h.controller.canRetryLaunch, true);
+      assert.equal(kind === "save" ? h.controller.canSave : h.controller.canLaunch, false);
+      assert.equal(queue.length, 1, "forgetting performs no new mutation or cancellation");
+      assert.equal(h.queues.cancel.length, 0);
+      const remaining = h.controller.recoveryReferences.find((entry) => entry.kind === kind && entry.sessionId === SESSION);
+      assert.deepEqual(remaining.record.request, original, "the retained original becomes explicitly inspectable");
+
+      const retry = kind === "save" ? h.controller.retrySave() : h.controller.retryLaunch();
+      assert.deepEqual(queue[1].request, original);
+      assert.equal(storage.getItem(slot), recoveryRecord(kind, original));
+      queue[1].resolve(kind === "save" ? checkpoint() : status(original));
+      await retry;
+      assert.equal(storage.getItem(slot), null);
+      assert.equal(h.identities(), 1, "the original key is reused after conflict recovery");
+    }
+  }
+});
+
+test("direct forget of a conflicting valid or corrupt save does not discard a different unconfirmed original", async () => {
+  for (const kind of ["save", "study"]) {
+    for (const corrupt of [false, true]) {
+      const storage = recoveryStorage(), slot = recoverySlot(kind);
+      const h = await harness({ tabStorage: () => storage });
+      const pending = kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "direct_original", ticks: 20 });
+      const queue = kind === "save" ? h.queues.save : h.queues.launch;
+      const original = queue[0].request;
+      queue[0].reject(new Error("response was lost"));
+      await pending;
+      storage.setItem(slot, corrupt ? "corrupt stored reference"
+        : recoveryRecord(kind, { ...original, idempotency_key: "other-direct-original" }));
+      h.controller.refreshRecovery();
+      assert.equal(kind === "save" ? h.controller.forgetSave() : h.controller.forgetLaunch(), true);
+      assert.equal(storage.getItem(slot), null);
+      assert.deepEqual(kind === "save" ? h.controller.saveRequest : h.controller.branch.request, original);
+      assert.equal(kind === "save" ? h.controller.saveState : h.controller.branchState, "unconfirmed");
+      assert.equal(kind === "save" ? h.controller.canRetrySave : h.controller.canRetryLaunch, true);
+      assert.equal(queue.length, 1);
+      assert.equal(h.queues.cancel.length, 0);
+
+      // A second explicit forget now observes A itself, so it may release A.
+      assert.equal(kind === "save" ? h.controller.forgetSave() : h.controller.forgetLaunch(), true);
+      assert.equal(kind === "save" ? h.controller.saveRequest : h.controller.branch, null);
+      assert.equal(kind === "save" ? h.controller.saveState : h.controller.branchState, "idle");
+      assert.equal(queue.length, 1);
+    }
+  }
+});
+
+test("selected conflicting-reference forget refuses changed storage and still retains the original after a fresh review", async () => {
+  for (const kind of ["save", "study"]) {
+    const storage = recoveryStorage(), slot = recoverySlot(kind);
+    const h = await harness({ tabStorage: () => storage });
+    const pending = kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "selected_original", ticks: 20 });
+    const queue = kind === "save" ? h.queues.save : h.queues.launch;
+    const original = queue[0].request;
+    queue[0].reject(new Error("unknown original outcome"));
+    await pending;
+    storage.setItem(slot, recoveryRecord(kind, { ...original, idempotency_key: "reviewed-conflict" }));
+    h.controller.refreshRecovery();
+    const row = h.controller.recoveryReferences.find((entry) => entry.kind === kind && entry.sessionId === SESSION);
+    h.controller.selectRecoveryReference(row.referenceId);
+    const changed = recoveryRecord(kind, { ...original, idempotency_key: "changed-after-selection" });
+    storage.setItem(slot, changed);
+    assert.equal(h.controller.forgetRecoveryReference(), false);
+    assert.equal(storage.getItem(slot), changed);
+    assert.deepEqual(kind === "save" ? h.controller.saveRequest : h.controller.branch.request, original);
+    h.controller.refreshRecovery();
+    assert.equal(h.controller.forgetRecoveryReference(), false, "new storage must be explicitly selected after refresh");
+    h.controller.selectRecoveryReference(row.referenceId);
+    assert.equal(h.controller.forgetRecoveryReference(), true);
+    assert.equal(storage.getItem(slot), null);
+    assert.deepEqual(kind === "save" ? h.controller.saveRequest : h.controller.branch.request, original);
+    assert.equal(kind === "save" ? h.controller.saveState : h.controller.branchState, "unconfirmed");
+    assert.equal(queue.length, 1);
+    assert.equal(h.queues.cancel.length, 0);
+  }
+});
+
+test("malformed, oversized and foreign saved references block mutation until explicitly forgotten", async () => {
+  const saveRequest = { sessionId: SESSION, description: "Saved from the browser Evolution Lab", idempotency_key: "saved-key" };
+  const branchRequest = { sessionId: SESSION, checkpoint_id: checkpoint().checkpoint_id, branch_name: "saved-study", ticks: 20,
+    intervention: null, idempotency_key: "study-key" };
+  for (const [kind, raw] of [
+    ["save", "not-json"],
+    ["save", " ".repeat(32769)],
+    ["save", recoveryRecord("save", { ...saveRequest, idempotency_key: "🙂".repeat(400) })],
+    ["save", recoveryRecord("save", saveRequest, "wss://foreign.example/api/ws/stream")],
+    ["save", recoveryRecord("save", { ...saveRequest, sessionId: "7" })],
+    ["save", JSON.stringify([JSON.stringify([SOURCE, SESSION]), { request: saveRequest, completed: true }])],
+    ["study", recoveryRecord("study", { ...branchRequest, intervention_delay_ticks: 20 })],
+    ["study", recoveryRecord("study", { ...branchRequest, checkpoint_id: "different-source" })],
+    ["study", recoveryRecord("study", { ...branchRequest, ticks: 10001 })],
+    ["study", recoveryRecord("study", { ...branchRequest, intervention: { type: "arbitrary_mutation", params: {} } })],
+    ["study", recoveryRecord("study", branchRequest, SOURCE, checkpoint({ world_digest_v1: "b".repeat(64) }))],
+  ]) {
+    const storage = recoveryStorage(), slot = recoverySlot(kind);
+    storage.setItem(slot, raw);
+    const h = await harness({ tabStorage: () => storage });
+    assert.equal(kind === "save" ? h.controller.canSave : h.controller.canLaunch, false, raw.slice(0, 80));
+    assert.equal(kind === "save" ? h.controller.canRetrySave : h.controller.canRetryLaunch, false);
+    assert.ok(h.controller.recoveryWarning, "the retained-data refusal must be visible");
+    assert.equal(await (kind === "save" ? h.controller.save() : h.controller.launch({ branchName: "new", ticks: 10 })), null);
+    assert.equal(await (kind === "save" ? h.controller.retrySave() : h.controller.retryLaunch()), null);
+    assert.equal(h.queues.save.length + h.queues.launch.length, 0);
+    assert.equal(storage.getItem(slot), raw, "invalid evidence cannot be silently overwritten");
+    kind === "save" ? h.controller.forgetSave() : h.controller.forgetLaunch();
+    assert.equal(storage.getItem(slot), null);
+    assert.equal(h.queues.save.length + h.queues.launch.length + h.queues.cancel.length, 0);
+  }
+});
+
+test("storage failures preserve the in-memory save and require an observed clear before forgetting saved data", async () => {
+  const storage = recoveryStorage(), slot = recoverySlot("save");
+  const h = await harness({ tabStorage: () => storage });
+  storage.failWrite = true;
+  const first = h.controller.save(), original = h.queues.save[0].request;
+  h.queues.save[0].reject(new Error("response lost"));
+  await first;
+  assert.equal(storage.getItem(slot), null);
+  assert.ok(h.controller.recoveryWarning);
+  h.controller.reset();
+  h.controller.observe(frame(), SOURCE);
+  h.controller.setEnabled(true);
+  await flush();
+  assert.deepEqual(h.controller.saveRequest, original);
+  storage.failWrite = false;
+  h.controller.refreshRecovery();
+  const retry = h.controller.retrySave();
+  assert.deepEqual(h.queues.save[1].request, original);
+  assert.equal(storage.getItem(slot), recoveryRecord("save", original));
+  h.queues.save[1].reject(new Error("response lost again"));
+  await retry;
+
+  storage.failRead = true;
+  h.controller.refreshRecovery();
+  assert.deepEqual(h.controller.saveRequest, original);
+  assert.ok(h.controller.recoveryWarning);
+  storage.failRead = false;
+  h.controller.refreshRecovery();
+  storage.failRemove = true;
+  assert.equal(h.controller.forgetSave(), false);
+  assert.equal(storage.getItem(slot), recoveryRecord("save", original));
+  assert.deepEqual(h.controller.saveRequest, original);
+  storage.failRemove = false;
+  h.controller.refreshRecovery();
+  h.controller.forgetSave();
+  assert.equal(storage.getItem(slot), null);
+  assert.equal(h.queues.save.length, 2);
+  assert.equal(h.queues.cancel.length, 0);
+});
+
+test("endpoints with private parameters retain retries in memory without writing those URLs to tab storage", async () => {
+  for (const sourceToken of [`${SOURCE}?token=private`, `${SOURCE}#private`]) {
+    const storage = recoveryStorage(), h = await harness({ sourceToken, tabStorage: () => storage });
+    const first = h.controller.save(), original = h.queues.save[0].request;
+    h.queues.save[0].reject(new Error("response lost"));
+    await first;
+    assert.equal(storage.length, 0);
+    assert.ok(h.controller.recoveryWarning);
+    h.controller.reset();
+    h.controller.observe(frame(), sourceToken);
+    h.controller.setEnabled(true);
+    await flush();
+    assert.deepEqual(h.controller.saveRequest, original);
+    assert.equal(h.controller.canRetrySave, true);
+    assert.equal(h.queues.save.length, 1);
+    assert.equal(storage.events.length, 0);
+  }
+});
+
+test("a fresh page cannot replace an unseen original while recovery storage refuses reads", async () => {
+  const storage = recoveryStorage(), original = {
+    sessionId: SESSION, description: "Retained before the storage restriction", idempotency_key: "unseen-original",
+  };
+  storage.setItem(recoverySlot("save"), recoveryRecord("save", original));
+  storage.failRead = true;
+  const h = await harness({ tabStorage: () => storage });
+  assert.equal(h.controller.canSave, false, "an unreadable original cannot authorize a replacement save");
+  assert.equal(await h.controller.save(), null);
+  assert.equal(h.identities(), 0);
+  assert.equal(h.queues.save.length, 0);
+  assert.ok(h.controller.recoveryWarning);
+  storage.failRead = false;
+  h.controller.refreshRecovery();
+  assert.equal(h.controller.saveState, "unconfirmed");
+  assert.deepEqual(h.controller.saveRequest, original);
+  assert.equal(h.controller.canRetrySave, true);
+  assert.equal(h.queues.save.length, 0, "reopening storage only restores a reference");
+});
+
+test("the owner admission bound counts persisted references after reload and still permits an exact existing retry", async () => {
+  const storage = recoveryStorage();
+  const sources = Array.from({ length: 16 }, (_, index) => `wss://retained-${index}.example/api/ws/stream`);
+  for (let index = 0; index < sources.length; index += 1) {
+    const request = { sessionId: String(index + 1), description: "An earlier unconfirmed save", idempotency_key: `old-${index}` };
+    storage.setItem(recoverySlot("save", sources[index], request.sessionId), recoveryRecord("save", request, sources[index]));
+  }
+  const h = await harness({ tabStorage: () => storage });
+  assert.equal(h.controller.canSave, false, "an empty memory Map cannot hide sixteen persisted owners");
+  assert.equal(await h.controller.save(), null);
+  assert.equal(h.identities(), 0);
+  assert.equal(h.queues.save.length, 0);
+  assert.ok(h.controller.recoveryWarning);
+  assert.equal(h.controller.recoveryReferences.filter((row) => row.kind === "save").length, 16);
+  assert.equal(h.controller.canLaunch, true, "save and study admission budgets are independent");
+
+  const oldOwner = await harness({ sourceToken: sources[0], sessionId: "1", tabStorage: () => storage });
+  assert.equal(oldOwner.controller.canRetrySave, true, "retry an occupied owner without allocating a seventeenth reference");
+  const pending = oldOwner.controller.retrySave();
+  assert.equal(oldOwner.queues.save[0].request.idempotency_key, "old-0");
+  oldOwner.queues.save[0].resolve(checkpoint({ checkpoint_id: "old-completed-cut" }));
+  await pending;
+  assert.equal(storage.length, 15);
+  h.controller.refreshRecovery();
+  assert.equal(h.controller.canSave, true);
+  const next = h.controller.save();
+  assert.equal(storage.length, 16);
+  h.queues.save[0].reject(new Error("response lost"));
+  await next;
+  assert.equal(h.controller.saveState, "unconfirmed");
+});
+
+test("old-session recovery references are inspectable and explicitly forgettable without rebinding or restarting work", async () => {
+  const storage = recoveryStorage();
+  const request = { sessionId: "7", checkpoint_id: checkpoint().checkpoint_id, branch_name: "old_owner", ticks: 20,
+    intervention: null, idempotency_key: "original-old-session-study" };
+  const slot = recoverySlot("study", SOURCE, request.sessionId);
+  storage.setItem(slot, recoveryRecord("study", request));
+  const h = await harness({ tabStorage: () => storage });
+  assert.equal(h.controller.branch, null);
+  const row = h.controller.recoveryReferences.find((value) => value.kind === "study" && value.sessionId === "7");
+  assert.equal(row.valid, true);
+  assert.equal(row.endpoint, SOURCE);
+  assert.deepEqual(row.record.request, request);
+  assert.equal(h.controller.selectRecoveryReference(row.referenceId), true);
+  assert.equal(h.controller.branch, null, "inspecting an old reference does not adopt its owner authority");
+  assert.equal(h.controller.canRetryLaunch, false);
+  const changed = recoveryRecord("study", { ...request, branch_name: "changed-after-selection" });
+  storage.setItem(slot, changed);
+  assert.equal(h.controller.forgetRecoveryReference(), false);
+  assert.equal(storage.getItem(slot), changed);
+  h.controller.refreshRecovery();
+  assert.equal(h.controller.forgetRecoveryReference(), false, "refresh requires explicit selection of the newly observed reference");
+  const current = h.controller.recoveryReferences.find((value) => value.referenceId === row.referenceId);
+  h.controller.selectRecoveryReference(current.referenceId);
+  assert.equal(h.controller.forgetRecoveryReference(), true);
+  assert.equal(storage.getItem(slot), null);
+  assert.equal(h.controller.recoveryReferences.length, 0);
+  assert.equal(h.queues.save.length + h.queues.launch.length + h.queues.cancel.length, 0);
+  assert.equal(h.identities(), 0);
+});
+
+test("an old-owner original whose tab write failed can be forgotten after storage absence is observed", async () => {
+  const storage = recoveryStorage(), h = await harness({ tabStorage: () => storage });
+  storage.failWrite = true;
+  const pending = h.controller.save(), original = h.queues.save[0].request;
+  h.queues.save[0].reject(new Error("save response lost during a tab quota failure"));
+  await pending;
+  assert.equal(storage.getItem(recoverySlot("save")), null);
+  h.controller.observe(frame("7"), SOURCE);
+  await flush();
+  assert.equal(h.controller.saveRequest, null);
+  const row = h.controller.recoveryReferences.find((entry) => entry.sessionId === SESSION);
+  assert.deepEqual(row.record.request, original);
+  h.controller.selectRecoveryReference(row.referenceId);
+  assert.equal(h.controller.forgetRecoveryReference(), true,
+    "a readable empty slot can release this old in-memory original, even when its write was attempted");
+  assert.equal(h.controller.recoveryReferences.length, 0);
+  h.controller.observe(frame(), SOURCE);
+  await flush();
+  assert.equal(h.controller.saveRequest, null);
+  assert.equal(h.controller.saveState, "idle");
+  assert.equal(h.queues.save.length, 1);
+  assert.equal(h.queues.cancel.length, 0);
+  assert.equal(storage.length, 0);
+});
+
+test("the admission bound counts the union of memory-only and persisted owners", async () => {
+  const storage = recoveryStorage(), h = await harness({ tabStorage: () => storage });
+  for (let index = 0; index < 8; index += 1) {
+    h.controller.observe(frame(), `${SOURCE}?private-owner=${index}`);
+    await flush();
+    const pending = h.controller.save();
+    h.queues.save[index].reject(new Error("original outcome unknown"));
+    await pending;
+  }
+  assert.equal(storage.length, 0);
+  for (let index = 0; index < 8; index += 1) {
+    const source = `wss://older-${index}.example/api/ws/stream`;
+    const request = { sessionId: "7", description: "An earlier persisted original", idempotency_key: `older-${index}` };
+    storage.setItem(recoverySlot("save", source, "7"), recoveryRecord("save", request, source));
+  }
+  h.controller.observe(frame(), SOURCE);
+  await flush();
+  assert.equal(h.controller.canSave, false, "eight memory originals plus eight stored originals fill the same bound");
+  assert.equal(await h.controller.save(), null);
+  assert.equal(h.identities(), 8);
+  assert.equal(h.queues.save.length, 8);
+  assert.equal(storage.length, 8);
+});
+
+test("recovery refuses unbounded tab-storage scans instead of silently admitting beyond its inventory", async () => {
+  const storage = recoveryStorage();
+  for (let index = 0; index < 513; index += 1) storage.setItem(`unrelated-${index}`, "value");
+  let reads = 0;
+  const key = storage.key.bind(storage);
+  storage.key = (index) => { reads += 1; return key(index); };
+  const h = await harness({ tabStorage: () => storage });
+  assert.equal(h.controller.canSave, false);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(await h.controller.save(), null);
+  assert.equal(await h.controller.launch({ branchName: "unbounded", ticks: 10 }), null);
+  assert.equal(h.queues.save.length + h.queues.launch.length, 0);
+  assert.equal(reads, 0, "an over-limit Storage length refuses before scanning keys");
+  assert.equal(storage.length, 513, "unrelated stored data is preserved");
+  assert.ok(h.controller.recoveryWarning);
+});
+
+test("rendered recovery controls expose original retries, forget actions and conflicting saved evidence", async () => {
+  const storage = recoveryStorage(), h = await harness({ tabStorage: () => storage });
+  const firstSave = h.controller.save();
+  h.queues.save[0].reject(new Error("save reply lost"));
+  await firstSave;
+  const firstStudy = h.controller.launch({ branchName: "kept-study", ticks: 20 });
+  h.queues.launch[0].reject(new Error("study reply lost"));
+  await firstStudy;
+  const { panel, nodes } = labPanel();
+  renderCheckpointLab(panel, h.controller);
+  for (const id of ["lab-checkpoint-retry", "lab-checkpoint-forget", "lab-branch-retry", "lab-branch-forget", "lab-recovery-refresh"]) {
+    assert.equal(nodes.get(`#${id}`).disabled, false, id);
+  }
+  assert.equal(nodes.get("#lab-checkpoint-save").disabled, true);
+  assert.equal(nodes.get("#lab-branch-launch").disabled, true);
+  const saveRow = h.controller.recoveryReferences.find((row) => row.kind === "save");
+  h.controller.selectRecoveryReference(saveRow.referenceId);
+  renderCheckpointLab(panel, h.controller);
+  assert.equal(nodes.get("#lab-recovery-forget").disabled, false);
+  assert.ok(nodes.get("#lab-recovery-detail").textContent.includes(h.controller.saveRequest.idempotency_key));
+  assert.ok(nodes.get("#lab-recovery-detail").textContent.includes(SESSION));
+  h.controller.setEnabled(false);
+  renderCheckpointLab(panel, h.controller);
+  for (const id of ["lab-checkpoint-retry", "lab-checkpoint-forget", "lab-branch-retry", "lab-branch-forget", "lab-recovery-forget"]) {
+    assert.equal(nodes.get(`#${id}`).disabled, true, id);
+  }
+  h.controller.setEnabled(true);
+  storage.setItem(recoverySlot("save"), "invalid retained reference");
+  h.controller.refreshRecovery();
+  renderCheckpointLab(panel, h.controller);
+  assert.equal(nodes.get("#lab-checkpoint-retry").disabled, true);
+  assert.equal(nodes.get("#lab-checkpoint-forget").disabled, false);
+  assert.ok(nodes.get("#lab-recovery-warning").textContent);
+  assert.equal(h.queues.save.length, 1);
+  assert.equal(h.queues.launch.length, 1);
 });
 
 test("owner health gates live checkpoint writes while saved-cut review and local transfer remain usable", async () => {

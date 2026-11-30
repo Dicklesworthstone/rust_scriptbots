@@ -11,6 +11,10 @@ export const MAX_LAB_ARTIFACT_BYTES = 64 * 1024 * 1024;
 export const MAX_LAB_TRAJECTORY_CATALOG_ARTIFACTS = 256;
 const MAX_BRANCH_TICKS = 10000;
 const POLL_MS = 2000;
+const MAX_ADMISSION_OWNERS = 16;
+const MAX_ADMISSION_BYTES = 32768;
+const MAX_STORAGE_KEYS = 512;
+const encoder = new TextEncoder();
 // WorldDigestV1 uses FNV-1a64. Artifact integrity uses BLAKE3/SHA-256;
 // admitting one format must never make the other format interchangeable.
 const WORLD_DIGEST = /^[0-9a-f]{16}$/;
@@ -308,17 +312,289 @@ function validateDownload(result, artifactId, expected, branchId) {
   return result;
 }
 
+// Only original requests and the metadata needed to check their replies belong
+// in tab recovery. Stored receipts, status, and live authority are never loaded.
+function validateAdmission(kind, value, sessionId) {
+  if (!keys(value, kind === "save" ? ["request"] : ["request", "checkpoint"])) {
+    throw new Error("Invalid saved request envelope");
+  }
+  const request = value.request;
+  const common = ["sessionId", "idempotency_key"];
+  if (!keys(request, kind === "save" ? [...common, "description"]
+    : [...common, "checkpoint_id", "branch_name", "ticks", "intervention"],
+  kind === "save" ? [] : ["intervention_delay_ticks"])
+      || request.sessionId !== sessionId || !text(request.idempotency_key, 1024)
+      || !request.idempotency_key.trim() || encoder.encode(request.idempotency_key).length > 1024) {
+    throw new Error("Invalid original request identity or fields");
+  }
+  exactIdentity(sessionId, 128);
+  if (kind === "save") {
+    if (!text(request.description, 4096) || encoder.encode(request.description).length > 4096) {
+      throw new Error("Invalid checkpoint description");
+    }
+  } else {
+    validateLabCheckpoint(value.checkpoint);
+    if (!keys(value.checkpoint, ["checkpoint_id", "tick", "agent_count", "byte_size",
+      "world_digest_v1", "checksum_blake3", "checksum_sha256", "schema", "created_at_utc"], ["description"])
+        || request.checkpoint_id !== value.checkpoint.checkpoint_id
+        || typeof request.branch_name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(request.branch_name)
+        || !integer(request.ticks, 1, MAX_BRANCH_TICKS) || !integer(value.checkpoint.tick + request.ticks)) {
+      throw new Error("Invalid original study source or horizon");
+    }
+    validateLabIntervention(request.intervention);
+    validateLabTreatmentDelay(request.intervention_delay_ticks ?? 0, request.ticks, request.intervention);
+    if (Object.hasOwn(request, "intervention_delay_ticks") && request.intervention_delay_ticks === null) {
+      throw new Error("Invalid original treatment delay");
+    }
+    if (request.intervention?.type === "Core" && request.intervention.params.kind === "spawn_from_archive"
+        && value.checkpoint.schema !== HOST_CHECKPOINT_SCHEMA) {
+      throw new Error("Archive studies require a complete owner checkpoint");
+    }
+  }
+  return value;
+}
+
+function admissionEndpoint(token) {
+  if (typeof token !== "string" || token.length > 2048 || /[?#]/.test(token)) return false;
+  try {
+    const url = new URL(token);
+    return ["ws:", "wss:"].includes(url.protocol) && !url.username && !url.password && url.href === token;
+  } catch { return false; }
+}
+
+/** Bounded originals, isolated by endpoint and owner; tab storage is not authority. */
+class CheckpointAdmissions {
+  constructor(kind, tabStorage) {
+    this.kind = kind;
+    this.prefix = `scriptbots.lab-${kind}-admission.v1:`;
+    this.tabStorage = tabStorage;
+    this.pending = new Map();
+    this.current = null;
+    this.warning = "";
+    this.blocked = false;
+    this.storageFull = false;
+  }
+
+  select({ token, sessionId }) {
+    this.identity = JSON.stringify([token, sessionId]);
+    this.sessionId = sessionId;
+    this.slot = admissionEndpoint(token) ? this.prefix + this.identity : null;
+    return this.read();
+  }
+
+  encode(record, identity = this.identity) {
+    const raw = JSON.stringify([identity, record]);
+    if (raw.length > MAX_ADMISSION_BYTES || encoder.encode(raw).length > MAX_ADMISSION_BYTES) {
+      throw new Error("The recovery reference exceeds its 32 KiB bound");
+    }
+    return raw;
+  }
+
+  decode(raw, identity = this.identity) {
+    if (typeof raw !== "string" || raw.length > MAX_ADMISSION_BYTES
+        || encoder.encode(raw).length > MAX_ADMISSION_BYTES || identity.length > 4096) {
+      throw new Error("Invalid recovery reference size");
+    }
+    const pair = JSON.parse(raw), source = JSON.parse(identity);
+    if (!Array.isArray(source) || source.length !== 2 || !admissionEndpoint(source[0])
+        || JSON.stringify(source) !== identity || !Array.isArray(pair) || pair.length !== 2 || pair[0] !== identity) {
+      throw new Error("Invalid recovery reference source");
+    }
+    validateAdmission(this.kind, pair[1], source[1]);
+    if (this.encode(pair[1], identity) !== raw) throw new Error("Noncanonical recovery reference");
+    return copy(pair[1]);
+  }
+
+  storageKeys(storage) {
+    const length = storage.length;
+    if (!integer(length, 0, MAX_STORAGE_KEYS) || typeof storage.key !== "function") {
+      throw new Error("Tab storage cannot be inventoried within the 512-key recovery bound");
+    }
+    const found = [];
+    for (let i = 0; i < length; i += 1) {
+      const key = storage.key(i);
+      if (typeof key === "string" && key.startsWith(this.prefix)) found.push(key);
+    }
+    return found;
+  }
+
+  full(storage) {
+    const owners = new Set(this.storageKeys(storage));
+    for (const identity of this.pending.keys()) owners.add(this.prefix + identity);
+    return owners.size >= MAX_ADMISSION_OWNERS && !owners.has(this.prefix + this.identity);
+  }
+
+  get capacityReached() {
+    return this.storageFull || (this.pending.size >= MAX_ADMISSION_OWNERS && !this.pending.has(this.identity));
+  }
+
+  read() {
+    const memory = this.pending.get(this.identity)?.record;
+    this.current = memory ?? null;
+    this.warning = "";
+    this.blocked = false;
+    this.storageFull = false;
+    this.observedRaw = undefined;
+    if (!this.tabStorage || !this.slot) {
+      if (memory && this.tabStorage) this.warning = "This endpoint's recovery reference is held in memory only.";
+      if (this.tabStorage) {
+        try { this.storageFull = this.full(this.tabStorage()); }
+        catch (error) {
+          this.storageFull = !memory;
+          this.warning = `Recovery storage cannot be inventoried. ${errorText(error)}`;
+        }
+      }
+      return this.current;
+    }
+    let raw;
+    try {
+      const storage = this.tabStorage();
+      raw = storage.getItem(this.slot);
+      this.observedRaw = raw;
+      if (raw === null) {
+        try { this.storageFull = this.full(storage); }
+        catch (error) { this.storageFull = true; this.warning = errorText(error); }
+      }
+    } catch (error) {
+      // An unseen saved original may exist. Only an already retained exact
+      // request can be retried while reads fail; never invent a replacement key.
+      this.blocked = !memory;
+      this.warning = `Tab recovery storage is unavailable. Keep this page open to retain original requests. ${errorText(error)}`;
+      return this.current;
+    }
+    if (raw === null) return this.current;
+    try {
+      const record = this.decode(raw);
+      if (memory && this.encode(memory) !== raw) throw new Error("Conflicting original");
+      if (!this.capacityReached) this.pending.set(this.identity, { record, possiblySaved: true });
+      this.current = record;
+    } catch {
+      this.blocked = true;
+      this.warning = "The saved reference is invalid or conflicts with this page's original request. Inspect retained checkpoints and studies before explicitly forgetting the reference.";
+    }
+    return this.current;
+  }
+
+  retain(record) {
+    validateAdmission(this.kind, record, this.sessionId);
+    const raw = this.encode(record);
+    const prior = this.read();
+    if (this.blocked || this.capacityReached || (prior && this.encode(prior) !== raw)) return false;
+    const entry = this.pending.get(this.identity) ?? { record: copy(record), possiblySaved: false };
+    this.pending.set(this.identity, entry);
+    this.current = entry.record;
+    if (this.tabStorage && this.slot && !this.warning) {
+      try {
+        entry.possiblySaved = true;
+        this.tabStorage().setItem(this.slot, raw);
+        this.observedRaw = raw;
+      } catch {
+        this.warning = "This tab could not confirm saving the original request. Keep this page open to retry it.";
+      }
+    } else if (this.tabStorage && !this.slot) this.warning = "This endpoint's recovery reference is held in memory only.";
+    return true;
+  }
+
+  release(record, forget = false) {
+    let retained = null;
+    if (this.tabStorage && this.slot) {
+      try {
+        const storage = this.tabStorage(), raw = storage.getItem(this.slot);
+        const expected = forget ? this.observedRaw : this.encode(record);
+        if (forget ? raw !== expected : raw !== null && raw !== expected) {
+          const observed = this.observedRaw;
+          this.read();
+          // A failed comparison does not itself approve a newly seen value
+          // for the next forget click. Refresh must establish a new observation.
+          this.observedRaw = observed;
+          this.blocked = true;
+          this.warning = "The saved reference changed. Refresh and review it before forgetting anything; the new reference was preserved.";
+          return false;
+        }
+        const memory = this.pending.get(this.identity);
+        if (forget && raw !== null && memory && this.encode(memory.record) !== raw) retained = memory;
+        if (raw !== null) storage.removeItem(this.slot);
+      } catch {
+        if (!forget || this.blocked || this.pending.get(this.identity)?.possiblySaved !== false) {
+          this.warning = "The tab could not confirm clearing the recovery reference. It may reappear after reload; refresh recovery storage to retry.";
+          return false;
+        }
+      }
+    }
+    if (retained) retained.possiblySaved = false;
+    else this.pending.delete(this.identity);
+    this.current = retained?.record ?? null;
+    this.blocked = false;
+    this.storageFull = false;
+    this.warning = "";
+    this.observedRaw = null;
+    return true;
+  }
+
+  references() {
+    const rows = new Map();
+    for (const [identity, entry] of this.pending) {
+      const source = JSON.parse(identity);
+      rows.set(identity, { kind: this.kind, identity, endpoint: source[0], sessionId: source[1],
+        record: entry.record, raw: undefined, valid: true, possiblySaved: entry.possiblySaved });
+    }
+    if (this.tabStorage) {
+      try {
+        const storage = this.tabStorage();
+        for (const [identity, row] of rows) {
+          row.raw = storage.getItem(this.prefix + identity);
+        }
+        // Malformed references count toward capacity and remain visible for
+        // explicit removal. Their contents never authorize a request.
+        for (const key of this.storageKeys(storage).slice(0, MAX_ADMISSION_OWNERS)) {
+          const identity = key.slice(this.prefix.length), raw = storage.getItem(key);
+          let source = [], record = null, valid = false;
+          try { record = this.decode(raw, identity); source = JSON.parse(identity); valid = true; } catch { /* Inspectable only. */ }
+          rows.set(identity, { kind: this.kind, identity, endpoint: typeof source?.[0] === "string" ? source[0] : "Invalid saved endpoint",
+            sessionId: typeof source?.[1] === "string" ? source[1] : "unknown", record, raw, valid, possiblySaved: true });
+        }
+      } catch { /* The selected owner's warning describes unavailable storage. */ }
+    }
+    return [...rows.values()].map((row) => ({ ...row, referenceId: this.prefix + row.identity }));
+  }
+
+  forgetReference(row) {
+    if (row.kind !== this.kind) return false;
+    const memory = this.pending.get(row.identity);
+    const retained = memory && (!row.record || this.encode(memory.record, row.identity) !== this.encode(row.record, row.identity));
+    if (this.tabStorage && row.possiblySaved) {
+      try {
+        const storage = this.tabStorage();
+        if (storage.getItem(this.prefix + row.identity) !== row.raw) {
+          this.warning = "The selected reference changed or could not be read. Refresh recovery storage and review it again.";
+          return false;
+        }
+        if (row.raw !== null) storage.removeItem(this.prefix + row.identity);
+      } catch {
+        this.warning = "The selected reference could not be cleared. It remains retained; refresh recovery storage when available.";
+        return false;
+      }
+    }
+    if (retained) memory.possiblySaved = false;
+    else this.pending.delete(row.identity);
+    if (row.identity === this.identity) this.read();
+    return true;
+  }
+}
+
 /** One bounded request slot, with explicit retries for potentially admitted mutations. */
 export class CheckpointLabController {
   constructor({ list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download, onChange = () => {},
     id = interventionRequestId, now = () => performance.now(), parseReport = parseSavedStudyReport,
-    parseTrajectories = parseSavedStudyTrajectories }) {
+    parseTrajectories = parseSavedStudyTrajectories, tabStorage }) {
     this.services = { list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
     this.parseReport = parseReport;
     this.parseTrajectories = parseTrajectories;
+    this.saveAdmissions = new CheckpointAdmissions("save", tabStorage);
+    this.studyAdmissions = new CheckpointAdmissions("study", tabStorage);
     this.enabled = false;
     this.ownerWritable = true;
     this.source = null;
@@ -336,6 +612,8 @@ export class CheckpointLabController {
     this.saveRequest = null;
     this.saveReceipt = null;
     this.saveState = "idle";
+    this.recoveryReferences = [];
+    this.selectedRecoveryReference = null;
     this.branch = null;
     this.branchState = "idle";
     this.historyPage = null;
@@ -354,7 +632,20 @@ export class CheckpointLabController {
 
   get busy() { return this.operation !== null; }
   get canOperate() { return this.enabled && this.source !== null && !this.busy; }
-  get canSave() { return this.canOperate && this.ownerWritable && this.canvasPreview === null && this.saveState !== "unconfirmed"; }
+  get canSave() { return this.canOperate && this.ownerWritable && this.canvasPreview === null && this.saveState !== "unconfirmed"
+    && !this.saveAdmissions.current && !this.saveAdmissions.blocked && !this.saveAdmissions.capacityReached; }
+  get canRetrySave() { return this.canOperate && this.ownerWritable && this.canvasPreview === null && this.saveState === "unconfirmed"
+    && this.saveRequest?.sessionId === this.source.sessionId && !this.saveAdmissions.blocked && !this.saveAdmissions.capacityReached; }
+  get canForgetSave() { return this.canOperate && (this.saveState === "unconfirmed" || this.saveAdmissions.blocked || this.saveAdmissions.current !== null); }
+  get canRetryLaunch() { return this.canOperate && this.canvasPreview === null && this.branchState === "unconfirmed"
+    && this.branch?.request?.sessionId === this.source.sessionId && !this.studyAdmissions.blocked && !this.studyAdmissions.capacityReached; }
+  get canForgetLaunch() { return this.canOperate && (this.branchState === "unconfirmed" || this.studyAdmissions.blocked || this.studyAdmissions.current !== null); }
+  get recoveryWarning() {
+    if (!this.source) return "";
+    return [this.saveAdmissions, this.studyAdmissions].map((store) => store.capacityReached
+      ? `The ${store.kind === "save" ? "checkpoint" : "study"} recovery store has reached its bounded capacity. Resolve or explicitly forget an older reference below before creating another.`
+      : store.warning).filter(Boolean).join(" ");
+  }
   get canReview() { return this.canOperate && this.selected !== null && typeof this.services.review === "function"; }
   get canImportLocally() { return this.canOperate && this.selected?.schema === WORLD_CHECKPOINT_SCHEMA; }
   get reviewPending() { return ["Saved-world review unavailable", "Historical replay unavailable"].includes(this.operation?.kind); }
@@ -368,6 +659,7 @@ export class CheckpointLabController {
   get canSeekReplay() { return this.canOperate && this.replayTarget !== null && typeof this.services.replay === "function"; }
   get canSelectStudy() { return this.canOperate && this.branchState !== "unconfirmed"; }
   get canLaunch() { return this.canOperate && this.canvasPreview === null && this.selected !== null
+    && !this.studyAdmissions.current && !this.studyAdmissions.blocked && !this.studyAdmissions.capacityReached
     && (!this.branch || this.branchState === "refused" || TERMINAL.has(this.branch.status?.status)); }
 
   emit() { this.onChange(this); }
@@ -406,11 +698,99 @@ export class CheckpointLabController {
       this.clear();
       this.source = { sessionId, epoch, token: sourceToken };
       if (replaced) this.notice = "The remote source changed. Earlier requests may still finish on the previous host.";
+      this.restoreRecovery();
       this.emit();
     } else {
       this.source.epoch = epoch;
     }
     this.poll();
+  }
+
+  refreshRecoveryInventory() {
+    this.recoveryReferences = [...this.saveAdmissions.references(), ...this.studyAdmissions.references()];
+    // Selection is an exact observation, not a mutable pointer into storage.
+    // Refresh requires a fresh explicit selection before forgetting a record.
+    this.selectedRecoveryReference = null;
+  }
+
+  restoreRecovery() {
+    const saved = this.saveAdmissions.select(this.source);
+    if (saved && !["saved", "refused"].includes(this.saveState)) {
+      this.saveRequest = saved.request;
+      this.saveState = "unconfirmed";
+    }
+    const study = this.studyAdmissions.select(this.source);
+    if (study && !["observed", "refused"].includes(this.branchState)) {
+      this.branch = { request: study.request, checkpoint: study.checkpoint, status: null };
+      this.branchState = "unconfirmed";
+    }
+    if (this.saveState === "unconfirmed" || this.branchState === "unconfirmed") {
+      this.notice = "Original requests for this owner are unconfirmed. Retry the same save or study explicitly; restoring a reference does not send it or establish success.";
+    }
+    this.refreshRecoveryInventory();
+  }
+
+  refreshRecovery() {
+    if (!this.canOperate) return false;
+    if (this.saveRequest && ["saved", "refused"].includes(this.saveState)) {
+      this.saveAdmissions.release({ request: this.saveRequest });
+    }
+    if (this.branch?.request && ["observed", "refused"].includes(this.branchState)) {
+      this.studyAdmissions.release({ request: this.branch.request, checkpoint: this.branch.checkpoint });
+    }
+    this.restoreRecovery();
+    this.emit();
+    return true;
+  }
+
+  forgetSave() {
+    if (!this.canForgetSave) return false;
+    if (!this.saveAdmissions.release(null, true)) { this.emit(); return false; }
+    this.saveRequest = null;
+    if (this.saveState === "unconfirmed") this.saveState = "idle";
+    this.restoreRecovery();
+    this.notice = this.saveAdmissions.current
+      ? "The stored conflict was forgotten. A different original checkpoint request remains retained; resolve it before saving again."
+      : "The checkpoint retry reference was forgotten. This does not cancel or prove the outcome of the original save; inspect retained checkpoints before saving again.";
+    this.emit();
+    return true;
+  }
+
+  forgetLaunch() {
+    if (!this.canForgetLaunch) return false;
+    if (!this.studyAdmissions.release(null, true)) { this.emit(); return false; }
+    if (this.branchState === "unconfirmed") { this.branch = null; this.branchState = "idle"; }
+    this.restoreRecovery();
+    this.notice = this.studyAdmissions.current
+      ? "The stored conflict was forgotten. A different original study request remains retained; resolve it before submitting another."
+      : "The study retry reference was forgotten. This does not cancel the original study; inspect retained studies before submitting another.";
+    this.emit();
+    return true;
+  }
+
+  selectRecoveryReference(referenceId) {
+    if (!this.canOperate) return false;
+    this.selectedRecoveryReference = this.recoveryReferences.find((row) => row.referenceId === referenceId) ?? null;
+    this.emit();
+    return this.selectedRecoveryReference !== null;
+  }
+
+  forgetRecoveryReference() {
+    const row = this.selectedRecoveryReference;
+    if (!this.canOperate || !row) return false;
+    const store = row.kind === "save" ? this.saveAdmissions : this.studyAdmissions;
+    if (!store.forgetReference(row)) { this.emit(); return false; }
+    if (row.identity === store.identity) {
+      if (row.kind === "save") {
+        this.saveRequest = null;
+        if (this.saveState === "unconfirmed") this.saveState = "idle";
+      } else if (this.branchState === "unconfirmed") { this.branch = null; this.branchState = "idle"; }
+    }
+    this.restoreRecovery();
+    this.notice = "The selected retry reference was forgotten. Its original operation may still finish on that host. No server work was cancelled or restarted."
+      + (store.pending.has(row.identity) ? " A different original request for that owner remains retained." : "");
+    this.emit();
+    return true;
   }
 
   setEnabled(value, poll = true) {
@@ -659,21 +1039,32 @@ export class CheckpointLabController {
     try {
       const key = this.id();
       if (!text(key, 1024) || !key.trim()) throw new Error("A stable checkpoint retry identity is unavailable");
-      this.saveRequest = copy({ sessionId: this.source.sessionId, description: "Saved from the browser Evolution Lab", idempotency_key: key });
+      const request = copy({ sessionId: this.source.sessionId, description: "Saved from the browser Evolution Lab", idempotency_key: key });
+      if (!this.saveAdmissions.retain({ request })) {
+        this.restoreRecovery();
+        this.notice = "A retained checkpoint reference must be resolved or explicitly forgotten before a new save.";
+        this.emit();
+        return Promise.resolve(null);
+      }
+      this.saveRequest = request;
     } catch (error) { this.notice = errorText(error); this.emit(); return Promise.resolve(null); }
     this.saveReceipt = null;
     return this.submitSave();
   }
 
   retrySave() {
-    if (!this.canOperate || !this.ownerWritable || this.canvasPreview !== null || this.saveState !== "unconfirmed"
-        || this.saveRequest?.sessionId !== this.source.sessionId) return Promise.resolve(null);
+    if (!this.canRetrySave) return Promise.resolve(null);
     return this.submitSave();
   }
 
   submitSave() {
-    if (!this.ownerWritable || this.canvasPreview !== null) return Promise.resolve(null);
+    if (!this.canOperate || !this.ownerWritable || this.canvasPreview !== null || !this.saveRequest) return Promise.resolve(null);
     const request = this.saveRequest;
+    if (!this.saveAdmissions.retain({ request })) {
+      this.notice = "The original save could not be retained without replacing another reference. Refresh recovery storage before retrying.";
+      this.emit();
+      return Promise.resolve(null);
+    }
     const priorUncertainty = this.saveState === "unconfirmed";
     this.saveState = "pending";
     this.notice = "Saving a scientific checkpoint on the remote host; awaiting its verified receipt.";
@@ -683,11 +1074,15 @@ export class CheckpointLabController {
       this.selected = this.saveReceipt;
       this.replayTickText = String(value.tick);
       this.saveState = "saved";
+      this.saveAdmissions.release({ request });
+      this.refreshRecoveryInventory();
       this.page = null;
       this.cursor = null;
       this.notice = `Saved checkpoint at tick ${value.tick} with ${value.agent_count} agents.`;
     }, (error) => {
       this.saveState = !priorUncertainty && error?.admission === "not_admitted" ? "refused" : "unconfirmed";
+      if (this.saveState === "refused") this.saveAdmissions.release({ request });
+      this.refreshRecoveryInventory();
       return this.saveState === "refused" ? "Checkpoint save refused; a new save can be requested"
         : "Checkpoint outcome unconfirmed; retry the same save";
     });
@@ -710,6 +1105,12 @@ export class CheckpointLabController {
         branch_name: branchName, ticks, intervention,
         ...(interventionDelayTicks > 0 ? { intervention_delay_ticks: interventionDelayTicks } : {}),
         idempotency_key: key });
+      if (!this.studyAdmissions.retain({ request, checkpoint: this.selected })) {
+        this.restoreRecovery();
+        this.notice = "A retained study reference must be resolved or explicitly forgotten before another study is submitted.";
+        this.emit();
+        return Promise.resolve(null);
+      }
       this.branch = { request, checkpoint: this.selected, status: null };
       this.reportModel = null;
       this.trajectoryModel = null;
@@ -721,13 +1122,18 @@ export class CheckpointLabController {
   }
 
   retryLaunch() {
-    if (!this.canOperate || this.canvasPreview !== null || this.branchState !== "unconfirmed" || this.branch?.request?.sessionId !== this.source.sessionId) return Promise.resolve(null);
+    if (!this.canRetryLaunch) return Promise.resolve(null);
     return this.submitBranch();
   }
 
   submitBranch() {
     if (!this.canOperate || this.canvasPreview !== null || !this.branch?.request || !this.branch.checkpoint) return Promise.resolve(null);
     const branch = this.branch;
+    if (!this.studyAdmissions.retain({ request: branch.request, checkpoint: branch.checkpoint })) {
+      this.notice = "The original study could not be retained without replacing another reference. Refresh recovery storage before retrying.";
+      this.emit();
+      return Promise.resolve(null);
+    }
     const priorUncertainty = this.branchState === "unconfirmed";
     this.branchState = "pending";
     this.notice = "Submitting an independent saved-world study; awaiting job admission.";
@@ -735,6 +1141,8 @@ export class CheckpointLabController {
       this.acceptStatus(value, branch);
     }, (error) => {
       this.branchState = !priorUncertainty && error?.admission === "not_admitted" ? "refused" : "unconfirmed";
+      if (this.branchState === "refused") this.studyAdmissions.release({ request: branch.request, checkpoint: branch.checkpoint });
+      this.refreshRecoveryInventory();
       return this.branchState === "refused" ? "Study request refused; correct the inputs and start a new request"
         : "Study admission unconfirmed; retry the unchanged request";
     });
@@ -746,6 +1154,8 @@ export class CheckpointLabController {
     else throw new Error("A study requires its submitted request or an observed retained identity");
     branch.status = copy(value);
     this.branchState = "observed";
+    if (branch.request && branch.checkpoint) this.studyAdmissions.release({ request: branch.request, checkpoint: branch.checkpoint });
+    this.refreshRecoveryInventory();
     this.lastBranchRead = this.now();
     this.notice = value.status === "completed"
       ? "Study completed. Its report and retained branch artifacts are available after server integrity verification."
@@ -993,6 +1403,23 @@ export function renderCheckpointLab(panel, controller) {
     ? `Remote host session ${controller.source.sessionId}${controller.enabled ? "" : " — connect and open this panel to continue"}. Saved studies run on that host.`
     : "Connect to a remote simulation to save a scientific checkpoint and explore an independent future.");
   write("lab-notice", controller.notice || "Save the current remote world or select an existing scientific checkpoint.");
+  write("lab-recovery-warning", controller.recoveryWarning);
+  write("lab-save-recovery", controller.saveState === "unconfirmed"
+    ? `Unconfirmed original save: ${controller.saveRequest?.idempotency_key}. Retry uses its unchanged description and owner session.` : "");
+  write("lab-study-recovery", controller.branchState === "unconfirmed"
+    ? `Unconfirmed original study: ${controller.branch?.request?.idempotency_key}. Retry preserves its source, treatment and timing; edited form inputs do not replace it.` : "");
+  updateSelect(find("lab-recovery-select"), controller.recoveryReferences,
+    controller.selectedRecoveryReference?.referenceId, "referenceId",
+    (row) => `${row.kind === "save" ? "Checkpoint" : "Study"} · session ${row.sessionId} · ${row.endpoint}`);
+  const recovery = controller.selectedRecoveryReference;
+  write("lab-recovery-detail", recovery
+    ? `${recovery.endpoint} · owner session ${recovery.sessionId}. ${recovery.valid
+      ? `Original request: ${JSON.stringify(recovery.record.request)}. Saved references do not establish whether the operation ran.`
+      : "This saved reference is invalid and cannot be retried. Inspect the host's retained checkpoints and studies before forgetting it."}`
+    : `${controller.recoveryReferences.length} retained reference(s) are visible in this tab. Earlier sessions can be inspected and explicitly forgotten here; their requests are never rebound to the current owner.`);
+  disable("lab-recovery-refresh", !ready);
+  disable("lab-recovery-select", !ready || controller.recoveryReferences.length === 0);
+  disable("lab-recovery-forget", !ready || !recovery);
   const rows = [...(controller.page?.items ?? [])];
   for (const row of [controller.saveReceipt, controller.selected]) {
     if (row && !rows.some((item) => item.checkpoint_id === row.checkpoint_id)) rows.unshift(row);
@@ -1006,7 +1433,8 @@ export function renderCheckpointLab(panel, controller) {
     : retention ? `${controller.page.total} saved checkpoints; ${retention.file_bytes} of ${retention.max_bytes} retained bytes. Choose one to study.` : "No saved checkpoint selected.");
   disable("lab-checkpoint-select", !ready);
   disable("lab-checkpoint-save", !controller.canSave);
-  disable("lab-checkpoint-retry", !ready || !controller.ownerWritable || controller.canvasPreview !== null || controller.saveState !== "unconfirmed");
+  disable("lab-checkpoint-retry", !controller.canRetrySave);
+  disable("lab-checkpoint-forget", !controller.canForgetSave);
   disable("lab-checkpoint-refresh", !ready);
   disable("lab-checkpoint-first", !ready || controller.cursor === null);
   disable("lab-checkpoint-next", !ready || !controller.page?.next_cursor);
@@ -1024,7 +1452,8 @@ export function renderCheckpointLab(panel, controller) {
   }
   disable("lab-checkpoint-local", !controller.canImportLocally);
   disable("lab-branch-launch", !controller.canLaunch);
-  disable("lab-branch-retry", !ready || controller.canvasPreview !== null || controller.branchState !== "unconfirmed");
+  disable("lab-branch-retry", !controller.canRetryLaunch);
+  disable("lab-branch-forget", !controller.canForgetLaunch);
   const branch = controller.branch, status = branch?.status;
   const history = (controller.historyPage?.items ?? []).map((row) => row.branch_id === status?.branch_id ? status : row);
   if (status && !history.some((row) => row.branch_id === status.branch_id)) history.unshift(status);

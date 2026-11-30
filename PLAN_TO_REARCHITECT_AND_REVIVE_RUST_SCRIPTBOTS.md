@@ -2,6 +2,54 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Recoverable saved-world requests and bounded narrative investigation (2026-11-30):**
+[Source implemented and independently reviewed — Codex; functional contributions
+to `bd-2z0.12.2`, `bd-2z0.12.3` and `bd-urtp`; original acceptance remains open]
+
+The browser retains immutable original checkpoint-save and branch-study requests
+before delivery, attempts bounded tab storage, and restores only unconfirmed
+requests after reload or a source change. Explicit retries preserve the original
+key, description, checkpoint metadata, treatment and optional delay, and require
+the same canonical endpoint and owner session. Restored references never fabricate
+receipts or automatically submit work. A fresh page refuses a replacement request
+when it cannot read a potentially existing original; failed writes preserve the
+in-memory original with visible recovery guidance.
+
+New admissions enforce sixteen owner references per request kind across memory
+and stored slots, a 32 KiB UTF-8 envelope ceiling and a bounded storage inventory.
+Recovery controls expose original inputs and allow explicitly forgetting old-session
+references without sending them to a new owner. Forget operations compare the
+exact observed stored value; removing a conflicting stored reference preserves
+any different unresolved original still held in memory. Successful replies and
+definite initial refusals clear only their own original. A refusal after an
+uncertain earlier attempt cannot establish that the original did not run.
+
+Narrative search and context each retain one occupied browser request slot until
+the original promise settles. Filter edits, owner replacement, panel closure and
+the fifteen-second cancellation deadline fence late results without opening
+another slot. Retries remain explicit. This bounds outstanding browser requests,
+not the lifetime of remote database work after a fetch has rejected.
+
+Official DSR quality passed all 557 browser module tests (zero failures or
+skips), syntax checks for the three changed production JavaScript modules and
+`git diff --check`. The source fingerprint was unchanged through the completed
+receipt `20261130T165227-lWvoFzGc`; published browser files match the recorded
+SHA-256 values. Nineteen new saved-world recovery tests and four new narrative
+regressions exercise the actual controllers and their production render helpers.
+Independent review also found and repaired conflicting-reference loss before
+the final run.
+
+Native workspace checking was interrupted during dependency retrieval by shared
+disk exhaustion and executor resets; strict Clippy was not reached. Packaged
+WASM/browser journeys require the unavailable generated package and Playwright
+setup. These browser module results do not close native, real-browser, storage
+durability or parent-bead acceptance.
+
+The scoped narrative UBS scan completed with zero critical findings and reviewed
+listener-cleanup warnings. The checkpoint/controller/test scan timed out, and its
+unchanged retry was interrupted by executor loss before a completed result. No
+clean checkpoint scanner result is claimed.
+
 **Protect analytics source evidence (2026-11-30):**
 [Source implementation contribution to `bd-2z0.11.8` and `bd-2z0.11.9` —
 Codex; full CLI/storage execution qualification pending]
