@@ -2,6 +2,37 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Explicit island-scoped metric investigation (2026-11-30):**
+[Source implemented and independently reviewed — Codex; functional contributions
+to `bd-2z0.11.9` and `bd-16g.5`; native qualification pending]
+
+The scalar metric reader now offers a bounded page for one exact run and island.
+Scope validation and rows share a deferred read transaction, with rollback on
+refusal. Explicit island zero and the full unsigned 32-bit island range are
+supported. Retained configuration or metric/tick evidence distinguishes a known
+empty island from an unknown selector. Unscoped reads still refuse nonzero-island
+science anywhere in their selected run; other runs remain isolated.
+The shared recent-tick reader applies the same complete-run scope guard within a
+read transaction, protecting scalar `run-summary` and tick CSV exports from
+silently combining unlabeled populations. No global ledger restriction is added.
+
+`metric-summary`, `metric-distribution` and `metric-changepoints` consume the
+same page through `--params island_id=N`. JSON and Markdown retain run/island,
+selection mode, row ceiling/count, observed tick range and actual omitted-history
+status. One extra row distinguishes exact capacity from genuine truncation.
+`control_cli export metrics` accepts run and island selectors, filters before
+`--last`, writes provenance on every CSV row and warns about omitted older rows.
+The metrics CSV header is now `run_id,island_id,tick,name,value`.
+
+Regression source covers two populations at identical ticks, same-island data
+in different runs, older foreign evidence, explicit zero, full-range IDs,
+known-empty and missing islands, malformed selectors, exact page capacity,
+live-reader transaction release, scalar run-summary refusal and real report/CSV consumers. Independent source
+review found no actionable defect. Native compilation, integration tests, Clippy,
+final formatting, UBS and full DSR acceptance remain unverified after execution-host
+loss; workspace resolution already stopped at the uncached pinned rust-xcb.
+No archipelago scaling or broader scientific acceptance closure is claimed.
+
 **Recoverable saved-world requests and bounded narrative investigation (2026-11-30):**
 [Source implemented and independently reviewed — Codex; functional contributions
 to `bd-2z0.12.2`, `bd-2z0.12.3` and `bd-urtp`; original acceptance remains open]

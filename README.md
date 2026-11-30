@@ -1620,8 +1620,10 @@ Representative SQLite-compatible query shapes include:
 -- Latest metrics snapshot
 select name, value
 from metrics
-where run_id = ?1
-  and tick = (select max(tick) from metrics where run_id = ?1)
+where run_id = ?1 and island_id = ?2
+  and tick = (
+    select max(tick) from metrics where run_id = ?1 and island_id = ?2
+  )
 order by name;
 
 -- Top predators by average energy
@@ -1645,12 +1647,42 @@ order by kind;
 
 JSON replay payloads are validated by ScriptBots and stored as ordinary `TEXT`. Integer flags are decoded at the storage boundary into Rust booleans.
 
-Scalar metric readers that omit island identity, including the `metric-summary`
-report, require island-zero scientific evidence for the selected run. They refuse
-a run containing nonzero-island science before applying the requested row limit,
-so a short recent page cannot silently pool or conceal another island. Other
-runs in the same database do not affect this check. Use readers that retain
-explicit island identity for archipelago evidence.
+### Investigate metrics for one island
+
+`metric-summary`, `metric-distribution` and `metric-changepoints` accept
+`--params island_id=N` to analyze one recorded island in the selected run:
+
+```bash
+sb-analyze runs/islands.sqlite --run-id "$RUN_ID" run metric-summary --params island_id=7 --json island-7-summary.json
+control_cli export metrics --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --last 4096 --out island-7-metrics.csv
+```
+
+Use the canonical run ID returned by run discovery; omit `--run-id` only when
+the database contains a single run. Island IDs are unsigned 32-bit integers.
+Explicit island zero is supported, and a requested island must have retained
+configuration, tick or metric evidence in that run. A recorded island with no
+metrics produces an empty result; an unknown island is an error.
+
+Without an island selector, scalar readers still refuse any nonzero-island
+science in the selected run before applying the row limit. A short recent page
+cannot conceal older foreign-island evidence, and other runs in the same database
+do not affect selection. Scope validation and row retrieval share one deferred
+read transaction, including for a live CSV reader. The scalar `run-summary`
+report and tick CSV export also refuse mixed-island or nonzero-island runs:
+their tick projection has no island dimension and cannot describe those
+populations correctly.
+
+Reports analyze the newest 4,096 metric rows, filtered by run and island before
+limiting. `machine.source` and Markdown expose the selected run/island, explicit
+selection, row count and ceiling, observed first/last tick and whether older rows
+were omitted. One additional row establishes truncation; exactly 4,096 available
+rows do not imply missing history. A cutoff can include only part of the oldest
+tick. The top-level `latest_tick` retains its existing whole-run meaning.
+
+Metrics CSV now has the header `run_id,island_id,tick,name,value`, with scope on
+every data row, and warns when the selected recent-row window omits history.
+`--island-id` is available only for metrics exports; other export kinds refuse it.
+These bounds limit returned rows, not database execution time.
 
 ### Discover recorded runs for narrative investigation
 

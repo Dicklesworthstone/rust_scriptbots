@@ -1727,8 +1727,79 @@ fn log_report_stage(stage: &'static str, started: &Instant, rows: usize) {
 /// needs nothing beyond the native estimators.
 struct MetricSummary;
 
+/// Exact scientific population and observed row window behind a scalar metric report.
+#[derive(Debug, Serialize)]
+struct MetricSource {
+    run_id: RunId,
+    island_id: u32,
+    explicit_island_selection: bool,
+    row_limit: usize,
+    row_count: usize,
+    first_tick: Option<u64>,
+    last_tick: Option<u64>,
+    truncated: bool,
+}
+
+fn report_metric_page(
+    cx: &ReaderCtx,
+    params: &ReportParams,
+) -> Result<(Vec<PersistedMetric>, MetricSource), AnalyticsError> {
+    let island = params
+        .get("island_id")
+        .map(|raw| {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(AnalyticsError::BadParam {
+                    name: "island_id".to_owned(),
+                    reason: "expected an unsigned decimal island ID".to_owned(),
+                });
+            }
+            raw.parse::<u32>()
+                .map(IslandId)
+                .map_err(|error| AnalyticsError::BadParam {
+                    name: "island_id".to_owned(),
+                    reason: error.to_string(),
+                })
+        })
+        .transpose()?;
+    let page = cx.reader.recent_metric_page(METRIC_SUMMARY_ROW_LIMIT, island)?;
+    let source = MetricSource {
+        run_id: page.run_id,
+        island_id: page.island_id.0,
+        explicit_island_selection: island.is_some(),
+        row_limit: page.row_limit,
+        row_count: page.readings.len(),
+        first_tick: page.readings.first().map(|row| row.tick),
+        last_tick: page.readings.last().map(|row| row.tick),
+        truncated: page.truncated,
+    };
+    Ok((page.readings, source))
+}
+
+fn render_metric_source(md: &mut String, source: &MetricSource) {
+    let selection = if source.explicit_island_selection {
+        "explicitly selected"
+    } else {
+        "verified island-zero run"
+    };
+    let _ = writeln!(
+        md,
+        "Run `{}`, island **{}** ({selection}). {} recorded metric rows; row limit {}.\n",
+        source.run_id, source.island_id, source.row_count, source.row_limit,
+    );
+    if let (Some(first), Some(last)) = (source.first_tick, source.last_tick) {
+        let _ = writeln!(md, "Observed metric ticks: **{first}–{last}**.\n");
+    }
+    if source.truncated {
+        let _ = writeln!(
+            md,
+            "> Older metric rows were omitted; the first included tick may be partial.\n"
+        );
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct MetricSummaryMachine {
+    source: MetricSource,
     metrics: Vec<MetricSummaryRow>,
 }
 
@@ -1757,9 +1828,10 @@ impl Report for MetricSummary {
         "Per-metric distribution summary over the newest bounded row page of a finished run"
     }
 
-    fn run(&self, cx: &ReaderCtx, _params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+    fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["island_id"])?;
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
+        let (readings, source) = report_metric_page(cx, params)?;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -1799,12 +1871,16 @@ impl Report for MetricSummary {
             });
         }
 
-        let machine = MetricSummaryMachine { metrics: rows };
+        let machine = MetricSummaryMachine {
+            source,
+            metrics: rows,
+        };
 
         let mut md = String::new();
         let _ = writeln!(md, "# Metric summary\n");
+        render_metric_source(&mut md, &machine.source);
         if machine.metrics.is_empty() {
-            let _ = writeln!(md, "_No metrics persisted in this run._");
+            let _ = writeln!(md, "_No metrics persisted in the selected island._");
         } else {
             let _ = writeln!(
                 md,
@@ -1862,6 +1938,7 @@ struct MetricChangepoints;
 
 #[derive(Debug, Serialize)]
 struct ChangepointsMachine {
+    source: MetricSource,
     /// Analysis window (recorded samples on each side of the selected shift).
     window: usize,
     /// Nominal Benjamini-Hochberg threshold across the selected metrics.
@@ -1906,7 +1983,14 @@ struct ChangepointCandidate {
 fn parse_changepoint_params(
     params: &ReportParams,
 ) -> Result<certify::CertificationParams, AnalyticsError> {
-    params.validate_keys(&["window", "fdr", "block_len", "resamples", "permutations"])?;
+    params.validate_keys(&[
+        "window",
+        "fdr",
+        "block_len",
+        "resamples",
+        "permutations",
+        "island_id",
+    ])?;
     let window = params.get_usize("window")?.unwrap_or(30);
     if window.checked_mul(2).is_none() {
         return Err(AnalyticsError::BadParam {
@@ -1968,6 +2052,7 @@ fn certify_metric_changepoints(
 fn render_changepoints_markdown(machine: &ChangepointsMachine) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "# Metric change-points\n");
+    render_metric_source(&mut md, &machine.source);
     let _ = writeln!(
         md,
         "> **Exploratory:** each split maximizes the observed shift in the same series being tested. Nominal Benjamini-Hochberg decisions do not correct for this selection or guarantee false-discovery control.\n"
@@ -2041,8 +2126,8 @@ impl Report for MetricChangepoints {
         let cert_params = parse_changepoint_params(params)?;
         let window = cert_params.window;
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
-        let truncated = readings.len() >= METRIC_SUMMARY_ROW_LIMIT;
+        let (readings, source) = report_metric_page(cx, params)?;
+        let truncated = source.truncated;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -2079,6 +2164,7 @@ impl Report for MetricChangepoints {
         }
 
         let machine = ChangepointsMachine {
+            source,
             window,
             fdr: cert_params.fdr,
             inference: cert_params.method(),
@@ -3061,6 +3147,7 @@ struct MetricDistribution;
 
 #[derive(Debug, Serialize)]
 struct MetricDistributionMachine {
+    source: MetricSource,
     /// Significance level for the normality verdict.
     alpha: f64,
     /// True when the bounded metric read hit its cap.
@@ -3140,6 +3227,7 @@ fn summarize_metric_distributions(
 fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "# Metric distributions\n");
+    render_metric_source(&mut md, &machine.source);
     let _ = writeln!(
         md,
         "_alpha={}, {} of {} metrics flagged non-normal (Jarque-Bera)._\n",
@@ -3209,6 +3297,7 @@ impl Report for MetricDistribution {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["alpha", "island_id"])?;
         let alpha = params
             .get("alpha")
             .map(str::parse::<f64>)
@@ -3220,8 +3309,8 @@ impl Report for MetricDistribution {
             .unwrap_or(0.05);
 
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
-        let truncated = readings.len() >= METRIC_SUMMARY_ROW_LIMIT;
+        let (readings, source) = report_metric_page(cx, params)?;
+        let truncated = source.truncated;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -3229,6 +3318,7 @@ impl Report for MetricDistribution {
         let non_normal = rows.iter().filter(|row| row.non_normal).count();
 
         let machine = MetricDistributionMachine {
+            source,
             alpha,
             truncated,
             metrics_examined: rows.len(),

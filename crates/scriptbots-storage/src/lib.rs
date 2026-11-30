@@ -5908,6 +5908,21 @@ pub struct PersistedMetric {
     pub value: f64,
 }
 
+/// Bounded chronological metric rows from exactly one run and island.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentMetricPage {
+    /// Selected run identity shared by every returned row; not a durability claim.
+    pub run_id: RunId,
+    /// Island identity shared by every returned row.
+    pub island_id: IslandId,
+    /// Requested maximum number of metric rows, not a number of complete ticks.
+    pub row_limit: usize,
+    /// True only when an additional older row was observed beyond this page.
+    pub truncated: bool,
+    /// Rows ordered by ascending (tick, name) within the selected island.
+    pub readings: Vec<PersistedMetric>,
+}
+
 /// Canonical identity of one narrative event within a run and island.
 ///
 /// The enclosing [`StorageReader`] supplies the run identity. Island identity is required
@@ -15683,27 +15698,101 @@ impl StorageReader {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let bound = checked_query_limit("recent_metrics.limit", limit)?;
-        self.require_island_zero_science("recent_metrics.island_scope")?;
-        let rows = self.connection()?.query_with_params(
-            "SELECT tick, name, value
-             FROM metrics
-             WHERE run_id = ?1
-             ORDER BY tick DESC, name DESC
-             LIMIT ?2",
-            &[sqlite_run_id(self.run_id), bound.into()],
-        )?;
+        self.recent_metric_page(limit, None).map(|page| page.readings)
+    }
 
-        let mut readings = Vec::with_capacity(rows.len());
-        for row in rows {
-            readings.push(PersistedMetric {
-                tick: checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?,
-                name: decode(&row, 1, "metrics.name")?,
-                value: decode(&row, 2, "metrics.value")?,
+    /// Read the newest bounded metric page from one explicitly selected island.
+    ///
+    /// Without a selector the entire run must contain only island-zero science. With a
+    /// selector, including zero, retained island metadata, tick summaries or metrics must
+    /// establish that island's presence in this run. A missing island is refused rather than
+    /// reported as an empty scientific population. A known island with no metrics is empty.
+    ///
+    /// Run and island filtering precede the row limit. One extra row determines whether
+    /// older history was omitted, including when the limit cuts through a tick's metrics.
+    /// A deferred read transaction binds scope validation and rows to one database view,
+    /// including when a live writer adds another island between client observations.
+    /// The result bounds allocation, not database execution time. Values must be finite.
+    pub fn recent_metric_page(
+        &self,
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<RecentMetricPage, StorageError> {
+        let bound = checked_query_limit("recent_metrics.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "recent_metrics.limit",
+                reason: "a metric page requires a positive row limit".to_owned(),
             });
         }
-        readings.reverse();
-        Ok(readings)
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<RecentMetricPage, StorageError> = (|| {
+            let island_id = if let Some(island_id) = island {
+                let evidence = connection.query_with_params(
+                    "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+                 LIMIT 1",
+                    &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
+                )?;
+                if evidence.is_empty() {
+                    return Err(StorageError::InvalidData {
+                        context: "recent_metrics.island_scope",
+                        reason: format!(
+                            "island {} has no retained configuration or metric/tick evidence in run {}",
+                            island_id.0, self.run_id
+                        ),
+                    });
+                }
+                island_id
+            } else {
+                self.require_island_zero_science("recent_metrics.island_scope")?;
+                IslandId(0)
+            };
+            let rows = connection.query_with_params(
+                "SELECT tick, name, value
+             FROM metrics
+             WHERE run_id = ?1 AND island_id = ?2
+             ORDER BY tick DESC, name DESC
+             LIMIT ?3",
+                &[
+                    sqlite_run_id(self.run_id),
+                    i64::from(island_id.0).into(),
+                    (bound + 1).into(),
+                ],
+            )?;
+
+            let truncated = rows.len() > limit;
+            let mut readings = Vec::with_capacity(rows.len().min(limit));
+            for row in rows.into_iter().take(limit) {
+                let tick = checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?;
+                let name: String = decode(&row, 1, "metrics.name")?;
+                let value: f64 = decode(&row, 2, "metrics.value")?;
+                if !value.is_finite() {
+                    return Err(StorageError::InvalidData {
+                        context: "metrics.value",
+                        reason: format!("metric {name:?} at tick {tick} is not finite"),
+                    });
+                }
+                readings.push(PersistedMetric { tick, name, value });
+            }
+            readings.reverse();
+            connection.execute("COMMIT")?;
+            Ok(RecentMetricPage {
+                run_id: self.run_id,
+                island_id,
+                row_limit: limit,
+                truncated,
+                readings,
+            })
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused metric page read");
+        }
+        result
     }
 
     /// Tick of every persisted batch summary, ascending.
@@ -15727,53 +15816,69 @@ impl StorageReader {
             .collect()
     }
 
-    /// Load a bounded page of the newest tick summaries in chronological order.
+    /// Load a bounded page of the newest island-zero tick summaries in chronological order.
+    ///
+    /// This projection carries no island identity. A positive-limit read therefore refuses
+    /// foreign-island science anywhere in the selected run before limiting rows. Scope
+    /// validation and row selection share one deferred read transaction.
     pub fn recent_ticks(&self, limit: usize) -> Result<Vec<PersistedTick>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_ticks.limit", limit)?;
-        let rows = self.connection()?.query_with_params(
-            "SELECT tick, epoch, closed, agent_count, births, deaths,
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<Vec<PersistedTick>, StorageError> = (|| {
+            self.require_island_zero_science("recent_ticks.island_scope")?;
+            let rows = connection.query_with_params(
+                "SELECT tick, epoch, closed, agent_count, births, deaths,
                     total_energy, average_energy, average_health
              FROM tick_summaries
-             WHERE run_id = ?1
+             WHERE run_id = ?1 AND island_id = 0
              ORDER BY tick DESC
              LIMIT ?2",
-            &[sqlite_run_id(self.run_id), bound.into()],
-        )?;
+                &[sqlite_run_id(self.run_id), bound.into()],
+            )?;
 
-        let mut ticks = Vec::with_capacity(rows.len());
-        for row in rows {
-            ticks.push(PersistedTick {
-                tick: checked_u64(
-                    "tick_summaries.tick",
-                    decode(&row, 0, "tick_summaries.tick")?,
-                )?,
-                epoch: checked_u64(
-                    "tick_summaries.epoch",
-                    decode(&row, 1, "tick_summaries.epoch")?,
-                )?,
-                closed: decode(&row, 2, "tick_summaries.closed")?,
-                agent_count: checked_usize(
-                    "tick_summaries.agent_count",
-                    decode(&row, 3, "tick_summaries.agent_count")?,
-                )?,
-                births: checked_usize(
-                    "tick_summaries.births",
-                    decode(&row, 4, "tick_summaries.births")?,
-                )?,
-                deaths: checked_usize(
-                    "tick_summaries.deaths",
-                    decode(&row, 5, "tick_summaries.deaths")?,
-                )?,
-                total_energy: decode(&row, 6, "tick_summaries.total_energy")?,
-                average_energy: decode(&row, 7, "tick_summaries.average_energy")?,
-                average_health: decode(&row, 8, "tick_summaries.average_health")?,
-            });
+            let mut ticks = Vec::with_capacity(rows.len());
+            for row in rows {
+                ticks.push(PersistedTick {
+                    tick: checked_u64(
+                        "tick_summaries.tick",
+                        decode(&row, 0, "tick_summaries.tick")?,
+                    )?,
+                    epoch: checked_u64(
+                        "tick_summaries.epoch",
+                        decode(&row, 1, "tick_summaries.epoch")?,
+                    )?,
+                    closed: decode(&row, 2, "tick_summaries.closed")?,
+                    agent_count: checked_usize(
+                        "tick_summaries.agent_count",
+                        decode(&row, 3, "tick_summaries.agent_count")?,
+                    )?,
+                    births: checked_usize(
+                        "tick_summaries.births",
+                        decode(&row, 4, "tick_summaries.births")?,
+                    )?,
+                    deaths: checked_usize(
+                        "tick_summaries.deaths",
+                        decode(&row, 5, "tick_summaries.deaths")?,
+                    )?,
+                    total_energy: decode(&row, 6, "tick_summaries.total_energy")?,
+                    average_energy: decode(&row, 7, "tick_summaries.average_energy")?,
+                    average_health: decode(&row, 8, "tick_summaries.average_health")?,
+                });
+            }
+            ticks.reverse();
+            connection.execute("COMMIT")?;
+            Ok(ticks)
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused tick page read");
         }
-        ticks.reverse();
-        Ok(ticks)
+        result
     }
 
     /// Load a versioned, gap-checked canonical audio input timeline for the half-open tick range `[from_tick, to_tick)`.

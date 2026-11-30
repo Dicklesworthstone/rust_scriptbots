@@ -1232,6 +1232,7 @@ fn mock_free_terminal_to_sqlite_export_and_replay_e2e() {
     // ------------------------------------------------------------------
     let db_display = baseline_db.display().to_string();
     let reader = StorageReader::open(&db_display).expect("baseline database opens");
+    let baseline_run_id = reader.run_id().to_string();
     let max_tick = reader.max_tick().expect("max tick query");
     assert!(
         max_tick.unwrap_or(0) >= BOOTSTRAP_TICKS,
@@ -1333,23 +1334,25 @@ fn mock_free_terminal_to_sqlite_export_and_replay_e2e() {
     );
 
     let metric_rows = csv_lines(&metrics_csv).expect("read exported metrics CSV");
-    assert_eq!(metric_rows[0], "tick,name,value", "metrics CSV header");
+    assert_eq!(metric_rows[0], "run_id,island_id,tick,name,value", "metrics CSV header");
     assert!(metric_rows.len() > 1, "metrics CSV must carry rows");
     let mut previous: Option<(u64, String)> = None;
     for row in &metric_rows[1..] {
         let fields: Vec<&str> = row.split(',').collect();
-        assert_eq!(fields.len(), 3, "metrics CSV row shape: {row}");
-        let tick: u64 = fields[0].parse().expect("metrics tick is an integer");
-        fields[2]
+        assert_eq!(fields.len(), 5, "metrics CSV row shape: {row}");
+        assert_eq!(fields[0], baseline_run_id, "metrics retain run identity");
+        assert_eq!(fields[1], "0", "metrics retain island identity");
+        let tick: u64 = fields[2].parse().expect("metrics tick is an integer");
+        fields[4]
             .parse::<f64>()
             .expect("metrics value is a fixed-precision float");
         if let Some((prev_tick, prev_name)) = previous {
             assert!(
-                tick > prev_tick || (tick == prev_tick && fields[1] >= prev_name.as_str()),
+                tick > prev_tick || (tick == prev_tick && fields[3] >= prev_name.as_str()),
                 "metrics CSV must stay chronological (tick ASC, name ASC): {row}"
             );
         }
-        previous = Some((tick, fields[1].to_owned()));
+        previous = Some((tick, fields[3].to_owned()));
     }
 
     let tick_rows = csv_lines(&ticks_csv).expect("read exported ticks CSV");

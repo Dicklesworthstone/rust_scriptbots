@@ -47,6 +47,8 @@ use scriptbots_app::{
         execute_narrative_search, format_hits_table, validate_run_catalog_query,
     },
 };
+use scriptbots_core::rng_domains::IslandId;
+use scriptbots_runtime::RunId;
 use scriptbots_storage::{
     DomainEventPayload, RUN_BUNDLE_SCHEMA_VERSION, RunBundleV1, StorageReader,
 };
@@ -126,6 +128,12 @@ enum Command {
         /// Limit to the most recent N rows (oldest-first in the output). Defaults to 4096.
         #[arg(long, value_name = "ROWS")]
         last: Option<usize>,
+        /// Select one canonical run ID in a database containing multiple runs.
+        #[arg(long)]
+        run_id: Option<RunId>,
+        /// Select one recorded island for metrics; other export kinds refuse this flag.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
     /// List available scenario presets.
     Presets,
@@ -566,7 +574,9 @@ async fn main() -> Result<()> {
             database,
             out,
             last,
-        } => export_command(kind, database, out, last)?,
+            run_id,
+            island_id,
+        } => export_command(kind, database, out, last, run_id, island_id.map(IslandId))?,
         other => {
             let client = Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1758,11 +1768,19 @@ fn export_command(
     database: PathBuf,
     out: PathBuf,
     last: Option<usize>,
+    run_id: Option<RunId>,
+    island: Option<IslandId>,
 ) -> Result<()> {
     if let Some(limit) = last
         && limit == 0
     {
         bail!("--last must be greater than zero when provided");
+    }
+    if island.is_some() && !matches!(kind, ExportKind::Metrics) {
+        bail!("--island-id is supported only for metrics exports");
+    }
+    if run_id.is_some_and(|id| id.get() == 0) {
+        bail!("--run-id must be a nonzero canonical run ID");
     }
 
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1776,9 +1794,15 @@ fn export_command(
             database.display()
         )
     })?;
-    let storage = match kind {
-        ExportKind::DomainEvents => StorageReader::open_finished(database_path),
-        ExportKind::Metrics | ExportKind::Ticks => StorageReader::open(database_path),
+    let storage = match (kind, run_id) {
+        (ExportKind::DomainEvents, Some(run_id)) => {
+            StorageReader::open_finished_for_run(database_path, run_id)
+        }
+        (ExportKind::DomainEvents, None) => StorageReader::open_finished(database_path),
+        (ExportKind::Metrics | ExportKind::Ticks, Some(run_id)) => {
+            StorageReader::open_for_run(database_path, run_id)
+        }
+        (ExportKind::Metrics | ExportKind::Ticks, None) => StorageReader::open(database_path),
     }
     .with_context(|| {
         format!(
@@ -1793,7 +1817,7 @@ fn export_command(
         let mut writer = Writer::from_writer(Vec::new());
 
         let written = match kind {
-            ExportKind::Metrics => export_metrics(&storage, &mut writer, last)?,
+            ExportKind::Metrics => export_metrics(&storage, &mut writer, last, island)?,
             ExportKind::Ticks => export_ticks(&storage, &mut writer, last)?,
             ExportKind::DomainEvents => export_domain_events(&storage, &mut writer, last)?,
         };
@@ -1913,11 +1937,13 @@ fn export_metrics<W: Write>(
     storage: &StorageReader,
     writer: &mut Writer<W>,
     last: Option<usize>,
+    island: Option<IslandId>,
 ) -> Result<usize> {
     // The `--last N` boundary still selects the most recent N rows, but the CSV presents
     // them in chronological (tick, name) order for offline analysis. Sorting here keeps
     // the emitted order stable regardless of the storage engine's ORDER BY behavior.
-    let mut records = storage.recent_metrics(last.unwrap_or(4_096))?;
+    let page = storage.recent_metric_page(last.unwrap_or(4_096), island)?;
+    let mut records = page.readings;
     records.sort_by(|left, right| {
         left.tick
             .cmp(&right.tick)
@@ -1925,14 +1951,22 @@ fn export_metrics<W: Write>(
     });
 
     writer
-        .write_record(["tick", "name", "value"])
+        .write_record(["run_id", "island_id", "tick", "name", "value"])
         .context("failed to write metrics header")?;
     for record in &records {
         writer.write_record([
+            page.run_id.to_string(),
+            page.island_id.0.to_string(),
             record.tick.to_string(),
             record.name.clone(),
             format!("{:.6}", record.value),
         ])?;
+    }
+    if page.truncated {
+        eprintln!(
+            "metrics export for run {}, island {} contains the newest {} rows; older rows were omitted and the first tick may be partial",
+            page.run_id, page.island_id.0, page.row_limit,
+        );
     }
 
     Ok(records.len())
@@ -6974,7 +7008,7 @@ mod tests {
         let bytes_before = fs::read(database)?;
         let ledger_before = read_ledger(database)?;
 
-        let error = export_command(ExportKind::Metrics, database.to_path_buf(), output, None)
+        let error = export_command(ExportKind::Metrics, database.to_path_buf(), output, None, None, None)
             .expect_err("an export destination aliasing the database must be rejected");
         let rendered = format!("{error:#}");
         assert!(
@@ -7002,40 +7036,203 @@ mod tests {
             database.clone(),
             full_export.clone(),
             None,
+            None,
+            None,
         )?;
+        let reader = StorageReader::open(database.to_str().context("fixture database path")?)?;
+        let run_id = reader.run_id().to_string();
+        reader.close()?;
         export_command(
             ExportKind::Metrics,
             database,
             limited_export.clone(),
             Some(4),
+            None,
+            None,
         )?;
 
         let (header, rows) = read_csv(&full_export)?;
-        assert_eq!(header, ["tick", "name", "value"]);
+        assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
         assert_eq!(
             rows,
             [
-                ["10", "alpha", "10.125000"],
-                ["10", "zeta", "10.875000"],
-                ["20", "alpha", "20.125000"],
-                ["20", "zeta", "20.875000"],
-                ["30", "alpha", "30.125000"],
-                ["30", "zeta", "30.875000"],
+                [run_id.as_str(), "0", "10", "alpha", "10.125000"],
+                [run_id.as_str(), "0", "10", "zeta", "10.875000"],
+                [run_id.as_str(), "0", "20", "alpha", "20.125000"],
+                [run_id.as_str(), "0", "20", "zeta", "20.875000"],
+                [run_id.as_str(), "0", "30", "alpha", "30.125000"],
+                [run_id.as_str(), "0", "30", "zeta", "30.875000"],
             ]
         );
 
         let (header, rows) = read_csv(&limited_export)?;
-        assert_eq!(header, ["tick", "name", "value"]);
+        assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
         assert_eq!(
             rows,
             [
-                ["20", "alpha", "20.125000"],
-                ["20", "zeta", "20.875000"],
-                ["30", "alpha", "30.125000"],
-                ["30", "zeta", "30.875000"],
+                [run_id.as_str(), "0", "20", "alpha", "20.125000"],
+                [run_id.as_str(), "0", "20", "zeta", "20.875000"],
+                [run_id.as_str(), "0", "30", "alpha", "30.125000"],
+                [run_id.as_str(), "0", "30", "zeta", "30.875000"],
             ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_export_selects_run_and_island_before_limiting_rows() -> Result<()> {
+        fn metric_batch(tick: u64, value: f64) -> PersistenceBatch {
+            PersistenceBatch {
+                summary: TickSummary {
+                    tick: Tick(tick),
+                    agent_count: 0,
+                    births: 0,
+                    deaths: 0,
+                    total_energy: 0.0,
+                    average_energy: 0.0,
+                    average_health: 0.0,
+                    max_age: 0,
+                    spike_hits: 0,
+                },
+                epoch: 1,
+                closed: false,
+                metrics: vec![MetricSample::new("probe", value)],
+                events: Vec::new(),
+                agents: Vec::new(),
+                births: Vec::new(),
+                deaths: Vec::new(),
+                replay_events: Vec::new(),
+                narrative_events: Vec::new(),
+                genomes: Vec::new(),
+            }
+        }
+
+        let directory = tempdir()?;
+        let database = directory.path().join("island-runs.sqlite");
+        let path = database.to_str().context("fixture path")?;
+        let first_run = RunId::new(201);
+        let second_run = RunId::new(202);
+        let mut storage = Storage::create_new_file_for_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(first_run),
+        )?;
+        for tick in 1_u32..=3 {
+            let zero = metric_batch(u64::from(tick), f64::from(tick));
+            let seven = metric_batch(u64::from(tick), 100.0 + f64::from(tick));
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.persist_for_island(&metric_batch(9, 9.0), IslandId(0))?;
+        storage.close()?;
+        let mut storage = Storage::append_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(second_run),
+        )?;
+        storage.persist_for_island(&metric_batch(3, 900.0), IslandId(7))?;
+        storage.close()?;
+
+        // The tick CSV has no island column. Even a one-row page must refuse older
+        // foreign-island evidence instead of publishing an unlabeled population.
+        for run_id in [first_run, second_run] {
+            let out = directory.path().join(format!("{run_id}-unscoped-ticks.csv"));
+            let error = export_command(
+                ExportKind::Ticks,
+                database.clone(),
+                out.clone(),
+                Some(1),
+                Some(run_id),
+                None,
+            )
+            .expect_err("tick CSV cannot represent multiple or nonzero islands");
+            assert!(format!("{error:#}").contains("recent_ticks.island_scope"));
+            assert!(!out.exists(), "refused tick CSV must not be published");
+        }
+
+        for (run_id, island, expected) in [
+            (first_run, 7, vec![(2, "102.000000"), (3, "103.000000")]),
+            (first_run, 0, vec![(3, "3.000000"), (9, "9.000000")]),
+            (second_run, 7, vec![(3, "900.000000")]),
+        ] {
+            let out = directory.path().join(format!("{run_id}-{island}.csv"));
+            export_command(
+                ExportKind::Metrics,
+                database.clone(),
+                out.clone(),
+                Some(2),
+                Some(run_id),
+                Some(IslandId(island)),
+            )?;
+            let (header, rows) = read_csv(&out)?;
+            assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
+            let expected: Vec<Vec<String>> = expected
+                .into_iter()
+                .map(|(tick, value)| vec![
+                    run_id.to_string(),
+                    island.to_string(),
+                    tick.to_string(),
+                    "probe".to_owned(),
+                    value.to_owned(),
+                ])
+                .collect();
+            assert_eq!(rows, expected);
+        }
+
+        for (label, run_id, island) in [
+            ("ambiguous-run", None, Some(IslandId(7))),
+            ("ambiguous-island", Some(first_run), None),
+            ("missing-run", Some(RunId::new(303)), Some(IslandId(7))),
+            ("missing-island", Some(first_run), Some(IslandId(6))),
+            ("absent-zero", Some(second_run), Some(IslandId(0))),
+        ] {
+            let out = directory.path().join(format!("{label}.csv"));
+            assert!(export_command(
+                ExportKind::Metrics,
+                database.clone(),
+                out.clone(),
+                Some(1),
+                run_id,
+                island,
+            ).is_err(), "{label} must refuse");
+            assert!(!out.exists(), "refusal must not publish {label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_export_cli_accepts_exact_scope_and_rejects_invalid_selectors() -> Result<()> {
+        let run_id = RunId::new(201).to_string();
+        let parsed = Cli::try_parse_from([
+            "scriptbots-control", "export", "metrics", "--db", "run.sqlite",
+            "--out", "metrics.csv", "--run-id", &run_id, "--island-id", "0",
+        ])?;
+        assert!(matches!(parsed.command, Command::Export {
+            run_id: Some(id), island_id: Some(0), ..
+        } if id == RunId::new(201)));
+        for raw in ["-1", "4294967296", "all"] {
+            assert!(Cli::try_parse_from([
+                "scriptbots-control", "export", "metrics", "--db", "run.sqlite",
+                "--out", "metrics.csv", "--island-id", raw,
+            ]).is_err());
+        }
+        for raw in ["201", "000000000000000000000000000000C9", "not-a-run"] {
+            assert!(Cli::try_parse_from([
+                "scriptbots-control", "export", "metrics", "--db", "run.sqlite",
+                "--out", "metrics.csv", "--run-id", raw,
+            ]).is_err());
+        }
+        let directory = tempdir()?;
+        let missing = directory.path().join("missing.sqlite");
+        let out = directory.path().join("refused.csv");
+        let error = export_command(
+            ExportKind::Ticks, missing.clone(), out.clone(), None, None, Some(IslandId(0)),
+        ).expect_err("a tick export must not silently ignore the island selector");
+        assert!(error.to_string().contains("only for metrics"));
+        let error = export_command(
+            ExportKind::Metrics, missing.clone(), out.clone(), None, Some(RunId::new(0)), None,
+        ).expect_err("zero is not a durable run identity");
+        assert!(error.to_string().contains("nonzero"));
+        assert!(!missing.exists());
+        assert!(!out.exists());
         Ok(())
     }
 
@@ -7054,8 +7251,10 @@ mod tests {
             database.clone(),
             full_export.clone(),
             None,
+            None,
+            None,
         )?;
-        export_command(ExportKind::Ticks, database, limited_export.clone(), Some(2))?;
+        export_command(ExportKind::Ticks, database, limited_export.clone(), Some(2), None, None)?;
 
         let (header, rows) = read_csv(&full_export)?;
         assert_eq!(
@@ -7172,7 +7371,7 @@ mod tests {
         }
         fs::write(&output, b"existing export must survive")?;
 
-        let error = export_command(ExportKind::Metrics, database, output.clone(), None)
+        let error = export_command(ExportKind::Metrics, database, output.clone(), None, None, None)
             .expect_err("an existing export path must be rejected");
         assert!(format!("{error:#}").contains("exports require a new path"));
         assert_eq!(fs::read(&output)?, b"existing export must survive");
@@ -7221,7 +7420,7 @@ mod tests {
         let database = directory.path().join("missing.sqlite");
         let output = directory.path().join("metrics.csv");
 
-        let error = export_command(ExportKind::Metrics, database, output.clone(), Some(0))
+        let error = export_command(ExportKind::Metrics, database, output.clone(), Some(0), None, None)
             .expect_err("--last 0 must be rejected");
 
         assert_eq!(
@@ -7238,7 +7437,7 @@ mod tests {
         let database = directory.path().join("missing.sqlite");
         let output = directory.path().join("ticks.csv");
 
-        let error = export_command(ExportKind::Ticks, database.clone(), output.clone(), None)
+        let error = export_command(ExportKind::Ticks, database.clone(), output.clone(), None, None, None)
             .expect_err("a missing database must not be created by a read-only export");
         let rendered = format!("{error:#}");
 
