@@ -2250,6 +2250,63 @@ test("owner HTTP requests refuse malformed or overflowing sessions before any fe
   } finally { globalThis.fetch = original; }
 });
 
+test("narrative transport binds the negotiated owner, exact tick range and selected island", async () => {
+  const original = globalThis.fetch, calls = [];
+  const { client, sessionId } = experimentTransport();
+  const hit = { tick: 42, kind: "extinction", metric: "population", human_text: "Loss", severity: 1, island_id: 0 };
+  let reply = JSON.stringify([hit]);
+  globalThis.fetch = async (url, options) => {
+    calls.push([new URL(url), options]);
+    return new Response(reply);
+  };
+  try {
+    const runId = "a".repeat(32);
+    const args = { query: 'rain & "fruit"', islandId: "0", sessionId, runId, fromTick: "42", toTick: "43" };
+    assert.deepEqual(await client.searchNarrative(args), [{ ...hit, tick: "42", score: null }]);
+    const [url, options] = calls[0];
+    assert.equal(url.pathname, "/prefix/api/narrative/search");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      run_id: runId, island_id: "0", q: args.query, from: "42", to: "43", limit: "32",
+    });
+    assert.equal(options.headers["X-ScriptBots-Session"], sessionId);
+    assert.equal(options.credentials, "omit");
+    const window = { sessionId, tick: "42", islandId: "0", window: "0" };
+    assert.equal((await client.narrativeAround(window))[0].tick, "42");
+    assert.equal(calls.at(-1)[0].pathname, "/prefix/api/narrative/around/42");
+    assert.equal(calls.at(-1)[0].searchParams.get("window"), "0");
+    const count = calls.length;
+    for (const invalid of [{ sessionId: "7" }, { islandId: "4294967296" }, { runId: "A".repeat(32) },
+      { query: " " }, { query: "é".repeat(513) }, { query: "a\0b" }, { fromTick: "01" }, { toTick: "42" }]) {
+      await assert.rejects(client.searchNarrative({ ...args, ...invalid }));
+    }
+    await assert.rejects(client.narrativeAround({ ...window, tick: 42 }));
+    await assert.rejects(client.narrativeAround({ ...window, window: "10001" }));
+    assert.equal(calls.length, count);
+    for (const patch of [{ island_id: 1 }, { island_id: null }, { tick: 41 }, { severity: 1.5 }, { metric: "" }]) {
+      reply = JSON.stringify([{ ...hit, ...patch }]);
+      await assert.rejects(client.searchNarrative(args));
+      await assert.rejects(client.narrativeAround(window));
+    }
+    reply = JSON.stringify([{ ...hit, metric: "z" }, hit]);
+    await assert.rejects(client.narrativeAround(window), /chronological/);
+    reply = JSON.stringify(Array.from({ length: 33 }, () => hit));
+    await assert.rejects(client.searchNarrative(args), /row bound/);
+    reply = JSON.stringify(Array.from({ length: 4097 }, () => hit));
+    await assert.rejects(client.narrativeAround(window), /row bound/);
+    reply = " ".repeat(1024 * 1024 + 1);
+    await assert.rejects(client.narrativeAround(window), /bound/);
+    reply = JSON.stringify([hit]).replace('"tick":42', '"tick":18446744073709551615');
+    const exact = client.narrativeAround({ ...window, tick: "18446744073709551615" });
+    if (JSON.parse("0", (_, value, context) => !!context?.source)) {
+      assert.equal((await exact)[0].tick, "18446744073709551615");
+    } else {
+      await assert.rejects(exact, /exact narrative tick/);
+    }
+    globalThis.fetch = async () => { client.generation += 1; return new Response("[]"); };
+    await assert.rejects(client.searchNarrative(args), /connection changed/);
+  } finally { globalThis.fetch = original; }
+});
+
 test("experiment HTTP refusal differs from uncertain admission and cannot survive a changed connection", async () => {
   const original = globalThis.fetch;
   try {

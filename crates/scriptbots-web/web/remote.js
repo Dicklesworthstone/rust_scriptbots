@@ -179,6 +179,75 @@ function labIdentifier(value) {
   return value;
 }
 
+function narrativeScope(runId, islandId) {
+  const params = {};
+  if (runId !== undefined && runId !== "") {
+    if (typeof runId !== "string" || !/^[0-9a-f]{32}$/.test(runId)) throw new Error("Invalid stored run ID");
+    params.run_id = runId;
+  }
+  if (islandId !== undefined && islandId !== "") {
+    decimal(islandId, 32);
+    params.island_id = islandId;
+  }
+  return params;
+}
+
+// Rust's tick is a JSON u64. Preserve the original integer token on browsers
+// with reviver source support; an older engine must refuse ambiguous large IDs.
+function parseNarrativeJson(source) {
+  return JSON.parse(source, (key, value, context) => {
+    if (key !== "tick") return value;
+    if (typeof value !== "number") throw new Error("Expected a numeric narrative tick");
+    if (context?.source !== undefined) {
+      decimal(context.source);
+      return context.source;
+    }
+    if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
+      throw new Error("This browser cannot decode the exact narrative tick");
+    }
+    return String(value);
+  });
+}
+
+function compareNarrativeText(a, b) {
+  if (a === b) return 0;
+  // Rust orders UTF-8 strings by their scalar values. JavaScript's native
+  // comparison instead orders UTF-16 units for supplementary characters.
+  const left = a[Symbol.iterator](), right = b[Symbol.iterator]();
+  for (;;) {
+    const x = left.next(), y = right.next();
+    if (x.done || y.done) return x.done ? -1 : 1;
+    const difference = x.value.codePointAt(0) - y.value.codePointAt(0);
+    if (difference) return difference;
+  }
+}
+
+function narrativeHits(rows, { around, scope, minTick, maxTick }) {
+  if (!Array.isArray(rows) || rows.length > (around ? 4096 : 32)) throw new Error("Narrative response exceeds its row bound");
+  let previous;
+  return rows.map((row) => {
+    const tick = decimal(row?.tick);
+    const island = row.island_id;
+    if (typeof row.kind !== "string" || !row.kind || typeof row.metric !== "string" || !row.metric
+        || typeof row.human_text !== "string" || !Number.isFinite(row.severity) || row.severity < 0 || row.severity > 1
+        || (island !== null && (!Number.isInteger(island) || island < 0 || island > 0xffffffff))
+        || (scope.island_id !== undefined && Number(scope.island_id) !== island)
+        || (scope.run_id !== undefined && island === null)
+        || (minTick !== null && tick < minTick) || (maxTick !== null && tick > maxTick)
+        || (row.score != null && (around || !Number.isFinite(row.score)))) {
+      throw new Error("Invalid narrative result or different requested scope");
+    }
+    if (around && previous && (tick < previous.tick || (tick === previous.tick
+        && (compareNarrativeText(previous.kind, row.kind) || compareNarrativeText(previous.metric, row.metric)
+          || (previous.island ?? -1) - (island ?? -1)) > 0))) {
+      throw new Error("Narrative window is out of chronological identity order");
+    }
+    previous = { tick, kind: row.kind, metric: row.metric, island };
+    return { tick: row.tick, kind: row.kind, metric: row.metric, island_id: island,
+      human_text: row.human_text, severity: row.severity, score: row.score ?? null };
+  });
+}
+
 export const STEP_BATCH_LIMITS = Object.freeze({ count: 100000, page: 16, bytes: 9 * 1024 });
 
 function stepBatchIdentifier(value) {
@@ -1159,6 +1228,32 @@ export class RemoteStreamClient {
     if (this.state !== "connected" || this.tracker.sessionId !== sessionId || this.generation !== generation) {
       throw new Error("The remote connection changed while the Lab request was pending; its outcome is unconfirmed");
     }
+  }
+
+  /** A bounded search over the negotiated host's saved run or live narrative. */
+  async searchNarrative({ sessionId, query, runId, islandId, fromTick = "", toTick = "", signal } = {}) {
+    if (typeof query !== "string" || !query.trim() || query.includes("\0")
+        || query.length > 1024 || encoder.encode(query).length > 1024) throw new Error("Invalid bounded narrative search query");
+    const scope = narrativeScope(runId, islandId);
+    const from = fromTick === "" ? null : decimal(fromTick);
+    const to = toTick === "" ? null : decimal(toTick);
+    if (from !== null && to !== null && from >= to) throw new Error("Invalid narrative tick range");
+    const rows = await this.labJson("/api/narrative/search", sessionId, 256 * 1024, {
+      query: { ...scope, q: query, limit: "32", ...(from !== null ? { from: fromTick } : {}),
+        ...(to !== null ? { to: toTick } : {}) }, signal, parse: parseNarrativeJson,
+    });
+    return narrativeHits(rows, { around: false, scope, minTick: from, maxTick: to === null ? null : to - 1n });
+  }
+
+  async narrativeAround({ sessionId, tick, runId, islandId, window = "", signal } = {}) {
+    const center = decimal(tick);
+    const radius = window === "" ? 100n : decimal(window);
+    if (radius > 10000n) throw new Error("Narrative half-window exceeds 10000 ticks");
+    const scope = narrativeScope(runId, islandId);
+    const rows = await this.labJson("/api/narrative/around/" + tick, sessionId, 1024 * 1024, {
+      query: { ...scope, window: String(radius) }, signal, parse: parseNarrativeJson,
+    });
+    return narrativeHits(rows, { around: true, scope, minTick: center - radius, maxTick: center + radius });
   }
 
   /** Isolated cohort execution shares the same negotiated owner and HTTP source fence. */

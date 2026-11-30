@@ -5801,6 +5801,8 @@ fn prepare_rest_server(
             "/api/v1/checkpoints/branches/{branch_id}/cancel",
             post(post_v1_checkpoint_branch_cancel),
         )
+        .route("/api/narrative/search", get(get_narrative_search))
+        .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/v1/owner/status", get(get_v1_owner_status))
         .route("/api/v1/artifacts", get(get_v1_artifacts))
         .route(
@@ -5831,8 +5833,6 @@ fn prepare_rest_server(
         .route("/api/hydrology", get(get_hydrology_snapshot))
         // Event tail and scoreboard
         .route("/api/events/tail", get(get_events_tail))
-        .route("/api/narrative/search", get(get_narrative_search))
-        .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/scoreboard", get(get_scoreboard))
         .route("/api/agents/debug", get(get_agents_debug))
         .route("/api/agents/inspect", get(get_agent_inspection))
@@ -9241,6 +9241,8 @@ mod tests {
                 reqwest::Method::GET,
                 "/api/v1/checkpoints/branches/missing/artifacts",
             ),
+            (reqwest::Method::GET, "/api/narrative/search?q=population"),
+            (reqwest::Method::GET, "/api/narrative/around/42?window=0"),
             (reqwest::Method::GET, "/api/v1/artifacts"),
             (reqwest::Method::GET, "/api/v1/artifacts/missing"),
             (reqwest::Method::GET, "/api/v1/artifacts/missing/download"),
