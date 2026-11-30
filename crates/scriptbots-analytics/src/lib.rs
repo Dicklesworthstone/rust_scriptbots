@@ -83,6 +83,8 @@ pub mod changepoint;
 /// KS) is left for the adapter decision (bd-2z0.11.3). Pure functions over a slice.
 pub mod distribution;
 
+mod receiver_response;
+
 /// Run-scoped lineage fitness, uncertainty, and evolutionary explanations (bd-2z0.11.10).
 pub mod lineage;
 
@@ -615,6 +617,12 @@ pub enum AnalyticsError {
     /// Graph construction, algorithm, or export error (bd-2z0.11.7).
     #[error("graph error: {0}")]
     Graph(String),
+    /// A receiver's recorded hearing or steering evidence is inconsistent.
+    #[error("invalid receiver response evidence: {0}")]
+    ReceiverResponse(String),
+    /// The information estimator refused the selected receiver series.
+    #[error(transparent)]
+    Information(#[from] scriptbots_core::infotheory::InfoTheoryError),
     /// The completed narrative budget report recorded at least one failed condition.
     #[error("saved narrative failed the requested budget")]
     NarrativeBudgetFailed,
@@ -1638,6 +1646,7 @@ impl Registry {
                 Box::new(graphs::DynastyCommunities),
                 Box::new(graphs::InteractionCentrality),
                 Box::new(narrative_validate::NarrativeValidate),
+                Box::new(receiver_response::ReceiverHearingResponse),
             ],
         }
     }

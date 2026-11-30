@@ -2367,9 +2367,90 @@ fn registry_lists_builtin_reports_with_descriptions() {
             "dynasty-communities",
             "interaction-centrality",
             "narrative-validate",
+            "receiver-hearing-response",
         ]
     );
     assert!(listed.iter().all(|(_, d)| !d.is_empty()));
+}
+
+#[test]
+fn receiver_response_joins_only_same_receiver_and_boundary_and_refuses_censored_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("responses.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).unwrap();
+    let mut batch = batch(129, 2, 1.0);
+    for tick in 1..=129 {
+        let level = if tick % 2 == 0 { 0.0 } else { 1.0 };
+        for (uid, kind) in [
+            (
+                1,
+                ReplayEventKind::RealizedHearing {
+                    source_tick: Tick(tick - 1),
+                    observation_tick: Tick(tick),
+                    hearing: level,
+                },
+            ),
+            (
+                if tick == 129 { 2 } else { 1 },
+                ReplayEventKind::Action {
+                    tick: Some(Tick(tick)),
+                    left_wheel: 1.0 - level,
+                    right_wheel: level,
+                    boost: false,
+                    spike_target: None,
+                    sound_level: 0.5,
+                    give_intent: 0.0,
+                },
+            ),
+        ] {
+            batch.replay_events.push(ReplayEvent {
+                agent_uid: Some(AgentUid(uid)),
+                position: None,
+                counterpart: None,
+                counterpart_position: None,
+                kind,
+            });
+        }
+    }
+    storage.persist(&batch).unwrap();
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let cx = ReaderCtx::open(&path).unwrap();
+    let registry = Registry::builtin();
+    let run = |island: u32, last: u64| {
+        let params = ReportParams::from_pairs([
+            format!("island_id={island}"),
+            "agent_uid=1".into(),
+            "first_tick=1".into(),
+            format!("last_tick={last}"),
+        ])
+        .unwrap();
+        registry
+            .run("receiver-hearing-response", &cx, &params)
+            .unwrap()
+            .machine
+    };
+    let complete = run(0, 128);
+    assert_eq!(complete["status"], "estimated");
+    assert_eq!(complete["paired_ticks"], 128);
+    assert!(
+        (complete["same_tick_mutual_information"]["bits_plugin"]
+            .as_f64()
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 1e-10
+    );
+    assert!(complete["hearing_to_next_steering_transfer_entropy"].is_null());
+    let short = run(0, 127);
+    assert_eq!(short["status"], "insufficient_samples");
+    assert!(short["same_tick_mutual_information"].is_null());
+    let incomplete = run(0, 129);
+    assert_eq!(incomplete["first_missing_tick"], 129);
+    assert_eq!(incomplete["hearing_count"], 129);
+    assert_eq!(incomplete["paired_ticks"], 128);
+    assert!(incomplete["same_tick_mutual_information"].is_null());
+    assert_eq!(run(1, 128)["paired_ticks"], 0);
 }
 
 #[test]
