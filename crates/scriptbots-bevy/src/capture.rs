@@ -1902,10 +1902,7 @@ fn reset_capture_scene(world: &mut World) {
         let mut found = Vec::new();
         let mut meshes = world.query_filtered::<Entity, With<Mesh3d>>();
         found.extend(meshes.iter(world));
-        let mut probes = world.query_filtered::<Entity, Or<(
-            With<bevy::light::LightProbe>,
-            With<bevy::light::EnvironmentMapLight>,
-        )>>();
+        let mut probes = world.query_filtered::<Entity, With<bevy::light::LightProbe>>();
         found.extend(probes.iter(world));
         let mut readbacks =
             world.query_filtered::<Entity, With<bevy::render::gpu_readback::Readback>>();
@@ -2054,6 +2051,7 @@ fn setup_capture_resources(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
+    cameras: Query<Entity, With<CaptureCamera>>,
 ) {
     commands.insert_resource(AgentMeshes {
         base_radius: 1.0,
@@ -2075,7 +2073,13 @@ fn setup_capture_resources(
         height_scale: crate::TERRAIN_HEIGHT_SCALE,
         ..default()
     });
-    commands.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+    let environment = ReflectionProbeAssets::from_sky(&mut images);
+    for camera in &cameras {
+        commands
+            .entity(camera)
+            .insert((environment.light(), crate::TierDrivenReflectionProbe));
+    }
+    commands.insert_resource(environment);
 }
 
 #[cfg(test)]
@@ -2846,7 +2850,11 @@ mod tests {
                 // leaving native startup on empty handles must fail this test.
                 app.add_systems(Startup, crate::setup_scene);
             } else {
-                app.add_systems(Startup, setup_capture_resources);
+                app.insert_resource(CaptureTarget(Handle::default()));
+                app.add_systems(
+                    Startup,
+                    (setup_capture_rig, setup_capture_resources).chain(),
+                );
             }
             app.update();
             let mut cameras = app
@@ -2857,21 +2865,31 @@ mod tests {
                 native,
                 "the two cases must execute distinct native/capture setup paths"
             );
+            let mut lighting = app.world_mut().query_filtered::<
+                &bevy::light::EnvironmentMapLight, With<crate::WorldLightingCamera>
+            >();
+            let camera_light = lighting.single(app.world()).unwrap();
             let probes = app.world().resource::<ReflectionProbeAssets>();
             let images = app.world().resource::<Assets<Image>>();
-            for handle in [&probes.diffuse, &probes.specular, &probes.disabled_specular] {
+            assert_eq!(camera_light.diffuse_map, probes.diffuse);
+            assert_eq!(camera_light.specular_map, probes.specular);
+            for (handle, side, levels) in [
+                (&probes.diffuse, 4u32, 1u32),
+                (&probes.specular, 8, 4),
+                (&probes.disabled_specular, 1, 1),
+            ] {
                 let image = images
                     .get(handle)
                     .expect("probe handle must resolve to an image");
                 assert_eq!(image.texture_descriptor.dimension, TextureDimension::D2);
-                assert_eq!(image.texture_descriptor.size.width, 1);
-                assert_eq!(image.texture_descriptor.size.height, 1);
+                assert_eq!(image.texture_descriptor.size.width, side);
+                assert_eq!(image.texture_descriptor.size.height, side);
                 assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 6);
                 assert_eq!(
                     image.texture_descriptor.format,
                     TextureFormat::Rgba8UnormSrgb
                 );
-                assert_eq!(image.texture_descriptor.mip_level_count, 1);
+                assert_eq!(image.texture_descriptor.mip_level_count, levels);
                 assert!(
                     image
                         .texture_descriptor
@@ -2882,19 +2900,27 @@ mod tests {
                     image.texture_view_descriptor.as_ref().unwrap().dimension,
                     Some(TextureViewDimension::Cube)
                 );
-                // Preserve the existing capture fallback on all six faces.
-                let pixel = if handle == &probes.disabled_specular {
-                    [0, 0, 0, 255]
+                let bytes = image.data.as_deref().unwrap();
+                let face_pixels: usize = (0..levels).map(|m| (side >> m).pow(2) as usize).sum();
+                assert_eq!(bytes.len(), 6 * 4 * face_pixels);
+                if handle == &probes.disabled_specular {
+                    assert!(bytes.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
                 } else {
-                    [32, 32, 40, 255]
-                };
-                let expected =
-                    pixel.repeat(image.texture_descriptor.size.depth_or_array_layers as usize);
-                assert_eq!(
-                    image.data.as_deref(),
-                    Some(expected.as_slice()),
-                    "native={native}"
-                );
+                    let blue =
+                        |face: usize, index: usize| bytes[4 * (face * face_pixels + index) + 2];
+                    let center = (side / 2 * side + side / 2) as usize;
+                    assert!(
+                        blue(2, center) > blue(3, center),
+                        "sky should be bluer than ground"
+                    );
+                    if levels > 1 {
+                        let last = face_pixels - 1;
+                        assert!(
+                            blue(2, center) - blue(3, center) > blue(2, last) - blue(3, last),
+                            "rough reflections should lose directional contrast"
+                        );
+                    }
+                }
             }
         }
     }

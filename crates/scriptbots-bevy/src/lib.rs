@@ -1464,28 +1464,62 @@ pub(crate) struct ReflectionProbeAssets {
     diffuse: Handle<Image>,
     specular: Handle<Image>,
     disabled_specular: Handle<Image>,
+    daylight_step: u8,
 }
 
 #[derive(Component)]
 pub(crate) struct TierDrivenReflectionProbe;
 
 impl ReflectionProbeAssets {
-    /// A neutral, fully populated cubemap until authored environment lighting
-    /// is available. Default handles select Bevy's D2 fallback, which cannot
-    /// satisfy the PBR environment-map Cube binding. This is not an HDR sky or
-    /// a prefiltered environment; native and capture use identical pixels.
-    fn fallback(images: &mut Assets<Image>) -> Self {
+    fn from_sky(images: &mut Assets<Image>) -> Self {
+        Self {
+            diffuse: images.add(EnvironmentCube::Diffuse.image(1.0)),
+            specular: images.add(EnvironmentCube::Specular.image(1.0)),
+            disabled_specular: images.add(EnvironmentCube::Black.image(1.0)),
+            daylight_step: 255,
+        }
+    }
+
+    fn light(&self) -> EnvironmentMapLight {
+        EnvironmentMapLight {
+            diffuse_map: self.diffuse.clone(),
+            specular_map: self.specular.clone(),
+            intensity: 350.0,
+            rotation: Quat::IDENTITY,
+            affects_lightmapped_mesh_diffuse: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnvironmentCube {
+    Diffuse,
+    Specular,
+    Black,
+}
+
+impl EnvironmentCube {
+    fn side_and_levels(self) -> (u32, u32) {
+        match self {
+            Self::Diffuse => (4, 1),
+            Self::Specular => (8, 4),
+            Self::Black => (1, 1),
+        }
+    }
+
+    fn image(self, day: f32) -> Image {
         use bevy::render::render_resource::{
-            Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+            Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor,
+            TextureViewDimension,
         };
-        let mut image = Image::new_fill(
+        let (side, levels) = self.side_and_levels();
+        let mut image = Image::new_uninit(
             Extent3d {
-                width: 1,
-                height: 1,
+                width: side,
+                height: side,
                 depth_or_array_layers: 6,
             },
             TextureDimension::D2,
-            &[32, 32, 40, 255],
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::default(),
         );
@@ -1493,17 +1527,58 @@ impl ReflectionProbeAssets {
             dimension: Some(TextureViewDimension::Cube),
             ..default()
         });
-        let mut black = image.clone();
-        black.data = Some(
-            [0, 0, 0, 255].repeat(black.texture_descriptor.size.depth_or_array_layers as usize),
-        );
-        let disabled_specular = images.add(black);
-        let cube = images.add(image);
-        Self {
-            diffuse: cube.clone(),
-            specular: cube,
-            disabled_specular,
+        image.texture_descriptor.mip_level_count = levels;
+        image.data_order = TextureDataOrder::LayerMajor;
+        image.sampler = bevy::image::ImageSampler::linear();
+        image.data = Some(self.pixels(day));
+        image
+    }
+
+    /// A smooth height-dependent radiance field in linear light. A quadratic
+    /// blends diffuse ground bounce, horizon haze and zenith. Filtering its
+    /// three spherical harmonic bands analytically avoids stochastic baking.
+    fn pixels(self, day: f32) -> Vec<u8> {
+        if matches!(self, Self::Black) {
+            return [0, 0, 0, 255].repeat(6);
         }
+        let horizon = Vec3::from_array(srgb_to_linear_rgb(sky_gradient_srgb(day, 0.0)));
+        let zenith = Vec3::from_array(srgb_to_linear_rgb(sky_gradient_srgb(day, 1.0)));
+        let ground = horizon * Vec3::new(0.22, 0.19, 0.13);
+        // Bernstein control colors ground, horizon and zenith, expressed in
+        // the Legendre basis P0, P1, P2 for mu = direction.y.
+        let mean = (ground + horizon + zenith) / 3.0;
+        let first = (zenith - ground) * 0.5;
+        let second = (ground - 2.0 * horizon + zenith) / 6.0;
+        let (side, levels) = self.side_and_levels();
+        let mut pixels = Vec::with_capacity(
+            (6 * 4 * (0..levels).map(|m| (side >> m).pow(2)).sum::<u32>()) as usize,
+        );
+        for face in 0..6 {
+            for mip in 0..levels {
+                // The normalized cosine-power lobe has band multipliers
+                // (p+1)/(p+2) and p/(p+3). Diffuse uses Lambert (p=1);
+                // specular broadens from a mirror to Lambert with roughness.
+                let (k1, k2) = match self {
+                    Self::Specular if mip == 0 => (1.0, 1.0),
+                    Self::Specular => {
+                        let roughness = mip as f32 / (levels - 1) as f32;
+                        let power = 2.0 / roughness.powi(4) - 1.0;
+                        ((power + 1.0) / (power + 2.0), power / (power + 3.0))
+                    }
+                    _ => (2.0 / 3.0, 0.25),
+                };
+                let width = side >> mip;
+                for y in 0..width {
+                    for x in 0..width {
+                        let mu = cubemap_direction_y(face, x, y, width);
+                        let rgb = mean + first * (k1 * mu) + second * (k2 * (1.5 * mu * mu - 0.5));
+                        let color = Color::linear_rgb(rgb.x, rgb.y, rgb.z).to_srgba();
+                        pixels.extend(color.to_u8_array());
+                    }
+                }
+            }
+        }
+        pixels
     }
 }
 
@@ -6705,6 +6780,7 @@ fn apply_daynight_lighting(
     mut suns: Query<&mut DirectionalLight, With<TierDrivenSunLight>>,
     mut cameras: Query<&mut Camera, With<WorldLightingCamera>>,
     backdrop: Option<ResMut<SkyBackdrop>>,
+    environment: Option<ResMut<ReflectionProbeAssets>>,
     images: Option<ResMut<Assets<Image>>>,
 ) {
     let Some(snapshot) = &state.latest else {
@@ -6729,13 +6805,28 @@ fn apply_daynight_lighting(
             camera.clear_color = ClearColorConfig::Custom(sky);
         }
     }
-    if let (Some(mut backdrop), Some(mut images)) = (backdrop, images) {
+    if let Some(mut images) = images {
         let step = sky_daylight_step(day);
-        if step != backdrop.daylight_step
+        let sampled_day = f32::from(step) / 255.0;
+        if let Some(mut backdrop) = backdrop
+            && step != backdrop.daylight_step
             && let Some(image) = images.get_mut(&backdrop.image)
         {
-            image.data = Some(sky_cubemap_pixels(f32::from(step) / 255.0));
+            image.data = Some(sky_cubemap_pixels(sampled_day));
             backdrop.daylight_step = step;
+        }
+        if let Some(mut environment) = environment
+            && step != environment.daylight_step
+        {
+            for (handle, cube) in [
+                (&environment.diffuse, EnvironmentCube::Diffuse),
+                (&environment.specular, EnvironmentCube::Specular),
+            ] {
+                if let Some(image) = images.get_mut(handle) {
+                    image.data = Some(cube.pixels(sampled_day));
+                }
+            }
+            environment.daylight_step = step;
         }
     }
 }
@@ -6780,22 +6871,26 @@ fn sky_gradient_srgb(day: f32, up: f32) -> [f32; 3] {
     horizon.lerp(zenith, blend).to_array()
 }
 
+// Only elevation is needed by the axisymmetric sky and environment field.
+fn cubemap_direction_y(face: u32, x: u32, y: u32, side: u32) -> f32 {
+    let u = 2.0 * (x as f32 + 0.5) / side as f32 - 1.0;
+    let v = 2.0 * (y as f32 + 0.5) / side as f32 - 1.0;
+    let vertical = match face {
+        2 => 1.0,
+        3 => -1.0,
+        _ => -v,
+    };
+    vertical / (1.0 + u * u + v * v).sqrt()
+}
+
 fn sky_cubemap_pixels(day: f32) -> Vec<u8> {
     let mut pixels = Vec::with_capacity((SKY_CUBEMAP_SIDE * SKY_CUBEMAP_SIDE * 6 * 4) as usize);
     for face in 0..6 {
         for y in 0..SKY_CUBEMAP_SIDE {
             for x in 0..SKY_CUBEMAP_SIDE {
-                let u = 2.0 * (x as f32 + 0.5) / SKY_CUBEMAP_SIDE as f32 - 1.0;
-                let v = 2.0 * (y as f32 + 0.5) / SKY_CUBEMAP_SIDE as f32 - 1.0;
-                let direction = match face {
-                    0 => Vec3::new(1.0, -v, -u),
-                    1 => Vec3::new(-1.0, -v, u),
-                    2 => Vec3::new(u, 1.0, v),
-                    3 => Vec3::new(u, -1.0, -v),
-                    4 => Vec3::new(u, -v, 1.0),
-                    _ => Vec3::new(-u, -v, -1.0),
-                };
-                for channel in sky_gradient_srgb(day, direction.normalize().y) {
+                for channel in
+                    sky_gradient_srgb(day, cubemap_direction_y(face, x, y, SKY_CUBEMAP_SIDE))
+                {
                     pixels.push((channel.clamp(0.0, 1.0) * 255.0).round() as u8);
                 }
                 pixels.push(255);
@@ -6888,6 +6983,7 @@ fn setup_scene(
         image: sky_image.clone(),
         daylight_step: 255,
     });
+    let environment = ReflectionProbeAssets::from_sky(&mut images);
     let camera = commands
         .spawn((
             Camera3d::default(),
@@ -6905,6 +7001,8 @@ fn setup_scene(
             PrimaryCamera,
             WorldLightingCamera,
             sky_backdrop_camera(sky_image),
+            environment.light(),
+            TierDrivenReflectionProbe,
         ))
         .id();
     // Inserted separately rather than in the tuple because it is CONDITIONAL:
@@ -6966,7 +7064,7 @@ fn setup_scene(
     });
     commands.insert_resource(CameraRig::startup());
 
-    commands.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+    commands.insert_resource(environment);
 
     commands.spawn((
         Camera2d,
@@ -12688,7 +12786,7 @@ mod adaptive_governor_tests {
         app.insert_resource(Assets::<StandardMaterial>::default());
         app.insert_resource(Assets::<TerrainMaterial>::default());
         let mut images = Assets::<Image>::default();
-        app.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+        app.insert_resource(ReflectionProbeAssets::from_sky(&mut images));
         app.insert_resource(images);
         app.insert_resource(AccessibilityState::default());
         app.insert_resource(auto_launch(RenderQuality::High));
@@ -13835,7 +13933,7 @@ mod adaptive_governor_tests {
     fn reflection_tiers_switch_real_probe_maps_and_preserve_diffuse_lighting() {
         let mut app = App::new();
         let mut images = Assets::<Image>::default();
-        let assets = ReflectionProbeAssets::fallback(&mut images);
+        let assets = ReflectionProbeAssets::from_sky(&mut images);
         let original = EnvironmentMapLight {
             diffuse_map: assets.diffuse.clone(),
             specular_map: assets.specular.clone(),
@@ -24165,13 +24263,7 @@ fn spawn_reflection_probe(
         .spawn((
             LightProbe::new(),
             TierDrivenReflectionProbe,
-            EnvironmentMapLight {
-                diffuse_map: assets.diffuse.clone(),
-                specular_map: assets.specular.clone(),
-                intensity: 3500.0,
-                rotation: Quat::IDENTITY,
-                affects_lightmapped_mesh_diffuse: true,
-            },
+            assets.light(),
             transform,
             GlobalTransform::default(),
             Visibility::default(),
@@ -26022,7 +26114,7 @@ mod terrain_tests {
         let mut time = Time::<()>::default();
         time.advance_by(Duration::from_secs_f32(1.0 / 60.0));
         let mut images = Assets::<Image>::default();
-        app.insert_resource(ReflectionProbeAssets::fallback(&mut images))
+        app.insert_resource(ReflectionProbeAssets::from_sky(&mut images))
             .insert_resource(images)
             .insert_resource(time)
             .init_resource::<SnapshotState>()
@@ -28643,6 +28735,60 @@ mod terrain_tests {
                 .data,
             night_pixels
         );
+    }
+
+    #[test]
+    fn environment_light_tracks_daylight_and_reuses_maps_while_paused() {
+        let mut app = App::new();
+        let mut images = Assets::<Image>::default();
+        let environment = ReflectionProbeAssets::from_sky(&mut images);
+        let handles = [environment.diffuse.clone(), environment.specular.clone()];
+        let noon = handles
+            .each_ref()
+            .map(|h| images.get(h).unwrap().data.clone().unwrap());
+        app.insert_resource(images).insert_resource(environment);
+        let mut snapshot = sample_world_snapshot();
+        snapshot.day_night_active = true;
+        snapshot.terrain_height.daylight = visual::DAYLIGHT_NIGHT_FLOOR;
+        app.insert_resource(SnapshotState {
+            latest: Some(snapshot),
+            ..default()
+        });
+        app.add_systems(Update, apply_daynight_lighting);
+        app.update();
+        let images = app.world().resource::<Assets<Image>>();
+        for (handle, noon) in handles.iter().zip(&noon) {
+            let night = images.get(handle).unwrap().data.as_ref().unwrap();
+            assert_eq!(night.len(), noon.len());
+            assert!(
+                night
+                    .chunks_exact(4)
+                    .zip(noon.chunks_exact(4))
+                    .all(|(n, d)| n[2] < d[2] && n[3] == 255)
+            );
+        }
+        let pointers = handles
+            .each_ref()
+            .map(|h| images.get(h).unwrap().data.as_ref().unwrap().as_ptr());
+        app.update();
+        let images = app.world().resource::<Assets<Image>>();
+        assert_eq!(
+            pointers,
+            handles
+                .each_ref()
+                .map(|h| images.get(h).unwrap().data.as_ref().unwrap().as_ptr())
+        );
+        app.world_mut()
+            .resource_mut::<SnapshotState>()
+            .latest
+            .as_mut()
+            .unwrap()
+            .day_night_active = false;
+        app.update();
+        let images = app.world().resource::<Assets<Image>>();
+        for (handle, noon) in handles.iter().zip(noon) {
+            assert_eq!(images.get(handle).unwrap().data.as_ref().unwrap(), &noon);
+        }
     }
 
     #[test]
@@ -35529,7 +35675,7 @@ mod tests {
         app.insert_resource(Assets::<StandardMaterial>::default());
         app.insert_resource(Assets::<TerrainMaterial>::default());
         let mut images = Assets::<Image>::default();
-        app.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+        app.insert_resource(ReflectionProbeAssets::from_sky(&mut images));
         app.insert_resource(images);
         app.insert_resource(AccessibilityState::default());
         app.add_systems(Update, sync_world);
@@ -35685,7 +35831,7 @@ mod tests {
         app.insert_resource(Assets::<StandardMaterial>::default());
         app.insert_resource(Assets::<TerrainMaterial>::default());
         let mut images = Assets::<Image>::default();
-        app.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+        app.insert_resource(ReflectionProbeAssets::from_sky(&mut images));
         app.insert_resource(images);
         app.insert_resource(AccessibilityState::default());
 

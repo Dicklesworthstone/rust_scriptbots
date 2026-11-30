@@ -701,7 +701,7 @@ mod tests {
     fn scene(shared: bool, snapshot: WorldSnapshot) -> App {
         let mut app = App::new();
         let mut images = Assets::<Image>::default();
-        app.insert_resource(ReflectionProbeAssets::fallback(&mut images))
+        app.insert_resource(ReflectionProbeAssets::from_sky(&mut images))
             .insert_resource(images)
             .insert_resource(SnapshotState {
                 latest: Some(snapshot),
