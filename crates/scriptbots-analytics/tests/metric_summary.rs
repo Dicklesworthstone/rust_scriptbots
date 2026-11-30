@@ -174,14 +174,18 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
     let path = dir.path().join("islands.sqlite").display().to_string();
     let mut storage = Storage::create_unattributed_file(&path).expect("create island fixture");
     for value in 1_u32..=5 {
-        let first = batch(
+        let mut first = batch(
             u64::from(value),
             vec![MetricSample::new("probe", f64::from(value))],
         );
-        let second = batch(
+        first.summary.agent_count = usize::try_from(value).unwrap();
+        first.summary.total_energy = f32::from(u16::try_from(value).unwrap());
+        let mut second = batch(
             u64::from(value),
             vec![MetricSample::new("probe", 100.0 + f64::from(value))],
         );
+        second.summary.agent_count = 100 + usize::try_from(value).unwrap();
+        second.summary.total_energy = 100.0 + f32::from(u16::try_from(value).unwrap());
         storage
             .persist_barrier(&[(IslandId(0), &first), (IslandId(7), &second)])
             .expect("persist both populations at the same tick");
@@ -198,9 +202,17 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
         .expect("query real island metrics");
     assert_eq!(actual.get_typed::<i64>(0).unwrap(), 2);
     assert_eq!(actual.get_typed::<i64>(1).unwrap(), 10);
-    assert_eq!(actual.get_typed::<f64>(2).unwrap().to_bits(), 1.0_f64.to_bits());
-    assert_eq!(actual.get_typed::<f64>(3).unwrap().to_bits(), 105.0_f64.to_bits());
-    connection.close_without_checkpoint().expect("close SQL oracle");
+    assert_eq!(
+        actual.get_typed::<f64>(2).unwrap().to_bits(),
+        1.0_f64.to_bits()
+    );
+    assert_eq!(
+        actual.get_typed::<f64>(3).unwrap().to_bits(),
+        105.0_f64.to_bits()
+    );
+    connection
+        .close_without_checkpoint()
+        .expect("close SQL oracle");
 
     let cx = ReaderCtx::open(&path).expect("open real mixed-island recording");
     let error = Registry::builtin()
@@ -224,12 +236,50 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
 
     for (island, expected_mean) in [(0_u32, 3.0_f64), (7, 103.0)] {
         let params = ReportParams::from_pairs([format!("island_id={island}")]).unwrap();
+        let summary = Registry::builtin()
+            .run("run-summary", &cx, &params)
+            .unwrap();
+        assert_eq!(
+            summary.schema_version,
+            scriptbots_analytics::RUN_SUMMARY_SCHEMA_VERSION
+        );
+        assert_eq!(
+            summary.machine["source"]["run_id"],
+            cx.reader.run_id().to_string()
+        );
+        assert_eq!(summary.machine["source"]["island_id"], island);
+        assert_eq!(summary.machine["source"]["explicit_island_selection"], true);
+        assert_eq!(summary.machine["source"]["row_count"], 5);
+        assert_eq!(summary.machine["source"]["first_tick"], 1);
+        assert_eq!(summary.machine["source"]["last_tick"], 5);
+        assert_eq!(summary.machine["source"]["truncated"], false);
+        assert_eq!(
+            summary.machine["tick_count"], 5,
+            "the other island's rows are excluded"
+        );
+        assert_eq!(summary.machine["population_first"], expected_mean - 2.0);
+        assert_eq!(summary.machine["population_last"], expected_mean + 2.0);
+        assert_eq!(summary.machine["population_mean"], expected_mean);
+        assert_eq!(summary.machine["total_energy_first"], expected_mean - 2.0);
+        assert_eq!(summary.machine["total_energy_last"], expected_mean + 2.0);
+        assert_eq!(summary.machine["immigration_records"], 0);
+        assert_eq!(summary.machine["emigration_records"], 0);
+        assert_eq!(summary.machine["watermarks"]["scope"], "whole_run");
+        assert!(summary.human_md.contains(&format!("island **{island}**")));
+        assert!(summary.human_md.contains("biological birth records"));
+        assert!(summary.human_md.contains("Whole-run persistence"));
         for report in ["metric-summary", "metric-distribution"] {
             let output = Registry::builtin().run(report, &cx, &params).unwrap();
             let probe = metric(&output.machine, "probe").unwrap();
             assert_eq!(probe["n"], 5);
-            assert_eq!(probe["mean"].as_f64().unwrap().to_bits(), expected_mean.to_bits());
-            assert_eq!(output.machine["source"]["run_id"], cx.reader.run_id().to_string());
+            assert_eq!(
+                probe["mean"].as_f64().unwrap().to_bits(),
+                expected_mean.to_bits()
+            );
+            assert_eq!(
+                output.machine["source"]["run_id"],
+                cx.reader.run_id().to_string()
+            );
             assert_eq!(output.machine["source"]["island_id"], island);
             assert_eq!(output.machine["source"]["explicit_island_selection"], true);
             assert_eq!(output.machine["source"]["row_count"], 5);
@@ -246,22 +296,42 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
             "permutations=64".to_owned(),
         ])
         .unwrap();
-        let output = Registry::builtin().run("metric-changepoints", &cx, &params).unwrap();
+        let output = Registry::builtin()
+            .run("metric-changepoints", &cx, &params)
+            .unwrap();
         assert_eq!(output.machine["source"]["island_id"], island);
         let shifts = output.machine["changepoints"].as_array().unwrap();
         assert_eq!(shifts.len(), 1);
         let before = shifts[0]["before_mean"].as_f64().unwrap();
         assert!((before - expected_mean).abs() < 3.0);
 
-        let limited = cx.reader.recent_metric_page(2, Some(IslandId(island))).unwrap();
+        let limited = cx
+            .reader
+            .recent_metric_page(2, Some(IslandId(island)))
+            .unwrap();
         assert_eq!(limited.run_id, cx.reader.run_id());
         assert_eq!(limited.island_id, IslandId(island));
         assert!(limited.truncated);
-        assert_eq!(limited.readings.iter().map(|row| row.tick).collect::<Vec<_>>(), [4, 5]);
-        let exact = cx.reader.recent_metric_page(5, Some(IslandId(island))).unwrap();
-        assert!(!exact.truncated, "an exact-size page is not evidence of omitted history");
+        assert_eq!(
+            limited
+                .readings
+                .iter()
+                .map(|row| row.tick)
+                .collect::<Vec<_>>(),
+            [4, 5]
+        );
+        let exact = cx
+            .reader
+            .recent_metric_page(5, Some(IslandId(island)))
+            .unwrap();
+        assert!(
+            !exact.truncated,
+            "an exact-size page is not evidence of omitted history"
+        );
     }
-    cx.reader.close().expect("release finished reader for the actual CLI");
+    cx.reader
+        .close()
+        .expect("release finished reader for the actual CLI");
 
     let refused_path = dir.path().join("unscoped-run-summary.json");
     let refused = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
@@ -272,7 +342,10 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
         .expect("execute the unscoped run-summary CLI");
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("recent_ticks.island_scope"));
-    assert!(!refused_path.exists(), "a refused summary must not publish JSON");
+    assert!(
+        !refused_path.exists(),
+        "a refused summary must not publish JSON"
+    );
 
     let json_path = dir.path().join("island-summary.json");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
@@ -281,16 +354,47 @@ fn the_report_refuses_real_mixed_island_metrics_instead_of_pooling_them() {
         .arg(&json_path)
         .output()
         .expect("execute the report CLI");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
     assert_eq!(report["machine"]["source"]["island_id"], 7);
     assert_eq!(metric(&report["machine"], "probe").unwrap()["mean"], 103.0);
+
+    let json_path = dir.path().join("island-run-summary.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args(["run", "run-summary", "--params", "island_id=7", "--json"])
+        .arg(&json_path)
+        .output()
+        .expect("execute the scoped run-summary CLI");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+    assert_eq!(
+        report["schema_version"],
+        scriptbots_analytics::RUN_SUMMARY_SCHEMA_VERSION
+    );
+    assert_eq!(report["machine"]["source"]["island_id"], 7);
+    assert_eq!(report["machine"]["population_mean"], 103.0);
+    assert_eq!(report["machine"]["tick_count"], 5);
 }
 
 #[test]
 fn a_recent_metric_page_cannot_hide_older_foreign_island_evidence() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("sparse-islands.sqlite").display().to_string();
+    let path = dir
+        .path()
+        .join("sparse-islands.sqlite")
+        .display()
+        .to_string();
     let mut storage = Storage::create_unattributed_file(&path).expect("create sparse islands");
     storage
         .persist_for_island(
@@ -336,11 +440,9 @@ fn the_report_keeps_single_island_metrics_separate_from_other_runs() -> Result<(
     let path = dir.path().join("runs.sqlite").display().to_string();
     let single_run = RunId::new(101);
     let foreign_run = RunId::new(202);
-    let mut storage = Storage::create_new_file_for_run(
-        &path,
-        RunManifestRecord::unattributed(single_run),
-    )
-    .expect("create single-island run");
+    let mut storage =
+        Storage::create_new_file_for_run(&path, RunManifestRecord::unattributed(single_run))
+            .expect("create single-island run");
     for value in 1_u32..=5 {
         storage
             .persist(&batch(
@@ -351,11 +453,8 @@ fn the_report_keeps_single_island_metrics_separate_from_other_runs() -> Result<(
     }
     storage.flush().expect("flush single-island run");
     storage.close().expect("close single-island run");
-    let mut foreign = Storage::append_run(
-        &path,
-        RunManifestRecord::unattributed(foreign_run),
-    )
-    .expect("append independent foreign-island run");
+    let mut foreign = Storage::append_run(&path, RunManifestRecord::unattributed(foreign_run))
+        .expect("append independent foreign-island run");
     foreign
         .persist_for_island(
             &batch(1, vec![MetricSample::new("probe", 100.0)]),
@@ -387,11 +486,22 @@ fn the_report_keeps_single_island_metrics_separate_from_other_runs() -> Result<(
         }))
     ));
     let params = ReportParams::from_pairs(["island_id=7".to_owned()]).unwrap();
-    let output = Registry::builtin().run("metric-summary", &cx, &params).unwrap();
+    let output = Registry::builtin()
+        .run("metric-summary", &cx, &params)
+        .unwrap();
     assert_eq!(output.machine["source"]["run_id"], foreign_run.to_string());
     assert_eq!(metric(&output.machine, "probe")?["n"], 1);
     assert_eq!(metric(&output.machine, "probe")?["mean"], 100.0);
     assert!(cx.reader.recent_metric_page(8, Some(IslandId(0))).is_err());
+    let summary = Registry::builtin()
+        .run("run-summary", &cx, &params)
+        .unwrap();
+    assert_eq!(summary.machine["source"]["run_id"], foreign_run.to_string());
+    assert_eq!(summary.machine["source"]["island_id"], 7);
+    assert_eq!(summary.machine["tick_count"], 1);
+    assert_eq!(summary.machine["source"]["row_count"], 1);
+    assert_eq!(summary.machine["source"]["first_tick"], 1);
+    assert_eq!(summary.machine["source"]["last_tick"], 1);
     Ok(())
 }
 
@@ -400,36 +510,53 @@ fn explicit_metric_selection_distinguishes_missing_islands_from_known_empty_ones
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("empty-island.sqlite").display().to_string();
     let mut storage = Storage::create_unattributed_file(&path).unwrap();
-    storage.persist_for_island(&batch(1, Vec::new()), IslandId(7)).unwrap();
-    storage.persist_for_island(&batch(2, Vec::new()), IslandId(u32::MAX)).unwrap();
+    storage
+        .persist_for_island(&batch(1, Vec::new()), IslandId(7))
+        .unwrap();
+    storage
+        .persist_for_island(&batch(2, Vec::new()), IslandId(u32::MAX))
+        .unwrap();
     storage.close().unwrap();
 
     let cx = ReaderCtx::open(&path).unwrap();
     let page = cx.reader.recent_metric_page(1, Some(IslandId(7))).unwrap();
     assert!(page.readings.is_empty());
     assert!(!page.truncated);
-    let maximum = cx.reader.recent_metric_page(1, Some(IslandId(u32::MAX))).unwrap();
+    let maximum = cx
+        .reader
+        .recent_metric_page(1, Some(IslandId(u32::MAX)))
+        .unwrap();
     assert_eq!(maximum.island_id, IslandId(u32::MAX));
     assert!(maximum.readings.is_empty());
     for island in [0, 6] {
         assert!(matches!(
             cx.reader.recent_metric_page(1, Some(IslandId(island))),
-            Err(StorageError::InvalidData { context: "recent_metrics.island_scope", .. })
+            Err(StorageError::InvalidData {
+                context: "recent_metrics.island_scope",
+                ..
+            })
         ));
     }
     for limit in [0, 4_097, usize::MAX] {
         assert!(matches!(
             cx.reader.recent_metric_page(limit, Some(IslandId(7))),
-            Err(StorageError::InvalidData { context: "recent_metrics.limit", .. })
+            Err(StorageError::InvalidData {
+                context: "recent_metrics.limit",
+                ..
+            })
         ));
     }
     let params = ReportParams::from_pairs(["island_id=7".to_owned()]).unwrap();
-    let output = Registry::builtin().run("metric-summary", &cx, &params).unwrap();
+    let output = Registry::builtin()
+        .run("metric-summary", &cx, &params)
+        .unwrap();
     assert_eq!(output.machine["source"]["row_count"], 0);
     assert!(output.machine["source"]["first_tick"].is_null());
     assert!(output.machine["metrics"].as_array().unwrap().is_empty());
     let params = ReportParams::from_pairs([format!("island_id={}", u32::MAX)]).unwrap();
-    let output = Registry::builtin().run("metric-summary", &cx, &params).unwrap();
+    let output = Registry::builtin()
+        .run("metric-summary", &cx, &params)
+        .unwrap();
     assert_eq!(output.machine["source"]["island_id"], u32::MAX);
 }
 
@@ -438,13 +565,21 @@ fn scalar_metric_reports_reject_invalid_or_misspelled_island_selectors() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(&dir);
     let cx = ReaderCtx::open(&path).unwrap();
-    for report in ["metric-summary", "metric-distribution", "metric-changepoints"] {
+    for report in [
+        "metric-summary",
+        "metric-distribution",
+        "metric-changepoints",
+        "run-summary",
+    ] {
         for raw in ["", "-1", "+1", "1.0", "4294967296", "any", "NaN"] {
             let params = ReportParams::from_pairs([format!("island_id={raw}")]).unwrap();
-            assert!(matches!(
-                Registry::builtin().run(report, &cx, &params),
-                Err(AnalyticsError::BadParam { name, .. }) if name == "island_id"
-            ), "{report} accepted {raw:?}");
+            assert!(
+                matches!(
+                    Registry::builtin().run(report, &cx, &params),
+                    Err(AnalyticsError::BadParam { name, .. }) if name == "island_id"
+                ),
+                "{report} accepted {raw:?}"
+            );
         }
         let params = ReportParams::from_pairs(["island=0".to_owned()]).unwrap();
         assert!(matches!(
@@ -459,15 +594,22 @@ fn metric_pages_release_read_transactions_and_recheck_live_island_membership() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live-metrics.sqlite").display().to_string();
     let mut writer = Storage::create_unattributed_file(&path).unwrap();
-    writer.persist(&batch(1, vec![MetricSample::new("probe", 1.0)])).unwrap();
+    writer
+        .persist(&batch(1, vec![MetricSample::new("probe", 1.0)]))
+        .unwrap();
     writer.flush().unwrap();
     let reader = scriptbots_storage::StorageReader::open(&path).unwrap();
-    assert_eq!(reader.recent_metric_page(8, None).unwrap().readings.len(), 1);
+    assert_eq!(
+        reader.recent_metric_page(8, None).unwrap().readings.len(),
+        1
+    );
     assert_eq!(reader.recent_ticks(8).unwrap().len(), 1);
 
     let zero = batch(2, vec![MetricSample::new("probe", 2.0)]);
     let seven = batch(2, vec![MetricSample::new("probe", 102.0)]);
-    writer.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)]).unwrap();
+    writer
+        .persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])
+        .unwrap();
     writer.flush().unwrap();
     assert!(matches!(
         reader.recent_ticks(8),
@@ -478,13 +620,60 @@ fn metric_pages_release_read_transactions_and_recheck_live_island_membership() {
     ));
     assert!(matches!(
         reader.recent_metric_page(8, None),
-        Err(StorageError::InvalidData { context: "recent_metrics.island_scope", .. })
+        Err(StorageError::InvalidData {
+            context: "recent_metrics.island_scope",
+            ..
+        })
     ));
     let selected = reader.recent_metric_page(8, Some(IslandId(7))).unwrap();
     assert_eq!(selected.readings.len(), 1);
     assert_eq!(selected.readings[0].value.to_bits(), 102.0_f64.to_bits());
     assert!(!selected.truncated);
-    assert_eq!(reader.recent_metric_page(8, Some(IslandId(0))).unwrap().readings.len(), 2);
+    assert_eq!(
+        reader
+            .recent_metric_page(8, Some(IslandId(0)))
+            .unwrap()
+            .readings
+            .len(),
+        2
+    );
+    assert_eq!(
+        reader.recent_tick_page(1, Some(IslandId(7))).unwrap().ticks[0].tick,
+        2
+    );
+    assert!(
+        !reader
+            .recent_tick_page(1, Some(IslandId(7)))
+            .unwrap()
+            .truncated
+    );
+    assert!(
+        reader
+            .recent_tick_page(1, Some(IslandId(0)))
+            .unwrap()
+            .truncated
+    );
+    assert!(reader.recent_tick_page(1, Some(IslandId(8))).is_err());
+    assert!(reader.island_ledger_summary(Some(IslandId(8))).is_err());
+    assert_eq!(
+        reader
+            .island_ledger_summary(Some(IslandId(7)))
+            .unwrap()
+            .tick_count,
+        1
+    );
+    writer.persist(&batch(3, Vec::new())).unwrap();
+    writer.flush().unwrap();
+    let newest = reader.recent_tick_page(1, Some(IslandId(0))).unwrap();
+    assert_eq!(newest.ticks[0].tick, 3);
+    assert!(newest.truncated);
+    assert_eq!(
+        reader
+            .island_ledger_summary(Some(IslandId(0)))
+            .unwrap()
+            .tick_count,
+        3
+    );
     reader.close().unwrap();
     writer.close().unwrap();
 }

@@ -6282,6 +6282,40 @@ pub struct PersistedTick {
     pub average_health: f64,
 }
 
+/// Newest bounded tick summaries from exactly one run and island.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentTickPage {
+    /// Selected run shared by every row; not a durability claim.
+    pub run_id: RunId,
+    /// Selected island shared by every row.
+    pub island_id: IslandId,
+    /// Maximum number of recorded summaries, not elapsed simulation ticks.
+    pub row_limit: usize,
+    /// True only when an additional older summary was observed.
+    pub truncated: bool,
+    /// Recorded summary rows in ascending tick order; cadence gaps are preserved.
+    pub ticks: Vec<PersistedTick>,
+}
+
+/// Whole retained lifecycle ledger for one identified island within a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IslandLedgerSummary {
+    /// Run containing the selected island.
+    pub run_id: RunId,
+    /// Island whose records are counted.
+    pub island_id: IslandId,
+    /// Number of retained tick summaries, independent of any recent-page limit.
+    pub tick_count: u64,
+    /// Biological reproduction records (`origin = 'born'`); excludes founders and arrivals.
+    pub birth_records: u64,
+    /// Number of retained death records.
+    pub death_records: u64,
+    /// Recorded migrations into this island; not biological births.
+    pub immigration_records: u64,
+    /// Recorded migrations out of this island; not deaths.
+    pub emigration_records: u64,
+}
+
 /// Versioned canonical audio timeline record for deterministic soundtrack rendering (`bd-16g.14.2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioTimeline {
@@ -11313,8 +11347,7 @@ fn run_catalog_entries(
         .map(|row| {
             let run_id = decode_run_id(row, 0, "runs.run_id")?;
             let progress_run_id: Option<String> = decode(row, 1, "storage_progress.run_id")?;
-            let progress_singleton: Option<i64> =
-                decode(row, 2, "storage_progress.singleton")?;
+            let progress_singleton: Option<i64> = decode(row, 2, "storage_progress.singleton")?;
             let run_id_text = run_id.to_string();
             if progress_run_id.as_deref() != Some(run_id_text.as_str())
                 || progress_singleton != Some(1)
@@ -13921,6 +13954,35 @@ impl StorageReader {
         require_island_zero_science_for_run(self.connection()?, self.run_id, context)
     }
 
+    /// Resolve scientific scope inside the caller's read transaction.
+    fn select_science_island(
+        &self,
+        island: Option<IslandId>,
+        context: &'static str,
+    ) -> Result<IslandId, StorageError> {
+        let Some(island_id) = island else {
+            self.require_island_zero_science(context)?;
+            return Ok(IslandId(0));
+        };
+        let evidence = self.connection()?.query_with_params(
+            "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+             UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+             UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+             LIMIT 1",
+            &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
+        )?;
+        if evidence.is_empty() {
+            return Err(StorageError::InvalidData {
+                context,
+                reason: format!(
+                    "island {} has no retained configuration or metric/tick evidence in run {}",
+                    island_id.0, self.run_id
+                ),
+            });
+        }
+        Ok(island_id)
+    }
+
     /// Load every directed interaction edge in a complete half-open tick window.
     ///
     /// This differs from [`Self::recent_interactions`]: it does not truncate to
@@ -15698,7 +15760,8 @@ impl StorageReader {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        self.recent_metric_page(limit, None).map(|page| page.readings)
+        self.recent_metric_page(limit, None)
+            .map(|page| page.readings)
     }
 
     /// Read the newest bounded metric page from one explicitly selected island.
@@ -15728,28 +15791,7 @@ impl StorageReader {
         let connection = self.connection()?;
         connection.execute("BEGIN DEFERRED")?;
         let result: Result<RecentMetricPage, StorageError> = (|| {
-            let island_id = if let Some(island_id) = island {
-                let evidence = connection.query_with_params(
-                    "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
-                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
-                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
-                 LIMIT 1",
-                    &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
-                )?;
-                if evidence.is_empty() {
-                    return Err(StorageError::InvalidData {
-                        context: "recent_metrics.island_scope",
-                        reason: format!(
-                            "island {} has no retained configuration or metric/tick evidence in run {}",
-                            island_id.0, self.run_id
-                        ),
-                    });
-                }
-                island_id
-            } else {
-                self.require_island_zero_science("recent_metrics.island_scope")?;
-                IslandId(0)
-            };
+            let island_id = self.select_science_island(island, "recent_metrics.island_scope")?;
             let rows = connection.query_with_params(
                 "SELECT tick, name, value
              FROM metrics
@@ -15825,24 +15867,51 @@ impl StorageReader {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.recent_tick_page(limit, None).map(|page| page.ticks)
+    }
+
+    /// Read the newest summary page for one selected island, preserving its provenance.
+    ///
+    /// The default scope refuses any foreign-island science before applying the row limit.
+    /// Explicit selection requires retained island configuration, metric or tick evidence.
+    /// Scope validation, lookahead and rows share one deferred read transaction. A known
+    /// island with no summaries is empty; an unknown island is an error. Summary cadence is
+    /// preserved, so this page is not a claim of complete per-tick simulation history.
+    /// The positive row limit bounds returned rows and allocation, not SQL execution time.
+    pub fn recent_tick_page(
+        &self,
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<RecentTickPage, StorageError> {
         let bound = checked_query_limit("recent_ticks.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "recent_ticks.limit",
+                reason: "a tick page requires a positive row limit".to_owned(),
+            });
+        }
         let connection = self.connection()?;
         connection.execute("BEGIN DEFERRED")?;
-        let result: Result<Vec<PersistedTick>, StorageError> = (|| {
-            self.require_island_zero_science("recent_ticks.island_scope")?;
+        let result: Result<RecentTickPage, StorageError> = (|| {
+            let island_id = self.select_science_island(island, "recent_ticks.island_scope")?;
             let rows = connection.query_with_params(
                 "SELECT tick, epoch, closed, agent_count, births, deaths,
                     total_energy, average_energy, average_health
-             FROM tick_summaries
-             WHERE run_id = ?1 AND island_id = 0
-             ORDER BY tick DESC
-             LIMIT ?2",
-                &[sqlite_run_id(self.run_id), bound.into()],
+                 FROM tick_summaries
+                 WHERE run_id = ?1 AND island_id = ?2
+                 ORDER BY tick DESC
+                 LIMIT ?3",
+                &[
+                    sqlite_run_id(self.run_id),
+                    i64::from(island_id.0).into(),
+                    (bound + 1).into(),
+                ],
             )?;
 
-            let mut ticks = Vec::with_capacity(rows.len());
-            for row in rows {
-                ticks.push(PersistedTick {
+            let truncated = rows.len() > limit;
+            let mut ticks = Vec::with_capacity(rows.len().min(limit));
+            for (index, row) in rows.into_iter().enumerate() {
+                let tick = PersistedTick {
                     tick: checked_u64(
                         "tick_summaries.tick",
                         decode(&row, 0, "tick_summaries.tick")?,
@@ -15867,16 +15936,94 @@ impl StorageReader {
                     total_energy: decode(&row, 6, "tick_summaries.total_energy")?,
                     average_energy: decode(&row, 7, "tick_summaries.average_energy")?,
                     average_health: decode(&row, 8, "tick_summaries.average_health")?,
-                });
+                };
+                for (context, value) in [
+                    ("tick_summaries.total_energy", tick.total_energy),
+                    ("tick_summaries.average_energy", tick.average_energy),
+                    ("tick_summaries.average_health", tick.average_health),
+                ] {
+                    if !value.is_finite() {
+                        return Err(StorageError::InvalidData {
+                            context,
+                            reason: format!(
+                                "non-finite summary at tick {} in island {}",
+                                tick.tick, island_id.0
+                            ),
+                        });
+                    }
+                }
+                if index < limit {
+                    ticks.push(tick);
+                }
             }
             ticks.reverse();
             connection.execute("COMMIT")?;
-            Ok(ticks)
+            Ok(RecentTickPage {
+                run_id: self.run_id,
+                island_id,
+                row_limit: limit,
+                truncated,
+                ticks,
+            })
         })();
         if result.is_err()
             && let Err(error) = connection.execute("ROLLBACK")
         {
             warn!(%error, "failed to roll back refused tick page read");
+        }
+        result
+    }
+
+    /// Count the complete retained lifecycle ledger of one selected island.
+    ///
+    /// Counts share one read transaction and are not limited to a recent summary page.
+    /// Biological births exclude spawned founders and immigrant arrival rows; migration
+    /// counts come from the explicit migration ledger. Default scope retains the complete-run
+    /// island-zero guard. These counts describe retained evidence, not conservation proof.
+    pub fn island_ledger_summary(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<IslandLedgerSummary, StorageError> {
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<IslandLedgerSummary, StorageError> = (|| {
+            let island_id = self.select_science_island(island, "island_ledger.island_scope")?;
+            let parameters = [sqlite_run_id(self.run_id), i64::from(island_id.0).into()];
+            let count = |sql, context| -> Result<u64, StorageError> {
+                let row = connection.query_row_with_params(sql, &parameters)?;
+                checked_u64(context, decode(&row, 0, context)?)
+            };
+            let summary = IslandLedgerSummary {
+                run_id: self.run_id,
+                island_id,
+                tick_count: count(
+                    "SELECT COUNT(*) FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2",
+                    "tick_summaries.count",
+                )?,
+                birth_records: count(
+                    "SELECT COUNT(*) FROM births WHERE run_id = ?1 AND island_id = ?2 AND origin = 'born'",
+                    "births.count",
+                )?,
+                death_records: count(
+                    "SELECT COUNT(*) FROM deaths WHERE run_id = ?1 AND island_id = ?2",
+                    "deaths.count",
+                )?,
+                immigration_records: count(
+                    "SELECT COUNT(*) FROM migrations WHERE run_id = ?1 AND island_id_to = ?2",
+                    "migrations.inbound_count",
+                )?,
+                emigration_records: count(
+                    "SELECT COUNT(*) FROM migrations WHERE run_id = ?1 AND island_id_from = ?2",
+                    "migrations.outbound_count",
+                )?,
+            };
+            connection.execute("COMMIT")?;
+            Ok(summary)
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused island lifecycle read");
         }
         result
     }
@@ -33642,11 +33789,8 @@ mod tests {
         let tied_high = RunId::new(0x30);
         let middle = RunId::new(0x40);
         let newest = RunId::new(0x50);
-        Storage::create_new_file_for_run(
-            &path_string,
-            unattributed_manifest_at(oldest, 0),
-        )?
-        .close()?;
+        Storage::create_new_file_for_run(&path_string, unattributed_manifest_at(oldest, 0))?
+            .close()?;
         for (run_id, started_at) in [
             (tied_low, u64::MAX - 1),
             (middle, 42),
@@ -33661,16 +33805,17 @@ mod tests {
             first.iter().map(|entry| entry.run_id).collect::<Vec<_>>(),
             vec![tied_high, tied_low]
         );
-        assert!(first.iter().all(|entry| entry.started_at_unix_ms == u64::MAX - 1));
+        assert!(
+            first
+                .iter()
+                .all(|entry| entry.started_at_unix_ms == u64::MAX - 1)
+        );
         let boundary = first.last().expect("two tied runs");
         let before = (boundary.started_at_unix_ms, boundary.run_id);
 
         // Register another run between requests and leave its writer open. Catalog
         // metadata may be observed without claiming finished-run or durable evidence.
-        let latest = Storage::append_run(
-            &path_string,
-            unattributed_manifest_at(newest, u64::MAX),
-        )?;
+        let latest = Storage::append_run(&path_string, unattributed_manifest_at(newest, u64::MAX))?;
         assert_eq!(
             StorageReader::catalog_page_after(&path_string, None, 1)?[0].run_id,
             newest
@@ -33691,7 +33836,10 @@ mod tests {
             .is_empty()
         );
         latest.close()?;
-        assert_eq!(StorageReader::catalog_page_after(&path_string, None, 8)?.len(), 5);
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 8)?.len(),
+            5
+        );
         Ok(())
     }
 
@@ -33701,13 +33849,12 @@ mod tests {
         let missing = temp_db_path("storage-keyset-missing");
         let missing_string = missing.to_string_lossy().to_string();
         assert!(StorageReader::catalog_page_after(&missing_string, None, 1).is_err());
-        assert!(!missing.exists(), "catalog discovery must never create a database");
+        assert!(
+            !missing.exists(),
+            "catalog discovery must never create a database"
+        );
         assert!(matches!(
-            StorageReader::catalog_page_after(
-                &missing_string,
-                None,
-                MAX_STORAGE_QUERY_PAGE + 1,
-            ),
+            StorageReader::catalog_page_after(&missing_string, None, MAX_STORAGE_QUERY_PAGE + 1,),
             Err(StorageError::InvalidData {
                 context: "run_catalog.limit",
                 ..
@@ -33717,20 +33864,19 @@ mod tests {
         let invalid = temp_db_path("storage-keyset-invalid");
         fs::write(&invalid, b"not a ScriptBots database")?;
         let before = fs::read(&invalid)?;
-        assert!(
-            StorageReader::catalog_page_after(&invalid.to_string_lossy(), None, 1).is_err()
+        assert!(StorageReader::catalog_page_after(&invalid.to_string_lossy(), None, 1).is_err());
+        assert_eq!(
+            fs::read(&invalid)?,
+            before,
+            "refused input must stay unchanged"
         );
-        assert_eq!(fs::read(&invalid)?, before, "refused input must stay unchanged");
 
         let path = temp_db_path("storage-keyset-validated-page");
         let path_string = path.to_string_lossy().to_string();
         let older = RunId::new(0x601);
         let newer = RunId::new(0x602);
-        Storage::create_new_file_for_run(
-            &path_string,
-            unattributed_manifest_at(older, 601),
-        )?
-        .close()?;
+        Storage::create_new_file_for_run(&path_string, unattributed_manifest_at(older, 601))?
+            .close()?;
         Storage::append_run(&path_string, unattributed_manifest_at(newer, 602))?.close()?;
         let connection = Connection::open_existing(&path_string)?;
         connection.execute_with_params(
@@ -35173,6 +35319,281 @@ mod tests {
             visits, 0,
             "an invalid tick must not vanish outside a range predicate"
         );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recent_tick_pages_preserve_island_run_and_actual_window_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-scoped-tick-pages");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(601);
+        let other_run = RunId::new(602);
+        let mut storage =
+            Storage::create_new_file_for_run(&path_string, RunManifestRecord::unattributed(run))?;
+        for (tick, energy) in [(1, 10.0), (5, 20.0), (9, 30.0)] {
+            let zero = sample_batch(tick, energy);
+            let seven = sample_batch(tick, energy + 100.0);
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.persist_for_island(&sample_batch(12, 300.0), IslandId(u32::MAX))?;
+        storage.persist(&sample_batch(20, 40.0))?;
+        storage.close()?;
+        let mut other =
+            Storage::append_run(&path_string, RunManifestRecord::unattributed(other_run))?;
+        other.persist_for_island(&sample_batch(9, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, run)?;
+        let page = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(page.run_id, run);
+        assert_eq!(page.island_id, IslandId(7));
+        assert_eq!(page.row_limit, 2);
+        assert!(page.truncated);
+        assert_eq!(
+            page.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [5, 9]
+        );
+        assert_eq!(
+            page.ticks
+                .iter()
+                .map(|row| row.total_energy)
+                .collect::<Vec<_>>(),
+            [120.0, 130.0]
+        );
+        assert!(!reader.recent_tick_page(3, Some(IslandId(7)))?.truncated);
+        assert!(!reader.recent_tick_page(4, Some(IslandId(7)))?.truncated);
+        let zero = reader.recent_tick_page(1, Some(IslandId(0)))?;
+        assert_eq!(zero.ticks[0].tick, 20);
+        assert_eq!(zero.ticks[0].total_energy, 40.0);
+        assert!(zero.truncated);
+        let maximum = reader.recent_tick_page(1, Some(IslandId(u32::MAX)))?;
+        assert_eq!(maximum.island_id, IslandId(u32::MAX));
+        assert_eq!(maximum.ticks[0].tick, 12);
+        assert!(!maximum.truncated);
+        assert_invalid_data_context(reader.recent_ticks(1), "recent_ticks.island_scope");
+        assert_invalid_data_context(
+            reader.island_ledger_summary(None),
+            "island_ledger.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(8))),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.island_ledger_summary(Some(IslandId(8))),
+            "island_ledger.island_scope",
+        );
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                reader.recent_tick_page(limit, Some(IslandId(7))),
+                "recent_ticks.limit",
+            );
+        }
+        assert!(reader.recent_ticks(0)?.is_empty());
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, other_run)?;
+        let page = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(page.run_id, other_run);
+        assert_eq!(page.ticks.len(), 1);
+        assert_eq!(page.ticks[0].total_energy, 900.0);
+        assert!(!page.truncated);
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(0))),
+            "recent_ticks.island_scope",
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_lifecycle_totals_separate_births_arrivals_deaths_and_migrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_core::rng_domains::OrganismId;
+        use scriptbots_runtime::{AppliedMigration, migrator::EmigrantSelectionRule};
+
+        let path = temp_db_path("storage-island-lifecycle");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        let mut zero = sample_batch(1, 10.0);
+        zero.births = vec![
+            sample_birth(1, 1, BirthOrigin::Born),
+            sample_birth(0, 2, BirthOrigin::Seeded),
+            sample_birth(1, 3, BirthOrigin::Injected),
+        ];
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(1, 100.0);
+        seven.births = vec![
+            sample_birth(1, 1, BirthOrigin::Born),
+            sample_birth(1, 2, BirthOrigin::Born),
+            sample_birth(1, 3, BirthOrigin::Injected),
+        ];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+
+        let mut zero = sample_batch(9, 20.0);
+        zero.births.push(sample_birth(9, 4, BirthOrigin::Injected));
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(9, 200.0);
+        seven.births.push(sample_birth(9, 4, BirthOrigin::Injected));
+        seven.births.push(sample_birth(9, 5, BirthOrigin::Injected));
+        seven
+            .deaths
+            .push(sample_death(9, 1, DeathCause::Starvation));
+        synchronize_lifecycle_counts(&mut seven);
+        let moves = [
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(3),
+                },
+                to: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(4),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 0,
+                key_value: 1.0,
+            },
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(2),
+                },
+                to: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(4),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 0,
+                key_value: 1.0,
+            },
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(3),
+                },
+                to: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(5),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 1,
+                key_value: 1.0,
+            },
+        ];
+        storage.persist_barrier_with_migrations(
+            &[(IslandId(0), &zero), (IslandId(7), &seven)],
+            &moves,
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        for (island, births, deaths, incoming, outgoing) in [(0, 1, 0, 1, 2), (7, 2, 1, 2, 1)] {
+            let summary = reader.island_ledger_summary(Some(IslandId(island)))?;
+            assert_eq!(
+                summary,
+                IslandLedgerSummary {
+                    run_id: run,
+                    island_id: IslandId(island),
+                    tick_count: 2,
+                    birth_records: births,
+                    death_records: deaths,
+                    immigration_records: incoming,
+                    emigration_records: outgoing,
+                }
+            );
+            let page = reader.recent_tick_page(1, Some(IslandId(island)))?;
+            assert!(page.truncated);
+            assert_eq!(page.ticks.len(), 1);
+            assert_eq!(page.ticks[0].tick, 9);
+        }
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn tick_pages_distinguish_configured_empty_islands_from_unknown_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-empty-island-ticks");
+        let path_string = path.to_string_lossy().to_string();
+        let storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        // Scope discovery needs only the retained island key. Configuration reconstruction
+        // is a separate contract and is deliberately not exercised by this empty-page fixture.
+        storage.connection()?.execute_with_params(
+            "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+             VALUES (?1, ?2, 'known empty island', X'0000000000000000', '{}')",
+            &[sqlite_run_id(run), i64::from(u32::MAX).into()],
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        let page = reader.recent_tick_page(1, Some(IslandId(u32::MAX)))?;
+        assert_eq!(page.run_id, run);
+        assert_eq!(page.island_id, IslandId(u32::MAX));
+        assert!(page.ticks.is_empty());
+        assert!(!page.truncated);
+        assert_eq!(
+            reader.island_ledger_summary(Some(IslandId(u32::MAX)))?,
+            IslandLedgerSummary {
+                run_id: run,
+                island_id: IslandId(u32::MAX),
+                tick_count: 0,
+                birth_records: 0,
+                death_records: 0,
+                immigration_records: 0,
+                emigration_records: 0,
+            }
+        );
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(0))),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.island_ledger_summary(Some(IslandId(0))),
+            "island_ledger.island_scope",
+        );
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn tick_pages_refuse_nonfinite_values_in_rows_and_lookahead_without_leaking_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-tick-page-nonfinite");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.persist(&sample_batch(2, 20.0))?;
+        storage.close()?;
+        for column in ["total_energy", "average_energy", "average_health"] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                &format!("UPDATE tick_summaries SET {column} = ?1 WHERE tick = 1"),
+                &[f64::INFINITY.into()],
+            )?;
+            connection.close()?;
+            let reader = StorageReader::open_finished(&path_string)?;
+            for limit in [1, 2] {
+                let error = reader.recent_tick_page(limit, None).unwrap_err();
+                assert!(matches!(error, StorageError::InvalidData { context, .. }
+                    if context == format!("tick_summaries.{column}")));
+                assert!(!reader.connection()?.in_transaction());
+            }
+            reader.close()?;
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute(&format!(
+                "UPDATE tick_summaries SET {column} = 1.0 WHERE tick = 1"
+            ))?;
+            connection.close()?;
+        }
+        let reader = StorageReader::open_finished(&path_string)?;
+        assert_eq!(reader.recent_tick_page(2, None)?.ticks.len(), 2);
         reader.close()?;
         Ok(())
     }

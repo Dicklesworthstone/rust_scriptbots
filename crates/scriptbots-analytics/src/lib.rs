@@ -131,6 +131,12 @@ pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 3;
 /// overlap across islands, so v1's unscoped rows cannot identify these events.
 pub const REPLAY_TIMELINE_SCHEMA_VERSION: u32 = 2;
 
+/// Island-scoped run summary with explicit recent-window provenance and migration counts.
+///
+/// V2 identifies the scientific population, distinguishes complete lifecycle totals from
+/// recent trajectory observations, and labels persistence watermarks as whole-run state.
+pub const RUN_SUMMARY_SCHEMA_VERSION: u32 = 2;
+
 /// Narrative reconstruction with authenticated tick-boundary policy transitions.
 ///
 /// V2 adds the effective policy-change count and final policy. Reconstruction
@@ -1727,9 +1733,9 @@ fn log_report_stage(stage: &'static str, started: &Instant, rows: usize) {
 /// needs nothing beyond the native estimators.
 struct MetricSummary;
 
-/// Exact scientific population and observed row window behind a scalar metric report.
+/// Exact scientific population and observed row window behind a scalar report.
 #[derive(Debug, Serialize)]
-struct MetricSource {
+struct ScientificSource {
     run_id: RunId,
     island_id: u32,
     explicit_island_selection: bool,
@@ -1740,11 +1746,8 @@ struct MetricSource {
     truncated: bool,
 }
 
-fn report_metric_page(
-    cx: &ReaderCtx,
-    params: &ReportParams,
-) -> Result<(Vec<PersistedMetric>, MetricSource), AnalyticsError> {
-    let island = params
+fn report_island_selection(params: &ReportParams) -> Result<Option<IslandId>, AnalyticsError> {
+    params
         .get("island_id")
         .map(|raw| {
             if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1760,9 +1763,18 @@ fn report_metric_page(
                     reason: error.to_string(),
                 })
         })
-        .transpose()?;
-    let page = cx.reader.recent_metric_page(METRIC_SUMMARY_ROW_LIMIT, island)?;
-    let source = MetricSource {
+        .transpose()
+}
+
+fn report_metric_page(
+    cx: &ReaderCtx,
+    params: &ReportParams,
+) -> Result<(Vec<PersistedMetric>, ScientificSource), AnalyticsError> {
+    let island = report_island_selection(params)?;
+    let page = cx
+        .reader
+        .recent_metric_page(METRIC_SUMMARY_ROW_LIMIT, island)?;
+    let source = ScientificSource {
         run_id: page.run_id,
         island_id: page.island_id.0,
         explicit_island_selection: island.is_some(),
@@ -1775,7 +1787,7 @@ fn report_metric_page(
     Ok((page.readings, source))
 }
 
-fn render_metric_source(md: &mut String, source: &MetricSource) {
+fn render_metric_source(md: &mut String, source: &ScientificSource) {
     let selection = if source.explicit_island_selection {
         "explicitly selected"
     } else {
@@ -1799,7 +1811,7 @@ fn render_metric_source(md: &mut String, source: &MetricSource) {
 
 #[derive(Debug, Serialize)]
 struct MetricSummaryMachine {
-    source: MetricSource,
+    source: ScientificSource,
     metrics: Vec<MetricSummaryRow>,
 }
 
@@ -1938,7 +1950,7 @@ struct MetricChangepoints;
 
 #[derive(Debug, Serialize)]
 struct ChangepointsMachine {
-    source: MetricSource,
+    source: ScientificSource,
     /// Analysis window (recorded samples on each side of the selected shift).
     window: usize,
     /// Nominal Benjamini-Hochberg threshold across the selected metrics.
@@ -3147,7 +3159,7 @@ struct MetricDistribution;
 
 #[derive(Debug, Serialize)]
 struct MetricDistributionMachine {
-    source: MetricSource,
+    source: ScientificSource,
     /// Significance level for the normality verdict.
     alpha: f64,
     /// True when the bounded metric read hit its cap.
@@ -3445,14 +3457,17 @@ impl Report for PhenotypeInteractions {
     }
 }
 
-/// `run-summary`: lifecycle totals and bounded recent population trajectory statistics.
+/// `run-summary`: island lifecycle totals and bounded recent population trajectory statistics.
 struct RunSummary;
 
 #[derive(Debug, Serialize)]
 struct RunSummaryMachine {
+    source: ScientificSource,
     tick_count: u64,
     birth_records: u64,
     death_records: u64,
+    immigration_records: u64,
+    emigration_records: u64,
     population_first: Option<usize>,
     population_last: Option<usize>,
     population_min: Option<usize>,
@@ -3465,6 +3480,7 @@ struct RunSummaryMachine {
 
 #[derive(Debug, Serialize)]
 struct WatermarksMachine {
+    scope: &'static str,
     admitted: Option<u64>,
     applied: Option<u64>,
     durable: Option<u64>,
@@ -3476,14 +3492,27 @@ impl Report for RunSummary {
     }
 
     fn description(&self) -> &'static str {
-        "Lifecycle totals, recent bounded population trajectory stats, and persistence watermarks"
+        "Island lifecycle totals, recent bounded population trajectory, and whole-run persistence watermarks"
     }
 
-    fn run(&self, cx: &ReaderCtx, _params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+    fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["island_id"])?;
+        let island = report_island_selection(params)?;
         let read_started = Instant::now();
-        let ledger = cx.reader.run_ledger_summary()?;
-        // StorageReader returns the newest bounded page in chronological order.
-        let ticks = cx.reader.recent_ticks(RUN_SUMMARY_TICK_LIMIT)?;
+        let page = cx.reader.recent_tick_page(RUN_SUMMARY_TICK_LIMIT, island)?;
+        // ReaderCtx holds a finished-run lease across the page and complete ledger reads.
+        let ledger = cx.reader.island_ledger_summary(island)?;
+        let source = ScientificSource {
+            run_id: page.run_id,
+            island_id: page.island_id.0,
+            explicit_island_selection: island.is_some(),
+            row_limit: page.row_limit,
+            row_count: page.ticks.len(),
+            first_tick: page.ticks.first().map(|row| row.tick),
+            last_tick: page.ticks.last().map(|row| row.tick),
+            truncated: page.truncated,
+        };
+        let ticks = page.ticks;
         let watermarks = cx.reader.persistence_watermarks()?;
         log_report_stage("read", &read_started, ticks.len());
 
@@ -3511,9 +3540,12 @@ impl Report for RunSummary {
             population_mean += (observation - population_mean) / count;
         }
         let machine = RunSummaryMachine {
+            source,
             tick_count: ledger.tick_count,
             birth_records: ledger.birth_records,
             death_records: ledger.death_records,
+            immigration_records: ledger.immigration_records,
+            emigration_records: ledger.emigration_records,
             population_first,
             population_last,
             population_min,
@@ -3522,6 +3554,7 @@ impl Report for RunSummary {
             total_energy_first: ticks.first().map(|t| t.total_energy),
             total_energy_last: ticks.last().map(|t| t.total_energy),
             watermarks: WatermarksMachine {
+                scope: "whole_run",
                 admitted: watermarks.admitted.map(PersistenceBatchId::get),
                 applied: watermarks.applied.map(PersistenceBatchId::get),
                 durable: watermarks.durable.map(PersistenceBatchId::get),
@@ -3530,13 +3563,46 @@ impl Report for RunSummary {
 
         let mut md = String::new();
         let _ = writeln!(md, "# Run summary\n");
-        let _ = writeln!(md, "| field | value |");
-        let _ = writeln!(md, "|---|---|");
-        let _ = writeln!(md, "| ticks persisted | {} |", machine.tick_count);
+        let selection = if machine.source.explicit_island_selection {
+            "explicitly selected"
+        } else {
+            "verified island-zero run"
+        };
         let _ = writeln!(
             md,
-            "| births / deaths | {} / {} |",
+            "Run `{}`, island **{}** ({selection}).\n",
+            machine.source.run_id, machine.source.island_id,
+        );
+        let _ = writeln!(
+            md,
+            "Population statistics use the newest {} recorded summaries (limit {}); persisted cadence gaps remain gaps.\n",
+            machine.source.row_count, machine.source.row_limit,
+        );
+        if let (Some(first), Some(last)) = (machine.source.first_tick, machine.source.last_tick) {
+            let _ = writeln!(md, "Observed summary ticks: **{first}–{last}**.\n");
+        }
+        if machine.source.truncated {
+            let _ = writeln!(
+                md,
+                "> Older summary rows were omitted from population statistics.\n"
+            );
+        }
+        let _ = writeln!(
+            md,
+            "Lifecycle counts cover all retained records for this island.\n"
+        );
+        let _ = writeln!(md, "| field | value |");
+        let _ = writeln!(md, "|---|---|");
+        let _ = writeln!(md, "| recorded tick summaries | {} |", machine.tick_count);
+        let _ = writeln!(
+            md,
+            "| biological birth records / death records | {} / {} |",
             machine.birth_records, machine.death_records
+        );
+        let _ = writeln!(
+            md,
+            "| immigration records / emigration records | {} / {} |",
+            machine.immigration_records, machine.emigration_records
         );
         let _ = writeln!(
             md,
@@ -3554,14 +3620,20 @@ impl Report for RunSummary {
             "| total energy first→last | {:?}→{:?} |",
             machine.total_energy_first, machine.total_energy_last
         );
+        let _ = writeln!(
+            md,
+            "\nWhole-run persistence batch watermarks: admitted {:?}, applied {:?}, durable {:?}. These apply to the run, not only the selected island.\n",
+            machine.watermarks.admitted, machine.watermarks.applied, machine.watermarks.durable,
+        );
 
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             ticks.len(),
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = RUN_SUMMARY_SCHEMA_VERSION;
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }

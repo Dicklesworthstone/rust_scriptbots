@@ -13,8 +13,9 @@ use std::process::Command;
 use scriptbots_analytics::{
     AnalyticsError, NARRATIVE_RECONSTRUCT_SCHEMA_VERSION, NARRATIVE_TIMELINE_SCHEMA_VERSION,
     NARRATIVE_VERIFICATION_SCHEMA_VERSION, NarrativeDifferenceKind, NarrativeVerificationError,
-    NarrativeVerificationV1, REPLAY_TIMELINE_SCHEMA_VERSION, REPORT_SCHEMA_VERSION, ReaderCtx,
-    Registry, ReportParams, verify_island_narrative, verify_narrative,
+    NarrativeVerificationV1, REPLAY_TIMELINE_SCHEMA_VERSION, REPORT_SCHEMA_VERSION,
+    RUN_SUMMARY_SCHEMA_VERSION, ReaderCtx, Registry, ReportParams, verify_island_narrative,
+    verify_narrative,
 };
 use scriptbots_core::narrative::{EventKind, EventRecord, NarrativeInputRecordV1, SubjectRef};
 use scriptbots_core::{
@@ -453,7 +454,7 @@ fn run_summary_reports_trajectory_and_ledger() {
         .run("run-summary", &cx, &ReportParams::default())
         .expect("run-summary");
 
-    assert_eq!(out.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(out.schema_version, RUN_SUMMARY_SCHEMA_VERSION);
     assert_eq!(out.report, "run-summary");
     assert_eq!(out.latest_tick, Some(3));
     assert_eq!(out.row_count, 3);
@@ -479,15 +480,27 @@ fn run_summary_reports_trajectory_and_ledger() {
     assert_eq!(
         serialized,
         json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "report": "run-summary",
             "db_path": path,
             "latest_tick": 3,
             "row_count": 3,
             "machine": {
+                "source": {
+                    "run_id": cx.reader.run_id().to_string(),
+                    "island_id": 0,
+                    "explicit_island_selection": false,
+                    "row_limit": 4096,
+                    "row_count": 3,
+                    "first_tick": 1,
+                    "last_tick": 3,
+                    "truncated": false
+                },
                 "tick_count": 3,
                 "birth_records": 0,
                 "death_records": 0,
+                "immigration_records": 0,
+                "emigration_records": 0,
                 "population_first": 10,
                 "population_last": 8,
                 "population_min": 8,
@@ -496,6 +509,7 @@ fn run_summary_reports_trajectory_and_ledger() {
                 "total_energy_first": 100.0,
                 "total_energy_last": 90.0,
                 "watermarks": {
+                    "scope": "whole_run",
                     "admitted": 3,
                     "applied": 3,
                     "durable": 3

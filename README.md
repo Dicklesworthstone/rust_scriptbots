@@ -1667,10 +1667,9 @@ Without an island selector, scalar readers still refuse any nonzero-island
 science in the selected run before applying the row limit. A short recent page
 cannot conceal older foreign-island evidence, and other runs in the same database
 do not affect selection. Scope validation and row retrieval share one deferred
-read transaction, including for a live CSV reader. The scalar `run-summary`
-report and tick CSV export also refuse mixed-island or nonzero-island runs:
-their tick projection has no island dimension and cannot describe those
-populations correctly.
+read transaction, including for a live CSV reader. `run-summary` and tick CSV
+exports also accept an explicit island selector; without it, they continue to
+refuse mixed-island or nonzero-island runs.
 
 Reports analyze the newest 4,096 metric rows, filtered by run and island before
 limiting. `machine.source` and Markdown expose the selected run/island, explicit
@@ -1681,8 +1680,30 @@ tick. The top-level `latest_tick` retains its existing whole-run meaning.
 
 Metrics CSV now has the header `run_id,island_id,tick,name,value`, with scope on
 every data row, and warns when the selected recent-row window omits history.
-`--island-id` is available only for metrics exports; other export kinds refuse it.
-These bounds limit returned rows, not database execution time.
+`--island-id` is available for metrics and tick exports; other export kinds
+refuse it. These bounds limit returned rows, not database execution time.
+
+### Investigate one island's population and lifecycle
+
+`run-summary` accepts the same explicit island selector, and tick CSV now
+retains the selected run and island on every row:
+
+```bash
+sb-analyze runs/islands.sqlite --run-id "$RUN_ID" run run-summary --params island_id=7 --json island-7-population.json
+control_cli export ticks --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --last 512 --out island-7-ticks.csv
+```
+
+The population report separates whole-island retained lifecycle totals from its
+bounded recent population/energy window. Biological births exclude founders and
+spawned arrivals; inbound and outbound migrations are reported separately.
+Persisted tick-summary counts describe rows, not elapsed simulation ticks.
+The source metadata includes the actual selected run/island, observed tick range
+and lookahead-confirmed truncation. Persistence watermarks are explicitly
+labelled as whole-run observations. The report's envelope schema is version 2.
+
+Tick exports include `run_id,island_id` before their existing columns and warn
+when older summaries were omitted. Explicit island zero, known empty islands,
+run isolation and unknown-island refusals follow the same rules as metric pages.
 
 ### Discover recorded runs for narrative investigation
 

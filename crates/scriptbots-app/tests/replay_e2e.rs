@@ -1334,7 +1334,10 @@ fn mock_free_terminal_to_sqlite_export_and_replay_e2e() {
     );
 
     let metric_rows = csv_lines(&metrics_csv).expect("read exported metrics CSV");
-    assert_eq!(metric_rows[0], "run_id,island_id,tick,name,value", "metrics CSV header");
+    assert_eq!(
+        metric_rows[0], "run_id,island_id,tick,name,value",
+        "metrics CSV header"
+    );
     assert!(metric_rows.len() > 1, "metrics CSV must carry rows");
     let mut previous: Option<(u64, String)> = None;
     for row in &metric_rows[1..] {
@@ -1358,15 +1361,17 @@ fn mock_free_terminal_to_sqlite_export_and_replay_e2e() {
     let tick_rows = csv_lines(&ticks_csv).expect("read exported ticks CSV");
     assert_eq!(
         tick_rows[0],
-        "tick,epoch,closed,agent_count,births,deaths,total_energy,average_energy,average_health",
+        "run_id,island_id,tick,epoch,closed,agent_count,births,deaths,total_energy,average_energy,average_health",
         "ticks CSV header"
     );
     assert!(tick_rows.len() > 1, "ticks CSV must carry rows");
     let mut previous_tick: Option<u64> = None;
     for row in &tick_rows[1..] {
         let fields: Vec<&str> = row.split(',').collect();
-        assert_eq!(fields.len(), 9, "ticks CSV row shape: {row}");
-        let tick: u64 = fields[0].parse().expect("ticks tick is an integer");
+        assert_eq!(fields.len(), 11, "ticks CSV row shape: {row}");
+        assert_eq!(fields[0], baseline_run_id, "ticks retain run identity");
+        assert_eq!(fields[1], "0", "ticks retain island identity");
+        let tick: u64 = fields[2].parse().expect("ticks tick is an integer");
         if let Some(prev) = previous_tick {
             assert!(
                 tick > prev,

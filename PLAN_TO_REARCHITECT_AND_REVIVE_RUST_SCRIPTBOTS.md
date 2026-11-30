@@ -2,6 +2,27 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Island population and lifecycle investigation (2026-11-30):**
+[Source implemented — Codex; contributions to `bd-16g.5` and
+`bd-2z0.11.9`; native qualification pending]
+
+`run-summary --params island_id=N` and `control_cli export ticks --island-id N`
+now consume an explicit selected-run/island tick page. Filtering and scope
+validation precede the row cap in one read transaction; lookahead records actual
+truncation. Report schema v2 exposes provenance, observed tick range, biological
+birth/death totals and migration counts, with whole-run persistence watermarks
+labelled separately. Tick CSV retains run/island on each row. Unscoped mixed-island
+reads still refuse instead of combining populations.
+
+Regression source covers overlapping ticks and local agent identities, separate
+runs, known-empty and unknown islands, exact-capacity pages, older hidden foreign
+evidence, lifecycle origins and real report/CSV consumers. The native DSR probe at
+the starting revision stopped before compilation on the uncached pinned rust-xcb.
+After host recovery, genuine DSR formatting and a stable follow-up check passed
+for all six changed Rust files. Native tests, Clippy, UBS and full acceptance
+remain unverified. Original acceptance beads stay open.
+
+
 **Explicit island-scoped metric investigation (2026-11-30):**
 [Source implemented and independently reviewed — Codex; functional contributions
 to `bd-2z0.11.9` and `bd-16g.5`; native qualification pending]
