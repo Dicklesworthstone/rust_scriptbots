@@ -1,4 +1,4 @@
-import { RemoteFrameTracker } from "./remote.js";
+import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog } from "./remote.js";
 
 // Narrative reads consume the same canonical pages as the remote stream. They
 // never submit controls, drive the owner clock, or reconstruct detector prose.
@@ -196,6 +196,89 @@ export function bindNarrativeInvestigation(panel) {
   let client = null, sessionId = null;
   const search = { status: field("search-status"), list: field("search-results") };
   const context = { status: field("context-status"), list: field("context-results") };
+  const catalog = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
+  function renderScope() {
+    const runId = value("run");
+    const observed = catalog.chosen?.run_id === runId;
+    field("run-scope").textContent = runId
+      ? `Search source: stored run ${runId}.${observed ? " Chosen from this server's stored manifests." : " Queries verify this entered ID against the connected database."}`
+      : "A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.";
+  }
+  function renderCatalog() {
+    const select = field("runs-select"), page = catalog.page;
+    if (catalog.renderedPage !== page) {
+      const selected = select.value;
+      select.replaceChildren();
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = page ? (page.runs.length ? "Choose a stored run" : "No stored runs on this page")
+        : "Refresh to find stored runs";
+      select.append(placeholder);
+      for (const run of page?.runs ?? []) {
+        const option = document.createElement("option");
+        option.value = run.run_id;
+        option.textContent = `${run.scenario_id} · ${run.run_id}`;
+        select.append(option);
+      }
+      select.value = page?.runs.some((run) => run.run_id === selected) ? selected : "";
+      catalog.renderedPage = page;
+    }
+    const selected = page?.runs.find((run) => run.run_id === select.value);
+    const ready = client && sessionId !== null && panel.open && !panel.hidden;
+    for (const [id, available] of [
+      ["runs-refresh", true], ["runs-first", catalog.cursor !== null],
+      ["runs-next", page?.next_cursor !== null && page?.next_cursor !== undefined],
+      ["runs-select", !!page?.runs.length], ["runs-use", !!selected],
+    ]) field(id).disabled = !ready || !!catalog.request || !available;
+    let message = page ? `${page.runs.length} stored run${page.runs.length === 1 ? "" : "s"} on this page.`
+      + (page.next_cursor ? " More runs are available." : " No further page was reported.")
+      : "Refresh stored runs to discover their exact IDs.";
+    if (catalog.request) message = catalog.request.generation === catalog.generation
+      ? "Reading stored run manifests…" : "Cancelling the previous catalog read…";
+    else if (catalog.error) message = `Stored runs unavailable: ${catalog.error}.${page ? " Previous page retained; refresh to retry." : ""}`;
+    field("runs-status").textContent = message;
+    if (selected) {
+      const millis = BigInt(selected.started_at_unix_ms);
+      const started = millis <= 8640000000000000n ? new Date(Number(millis)).toISOString()
+        : `${selected.started_at_unix_ms} milliseconds after the Unix epoch`;
+      field("runs-detail").textContent = `Scenario ${selected.scenario_id} v${selected.scenario_version} · started ${started}`
+        + ` · experiment ${selected.experiment_id ?? "unattributed"} · variant ${selected.variant_id ?? "unattributed"}.`
+        + ` Reproducibility ${selected.reproducible_declared ? "declared" : "not declared"} in the stored manifest.`
+        + " This describes the saved manifest; it does not confirm completion, recorded events or replay verification.";
+    } else field("runs-detail").textContent = "";
+    renderScope();
+  }
+  function resetCatalog() {
+    catalog.generation += 1;
+    catalog.request?.abort.abort();
+    catalog.page = null;
+    catalog.cursor = null;
+    catalog.error = null;
+    catalog.chosen = null;
+    // Keep the actual read slot occupied until its promise settles, even if a
+    // closing panel or replacement owner has already invalidated its result.
+    renderCatalog();
+  }
+  async function loadRuns(cursor = null) {
+    if (!client || sessionId === null || !panel.open || panel.hidden || catalog.request) return;
+    const request = { abort: new AbortController(), generation: catalog.generation, client, sessionId };
+    catalog.request = request;
+    catalog.error = null;
+    renderCatalog();
+    try {
+      const result = await request.client.narrativeRuns({
+        sessionId: request.sessionId, cursor, limit: NARRATIVE_RUN_PAGE_SIZE, signal: request.abort.signal,
+      });
+      if (request.generation !== catalog.generation) return;
+      catalog.page = validateNarrativeRunCatalog(result, { cursor, limit: NARRATIVE_RUN_PAGE_SIZE });
+      catalog.cursor = cursor;
+    } catch (error) {
+      if (request.generation === catalog.generation) catalog.error = String(error?.message || error).slice(0, 512);
+    } finally {
+      if (catalog.request === request) catalog.request = null;
+      renderCatalog();
+    }
+  }
   function clear(view) {
     view.request?.abort();
     view.request = null;
@@ -275,9 +358,32 @@ export function bindNarrativeInvestigation(panel) {
     event.preventDefault();
     void run(context, { ...scope(), tick: value("center"), window: value("window") });
   });
-  for (const id of ["query", "run", "island", "from", "to"]) field(id).addEventListener("input", invalidate);
+  for (const id of ["query", "island", "from", "to"]) field(id).addEventListener("input", invalidate);
   for (const id of ["center", "window"]) field(id).addEventListener("input", () => clear(context));
-  panel.addEventListener("toggle", () => { if (!panel.open) invalidate(); });
+  field("run").addEventListener("input", () => {
+    invalidate();
+    catalog.chosen = null;
+    renderScope();
+  });
+  field("runs-select").addEventListener("change", renderCatalog);
+  field("runs-refresh").addEventListener("click", () => { void loadRuns(); });
+  field("runs-first").addEventListener("click", () => { void loadRuns(); });
+  field("runs-next").addEventListener("click", () => {
+    if (catalog.page?.next_cursor) void loadRuns(catalog.page.next_cursor);
+  });
+  field("runs-use").addEventListener("click", () => {
+    if (!client || sessionId === null || !panel.open || panel.hidden || catalog.request) return;
+    const run = catalog.page?.runs.find((run) => run.run_id === field("runs-select").value);
+    if (!run) return;
+    invalidate();
+    field("run").value = run.run_id;
+    catalog.chosen = run;
+    renderScope();
+  });
+  panel.addEventListener("toggle", () => {
+    if (!panel.open) { invalidate(); resetCatalog(); }
+    else renderCatalog();
+  });
   return { setSource(nextClient, nextSession) {
     if (client === nextClient && sessionId === nextSession) return;
     invalidate();
@@ -285,6 +391,7 @@ export function bindNarrativeInvestigation(panel) {
     sessionId = nextSession;
     panel.hidden = !client || sessionId === null;
     field("query-controls").disabled = panel.hidden;
+    resetCatalog();
   } };
 }
 

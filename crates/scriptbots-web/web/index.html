@@ -961,9 +961,21 @@
                     <summary>Search server narratives</summary>
                     <fieldset id="narrative-query-controls" class="controls">
                         <legend>Event source</legend>
+                        <h3>Find a stored run</h3>
+                        <p>Browse runs in this server's narrative database, then explicitly choose one for your search. These records are separate from the live canvas and matched-seed experiment catalog.</p>
+                        <button id="narrative-runs-refresh" type="button">Refresh stored runs</button>
+                        <button id="narrative-runs-first" type="button" disabled>First run page</button>
+                        <button id="narrative-runs-next" type="button" disabled>Next run page</button>
+                        <p id="narrative-runs-status" role="status" aria-live="polite">Refresh stored runs to discover their exact IDs.</p>
+                        <label>Run on this page
+                            <select id="narrative-runs-select" disabled><option value="">Choose a stored run</option></select>
+                        </label>
+                        <p id="narrative-runs-detail"></p>
+                        <button id="narrative-runs-use" type="button" disabled>Use selected run for searches</button>
                         <label>Stored run ID (optional)
                             <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits">
                         </label>
+                        <p id="narrative-run-scope">A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.</p>
                         <label>Island (optional)
                             <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
                         </label>

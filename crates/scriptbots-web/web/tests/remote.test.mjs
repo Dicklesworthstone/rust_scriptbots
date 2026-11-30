@@ -5,7 +5,8 @@ import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, RemoteOwnerHttpError, STEP_BATCH_LIMITS,
   REMOTE_CONTROL_RECOVERY_LIMITS, parseRemoteControlRecovery, consumeRemoteFrame, validateRemoteOwnerStatus,
-  validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault } from "../remote.js";
+  validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault,
+  NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog } from "../remote.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest } from "../experiment-protocol.js";
 import { EnvironmentRaster, environmentDescription } from "../renderers/environment.js";
 
@@ -2239,6 +2240,7 @@ test("owner HTTP requests refuse malformed or overflowing sessions before any fe
       client.tracker.sessionId = invalid;
       await assert.rejects(client.listExperiments({ sessionId: invalid }), /identity/);
       await assert.rejects(client.listCheckpoints({ sessionId: invalid }), /identity/);
+      await assert.rejects(client.narrativeRuns({ sessionId: invalid }), /identity/);
       await assert.rejects(client.interventionStatus(COMMAND, { sessionId: invalid }), /identity/);
       await assert.rejects(client.downloadArtifact("artifact-one", { sessionId: invalid }), /identity/);
     }
@@ -2247,6 +2249,136 @@ test("owner HTTP requests refuse malformed or overflowing sessions before any fe
       await assert.rejects(client.listExperiments({ sessionId, cursor }), /identity/);
     }
     assert.equal(calls, 0, "invalid source or a widened u64 cursor cannot reach HTTP");
+  } finally { globalThis.fetch = original; }
+});
+
+function narrativeCatalogRun(overrides = {}) {
+  return { run_id: "a".repeat(32), manifest_schema_version: 0, experiment_id: null, variant_id: null,
+    scenario_id: "meadow", scenario_version: 0, started_at_unix_ms: "18446744073709551615",
+    reproducible_declared: false, ...overrides };
+}
+
+function narrativeCatalog(runs, next_cursor = null) {
+  return { schema: "scriptbots.narrative-run-catalog.v1", runs, next_cursor };
+}
+
+test("stored-run catalog retains exact manifest provenance and validates keyset order across page boundaries", () => {
+  const run = narrativeCatalogRun();
+  const input = narrativeCatalog([run, { ...run, run_id: "9".repeat(32), experiment_id: "study", variant_id: "control" }],
+    "ffffffffffffffff:" + "9".repeat(32));
+  const page = validateNarrativeRunCatalog(input, { limit: 2 });
+  assert.equal(page.runs[0].started_at_unix_ms, "18446744073709551615");
+  assert.equal(page.runs[0].manifest_schema_version, 0, "unattributed schema-zero manifests remain discoverable");
+  assert.equal(page.runs[0].reproducible_declared, false);
+  assert.equal(page.runs[0].experiment_id, null);
+  assert.equal(page.runs[1].experiment_id, "study");
+  assert.equal(page.runs[1].variant_id, "control");
+  assert.equal(page.next_cursor, input.next_cursor);
+  input.runs[0].scenario_id = "changed";
+  assert.equal(page.runs[0].scenario_id, "meadow");
+  assert.ok(Object.isFrozen(page) && Object.isFrozen(page.runs) && Object.isFrozen(page.runs[0]));
+  const next = narrativeCatalog([
+    narrativeCatalogRun({ run_id: "8".repeat(32) }),
+    narrativeCatalogRun({ run_id: "f".repeat(32), started_at_unix_ms: "9007199254740993" }),
+  ]);
+  assert.equal(validateNarrativeRunCatalog(next, { limit: 2, cursor: page.next_cursor }).runs[1].started_at_unix_ms,
+    "9007199254740993");
+  assert.deepEqual(validateNarrativeRunCatalog(narrativeCatalog([]), { cursor: page.next_cursor }).runs, []);
+});
+
+test("stored-run catalog rejects malformed metadata, duplicated identities, unbounded pages and false continuations", () => {
+  const run = narrativeCatalogRun();
+  for (const patch of [
+    { run_id: "A".repeat(32) }, { run_id: "a".repeat(31) }, { run_id: "0".repeat(32) },
+    { started_at_unix_ms: 42 },
+    { started_at_unix_ms: "01" }, { started_at_unix_ms: "-1" }, { started_at_unix_ms: "18446744073709551616" },
+    { manifest_schema_version: 65536 }, { manifest_schema_version: 1.5 }, { scenario_version: -1 },
+    { scenario_version: "1" }, { scenario_id: "" }, { scenario_id: " \u2003 " },
+    { scenario_id: "line\nbreak" }, { scenario_id: "é".repeat(257) }, { experiment_id: "" },
+    { experiment_id: "x\u0085" }, { variant_id: 7 }, { variant_id: "x".repeat(513) },
+    { reproducible_declared: "true" }, { reproducible_declared: undefined },
+  ]) assert.throws(() => validateNarrativeRunCatalog(narrativeCatalog([{ ...run, ...patch }])));
+
+  for (const invalid of [
+    { ...narrativeCatalog([run]), schema: "unknown" },
+    { ...narrativeCatalog([run]), next_cursor: undefined },
+    narrativeCatalog(Array.from({ length: NARRATIVE_RUN_PAGE_SIZE + 1 }, () => run)),
+    narrativeCatalog([run, { ...run, started_at_unix_ms: "42" }]),
+    narrativeCatalog([{ ...run, run_id: "9".repeat(32) }, run]),
+    narrativeCatalog([{ ...run, started_at_unix_ms: "42" }, { ...run, run_id: "9".repeat(32) }]),
+    narrativeCatalog([run], "FFFFFFFFFFFFFFFF:" + run.run_id),
+    narrativeCatalog([run], "ffffffffffffffff:" + run.run_id),
+    narrativeCatalog([], "ffffffffffffffff:" + run.run_id),
+  ]) assert.throws(() => validateNarrativeRunCatalog(invalid));
+  assert.throws(() => validateNarrativeRunCatalog(narrativeCatalog([run]), {
+    cursor: "ffffffffffffffff:" + run.run_id,
+  }), /order|cursor/);
+  assert.throws(() => validateNarrativeRunCatalog(narrativeCatalog([run]), {
+    cursor: "ffffffffffffffff:" + "9".repeat(32),
+  }), /order|cursor/);
+  assert.throws(() => validateNarrativeRunCatalog(narrativeCatalog([run], "ffffffffffffffff:" + "9".repeat(32)),
+    { limit: 1 }), /continuation/);
+  assert.equal(validateNarrativeRunCatalog(narrativeCatalog([
+    { ...run, scenario_id: "é".repeat(256), experiment_id: "x".repeat(512) },
+  ])).runs.length, 1, "bounds are inclusive and measured in UTF-8 bytes");
+});
+
+test("stored-run catalog transport binds the owner and proxy prefix, and rejects invalid input before HTTP", async () => {
+  const original = globalThis.fetch, calls = [];
+  const { client, sessionId } = experimentTransport();
+  const cursor = "ffffffffffffffff:" + "b".repeat(32);
+  let reply = narrativeCatalog([narrativeCatalogRun()]);
+  globalThis.fetch = async (url, options) => { calls.push([new URL(url), options]); return Response.json(reply); };
+  try {
+    assert.equal((await client.narrativeRuns({ sessionId, cursor })).runs[0].run_id, "a".repeat(32));
+    const [url, options] = calls[0];
+    assert.equal(url.pathname, "/prefix/api/narrative/runs");
+    assert.deepEqual(Object.fromEntries(url.searchParams), { limit: "16", cursor });
+    assert.equal(options.headers["X-ScriptBots-Session"], sessionId);
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.method, "GET");
+    await client.narrativeRuns({ sessionId, limit: 32 });
+    assert.deepEqual(Object.fromEntries(calls[1][0].searchParams), { limit: "32" });
+    const count = calls.length;
+    for (const patch of [{ sessionId: "7" }, { limit: 0 }, { limit: 33 }, { limit: 1.5 }, { limit: "16" },
+      { cursor: "" }, { cursor: "0" }, { cursor: "f".repeat(17) + ":" + "b".repeat(32) },
+      { cursor: "ffffffffffffffff:" + "0".repeat(32) },
+      { cursor: "FFFFFFFFFFFFFFFF:" + "b".repeat(32) }, { cursor: "ffffffffffffffff:" + "B".repeat(32) }]) {
+      await assert.rejects(client.narrativeRuns({ sessionId, ...patch }));
+    }
+    assert.equal(calls.length, count);
+    reply = narrativeCatalog([narrativeCatalogRun({ started_at_unix_ms: 9007199254740992 })]);
+    await assert.rejects(client.narrativeRuns({ sessionId }), /identity/);
+    reply = narrativeCatalog([narrativeCatalogRun()], "ffffffffffffffff:" + "a".repeat(32));
+    await assert.rejects(client.narrativeRuns({ sessionId }), /continuation/);
+    globalThis.fetch = async () => { client.generation += 1; return Response.json(narrativeCatalog([])); };
+    await assert.rejects(client.narrativeRuns({ sessionId }), /connection changed/);
+    globalThis.fetch = async () => { client.tracker.sessionId = "2"; return Response.json(narrativeCatalog([])); };
+    await assert.rejects(client.narrativeRuns({ sessionId }), /connection changed/);
+  } finally { globalThis.fetch = original; }
+});
+
+test("stored-run catalog refuses actual and advertised byte overflow and preserves storage refusals", async () => {
+  const original = globalThis.fetch;
+  const { client, sessionId } = experimentTransport();
+  let cancelled = 0;
+  try {
+    for (const advertised of [false, true]) {
+      globalThis.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(65537)); },
+        cancel() { cancelled += 1; },
+      }), advertised ? { headers: { "content-length": "65537" } } : {});
+      await assert.rejects(client.narrativeRuns({ sessionId }), /bound/);
+    }
+    assert.equal(cancelled, 2);
+    globalThis.fetch = async () => Response.json({ message: "storage unavailable for run catalog" }, { status: 503 });
+    await assert.rejects(client.narrativeRuns({ sessionId }), (error) => {
+      assert.ok(error instanceof RemoteOwnerHttpError);
+      assert.equal(error.status, 503);
+      assert.match(error.message, /storage unavailable/);
+      return true;
+    });
   } finally { globalThis.fetch = original; }
 });
 

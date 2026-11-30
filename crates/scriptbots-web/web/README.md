@@ -245,6 +245,25 @@ from another owner cannot settle or recover the retained request.
   browser then requests replay from that exact checkpoint. If the host has no suitable
   checkpoint or cannot verify the intervening history, the previous view stays visible.
   **Return to live** switches back to the current world.
+- **Search recorded narratives (remote)**: open **Search server narratives** and
+  choose **Refresh stored runs** to discover runs in the server's narrative
+  database. Pages show up to 16 manifests in descending start-time/run-ID order;
+  **Next run page** follows the returned cursor and **First run page** starts
+  again. Choose a candidate to inspect its scenario, start time and optional
+  experiment/variant attribution, then explicitly select **Use selected run for
+  searches**. Loading pages and choosing a candidate leave the active run field
+  unchanged; applying a run clears old query results without submitting a search
+  or changing the live world. The existing manual run-ID field remains available.
+  A blank ID uses the server's default source, which refuses an ambiguous
+  multi-run database. Catalog reads require accessible stored manifests and do
+  not substitute the live timeline when storage is unavailable. Manifest
+  metadata does not establish that a run completed, recorded events, or passed
+  durability or reproducibility qualification.
+  Search by text, optional island and exact tick range, then use **Show context**
+  on a match to read its chronological event window. Results keep the queried
+  run and island even if a newer live frame arrives. Closing the panel or
+  changing the connected source cancels pending reads and rejects late results.
+  Reads and run selection never replay, advance, or replace the live owner.
 - **Local paired study**: Pause a local world and choose an action in the
   scientific intervention toolbox. **Run local comparison** restores two copies
   of the same complete continuation and advances both copies by the chosen

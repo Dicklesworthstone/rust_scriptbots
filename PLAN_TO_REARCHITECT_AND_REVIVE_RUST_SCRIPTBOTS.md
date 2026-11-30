@@ -2,6 +2,41 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Discoverable recorded-run investigation and isolated metric summaries (2026-11-29):**
+[Source implemented and independently reviewed; execution qualification pending —
+Codex; functional contributions to `bd-urtp`, `bd-2z0.12.2` and `bd-2z0.11.9`]
+
+Recorded runs can be discovered through the shared catalog service, REST
+`GET /api/narrative/runs`, MCP `narrative_runs`, and local or remote
+`control_cli narrative runs`. Validated manifest metadata retains exact run
+identity and full-width launch time. Descending keyset pagination handles tied
+launch times and newly appended runs, with a default of 16 entries, maximum of
+32 and complete-response ceiling of 64 KiB. Explicit deferred read transactions
+keep each metadata page internally consistent. These result bounds do not promise
+an engine execution deadline, and catalog presence does not establish completed,
+durable or reproducible science.
+
+The remote browser narrative panel adds refresh and page controls, inspectable
+manifest details and explicit use of a selected run. Discovery never silently
+changes the current search scope. Source changes and panel closure fence late
+results while the actual outstanding request retains its occupied slot. Both
+browser and CLI reject malformed identities, timestamps, ordering and continuation
+metadata before presenting a successful page.
+
+Scalar recent-metric readers now refuse nonzero-island scientific evidence for
+the selected run before applying their row limit. This prevents `metric-summary`
+from pooling separate islands or hiding an older island behind a short recent
+page, while keeping other stored runs isolated.
+
+Regression source covers storage keyset behavior, live-writer coexistence,
+manifest corruption and file refusal; shared-service, REST, MCP and actual local
+and remote CLI page parity; malformed transport inputs and responses; browser
+explicit selection and stale-response handling; and a real two-island metric
+barrier plus hidden older-island and other-run cases. Native compilation, tests,
+formatting, Clippy, UBS and browser execution remain unverified after the shared
+execution host exhausted disk space and repeatedly disconnected. No runtime,
+scientific or parent-bead acceptance closure is claimed.
+
 **Island-aware narrative investigation (2026-11-29):**
 [Source implemented and independently reviewed; native acceptance pending — Codex;
 functional contribution to `bd-16g.5`]

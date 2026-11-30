@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { NarrativeController, NARRATIVE_ROW_LIMIT, bindNarrativeInvestigation, renderNarrative, validateNarrativePage } from "../narrative.js";
+import { NARRATIVE_RUN_PAGE_SIZE } from "../remote.js";
 
 const SESSION = "340282366920938463463374607431768211450";
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -242,7 +243,8 @@ function investigationHarness() {
     ownerDocument: { createElement: element }, querySelector: (selector) => field(selector.slice(11)) });
   const calls = [];
   const request = (kind, args) => new Promise((resolve, reject) => calls.push({ kind, args, resolve, reject }));
-  const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args) };
+  const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args),
+    narrativeRuns: (args) => request("runs", args) };
   const investigation = bindNarrativeInvestigation(view);
   investigation.setSource(client, SESSION);
   return { view, client, investigation, field, calls };
@@ -250,6 +252,165 @@ function investigationHarness() {
 
 const historicalHit = { tick: "9007199254740993", island_id: 7, kind: "extinction",
   metric: "population", severity: 1, score: -0.2, human_text: "<b>Original detector text</b>" };
+
+function storedRun(index = 0, changes = {}) {
+  return { run_id: BigInt(500 - index).toString(16).padStart(32, "0"), manifest_schema_version: 0,
+    scenario_id: "<b>meadow</b>", scenario_version: 0, experiment_id: null, variant_id: null,
+    started_at_unix_ms: "18446744073709551615", reproducible_declared: false, ...changes };
+}
+
+function storedRunPage(runs, more = false) {
+  const last = runs.at(-1);
+  return { schema: "scriptbots.narrative-run-catalog.v1", runs, next_cursor: more
+    ? BigInt(last.started_at_unix_ms).toString(16).padStart(16, "0") + ":" + last.run_id : null };
+}
+
+test("run discovery leaves the query unchanged until the user explicitly applies a catalog selection", async () => {
+  const { field, calls } = investigationHarness();
+  assert.equal(calls.length, 0, "connecting does not automatically query the database");
+  field("run").value = "f".repeat(32);
+  field("island").value = "7";
+  field("query").value = "extinction";
+  field("search-form").fire("submit");
+  calls[0].resolve([historicalHit]);
+  await flush();
+  const previous = field("search-results").children[0];
+  field("runs-refresh").fire("click");
+  field("runs-refresh").fire("click");
+  assert.equal(calls.length, 2, "one actual catalog read at a time");
+  assert.equal(calls[1].kind, "runs");
+  assert.equal(calls[1].args.sessionId, SESSION);
+  assert.equal(calls[1].args.cursor, null);
+  assert.equal(calls[1].args.limit, NARRATIVE_RUN_PAGE_SIZE);
+  assert.equal(field("run").value, "f".repeat(32));
+  assert.equal(field("search-results").children[0], previous);
+  const runs = Array.from({ length: NARRATIVE_RUN_PAGE_SIZE }, (_, index) => storedRun(index));
+  calls[1].resolve(storedRunPage(runs, true));
+  await flush();
+  assert.equal(field("runs-select").value, "", "a catalog never silently chooses its first run");
+  assert.equal(field("runs-use").disabled, true);
+  assert.equal(field("runs-next").disabled, false);
+  field("runs-select").value = runs[0].run_id;
+  field("runs-select").fire("change");
+  assert.match(field("runs-detail").textContent, /<b>meadow<\/b>/);
+  assert.match(field("runs-detail").textContent, /18446744073709551615/);
+  assert.match(field("runs-detail").textContent, /Reproducibility not declared/);
+  assert.match(field("runs-detail").textContent, /does not confirm completion, recorded events/);
+  assert.equal(field("run").value, "f".repeat(32), "choosing a candidate still requires Apply");
+  assert.equal(field("search-results").children[0], previous);
+  field("runs-use").fire("click");
+  assert.equal(field("run").value, runs[0].run_id);
+  assert.equal(field("island").value, "7");
+  assert.equal(field("search-results").children.length, 0);
+  assert.equal(calls.length, 2, "applying scope does not search, replay, mutate or select the live owner");
+  assert.match(field("run-scope").textContent, /Chosen from this server/);
+  field("search-form").fire("submit");
+  assert.equal(calls[2].args.runId, runs[0].run_id);
+  assert.equal(calls[2].args.islandId, "7");
+  calls[2].resolve([]);
+  await flush();
+});
+
+test("run catalog pages stay bounded and never replace an already chosen search scope", async () => {
+  const { field, calls } = investigationHarness();
+  const first = storedRunPage(Array.from({ length: NARRATIVE_RUN_PAGE_SIZE }, (_, index) => storedRun(index)), true);
+  field("runs-refresh").fire("click");
+  calls[0].resolve(first);
+  await flush();
+  field("runs-select").value = first.runs[0].run_id;
+  field("runs-select").fire("change");
+  field("runs-use").fire("click");
+  field("runs-next").fire("click");
+  assert.equal(calls[1].args.cursor, first.next_cursor);
+  const final = storedRunPage([storedRun(20, { started_at_unix_ms: "9007199254740993" })]);
+  calls[1].resolve(final);
+  await flush();
+  assert.equal(field("runs-select").children.length, 2, "only this page and its placeholder are retained");
+  assert.equal(field("runs-select").value, "");
+  assert.equal(field("runs-next").disabled, true);
+  assert.equal(field("runs-first").disabled, false);
+  assert.equal(field("run").value, first.runs[0].run_id);
+  field("runs-next").fire("click");
+  assert.equal(calls.length, 2, "a terminal page cannot invent a next cursor");
+  field("runs-first").fire("click");
+  assert.equal(calls[2].args.cursor, null);
+  calls[2].resolve(first);
+  await flush();
+  assert.equal(field("runs-select").children.length, NARRATIVE_RUN_PAGE_SIZE + 1);
+  assert.equal(field("run").value, first.runs[0].run_id);
+  assert.equal(field("runs-first").disabled, true);
+});
+
+test("catalog owner replacement and panel closure abort reads, retain the actual slot and discard late outcomes", async () => {
+  const { view, investigation, field, client, calls } = investigationHarness();
+  field("runs-refresh").fire("click");
+  investigation.setSource(null, null);
+  assert.equal(calls[0].args.signal.aborted, true);
+  investigation.setSource(client, "42");
+  field("runs-refresh").fire("click");
+  assert.equal(calls.length, 1, "cancelled work retains its slot until it actually settles");
+  calls[0].resolve(storedRunPage([storedRun()]));
+  await flush();
+  assert.equal(field("runs-select").children.length, 1);
+  assert.equal(field("runs-use").disabled, true);
+  field("runs-refresh").fire("click");
+  assert.equal(calls[1].args.sessionId, "42");
+  view.open = false;
+  view.fire("toggle");
+  assert.equal(calls[1].args.signal.aborted, true);
+  view.open = true;
+  view.fire("toggle");
+  field("runs-refresh").fire("click");
+  assert.equal(calls.length, 2);
+  calls[1].reject(new Error("old server unavailable"));
+  await flush();
+  assert.doesNotMatch(field("runs-status").textContent, /old server/);
+  assert.equal(field("runs-select").children.length, 1);
+  field("runs-refresh").fire("click");
+  calls[2].resolve(storedRunPage([storedRun(3)]));
+  await flush();
+  assert.equal(field("runs-select").children.length, 2);
+  assert.equal(field("runs-select").children[1].value, storedRun(3).run_id);
+});
+
+test("corrupt catalog pages cannot overwrite reviewed metadata or a manually entered run", async () => {
+  const { investigation, field, client, calls } = investigationHarness();
+  field("runs-refresh").fire("click");
+  calls[0].resolve(storedRunPage([storedRun()]));
+  await flush();
+  field("runs-select").value = storedRun().run_id;
+  field("runs-select").fire("change");
+  field("runs-use").fire("click");
+  const manual = "b".repeat(32);
+  field("run").value = manual;
+  field("run").fire("input");
+  assert.doesNotMatch(field("run-scope").textContent, /Chosen from/);
+  field("runs-refresh").fire("click");
+  calls[1].resolve(storedRunPage([storedRun(2)], true));
+  await flush();
+  assert.match(field("runs-status").textContent, /unavailable.*Previous page retained/);
+  assert.equal(field("runs-select").children[1].value, storedRun().run_id);
+  assert.equal(field("run").value, manual);
+  field("runs-refresh").fire("click");
+  calls[2].resolve(storedRunPage(Array.from({ length: NARRATIVE_RUN_PAGE_SIZE + 1 }, (_, index) => storedRun(index))));
+  await flush();
+  assert.match(field("runs-status").textContent, /unavailable/);
+  assert.equal(field("runs-select").children.length, 2);
+  field("runs-select").value = "c".repeat(32);
+  field("runs-select").fire("change");
+  field("runs-use").fire("click");
+  assert.equal(field("run").value, manual, "an unlisted candidate cannot change the search scope");
+  investigation.setSource(client, "42");
+  assert.equal(field("run").value, manual, "changing source never silently falls back to an unscoped search");
+  assert.equal(field("runs-select").children.length, 1);
+  assert.match(field("run-scope").textContent, /entered ID/);
+  field("runs-refresh").fire("click");
+  calls[3].resolve(storedRunPage([]));
+  await flush();
+  assert.match(field("runs-status").textContent, /0 stored runs/);
+  assert.equal(field("runs-use").disabled, true);
+  assert.equal(field("run").value, manual);
+});
 
 test("server search keeps the recorded scope and exact tick when opening chronological context", async () => {
   const { view, field, calls } = investigationHarness();

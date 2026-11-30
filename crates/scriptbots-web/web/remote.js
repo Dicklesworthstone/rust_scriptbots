@@ -179,6 +179,67 @@ function labIdentifier(value) {
   return value;
 }
 
+export const NARRATIVE_RUN_PAGE_SIZE = 16;
+const MAX_NARRATIVE_RUN_PAGE_SIZE = 32;
+const MAX_NARRATIVE_RUN_CATALOG_BYTES = 64 * 1024;
+
+function narrativeRunCursor(value) {
+  if (typeof value !== "string" || !/^[0-9a-f]{16}:[0-9a-f]{32}$/.test(value)
+      || value.endsWith(":" + "0".repeat(32))) {
+    throw new Error("Invalid stored-run catalog cursor");
+  }
+  return value;
+}
+
+function narrativeRunPageSize(limit) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_RUN_PAGE_SIZE) {
+    throw new Error("Invalid bounded stored-run catalog page size");
+  }
+}
+
+function narrativeRunKey(run) {
+  return decimal(run.started_at_unix_ms).toString(16).padStart(16, "0") + ":" + run.run_id;
+}
+
+/** A catalog names stored manifests, not completed runs or available event history. */
+export function validateNarrativeRunCatalog(value, { cursor = null, limit = NARRATIVE_RUN_PAGE_SIZE } = {}) {
+  narrativeRunPageSize(limit);
+  if (cursor !== null) narrativeRunCursor(cursor);
+  if (value?.schema !== "scriptbots.narrative-run-catalog.v1"
+      || !Array.isArray(value.runs) || value.runs.length > limit
+      || (value.next_cursor !== null && typeof value.next_cursor !== "string")) {
+    throw new Error("Invalid bounded stored-run catalog response");
+  }
+  const text = (value) => typeof value === "string" && value.length <= 512
+    && encoder.encode(value).length <= 512 && /\P{White_Space}/u.test(value) && !/\p{Cc}/u.test(value);
+  const version = (value) => Number.isInteger(value) && value >= 0 && value <= 0xffff;
+  const seen = new Set();
+  let previous = cursor;
+  const runs = value.runs.map((run) => {
+    if (!run || typeof run.run_id !== "string" || !/^[0-9a-f]{32}$/.test(run.run_id)
+        || run.run_id === "0".repeat(32) || seen.has(run.run_id) || !version(run.manifest_schema_version) || !version(run.scenario_version)
+        || !text(run.scenario_id) || (run.experiment_id !== null && !text(run.experiment_id))
+        || (run.variant_id !== null && !text(run.variant_id)) || typeof run.reproducible_declared !== "boolean") {
+      throw new Error("Invalid stored-run catalog metadata");
+    }
+    const key = narrativeRunKey(run);
+    if (previous !== null && key >= previous) throw new Error("Stored-run catalog order or cursor regressed");
+    previous = key;
+    seen.add(run.run_id);
+    return Object.freeze({ run_id: run.run_id, manifest_schema_version: run.manifest_schema_version,
+      experiment_id: run.experiment_id, variant_id: run.variant_id, scenario_id: run.scenario_id,
+      scenario_version: run.scenario_version, started_at_unix_ms: run.started_at_unix_ms,
+      reproducible_declared: run.reproducible_declared });
+  });
+  if (value.next_cursor !== null) {
+    narrativeRunCursor(value.next_cursor);
+    if (runs.length !== limit || value.next_cursor !== previous) {
+      throw new Error("Stored-run catalog continuation does not match its complete page");
+    }
+  }
+  return Object.freeze({ schema: value.schema, runs: Object.freeze(runs), next_cursor: value.next_cursor });
+}
+
 function narrativeScope(runId, islandId) {
   const params = {};
   if (runId !== undefined && runId !== "") {
@@ -1228,6 +1289,16 @@ export class RemoteStreamClient {
     if (this.state !== "connected" || this.tracker.sessionId !== sessionId || this.generation !== generation) {
       throw new Error("The remote connection changed while the Lab request was pending; its outcome is unconfirmed");
     }
+  }
+
+  /** Discover stored run identities without selecting a live or historical world. */
+  async narrativeRuns({ sessionId, cursor = null, limit = NARRATIVE_RUN_PAGE_SIZE, signal } = {}) {
+    narrativeRunPageSize(limit);
+    if (cursor !== null) narrativeRunCursor(cursor);
+    const result = await this.labJson("/api/narrative/runs", sessionId, MAX_NARRATIVE_RUN_CATALOG_BYTES, {
+      query: { limit: String(limit), ...(cursor === null ? {} : { cursor }) }, signal,
+    });
+    return validateNarrativeRunCatalog(result, { cursor, limit });
   }
 
   /** A bounded search over the negotiated host's saved run or live narrative. */
