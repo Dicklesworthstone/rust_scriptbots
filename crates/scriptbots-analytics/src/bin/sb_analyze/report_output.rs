@@ -1,15 +1,51 @@
-//! Publish verification reports beside immutable input evidence.
+//! Stage report and table exports without overwriting their input evidence.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 fn entry_path(path: &Path) -> io::Result<PathBuf> {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
-    Ok(parent.unwrap_or(Path::new(".")).canonicalize()?.join(name))
+    let mut directory = parent.unwrap_or(Path::new("."));
+    let mut missing = Vec::new();
+    loop {
+        match directory.canonicalize() {
+            Ok(mut resolved) => {
+                if !resolved.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "report parent must be a directory",
+                    ));
+                }
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved.join(name));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Do not treat a dangling directory symlink as a new directory.
+                match fs::symlink_metadata(directory) {
+                    Ok(_) => return Err(error),
+                    Err(missing_error) if missing_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(other) => return Err(other),
+                }
+                let component = directory.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unresolved report directory")
+                })?;
+                missing.push(component.to_owned());
+                directory = directory
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn database_entries(path: &Path, protected: &mut Vec<PathBuf>) {
@@ -45,12 +81,21 @@ fn same_entry(left: &Path, right: &Path, left_exists: bool) -> io::Result<bool> 
     }
     // An absent SQLite sidecar has no identity to compare. Reserve alternate
     // case spellings in the same directory, including case-folding mounts.
-    let folded = |p: &Path| p.file_name().and_then(|s| s.to_str()).map(str::to_lowercase);
+    let folded = |p: &Path| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_lowercase)
+    };
     match (folded(left), folded(right)) {
-        (Some(a), Some(b)) if a == b => same_file::is_same_file(
-            left.parent().expect("absolute file entry"),
-            right.parent().expect("absolute file entry"),
-        ),
+        (Some(a), Some(b)) if a == b => {
+            match same_file::is_same_file(
+                left.parent().expect("absolute file entry"),
+                right.parent().expect("absolute file entry"),
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                result => result,
+            }
+        }
         _ => Ok(false),
     }
 }
@@ -64,7 +109,10 @@ fn include_link_targets(protected: &mut Vec<PathBuf>) -> io::Result<()> {
         index += 1;
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let target = path.parent().expect("absolute entry").join(fs::read_link(path)?);
+                let target = path
+                    .parent()
+                    .expect("absolute entry")
+                    .join(fs::read_link(path)?);
                 match entry_path(&target) {
                     Ok(entry) if !protected.contains(&entry) => protected.push(entry),
                     Ok(_) => {}
@@ -85,22 +133,23 @@ fn regular_entry_exists(path: &Path) -> io::Result<bool> {
         Ok(meta) if meta.file_type().is_file() => Ok(true),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("report destination {} must be a regular file or a new path", path.display()),
+            format!(
+                "report destination {} must be a regular file or a new path",
+                path.display()
+            ),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-/// Stage every report before replacing any output. A failing verification still
-/// publishes its complete verdict; a refused destination leaves prior bytes intact.
-pub(super) fn publish(
-    outputs: &[(&Path, &[u8])],
+fn destinations(
+    outputs: &[&Path],
     databases: &[PathBuf],
     spec: Option<&Path>,
-) -> io::Result<()> {
+) -> io::Result<Vec<(PathBuf, bool)>> {
     if outputs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut protected = Vec::new();
     if let Some(path) = spec {
@@ -125,8 +174,8 @@ pub(super) fn publish(
     }
 
     include_link_targets(&mut protected)?;
-    let mut staged = Vec::with_capacity(outputs.len());
-    for &(path, bytes) in outputs {
+    let mut destinations = Vec::with_capacity(outputs.len());
+    for &path in outputs {
         let output = entry_path(path)?;
         let exists = regular_entry_exists(&output)?;
         for source in &protected {
@@ -143,11 +192,49 @@ pub(super) fn publish(
                     Err(error) => return Err(error),
                 }
             }
+            // Creating a directory named after an absent WAL, manifest or another
+            // report is also destructive to the input/output contract.
+            for ancestor in output
+                .ancestors()
+                .skip(1)
+                .filter(|path| path.file_name().is_some())
+            {
+                if same_entry(ancestor, source, ancestor.exists())? {
+                    return Err(collision(path));
+                }
+            }
+            if source.starts_with(&output) {
+                return Err(collision(path));
+            }
         }
         protected.push(output.clone());
+        destinations.push((output, exists));
+    }
+    Ok(destinations)
+}
+
+/// Check the whole destination set before analysis, directory creation or export.
+pub(super) fn preflight(
+    outputs: &[&Path],
+    databases: &[PathBuf],
+    spec: Option<&Path>,
+) -> io::Result<()> {
+    destinations(outputs, databases, spec).map(|_| ())
+}
+
+fn publish_with(
+    outputs: &[&Path],
+    databases: &[PathBuf],
+    spec: Option<&Path>,
+    mut write: impl FnMut(usize, &mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let destinations = destinations(outputs, databases, spec)?;
+    let mut staged = Vec::with_capacity(destinations.len());
+    for (index, (output, exists)) in destinations.into_iter().enumerate() {
         let parent = output.parent().expect("absolute file entry has a parent");
+        fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(bytes)?;
+        write(index, file.as_file_mut())?;
         file.as_file().sync_all()?;
         staged.push((file, output, exists));
     }
@@ -156,12 +243,36 @@ pub(super) fn publish(
         if exists {
             file.persist(&output).map_err(|error| error.error)?;
         } else {
-            file.persist_noclobber(&output).map_err(|error| error.error)?;
+            file.persist_noclobber(&output)
+                .map_err(|error| error.error)?;
         }
         #[cfg(unix)]
         fs::File::open(output.parent().expect("absolute file entry has a parent"))?.sync_all()?;
     }
     Ok(())
+}
+
+/// Stage every report before replacing any output. A failing verification still
+/// publishes its complete verdict; a refused destination leaves prior bytes intact.
+/// Existing unrelated regular reports may be replaced, as in the original CLI.
+pub(super) fn publish(
+    outputs: &[(&Path, &[u8])],
+    databases: &[PathBuf],
+    spec: Option<&Path>,
+) -> io::Result<()> {
+    let paths: Vec<_> = outputs.iter().map(|(path, _)| *path).collect();
+    publish_with(&paths, databases, spec, |index, file| {
+        file.write_all(outputs[index].1)
+    })
+}
+
+/// Stream verified table artifacts through the same protected publication path.
+/// The complete tables are never collected in memory to publish them.
+pub(super) fn publish_files(outputs: &[(&Path, &Path)], databases: &[PathBuf]) -> io::Result<()> {
+    let paths: Vec<_> = outputs.iter().map(|(path, _)| *path).collect();
+    publish_with(&paths, databases, None, |index, file| {
+        io::copy(&mut fs::File::open(outputs[index].1)?, file).map(|_| ())
+    })
 }
 
 #[cfg(test)]
@@ -229,5 +340,55 @@ mod tests {
         assert_eq!(fs::read(&db).unwrap(), b"untouched");
         assert!(!missing.exists());
         assert!(!sidecar_target.exists());
+    }
+
+    #[test]
+    fn rejects_all_destinations_before_creating_report_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("source.db");
+        fs::write(&db, b"input evidence").unwrap();
+        let safe = dir.path().join("new/nested/report.json");
+        let unsafe_parent = dir.path().join("source.db-wal");
+        let unsafe_output = unsafe_parent.join("summary.json");
+        let inputs = [db.clone()];
+        assert!(
+            publish(
+                &[(&safe, b"first"), (&unsafe_output, b"second")],
+                &inputs,
+                None
+            )
+            .is_err()
+        );
+        assert!(!dir.path().join("new").exists());
+        assert!(!unsafe_parent.exists());
+        assert_eq!(fs::read(&db).unwrap(), b"input evidence");
+
+        let nested = safe.join("child.json");
+        for paths in [[&safe, &nested], [&nested, &safe]] {
+            assert!(preflight(&paths.map(PathBuf::as_path), &inputs, None).is_err());
+        }
+        assert!(!dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn streamed_exports_stage_every_source_before_replacing_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("source.db");
+        fs::write(&db, b"immutable input").unwrap();
+        let source = dir.path().join("staged.csv");
+        fs::write(&source, vec![0x5a; 131_073]).unwrap();
+        let missing = dir.path().join("missing.arrow");
+        let existing = dir.path().join("existing.csv");
+        fs::write(&existing, b"previous export").unwrap();
+        let fresh = dir.path().join("new/reports/export.csv");
+        let inputs = [db.clone()];
+        assert!(publish_files(&[(&existing, &source), (&fresh, &missing)], &inputs).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"previous export");
+        assert!(!fresh.exists());
+
+        publish_files(&[(&existing, &source), (&fresh, &source)], &inputs).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(fs::read(&fresh).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(fs::read(&db).unwrap(), b"immutable input");
     }
 }

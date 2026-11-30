@@ -907,6 +907,100 @@ fn cohort_schema_parameter_and_resource_bounds_fail_before_analysis() {
 }
 
 #[test]
+fn comparison_cli_protects_every_observed_cohort_input_and_the_specification() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut controls = Vec::new();
+    let mut treatments = Vec::new();
+    for seed in [7_u64, 8] {
+        controls.push(attributed_run(
+            dir.path(),
+            &format!("control-{seed}.sqlite"),
+            manifest(RunId::new(100 + u128::from(seed)), seed, "control", 2),
+            &[(2, 10.0, 7.0)],
+        ));
+        treatments.push(attributed_run(
+            dir.path(),
+            &format!("treatment-{seed}.sqlite"),
+            manifest(RunId::new(200 + u128::from(seed)), seed, "treatment", 2),
+            &[(2, 15.0, 7.0)],
+        ));
+    }
+    let spec = write_cohort(
+        dir.path(),
+        "study.json",
+        &cohort_value(2, &controls, &treatments),
+    );
+    let observed = compare_cohort(&controls[0], &spec).unwrap();
+    assert_eq!(observed.input_spec, Some(fs::canonicalize(&spec).unwrap()));
+    for database in controls.iter().chain(&treatments) {
+        assert!(
+            observed
+                .input_databases
+                .contains(&std::path::PathBuf::from(database))
+        );
+    }
+    let wire = serde_json::to_value(&observed).unwrap();
+    assert!(wire.get("input_databases").is_none());
+    assert!(wire.get("input_spec").is_none());
+
+    let originals: Vec<_> = controls
+        .iter()
+        .chain(&treatments)
+        .chain(std::iter::once(&spec))
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    let alias = dir.path().join("treatment-alias.md");
+    fs::hard_link(&treatments[1], &alias).unwrap();
+    let report = dir.path().join("comparison.json");
+    fs::write(&report, b"previous report").unwrap();
+    for target in [
+        Path::new(&controls[1]),
+        Path::new(&treatments[1]),
+        Path::new(&spec),
+        alias.as_path(),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+            .arg(&controls[0])
+            .args(["run", "compare-runs", "--params"])
+            .arg(format!("cohort_file={spec}"))
+            .arg("--json")
+            .arg(&report)
+            .arg("--md")
+            .arg(target)
+            .output()
+            .expect("cohort output collision");
+        assert!(!result.status.success(), "{}", target.display());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("conflicts with input evidence"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        for (source, before) in &originals {
+            assert_eq!(&fs::read(source).unwrap(), before, "{source}");
+        }
+    }
+
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&controls[0])
+        .args(["run", "compare-runs", "--params"])
+        .arg(format!("cohort_file={spec}"))
+        .arg("--json")
+        .arg(&report)
+        .output()
+        .expect("safe cohort report");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice::<serde_json::Value>(&fs::read(&report).unwrap()).unwrap();
+    for (source, before) in &originals {
+        assert_eq!(&fs::read(source).unwrap(), before, "{source}");
+    }
+}
+
+#[test]
 fn explicit_run_ids_select_the_correct_run_in_a_multi_run_input() {
     let dir = tempfile::tempdir().unwrap();
     let control = attributed_run(

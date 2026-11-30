@@ -217,7 +217,9 @@ fn read_narrative_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T,
     // Check the bytes actually read even when the file grows after opening.
     const SPEC_LIMIT: usize = 65_536;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?
+        .take(65_537)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > SPEC_LIMIT {
         return Err(AnalyticsError::BadParam {
             name: "spec".to_owned(),
@@ -239,12 +241,17 @@ fn emit_narrative_verdict(
         report_output::publish(&[(path, payload.as_bytes())], databases, Some(spec))?;
     }
     println!("{payload}");
-    if passed { Ok(()) } else { Err(AnalyticsError::NarrativeBudgetFailed) }
+    if passed {
+        Ok(())
+    } else {
+        Err(AnalyticsError::NarrativeBudgetFailed)
+    }
 }
 
 fn run(cli: &Cli) -> Result<(), AnalyticsError> {
     let registry = Registry::builtin();
     let db = cli.db.display().to_string();
+    let databases = std::slice::from_ref(&cli.db);
     let open_reader = || {
         cli.run_id.map_or_else(
             || StorageReader::open_finished(&db),
@@ -272,22 +279,43 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             json,
             md,
         } => {
+            let paths: Vec<_> = json.iter().chain(md.iter()).map(PathBuf::as_path).collect();
+            report_output::preflight(&paths, databases, None)?;
             let cx = open_context()?;
             let params = ReportParams::from_pairs(params.iter().cloned())?;
             let output = registry.run(report, &cx, &params)?;
 
+            let payload = json
+                .as_ref()
+                .map(|_| serde_json::to_vec_pretty(&output))
+                .transpose()?;
+            let mut outputs = Vec::new();
+            if let (Some(path), Some(bytes)) = (json, &payload) {
+                outputs.push((path.as_path(), bytes.as_slice()));
+            }
+            if let Some(path) = md {
+                outputs.push((path.as_path(), output.human_md.as_bytes()));
+            }
+            report_output::publish(
+                &outputs,
+                &output.input_databases,
+                output.input_spec.as_deref(),
+            )?;
             if let Some(path) = json {
-                std::fs::write(path, serde_json::to_vec_pretty(&output)?)?;
                 tracing::info!(path = %path.display(), "machine payload written");
             }
             if let Some(path) = md {
-                std::fs::write(path, &output.human_md)?;
                 tracing::info!(path = %path.display(), "markdown written");
             }
             println!("{}", output.human_md);
             Ok(())
         }
-        Command::VerifyNarrative { island_id, all_islands, json, md } => {
+        Command::VerifyNarrative {
+            island_id,
+            all_islands,
+            json,
+            md,
+        } => {
             let reader = open_reader()?;
             let (payload, markdown, verdict) = if *all_islands {
                 let result = verify_archipelago_narrative(&reader)?;
@@ -338,7 +366,8 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
         Command::VerifyNarrativeBudget { spec, json } => {
             let budget = read_narrative_spec(spec)?;
             let report = scriptbots_analytics::narrative_budget::verify_narrative_budget(
-                &open_reader()?, &budget,
+                &open_reader()?,
+                &budget,
             )?;
             emit_narrative_verdict(
                 &report,
@@ -373,7 +402,7 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             verify,
         } => {
             let reader = open_reader()?;
-            export_tables(&reader, *format, tables, out_dir, *verify)
+            export_tables(&reader, *format, tables, out_dir, *verify, databases)
         }
         Command::Summarize {
             epoch_size,
@@ -382,30 +411,41 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             json,
             md,
         } => {
+            let mut destinations = Vec::new();
+            if let Some(dir) = out_dir {
+                destinations.push((dir.join("summary.json"), true));
+                destinations.push((dir.join("summary.md"), false));
+            }
+            if let Some(path) = json {
+                destinations.push((path.clone(), true));
+            }
+            if let Some(path) = md {
+                destinations.push((path.clone(), false));
+            }
+            let paths: Vec<_> = destinations
+                .iter()
+                .map(|(path, _)| path.as_path())
+                .collect();
+            report_output::preflight(&paths, databases, None)?;
             let reader = open_reader()?;
             let summary = summarize_run(&reader, *epoch_size, *rolling_window)?;
-
-            if let Some(dir) = out_dir {
-                std::fs::create_dir_all(dir)?;
-                let json_path = dir.join("summary.json");
-                let md_path = dir.join("summary.md");
-                std::fs::write(&json_path, serde_json::to_vec_pretty(&summary)?)?;
-                std::fs::write(&md_path, &summary.markdown_table)?;
-                tracing::info!(
-                    json = %json_path.display(),
-                    md = %md_path.display(),
-                    "summary written to directory"
-                );
-            }
-
-            if let Some(path) = json {
-                std::fs::write(path, serde_json::to_vec_pretty(&summary)?)?;
-                tracing::info!(path = %path.display(), "machine payload written");
-            }
-
-            if let Some(path) = md {
-                std::fs::write(path, &summary.markdown_table)?;
-                tracing::info!(path = %path.display(), "markdown written");
+            let payload = serde_json::to_vec_pretty(&summary)?;
+            let outputs: Vec<_> = destinations
+                .iter()
+                .map(|(path, json)| {
+                    (
+                        path.as_path(),
+                        if *json {
+                            payload.as_slice()
+                        } else {
+                            summary.markdown_table.as_bytes()
+                        },
+                    )
+                })
+                .collect();
+            report_output::publish(&outputs, databases, None)?;
+            for (path, _) in &destinations {
+                tracing::info!(path = %path.display(), "summary written");
             }
 
             println!("{}", summary.markdown_table);
@@ -417,11 +457,13 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             params,
             out,
         } => {
+            let paths: Vec<_> = out.iter().map(PathBuf::as_path).collect();
+            report_output::preflight(&paths, databases, None)?;
             let cx = open_context()?;
             let text = graph_export_text(&cx, *graph, *format, params)?;
 
             if let Some(path) = out {
-                std::fs::write(path, &text)?;
+                report_output::publish(&[(path.as_path(), text.as_bytes())], databases, None)?;
                 tracing::info!(path = %path.display(), "graph exported");
             } else {
                 print!("{text}");
@@ -437,6 +479,7 @@ fn export_tables(
     tables: &[String],
     out_dir: &Path,
     verify: bool,
+    databases: &[PathBuf],
 ) -> Result<(), AnalyticsError> {
     let target_tables = if tables.is_empty() {
         ExportTable::ALL.to_vec()
@@ -460,7 +503,40 @@ fn export_tables(
         parsed
     };
 
-    std::fs::create_dir_all(out_dir)?;
+    let run_id = reader.run_id();
+    let targets: Vec<_> = target_tables
+        .iter()
+        .map(|table| {
+            out_dir.join(format!(
+                "{run_id}_{}.{}",
+                table.as_str(),
+                format.extension()
+            ))
+        })
+        .collect();
+    let paths: Vec<_> = targets.iter().map(PathBuf::as_path).collect();
+    report_output::preflight(&paths, databases, None)?;
+
+    // Table writers stream to an isolated directory. Only complete, optionally
+    // verified files reach user destinations, through the same input protection
+    // as every other report. This also preserves earlier exports on a late error.
+    let staging = tempfile::tempdir()?;
+    let mut artifacts = Vec::with_capacity(target_tables.len());
+    for &table in &target_tables {
+        artifacts.push(export_database_table(
+            reader,
+            table,
+            format,
+            staging.path(),
+            verify,
+        )?);
+    }
+    let outputs: Vec<_> = targets
+        .iter()
+        .zip(&artifacts)
+        .map(|(target, source)| (target.as_path(), source.as_path()))
+        .collect();
+    report_output::publish_files(&outputs, databases)?;
     println!(
         "exporting {} table(s) to {:?} format in {}",
         target_tables.len(),
@@ -468,8 +544,7 @@ fn export_tables(
         out_dir.display()
     );
 
-    for table in target_tables {
-        let path = export_database_table(reader, table, format, out_dir, verify)?;
+    for (table, path) in target_tables.iter().zip(&targets) {
         println!("  ✓ exported {} -> {}", table.as_str(), path.display());
     }
 

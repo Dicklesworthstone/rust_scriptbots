@@ -1597,6 +1597,12 @@ pub struct ReportOutput {
     pub report: String,
     /// Database path the report ran against (provenance).
     pub db_path: String,
+    /// Database paths actually read by the report, protected during output publication.
+    #[serde(skip)]
+    pub input_databases: Vec<PathBuf>,
+    /// Observed cohort specification, when this report read one.
+    #[serde(skip)]
+    pub input_spec: Option<PathBuf>,
     /// Latest tick present in the database when the report ran, if any.
     pub latest_tick: Option<u64>,
     /// Number of primary rows rendered by this report.
@@ -3027,6 +3033,17 @@ impl Report for RunComparison {
             md,
         )?;
         output.schema_version = 2;
+        output
+            .input_databases
+            .extend(machine.pairs.iter().flat_map(|pair| {
+                [
+                    PathBuf::from(&pair.control.db),
+                    PathBuf::from(&pair.treatment.db),
+                ]
+            }));
+        output.input_databases.sort();
+        output.input_databases.dedup();
+        output.input_spec = machine.cohort_file.as_ref().map(PathBuf::from);
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }
@@ -3244,6 +3261,8 @@ fn base_output(
         schema_version: REPORT_SCHEMA_VERSION,
         report: name.to_owned(),
         db_path: cx.db_path.clone(),
+        input_databases: vec![PathBuf::from(&cx.db_path)],
+        input_spec: None,
         latest_tick: cx.reader.max_tick()?,
         row_count,
         machine,

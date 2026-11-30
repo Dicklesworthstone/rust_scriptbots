@@ -2,6 +2,32 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Protect analytics source evidence (2026-11-30):**
+[Source implementation contribution to `bd-2z0.11.8` and `bd-2z0.11.9` —
+Codex; full CLI/storage execution qualification pending]
+
+Ordinary reports, summaries, graph and table exports now use protected staged
+publication. The input set includes every observed comparison database and cohort
+specification, derived from typed report sources. Database aliases, manifests,
+sidecars, writer-lock names, duplicate destinations and conflicting output
+directories are refused before destination publication. Unrelated existing
+regular reports remain replaceable.
+
+CSV, Arrow and Parquet exports complete generation and optional verification in
+private staging before streaming into protected destination files. This bounds
+publication buffers without claiming bounded total export memory or an atomic
+transaction across multiple final files. Regression source exercises the actual
+CLI with primary and secondary inputs, all table formats and valid replacements.
+
+The production publisher's four inline tests passed in a scoped DSR harness with
+real pinned dependencies and the exact production sidecar declaration; this is
+module evidence, not CLI/storage acceptance. Its first aggregate invalidated on
+initial lockfile creation and a frozen rerun was interrupted by host loss. Four
+CLI/publisher/test files passed scoped formatting checks. Workspace check and
+Clippy stop before compilation at uncached pinned rust-xcb; full native tests,
+final DSR acceptance and UBS remain unverified after repeated host loss. The
+original analytics acceptance criteria remain open.
+
 **Discoverable recorded-run investigation and isolated metric summaries (2026-11-29):**
 [Source implemented and independently reviewed; execution qualification pending —
 Codex; functional contributions to `bd-urtp`, `bd-2z0.12.2` and `bd-2z0.11.9`]

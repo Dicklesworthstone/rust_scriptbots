@@ -1865,6 +1865,22 @@ lineage report and dataframe summaries use the same retained-graph calculation.
 Summary exports include founders with no offspring, with zero descendants and
 zero depth. Missing or malformed ancestry produces a typed error.
 
+### Protecting analytics input files
+
+`sb-analyze` checks report, summary, graph and table-export destinations against
+the input database, its manifest, SQLite sidecars and writer-lock path. Comparison
+reports also protect every database actually read and their cohort specification.
+Hard-link aliases, symbolic-link destinations, duplicate output paths and nested
+file/directory conflicts are refused. This includes generated summary filenames
+and table-export destinations, so an output cannot replace its own source evidence.
+
+Unrelated existing regular report files can still be replaced. The command stages
+all requested reports before publishing them; CSV, Arrow and Parquet tables finish
+generation and optional `--verify` checks before replacing their destinations.
+Staged tables are copied as streams rather than collected in memory. Publication
+is atomic for each file, but a late filesystem error can leave an output set with
+some files already published; it is not a transaction across all destinations.
+
 ### Streaming demographic and metric summaries
 
 ```bash

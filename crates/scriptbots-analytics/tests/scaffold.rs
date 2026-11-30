@@ -2515,6 +2515,269 @@ fn sb_analyze_list_and_run_use_the_real_fixture_database() {
     );
 }
 
+#[test]
+fn ordinary_cli_reports_refuse_source_collisions_before_replacing_any_output() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = synth_db(&dir);
+    let original = std::fs::read(&path).expect("input bytes");
+    let output = dir.path().join("previous.json");
+    std::fs::write(&output, b"previous report").expect("prior report");
+    let output_text = output.to_str().expect("test path");
+    let new_directory = dir.path().join("new-summary");
+    let directory_text = new_directory.to_str().expect("test path");
+    let alias = dir.path().join("input-alias.json");
+    std::fs::hard_link(&path, &alias).expect("hard link");
+    let alias_text = alias.to_str().expect("test path");
+    let sidecar = format!("{path}-wal");
+    let sidecar_before = std::fs::read(&sidecar).ok();
+    let cases = [
+        vec![
+            "run",
+            "run-summary",
+            "--json",
+            output_text,
+            "--md",
+            path.as_str(),
+        ],
+        vec!["summarize", "--json", output_text, "--md", path.as_str()],
+        vec![
+            "summarize",
+            "--out-dir",
+            directory_text,
+            "--json",
+            path.as_str(),
+        ],
+        vec!["export-graph", "--out", path.as_str()],
+        vec!["run", "run-summary", "--json", alias_text],
+        vec!["summarize", "--json", output_text, "--md", sidecar.as_str()],
+        vec!["export-graph", "--out", alias_text],
+    ];
+    for args in cases {
+        let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+            .arg(&path)
+            .args(&args)
+            .output()
+            .expect("run report CLI");
+        assert!(!result.status.success(), "accepted {args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("conflicts with input evidence"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original, "{args:?}");
+        assert_eq!(std::fs::read(&alias).unwrap(), original, "{args:?}");
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"previous report",
+            "{args:?}"
+        );
+        assert_eq!(std::fs::read(&sidecar).ok(), sidecar_before, "{args:?}");
+        assert!(
+            !new_directory.exists(),
+            "refusal must precede directory creation"
+        );
+    }
+
+    // The generated sibling can collide too, before the explicitly named files.
+    let summary_dir = dir.path().join("summary-source");
+    std::fs::create_dir(&summary_dir).unwrap();
+    let summary_source = summary_dir.join("summary.md");
+    std::fs::copy(&path, &summary_source).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&summary_source)
+        .args(["summarize", "--out-dir"])
+        .arg(&summary_dir)
+        .output()
+        .expect("summary sibling collision");
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read(&summary_source).unwrap(), original);
+    assert!(!summary_dir.join("summary.json").exists());
+}
+
+#[test]
+fn cli_comparison_reports_protect_treatment_databases_and_sidecars() {
+    let control_dir = tempfile::tempdir().expect("control directory");
+    let treatment_dir = tempfile::tempdir().expect("treatment directory");
+    let control = synth_db(&control_dir);
+    let treatment = synth_db(&treatment_dir);
+    let control_before = std::fs::read(&control).unwrap();
+    let treatment_before = std::fs::read(&treatment).unwrap();
+    let alias = control_dir.path().join("treatment-alias.md");
+    std::fs::hard_link(&treatment, &alias).unwrap();
+    let report = control_dir.path().join("comparison.json");
+    std::fs::write(&report, b"previous comparison").unwrap();
+    let targets = [
+        std::path::PathBuf::from(&treatment),
+        alias,
+        std::path::Path::new(&treatment).with_extension("manifest.json"),
+        std::path::PathBuf::from(format!("{treatment}-wal")),
+    ];
+    for target in targets {
+        let target_before = std::fs::read(&target).ok();
+        let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+            .arg(&control)
+            .args(["run", "compare-runs", "--params"])
+            .arg(format!("treatment_db={treatment}"))
+            .arg("--json")
+            .arg(&report)
+            .arg("--md")
+            .arg(&target)
+            .output()
+            .expect("comparison destination refusal");
+        assert!(!result.status.success(), "{}", target.display());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("conflicts with input evidence"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(&report).unwrap(), b"previous comparison");
+        assert_eq!(std::fs::read(&target).ok(), target_before);
+        assert_eq!(std::fs::read(&control).unwrap(), control_before);
+        assert_eq!(std::fs::read(&treatment).unwrap(), treatment_before);
+    }
+}
+
+#[test]
+fn cli_table_exports_protect_input_aliases_in_every_format_before_any_replacement() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = synth_db(&dir);
+    let original = std::fs::read(&path).expect("input bytes");
+    let reader = scriptbots_storage::StorageReader::open_finished(&path).expect("finished reader");
+    let run_id = reader.run_id().to_string();
+    drop(reader);
+    for format in ["csv", "arrow", "parquet"] {
+        let out_dir = dir.path().join(format);
+        std::fs::create_dir(&out_dir).unwrap();
+        let first = out_dir.join(format!("{run_id}_agent.{format}"));
+        let collision = out_dir.join(format!("{run_id}_run.{format}"));
+        std::fs::write(&first, b"previous export").unwrap();
+        std::fs::hard_link(&path, &collision).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+            .arg(&path)
+            .args([
+                "export",
+                "--format",
+                format,
+                "--tables",
+                "agent,run",
+                "--verify",
+                "--out-dir",
+            ])
+            .arg(&out_dir)
+            .output()
+            .expect("run table export");
+        assert!(!result.status.success(), "accepted {format} input alias");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("conflicts with input evidence"),
+            "{format}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&collision).unwrap(), original);
+        assert_eq!(std::fs::read(&first).unwrap(), b"previous export");
+    }
+
+    let forbidden_directory = format!("{path}-journal");
+    assert!(!std::path::Path::new(&forbidden_directory).exists());
+    let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args(["export", "--format", "csv", "--tables", "run", "--out-dir"])
+        .arg(&forbidden_directory)
+        .output()
+        .expect("sidecar directory refusal");
+    assert!(!result.status.success());
+    assert!(!std::path::Path::new(&forbidden_directory).exists());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn cli_reports_and_verified_table_exports_still_replace_unrelated_artifacts() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = synth_db(&dir);
+    let original = std::fs::read(&path).expect("input bytes");
+    let json_path = dir.path().join("report.json");
+    let md_path = dir.path().join("report.md");
+    for report in [&json_path, &md_path] {
+        std::fs::write(report, b"previous report").unwrap();
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args(["run", "run-summary", "--json"])
+        .arg(&json_path)
+        .arg("--md")
+        .arg(&md_path)
+        .output()
+        .expect("valid report");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_ne!(std::fs::read(&md_path).unwrap(), b"previous report");
+
+    let summary_dir = dir.path().join("nested/summaries");
+    let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args(["summarize", "--out-dir"])
+        .arg(&summary_dir)
+        .output()
+        .expect("valid summary");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(summary_dir.join("summary.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(summary_dir.join("summary.md").is_file());
+    let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args(["export-graph", "--out"])
+        .arg(&md_path)
+        .output()
+        .expect("valid graph export");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&md_path)
+            .unwrap()
+            .contains("<graphml")
+    );
+
+    for format in ["csv", "arrow", "parquet"] {
+        let out_dir = dir.path().join("tables").join(format);
+        for _ in 0..2 {
+            let result = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+                .arg(&path)
+                .args([
+                    "export",
+                    "--format",
+                    format,
+                    "--tables",
+                    "run,metric",
+                    "--verify",
+                    "--out-dir",
+                ])
+                .arg(&out_dir)
+                .output()
+                .expect("verified table export");
+            assert!(
+                result.status.success(),
+                "{format}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 2);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
 fn phenotype_agents() -> [scriptbots_core::AgentState; 2] {
     use scriptbots_core::{
         AgentData, AgentId, AgentIdentity, AgentRuntime, AgentState, AgentUid, Position,
