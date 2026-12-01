@@ -123,6 +123,7 @@ const remoteBatchPause = document.getElementById("remote-batch-pause");
 const remoteBatchId = document.getElementById("remote-batch-id");
 const remoteBatchOpen = document.getElementById("remote-batch-open");
 const remoteBatchClear = document.getElementById("remote-batch-clear");
+const remoteBatchRecoveryRefresh = document.getElementById("remote-batch-recovery-refresh");
 const remoteBatchRefresh = document.getElementById("remote-batch-refresh");
 const remoteBatchFirst = document.getElementById("remote-batch-first");
 const remoteBatchLatest = document.getElementById("remote-batch-latest");
@@ -1335,7 +1336,7 @@ function renderRemoteStepBatch() {
   const readable = batch.connected && !!batch.batchId && !pending;
   remoteBatchCount.disabled = !batch.canStart;
   remoteBatchRun.disabled = !live || !batch.canStart;
-  remoteBatchResume.disabled = !live || !batch.connected || pending || batch.terminal || batch.missing;
+  remoteBatchResume.disabled = !live || !batch.canResume;
   remoteBatchPause.disabled = !batch.pending?.continuation;
   remoteBatchRefresh.disabled = !readable;
   remoteBatchFirst.disabled = !readable || !batch.page?.offset;
@@ -1347,14 +1348,19 @@ function renderRemoteStepBatch() {
     remoteBatchId.dataset.boundId = batch.batchId ?? "";
   }
   remoteBatchOpen.disabled = !remoteMode || !remoteConnected || pending || !remoteBatchId.value;
-  remoteBatchClear.disabled = pending || !batch.source;
-  remoteBatchStatus.textContent = [batch.notice, batch.recoveryWarning].filter(Boolean).join(" ");
+  remoteBatchClear.disabled = !batch.canClearReference;
+  remoteBatchRecoveryRefresh.disabled = !batch.canRefreshReference;
+  const savedConflict = batch.conflictingSavedReference;
+  const conflictSummary = savedConflict
+    ? `Reread saved conflict: endpoint ${savedConflict.source.url}; owner session ${savedConflict.source.sessionId}; request key ${savedConflict.creation?.idempotency_key ?? "not retained"}; requested steps ${savedConflict.creation?.count ?? "not retained"}; batch ID ${savedConflict.batchId ?? "not retained"}. This saved reference is separate from the current reference shown below. A successful Clear Batch Reference first removes this saved conflict and keeps the current reference. Server work remains unchanged.`
+    : "";
+  remoteBatchStatus.textContent = [batch.notice, batch.recoveryWarning, conflictSummary].filter(Boolean).join(" ");
   remoteBatchStatus.dataset.state = batch.missing ? "missing" : batch.page?.phase ?? (batch.source ? "unconfirmed" : "idle");
   const page = batch.page;
   remoteBatchProgress.textContent = page
     ? `Batch ${batch.batchId}; session ${batch.source.sessionId}. ${page.applied_count}/${page.requested_count} applied; ${page.attempted_count} attempted; ${page.admitted_count} admitted; ${page.settled_count} settled. State: ${page.phase}${page.advancing ? " (advance in progress)" : ""}.${page.blocking_index == null ? "" : ` Waiting at step ${page.blocking_index + 1}.`}`
-    : batch.creation ? `Requested ${batch.creation.count} steps. The creation request is retained unchanged until its outcome is known.`
-      : batch.batchId ? `Retained batch ID: ${batch.batchId}; no current receipt page.` : "";
+    : batch.creation ? `Requested ${batch.creation.count} steps; owner session ${batch.source.sessionId}. The creation request is retained unchanged until its outcome is known.`
+      : batch.batchId ? `Retained batch ID: ${batch.batchId}; owner session ${batch.source.sessionId}; no current receipt page.` : "";
   remoteBatchReceipts.replaceChildren();
   for (const entry of page?.entries ?? []) {
     const item = document.createElement("li");
@@ -1693,6 +1699,7 @@ remoteBatchResume.addEventListener("click", () => performRemoteBatch(() => remot
 remoteBatchPause.addEventListener("click", () => remoteStepBatch.pause());
 remoteBatchOpen.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.open(remoteBatchId.value)));
 remoteBatchClear.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.clearReference()));
+remoteBatchRecoveryRefresh.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refreshReference()));
 remoteBatchRefresh.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh()));
 remoteBatchFirst.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh(0)));
 remoteBatchLatest.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh(Math.max(0, remoteStepBatch.page.attempted_count - 1))));

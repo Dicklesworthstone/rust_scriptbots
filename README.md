@@ -2549,6 +2549,25 @@ commands and has no atomic retry identity. For retryable batches, submit one
 step per distinct key. Unkeyed batches remain available and return only the
 last step's receipt, which does not establish the outcome of the whole batch.
 
+#### Recover a retained browser step batch
+
+In **Run a batch of server steps**, **Refresh Saved Batch Reference** rereads this
+tab's saved reservation without contacting the server or continuing work. A lost
+reply retains the original step count, request key, endpoint, owner session and
+any observed batch ID. **Resume Retained Batch** continues that same owner-bound
+request; **Refresh Batch Outcome** reads its progress without advancing science.
+
+An unreadable or conflicting saved reference blocks a new reservation. Refresh
+the saved reference to observe it explicitly. A valid conflict is displayed with
+its complete endpoint, session, request key, count and batch ID. **Clear Batch
+Reference** removes only the observed saved value; another change requires a
+fresh reread. Clearing a saved conflict preserves any different original held
+in this page. Clearing references never cancels or undoes server work.
+
+If saving cannot be confirmed, keep the tab open and copy its batch ID before
+reloading. Endpoints containing private query parameters or fragments remain
+in memory only; inspecting them never erases another saved reference.
+
 `GET /api/v1/checkpoints` also reports actual file/SQL usage, observed file high-water counts,
 pending request identities, retained directory leases and their limit, and inventory/query errors. Checkpoint quota exhaustion returns
 HTTP 507; an unconfirmed file/storage receipt returns HTTP 503 and retains the exact request

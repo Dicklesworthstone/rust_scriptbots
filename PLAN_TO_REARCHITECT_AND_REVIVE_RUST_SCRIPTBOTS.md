@@ -2,6 +2,40 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Retained server-step batch recovery (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,
+native and packaged-browser acceptance remain open]
+
+Unreadable, malformed or conflicting saved reservations no longer authorize
+replacement batches. Recovery retains the exact count, request key, endpoint,
+owner session, learned batch ID and observed receipt page. A known original
+remains retryable through a later storage outage. Failed saves or clears preserve
+that original, including storage calls that change the slot before throwing.
+Private endpoint inspection never erases another saved reference.
+
+The browser can explicitly reread saved identity without contacting the owner or
+advancing science. Valid saved conflicts expose their complete identity through
+inert text. Clearing compares the exact observed bytes, including a disappeared
+value, and preserves a different in-memory original. A newly inspected ID cannot
+gain continuation authority when its storage preflight fails. Abort requests
+retain the actual outstanding operation slot until the request settles.
+
+Ten new controller regressions and strengthened pending/private-endpoint cases
+run as the same 94-test suite: unchanged upstream source passes 82 and fails 12;
+the repaired source passes all 94. Genuine DSR then passes all 604
+`*.test.mjs` browser module tests, top-level browser JavaScript syntax checks
+and the diff check, with no failed/skipped tests. The complete web crate is
+materialized in a sparse Git checkout of `d5f79cf`; source, lock/configuration
+fingerprints and all 53 retained input hashes stay unchanged. The four published
+code/test blobs match that tested snapshot. Full module receipt:
+`20261201T162104-dWlECD1v`.
+
+The two Playwright DOM/WASM journeys remain unexecuted. Native compilation
+previously stopped before compilation at uncached pinned rust-xcb. Targeted UBS
+reports `ast-grep-missing` with no scan coverage. Original native, real-browser,
+durability and parent-bead acceptance criteria remain open.
+
 **Recoverable experiment admissions across owner sessions (2026-12-01):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,

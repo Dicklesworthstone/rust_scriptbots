@@ -520,6 +520,7 @@ function waitForStepBatch(milliseconds, signal) {
 }
 
 const STEP_BATCH_REFERENCE = "scriptbots.remote-step-batch.v1";
+const STEP_BATCH_REFERENCE_BYTES = 4096;
 
 function batchReferenceUrl(value) {
   if (typeof value !== "string" || value.length > 2048) throw new Error("Invalid batch endpoint");
@@ -529,8 +530,32 @@ function batchReferenceUrl(value) {
   return value;
 }
 
+function decodeBatchReference(raw) {
+  if (typeof raw !== "string" || raw.length > STEP_BATCH_REFERENCE_BYTES
+      || encoder.encode(raw).length > STEP_BATCH_REFERENCE_BYTES) throw new Error("Oversized or invalid batch reference");
+  const value = JSON.parse(raw);
+  const exactKeys = (object, keys) => object && typeof object === "object" && !Array.isArray(object)
+    && Object.keys(object).length === keys.length && keys.every((key) => Object.hasOwn(object, key));
+  if (!exactKeys(value, ["url", "sessionId", "creation", "batchId"])) throw new Error("Invalid saved batch fields");
+  const { url, sessionId, creation, batchId } = value;
+  batchReferenceUrl(url);
+  decimal(sessionId);
+  if (batchId !== null) stepBatchIdentifier(batchId);
+  if (creation !== null) {
+    if (!exactKeys(creation, ["count", "idempotency_key"])) throw new Error("Invalid saved reservation fields");
+    stepBatchCount(creation.count);
+    if (typeof creation.idempotency_key !== "string" || !/^web-step-batch-[0-9a-f]{32}$/.test(creation.idempotency_key)) {
+      throw new Error("Invalid saved reservation key");
+    }
+  } else if (batchId === null) throw new Error("Missing saved batch identity");
+  return { source: Object.freeze({ url, sessionId }),
+    creation: creation && Object.freeze({ count: creation.count, idempotency_key: creation.idempotency_key }), batchId };
+}
+
 /** Explicit continuation retains creation identity and never guesses a missing admission. */
 export class RemoteStepBatchController {
+  #savedConflict = null;
+
   constructor({ getClient, canAdvance = () => true, onChange = () => {}, now = () => performance.now(), wait = waitForStepBatch, tabStorage }) {
     this.getClient = getClient;
     this.canAdvance = canAdvance;
@@ -539,6 +564,9 @@ export class RemoteStepBatchController {
     this.wait = wait;
     this.tabStorage = tabStorage;
     this.recoveryWarning = "";
+    this.observedReference = undefined;
+    this.recoveryBlocked = false;
+    this.recoveryUnreadable = false;
     this.source = null;
     this.creation = null;
     this.batchId = null;
@@ -552,51 +580,126 @@ export class RemoteStepBatchController {
   // Restore only identity. A reload neither contacts the server nor restores
   // a terminal outcome, a receipt, or permission to continue running steps.
   #restoreReference() {
-    if (!this.tabStorage) return;
+    this.#savedConflict = null;
+    if (!this.tabStorage) { this.observedReference = null; return true; }
+    let raw;
     try {
-      const raw = this.tabStorage().getItem(STEP_BATCH_REFERENCE);
-      if (raw === null) return;
-      if (raw.length > 4096) throw new Error("Oversized batch reference");
-      const { url, sessionId, creation, batchId } = JSON.parse(raw);
-      batchReferenceUrl(url);
-      decimal(sessionId);
-      if (batchId !== null) stepBatchIdentifier(batchId);
-      if (creation !== null) {
-        stepBatchCount(creation.count);
-        if (typeof creation.idempotency_key !== "string" || !/^web-step-batch-[0-9a-f]{32}$/.test(creation.idempotency_key)) {
-          throw new Error("Invalid saved reservation key");
-        }
-      } else if (batchId === null) throw new Error("Missing saved batch identity");
-      this.source = Object.freeze({ url, sessionId });
-      this.creation = creation && Object.freeze({ count: creation.count, idempotency_key: creation.idempotency_key });
-      this.batchId = batchId;
-      this.notice = `Recovered this tab's batch reference. Reconnect to ${url} (session ${sessionId}) to inspect or explicitly resume it.`;
+      raw = this.tabStorage().getItem(STEP_BATCH_REFERENCE);
     } catch {
-      this.recoveryWarning = "This tab could not read its saved batch reference.";
+      this.recoveryUnreadable = true;
+      if (!this.source) this.recoveryBlocked = true;
+      this.recoveryWarning = "This tab could not read its saved batch reference. Refresh Saved Batch Reference before starting another batch.";
+      return false;
     }
+    this.observedReference = raw;
+    this.recoveryUnreadable = false;
+    if (raw === null) {
+      this.recoveryBlocked = false;
+      this.recoveryWarning = "";
+      return true;
+    }
+    try {
+      const saved = decodeBatchReference(raw);
+      if (this.source && !this.#ownsReference(raw)) {
+        this.#savedConflict = Object.freeze(saved);
+        throw new Error("A different original is saved");
+      }
+      if (!this.source) {
+        this.source = saved.source;
+        this.creation = saved.creation;
+        this.batchId = saved.batchId;
+      } else if (this.batchId === null) this.batchId = saved.batchId;
+      this.recoveryBlocked = false;
+      this.recoveryWarning = "";
+      this.notice = `Recovered this tab's batch reference. Reconnect to ${this.source.url} (session ${this.source.sessionId}) to inspect or explicitly resume it.`;
+      return true;
+    } catch {
+      this.recoveryBlocked = true;
+      this.recoveryWarning = "The saved batch reference is invalid or conflicts with the original held in memory. Reread it with Refresh Saved Batch Reference, then explicitly clear it before continuing.";
+      return false;
+    }
+  }
+
+  #ownsReference(raw) {
+    if (!this.source || raw === null || raw === undefined) return false;
+    try {
+      const saved = decodeBatchReference(raw);
+      if (saved.source.url !== this.source.url || saved.source.sessionId !== this.source.sessionId) return false;
+      if (this.creation === null) return saved.creation === null && saved.batchId === this.batchId;
+      return saved.creation?.count === this.creation.count
+        && saved.creation.idempotency_key === this.creation.idempotency_key
+        && (saved.batchId === this.batchId || saved.batchId === null || this.batchId === null);
+    } catch { return false; }
+  }
+
+  // Recheck immediately before writing or continuing. An exact known original
+  // remains retryable through a storage outage; a new reservation never does.
+  #checkReference({ allowUnreadable = false } = {}) {
+    if (!this.tabStorage) return true;
+    let raw;
+    try { raw = this.tabStorage().getItem(STEP_BATCH_REFERENCE); }
+    catch {
+      this.#savedConflict = null;
+      this.recoveryUnreadable = true;
+      this.recoveryWarning = "This tab could not read its saved batch reference. The current original remains in memory only; refresh saved recovery before starting another batch.";
+      return allowUnreadable && !!this.source && !this.recoveryBlocked;
+    }
+    this.recoveryUnreadable = false;
+    if (raw !== this.observedReference) {
+      this.#savedConflict = null;
+      if (this.#ownsReference(raw)) {
+        this.observedReference = raw;
+        this.recoveryBlocked = false;
+      } else {
+        this.recoveryBlocked = true;
+        this.recoveryWarning = "The saved batch reference changed. The current original was retained. Refresh Saved Batch Reference before clearing or continuing.";
+        return false;
+      }
+    }
+    return !this.recoveryBlocked;
   }
 
   #saveReference() {
-    if (!this.tabStorage) return;
+    if (!this.tabStorage) return true;
+    if (!this.#checkReference()) return false;
+    // A private endpoint is a memory-only choice, never permission to erase
+    // another saved reference.
+    try { batchReferenceUrl(this.source.url); }
+    catch {
+      this.recoveryWarning = "This private endpoint reference is held in memory only. Copy the batch ID before reloading.";
+      return true;
+    }
     try {
-      const storage = this.tabStorage();
-      if (this.source) {
-        // Never put endpoint query strings or fragments into browser storage.
-        try { batchReferenceUrl(this.source.url); }
-        catch (error) { storage.removeItem(STEP_BATCH_REFERENCE); throw error; }
-        storage.setItem(STEP_BATCH_REFERENCE, JSON.stringify({ ...this.source,
-          creation: this.creation, batchId: this.batchId }));
-      } else storage.removeItem(STEP_BATCH_REFERENCE);
+      const raw = JSON.stringify({ ...this.source, creation: this.creation, batchId: this.batchId });
+      decodeBatchReference(raw);
+      this.tabStorage().setItem(STEP_BATCH_REFERENCE, raw);
+      this.observedReference = raw;
       this.recoveryWarning = "";
     } catch {
-      this.recoveryWarning = this.source
-        ? "This reference is held in memory only. Copy the batch ID before reloading."
-        : "This tab could not erase its saved reference. It may reappear after reload.";
+      this.recoveryWarning = "This reference is held in memory only; saving it could not be confirmed. Keep this tab open and copy the batch ID before reloading.";
     }
+    return true;
   }
 
   get terminal() { return ["complete", "stopped"].includes(this.page?.phase); }
-  get canStart() { return !this.pending && (!this.source || this.terminal); }
+  get conflictingSavedReference() { return this.#savedConflict; }
+  get canStart() { return !this.pending && !this.recoveryBlocked && !this.recoveryUnreadable && (!this.source || this.terminal); }
+  get canRefreshReference() { return !this.pending; }
+  get canClearReference() { return !this.pending && (!!this.source || this.recoveryBlocked || this.recoveryUnreadable || this.observedReference != null); }
+  get canResume() { return !this.pending && this.connected && !this.terminal && !this.missing && !this.recoveryBlocked; }
+
+  refreshReference() {
+    if (this.pending) throw new Error("Wait for the pending batch request before refreshing its saved reference");
+    const recovered = this.#restoreReference();
+    if (recovered && this.observedReference === null) {
+      this.notice = this.source
+        ? "No batch reference is saved. The original in this tab remains selected; inspect or resume it explicitly."
+        : "No batch reference is saved. Starting a batch requires an explicit request.";
+    }
+    this.onChange(this);
+    return recovered;
+  }
+
   get connected() {
     const client = this.getClient();
     return !!this.source && client?.state === "connected" && client.url === this.source.url
@@ -650,13 +753,18 @@ export class RemoteStepBatchController {
     stepBatchCount(count);
     if (!this.canStart) throw new Error("Resolve the retained batch before starting another one");
     if (!this.canAdvance()) throw new Error("Return to the live, healthy owner before running a batch");
+    const previous = { source: this.source, creation: this.creation, batchId: this.batchId, page: this.page, missing: this.missing };
     const creation = Object.freeze({ count, idempotency_key: uniqueRequestId("step-batch") });
     this.attach();
     this.creation = creation;
     this.batchId = null;
-    this.#saveReference();
     this.page = null;
     this.missing = false;
+    if (!this.#saveReference()) {
+      Object.assign(this, previous);
+      this.onChange(this);
+      throw new Error("Refresh Saved Batch Reference before starting another batch; no reservation was submitted");
+    }
     return this.execute(async (signal) => {
       this.notice = "Reserving the batch; no steps have been requested yet.";
       this.accept(await this.client().createStepBatch(this.creation, { sessionId: this.source.sessionId, signal }));
@@ -667,10 +775,16 @@ export class RemoteStepBatchController {
   async open(batchId) {
     stepBatchIdentifier(batchId);
     if (this.pending) throw new Error("Wait for the current batch request before opening another ID");
+    if (this.source && this.connected && batchId === this.batchId) return this.refresh(0);
+    if (this.source && !this.terminal) throw new Error("Resolve or explicitly clear the retained batch before opening another ID");
     this.attach();
+    this.#savedConflict = null;
     this.creation = null;
     this.batchId = batchId;
-    this.#saveReference();
+    if (!this.#saveReference()) {
+      this.recoveryBlocked = true;
+      this.recoveryWarning += " This inspected reference is held in memory only; continuation requires rereading or explicitly clearing the saved reference.";
+    }
     this.page = null;
     this.missing = false;
     return this.refresh(0);
@@ -678,15 +792,56 @@ export class RemoteStepBatchController {
 
   clearReference() {
     if (this.pending) throw new Error("Wait for the pending batch request before clearing its reference");
+    let preserveCurrent = false;
+    if (this.tabStorage) {
+      let storage, raw;
+      try {
+        storage = this.tabStorage();
+        raw = storage.getItem(STEP_BATCH_REFERENCE);
+      } catch {
+        this.#savedConflict = null;
+        this.recoveryUnreadable = true;
+        this.recoveryWarning = "The saved batch reference could not be read, so nothing was cleared. The original remains in memory. Refresh Saved Batch Reference and try again.";
+        this.onChange(this);
+        return false;
+      }
+      if (raw !== this.observedReference) {
+        this.#savedConflict = null;
+        this.recoveryBlocked = true;
+        this.recoveryWarning = "The saved batch reference changed, so nothing was cleared. Use Refresh Saved Batch Reference to reread it before clearing.";
+        this.onChange(this);
+        return false;
+      }
+      preserveCurrent = !!this.source && raw !== null && !this.#ownsReference(raw);
+      try {
+        if (raw !== null) storage.removeItem(STEP_BATCH_REFERENCE);
+      } catch {
+        this.#savedConflict = null;
+        this.recoveryUnreadable = true;
+        this.recoveryWarning = "Erasing the saved batch reference could not be confirmed. The original remains in memory. Refresh Saved Batch Reference before clearing again.";
+        this.onChange(this);
+        return false;
+      }
+    }
+    this.observedReference = null;
+    this.#savedConflict = null;
+    this.recoveryBlocked = false;
+    this.recoveryUnreadable = false;
+    this.recoveryWarning = "";
+    if (preserveCurrent) {
+      this.notice = "Cleared the conflicting saved reference. The original held in this tab remains selected; inspect, resume, or clear it explicitly. Earlier server work is unchanged.";
+      this.onChange(this);
+      return true;
+    }
     const previousId = this.batchId;
     this.source = null;
     this.creation = null;
     this.batchId = null;
     this.page = null;
     this.missing = false;
-    this.#saveReference();
     this.notice = `Cleared the local batch reference${previousId ? ` to ${previousId}` : ""}. Earlier server work is unchanged; no step was cancelled, submitted or retried.`;
     this.onChange(this);
+    return true;
   }
 
   async refresh(offset = this.page?.offset ?? 0) {
@@ -700,6 +855,7 @@ export class RemoteStepBatchController {
   async resume() {
     if (!this.source) throw new Error("Choose a batch before resuming");
     return this.execute(async (signal) => {
+      if (!this.#checkReference({ allowUnreadable: true })) throw new Error("Reread the saved batch reference before resuming the retained original");
       const client = this.client();
       const options = { sessionId: this.source.sessionId, signal };
       if (!this.batchId && !this.canAdvance()) throw new Error("Return to the live owner before recovering a reservation");
@@ -714,6 +870,10 @@ export class RemoteStepBatchController {
     let calls = 0;
     while (!signal.aborted && !this.terminal && this.page?.phase !== "indeterminate"
         && this.now() < deadline && calls < 100) {
+      if (!this.#checkReference({ allowUnreadable: true })) {
+        this.notice = "Batch continuation is paused because its saved reference changed. Refresh Saved Batch Reference; the original request and batch ID remain retained.";
+        return;
+      }
       if (!this.canAdvance()) {
         this.notice = "Batch continuation is paused. Return to the live, healthy owner, then resume explicitly.";
         return;

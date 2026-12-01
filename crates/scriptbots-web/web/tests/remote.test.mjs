@@ -1589,9 +1589,22 @@ test("batch continuation yields at a finite budget and an aborted reservation ne
   const pending = paused.start(3);
   paused.pause("Changed presentation source; retain this creation request.");
   assert.equal(abort.aborted, true);
+  const request = paused.pending, original = paused.creation;
+  assert.equal(paused.canRefreshReference, false);
+  assert.equal(paused.canClearReference, false);
+  assert.equal(paused.canResume, false);
+  assert.equal(paused.canStart, false);
+  assert.throws(() => paused.refreshReference(), /pending batch request/);
+  assert.throws(() => paused.clearReference(), /pending batch request/);
+  await assert.rejects(paused.open("another-batch"), /current batch request/);
+  await assert.rejects(paused.start(3), /retained batch/);
+  assert.equal(paused.pending, request, "cancellation does not release the actual request slot");
+  assert.equal(paused.creation, original);
   resolve(stepBatchFixture());
   await pending;
   assert.equal(paused.batchId, "retained-batch-a");
+  assert.equal(paused.canRefreshReference, true);
+  assert.equal(paused.canClearReference, true);
   assert.equal(advances, 100, "a late creation response cannot start science after the view was paused");
 });
 
@@ -1734,7 +1747,7 @@ test("reloading a tab retains the reservation before POST and the batch ID befor
 });
 
 test("unavailable tab storage and private endpoint parameters keep batch inspection usable", async () => {
-  let writes = 0;
+  let writes = 0, removals = 0;
   const client = stepBatchClient({ async stepBatchStatus() { return stepBatchFixture(); } });
   const inspect = async (tabStorage) => {
     const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage });
@@ -1745,11 +1758,321 @@ test("unavailable tab storage and private endpoint parameters keep batch inspect
   };
   await inspect(() => { throw new Error("storage denied"); });
   client.url += "?token=private";
-  const storage = { getItem: () => "{", setItem: () => { writes++; }, removeItem() {} };
+  const storage = { getItem: () => "{", setItem: () => { writes++; }, removeItem() { removals++; } };
   const controller = await inspect(() => storage);
   assert.equal(writes, 0);
+  assert.equal(removals, 0, "inspecting a private endpoint cannot erase a previously saved original");
+  assert.equal(controller.canResume, false);
   controller.clearReference();
   assert.equal(controller.recoveryWarning, "");
+  assert.equal(removals, 1, "only the explicit clear removes the observed malformed slot");
+  assert.equal(controller.batchId, "retained-batch-a", "clearing conflicting saved bytes preserves the inspected in-memory reference");
+});
+
+const STEP_BATCH_STORAGE_TEST_KEY = "scriptbots.remote-step-batch.v1";
+
+function savedStepBatchReference(key = "a", overrides = {}) {
+  return JSON.stringify({ url: "wss://batch.example/api/ws/stream", sessionId: OWNER_SESSION,
+    creation: { count: 3, idempotency_key: "web-step-batch-" + key.repeat(32) },
+    batchId: null, ...overrides });
+}
+
+function stepBatchRecoveryStorage(raw = null) {
+  const records = new Map(raw === null ? [] : [[STEP_BATCH_STORAGE_TEST_KEY, raw]]);
+  const storage = { getItem: (key) => records.get(key) ?? null,
+    setItem: (key, value) => records.set(key, value), removeItem: (key) => records.delete(key) };
+  return { records, storage };
+}
+
+test("saved batch recovery blocks replacement during a read outage and resumes only the unchanged original", async () => {
+  const { records, storage } = stepBatchRecoveryStorage(savedStepBatchReference());
+  let denied = true, reads = 0, advances = 0;
+  const originals = [];
+  const client = stepBatchClient({
+    async createStepBatch(request) { originals.push(request); throw new Error("original reservation reply lost"); },
+    async stepBatchStatus() { reads++; throw new Error("unexpected inspection"); },
+    async advanceStepBatch() { advances++; throw new Error("unexpected advance"); },
+  });
+  const controller = new RemoteStepBatchController({ getClient: () => client,
+    tabStorage: () => ({ ...storage, getItem(key) { if (denied) throw new Error("read denied"); return storage.getItem(key); } }) });
+  assert.equal(controller.canStart, false);
+  assert.equal(controller.canResume, false);
+  assert.equal(controller.canClearReference, true);
+  assert.equal(controller.canRefreshReference, true);
+  await assert.rejects(controller.start(3), /retained batch/);
+  assert.equal(controller.refreshReference(), false);
+  assert.deepEqual([originals.length, reads, advances], [0, 0, 0]);
+
+  denied = false;
+  assert.equal(controller.refreshReference(), true);
+  assert.equal(controller.source.sessionId, OWNER_SESSION, "the full canonical u64 owner identity is retained");
+  assert.equal(controller.canResume, true);
+  assert.equal(controller.canStart, false);
+  assert.deepEqual([originals.length, reads, advances], [0, 0, 0], "refreshing saved identity performs no network request");
+  const original = controller.creation;
+  assert.equal(await controller.resume(), false);
+  assert.equal(originals[0], original);
+  assert.deepEqual(original, JSON.parse(records.get(STEP_BATCH_STORAGE_TEST_KEY)).creation);
+  denied = true;
+  assert.equal(controller.refreshReference(), false);
+  assert.equal(controller.canResume, true, "a known original stays retryable through a later storage outage");
+  assert.equal(await controller.resume(), false);
+  assert.equal(originals[1], original);
+  assert.deepEqual([reads, advances], [0, 0]);
+});
+
+test("malformed or noncanonical saved batch identities require an explicit clear before new admission", async (t) => {
+  stepBatchCrypto(t);
+  const valid = JSON.parse(savedStepBatchReference());
+  const invalid = ["{", "[]", savedStepBatchReference() + " ".repeat(4096),
+    JSON.stringify({ ...valid, outcome: "complete" }),
+    JSON.stringify({ ...valid, creation: { ...valid.creation, count: 0 } }),
+    JSON.stringify({ ...valid, creation: { ...valid.creation, permission: "resume" } }),
+    savedStepBatchReference("a", { sessionId: "18446744073709551616" })];
+  for (const raw of invalid) {
+    const { records, storage } = stepBatchRecoveryStorage(raw);
+    let creates = 0;
+    const client = stepBatchClient({ async createStepBatch() { creates++; throw new Error("reply lost"); } });
+    const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => storage });
+    assert.equal(controller.canStart, false);
+    assert.equal(controller.canClearReference, true);
+    await assert.rejects(controller.start(3), /retained batch/);
+    assert.equal(creates, 0);
+    assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), raw);
+    assert.equal(controller.refreshReference(), false);
+    assert.equal(controller.clearReference(), true);
+    assert.equal(records.has(STEP_BATCH_STORAGE_TEST_KEY), false);
+    assert.equal(controller.canStart, true);
+    assert.equal(await controller.start(3), false);
+    assert.equal(creates, 1, "only the explicit request after local clearing can reserve a replacement");
+  }
+});
+
+test("a second batch controller cannot overwrite an unobserved reservation", async (t) => {
+  stepBatchCrypto(t);
+  const { records, storage } = stepBatchRecoveryStorage();
+  const originals = [];
+  const client = stepBatchClient({ async createStepBatch(request) { originals.push(request); throw new Error("reply lost"); } });
+  const make = () => new RemoteStepBatchController({ getClient: () => client, tabStorage: () => storage });
+  const first = make(), stale = make();
+  assert.equal(await first.start(3), false);
+  const saved = records.get(STEP_BATCH_STORAGE_TEST_KEY);
+  assert.equal(stale.canStart, true, "the second view has not yet observed the first request");
+  await assert.rejects(stale.start(2), /Refresh Saved Batch Reference/);
+  assert.equal(originals.length, 1);
+  assert.equal(stale.source, null, "a failed preflight must not leave a new unsent key available for Resume");
+  assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), saved);
+  assert.equal(stale.canStart, false);
+  assert.equal(stale.refreshReference(), true);
+  assert.deepEqual(stale.creation, first.creation);
+  assert.equal(await stale.resume(), false);
+  assert.deepEqual(originals[1], originals[0]);
+});
+
+test("clearing a changed saved batch requires review and preserves a different in-memory original", async () => {
+  const { records, storage } = stepBatchRecoveryStorage(savedStepBatchReference());
+  const originals = [];
+  const client = stepBatchClient({ async createStepBatch(request) { originals.push(request); throw new Error("reply lost"); } });
+  const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => storage });
+  const source = controller.source, original = controller.creation;
+  const different = savedStepBatchReference("b");
+  records.set(STEP_BATCH_STORAGE_TEST_KEY, different);
+  assert.equal(controller.clearReference(), false);
+  assert.equal(controller.clearReference(), false, "a failed clear must not silently adopt the changed value");
+  assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), different);
+  assert.equal(controller.source, source);
+  assert.equal(controller.creation, original);
+  assert.equal(controller.canResume, false);
+  assert.equal(controller.conflictingSavedReference, null, "a comparison failure does not present an unobserved replacement");
+  assert.equal(controller.refreshReference(), false);
+  assert.deepEqual(controller.conflictingSavedReference, {
+    source: { url: client.url, sessionId: OWNER_SESSION },
+    creation: JSON.parse(different).creation, batchId: null,
+  });
+  assert.equal(Object.isFrozen(controller.conflictingSavedReference), true);
+  assert.equal(Object.isFrozen(controller.conflictingSavedReference.creation), true);
+  const changedAgain = savedStepBatchReference("c");
+  records.set(STEP_BATCH_STORAGE_TEST_KEY, changedAgain);
+  assert.equal(controller.clearReference(), false);
+  assert.equal(controller.conflictingSavedReference, null, "a stale summary cannot describe a later saved value");
+  assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), changedAgain);
+  assert.equal(controller.refreshReference(), false);
+  assert.deepEqual(controller.conflictingSavedReference.creation, JSON.parse(changedAgain).creation);
+  assert.equal(controller.clearReference(), true);
+  assert.equal(controller.conflictingSavedReference, null);
+  assert.equal(records.has(STEP_BATCH_STORAGE_TEST_KEY), false);
+  assert.equal(controller.source, source);
+  assert.equal(controller.creation, original, "clearing the conflicting slot does not forget the known original");
+  assert.equal(controller.canStart, false);
+  assert.equal(controller.canResume, true);
+  assert.equal(await controller.resume(), false);
+  assert.equal(originals[0], original);
+});
+
+test("a disappeared saved batch is a changed observation until explicitly refreshed", () => {
+  const { records, storage } = stepBatchRecoveryStorage(savedStepBatchReference());
+  const controller = new RemoteStepBatchController({ getClient: () => stepBatchClient(), tabStorage: () => storage });
+  const original = controller.creation;
+  records.delete(STEP_BATCH_STORAGE_TEST_KEY);
+  assert.equal(controller.clearReference(), false);
+  assert.equal(controller.clearReference(), false);
+  assert.equal(controller.creation, original);
+  assert.equal(controller.refreshReference(), true);
+  assert.equal(controller.creation, original, "observing an empty slot does not implicitly clear the current original");
+  assert.equal(controller.clearReference(), true);
+  assert.equal(controller.source, null);
+  assert.equal(controller.canStart, true);
+});
+
+test("failed batch clearing preserves its exact owner, reservation, batch ID and observed receipt page", async () => {
+  for (const failure of ["read", "remove", "removed_then_threw"]) {
+    const { records, storage } = stepBatchRecoveryStorage(savedStepBatchReference("a", { batchId: "retained-batch-a" }));
+    let failing = false, reads = 0, creates = 0, advances = 0;
+    const client = stepBatchClient({
+      async stepBatchStatus() { reads++; return stepBatchFixture(); },
+      async createStepBatch() { creates++; throw new Error("unexpected replacement"); },
+      async advanceStepBatch() { advances++; throw new Error("unexpected advance"); },
+    });
+    const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => ({
+      ...storage,
+      getItem(key) { if (failing && failure === "read") throw new Error("read denied"); return storage.getItem(key); },
+      removeItem(key) {
+        if (failing && failure === "remove") throw new Error("erase denied");
+        storage.removeItem(key);
+        if (failing && failure === "removed_then_threw") throw new Error("erase reply lost");
+      },
+    }) });
+    assert.equal(await controller.refresh(), true);
+    const source = controller.source, original = controller.creation, page = controller.page;
+    failing = true;
+    assert.equal(controller.clearReference(), false);
+    assert.equal(controller.source, source);
+    assert.equal(controller.creation, original);
+    assert.equal(controller.batchId, "retained-batch-a");
+    assert.equal(controller.page, page);
+    assert.equal(controller.canStart, false);
+    assert.match(controller.recoveryWarning, /original remains in memory/);
+    failing = false;
+    assert.equal(controller.refreshReference(), true);
+    assert.equal(controller.clearReference(), true);
+    assert.equal(controller.source, null);
+    assert.equal(records.has(STEP_BATCH_STORAGE_TEST_KEY), false);
+    assert.deepEqual([creates, reads, advances], [0, 1, 0]);
+  }
+});
+
+test("opening another batch ID cannot discard an unresolved reservation or its saved key", async () => {
+  const { records, storage } = stepBatchRecoveryStorage(savedStepBatchReference());
+  let reads = 0;
+  const client = stepBatchClient({ async stepBatchStatus(id) { reads++; return stepBatchFixture({ batch_id: id }); } });
+  const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => storage });
+  const original = controller.creation;
+  const raw = records.get(STEP_BATCH_STORAGE_TEST_KEY);
+  await assert.rejects(controller.open("another-batch"), /retained batch/);
+  assert.equal(controller.creation, original);
+  assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), raw);
+  assert.equal(reads, 0);
+});
+
+test("read-only batch inspection cannot erase or bypass an original hidden by unreadable storage", async () => {
+  for (const initiallyDenied of [true, false]) {
+    const saved = savedStepBatchReference();
+    const { records, storage } = stepBatchRecoveryStorage(initiallyDenied ? saved : null);
+    let denied = initiallyDenied, reads = 0, creates = 0, advances = 0;
+    const client = stepBatchClient({
+      async stepBatchStatus() { reads++; return stepBatchFixture(); },
+      async createStepBatch() { creates++; throw new Error("unexpected reservation"); },
+      async advanceStepBatch() { advances++; throw new Error("unexpected advance"); },
+    });
+    client.url += "?token=private";
+    const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => ({
+      ...storage,
+      getItem(key) { if (denied) throw new Error("read denied"); return storage.getItem(key); },
+    }) });
+    records.set(STEP_BATCH_STORAGE_TEST_KEY, saved);
+    denied = true;
+    assert.equal(await controller.open("retained-batch-a"), true);
+    const source = controller.source;
+    assert.equal(controller.canStart, false);
+    assert.equal(controller.canResume, false);
+    assert.equal(await controller.resume(), false);
+    assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), saved);
+    assert.deepEqual([creates, reads, advances], [0, 1, 0]);
+    denied = false;
+    assert.equal(controller.refreshReference(), false, "a different saved original is retained for explicit clearing");
+    assert.equal(controller.canResume, false);
+    assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), saved);
+    assert.equal(controller.conflictingSavedReference.source.url, JSON.parse(saved).url);
+    assert.deepEqual(controller.conflictingSavedReference.creation, JSON.parse(saved).creation);
+    denied = true;
+    assert.equal(await controller.resume(), false);
+    assert.equal(controller.conflictingSavedReference, null, "a failed read invalidates the previously displayed conflict");
+    denied = false;
+    assert.equal(controller.refreshReference(), false);
+    assert.equal(controller.clearReference(), true);
+    assert.equal(controller.source, source);
+    assert.equal(controller.batchId, "retained-batch-a");
+    assert.equal(controller.canResume, true);
+    assert.deepEqual([creates, reads, advances], [0, 1, 0], "rereading and clearing storage never continues server work");
+  }
+});
+
+test("uncertain batch saving keeps the identical original retryable without a new reservation key", async (t) => {
+  stepBatchCrypto(t);
+  for (const writtenBeforeFailure of [false, true]) {
+    const { records, storage } = stepBatchRecoveryStorage();
+    const originals = [];
+    let denied = false;
+    const client = stepBatchClient({ async createStepBatch(request) { originals.push(request); throw new Error("reply lost"); } });
+    const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => ({
+      ...storage,
+      getItem(key) { if (denied) throw new Error("read denied"); return storage.getItem(key); },
+      setItem(key, raw) { if (writtenBeforeFailure) storage.setItem(key, raw); throw new Error("save outcome unknown"); },
+    }) });
+    assert.equal(await controller.start(3), false);
+    const original = controller.creation;
+    assert.match(controller.recoveryWarning, /saving it could not be confirmed/);
+    assert.equal(records.has(STEP_BATCH_STORAGE_TEST_KEY), writtenBeforeFailure);
+    denied = true;
+    assert.equal(await controller.resume(), false);
+    assert.equal(originals[0], original);
+    assert.equal(originals[1], original);
+    assert.equal(controller.canStart, false);
+    denied = false;
+    assert.equal(controller.refreshReference(), true);
+    assert.equal(controller.creation, original);
+  }
+});
+
+test("a saved-reference conflict during reservation retains the late batch ID without advancing science", async (t) => {
+  stepBatchCrypto(t);
+  const { records, storage } = stepBatchRecoveryStorage();
+  let resolveCreation, creates = 0, reads = 0, advances = 0;
+  const client = stepBatchClient({
+    createStepBatch() { creates++; return new Promise((resolve) => { resolveCreation = resolve; }); },
+    async stepBatchStatus() { reads++; return stepBatchFixture(); },
+    async advanceStepBatch() { advances++; return stepBatchFixture({ attempted_count: 3, admitted_count: 3,
+      applied_count: 3, settled_count: 3, phase: "complete", entries: [0, 1, 2].map((index) => stepBatchEntry(index)) }); },
+  });
+  const controller = new RemoteStepBatchController({ getClient: () => client, tabStorage: () => storage });
+  const pending = controller.start(3);
+  const original = controller.creation;
+  const different = savedStepBatchReference("b");
+  records.set(STEP_BATCH_STORAGE_TEST_KEY, different);
+  resolveCreation(stepBatchFixture());
+  assert.equal(await pending, true);
+  assert.equal(controller.batchId, "retained-batch-a");
+  assert.equal(controller.creation, original);
+  assert.equal(controller.canResume, false);
+  assert.equal(records.get(STEP_BATCH_STORAGE_TEST_KEY), different);
+  assert.deepEqual([creates, reads, advances], [1, 0, 0]);
+  assert.equal(controller.refreshReference(), false);
+  assert.equal(controller.clearReference(), true);
+  assert.equal(controller.batchId, "retained-batch-a");
+  assert.equal(controller.creation, original);
+  assert.equal(await controller.resume(), true);
+  assert.deepEqual([creates, reads, advances], [1, 1, 1]);
+  assert.equal(controller.terminal, true);
 });
 
 function ownerStatusFixture(sessionId = OWNER_SESSION, revision = "9007199254740993") {
