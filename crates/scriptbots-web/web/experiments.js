@@ -17,6 +17,18 @@ const ZIP_CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
 });
 const errorText = (error) => String(error?.message || error || "Unknown experiment failure").slice(0, 1024);
 const MAX_PENDING_EXPERIMENT_OWNERS = 16;
+const MAX_RECOVERY_BYTES = EXPERIMENT_LIMITS.maxRequestBytes + 4096;
+const MAX_STORAGE_KEYS = 512;
+const RECOVERY_PREFIX = "scriptbots.experiment-admission.v1:";
+const utf8 = new TextEncoder();
+
+function admissionEndpoint(token) {
+  if (typeof token !== "string" || token.length > 2048 || /[?#]/.test(token)) return false;
+  try {
+    const url = new URL(token);
+    return ["ws:", "wss:"].includes(url.protocol) && !url.username && !url.password && url.href === token;
+  } catch { return false; }
+}
 
 // One unresolved creation per observed owner. Full-width seeds in the saved
 // request are decimal strings; the original serializer restores their JSON
@@ -25,70 +37,123 @@ class ExperimentAdmissions {
   constructor(tabStorage) {
     this.tabStorage = tabStorage;
     this.pending = new Map();
+    this.current = null;
+    this.warning = "";
+    this.blocked = false;
+    this.storageFull = false;
   }
 
   select({ token, sessionId }) {
     this.identity = JSON.stringify([token, sessionId]);
-    this.slot = null;
-    if (typeof token === "string" && token.length <= 2048 && !/[?#]/.test(token)) {
-      try {
-        const url = new URL(token);
-        if (["ws:", "wss:"].includes(url.protocol) && !url.username && !url.password && url.href === token) {
-          this.slot = "scriptbots.experiment-admission.v1:" + this.identity;
-        }
-      } catch { /* A source can still use an in-memory reference. */ }
-    }
+    this.slot = admissionEndpoint(token) ? RECOVERY_PREFIX + this.identity : null;
     return this.read();
+  }
+
+  encode(prepared, identity = this.identity) {
+    const raw = JSON.stringify([identity, prepared.request]);
+    if (raw.length > MAX_RECOVERY_BYTES || utf8.encode(raw).length > MAX_RECOVERY_BYTES) {
+      throw new Error("Experiment recovery reference exceeds its " + MAX_RECOVERY_BYTES / 1024 + " KiB byte bound");
+    }
+    return raw;
+  }
+
+  decode(raw, identity = this.identity) {
+    if (typeof raw !== "string" || raw.length > MAX_RECOVERY_BYTES
+        || utf8.encode(raw).length > MAX_RECOVERY_BYTES || identity.length > 4096) {
+      throw new Error("Invalid experiment recovery reference size");
+    }
+    const source = JSON.parse(identity), pair = JSON.parse(raw);
+    if (!Array.isArray(source) || source.length !== 2 || !admissionEndpoint(source[0])
+        || JSON.stringify(source) !== identity || !Array.isArray(pair) || pair.length !== 2 || pair[0] !== identity) {
+      throw new Error("Invalid experiment recovery source");
+    }
+    exactIdentity(source[1], 128);
+    const prepared = prepareExperimentRequest(pair[1]);
+    if (this.encode(prepared, identity) !== raw) throw new Error("Noncanonical experiment recovery reference");
+    return prepared;
+  }
+
+  storageKeys(storage) {
+    const length = storage.length;
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STORAGE_KEYS || typeof storage.key !== "function") {
+      throw new Error("Tab recovery storage cannot be inventoried within its " + MAX_STORAGE_KEYS + "-key bound");
+    }
+    const keys = [];
+    for (let index = 0; index < length; index += 1) {
+      const key = storage.key(index);
+      if (typeof key === "string" && key.startsWith(RECOVERY_PREFIX)) keys.push(key);
+    }
+    return keys;
+  }
+
+  full(storage) {
+    // Saved and memory-only owners share one bound. Malformed slots still
+    // occupy capacity until the operator explicitly reviews and removes them.
+    const owners = new Set(this.storageKeys(storage));
+    for (const identity of this.pending.keys()) owners.add(RECOVERY_PREFIX + identity);
+    return owners.size >= MAX_PENDING_EXPERIMENT_OWNERS && !owners.has(RECOVERY_PREFIX + this.identity);
   }
 
   read() {
     const memory = this.pending.get(this.identity)?.prepared;
+    this.current = memory ?? null;
     this.warning = "";
     this.blocked = false;
+    this.storageFull = false;
     this.observedRaw = undefined;
     if (!this.tabStorage || !this.slot) {
       if (memory && this.tabStorage) this.warning = "This endpoint's request is held in memory only.";
-      return memory;
+      if (this.tabStorage) {
+        try { this.storageFull = this.full(this.tabStorage()); }
+        catch (error) {
+          this.storageFull = !memory;
+          this.warning = errorText(error);
+        }
+      }
+      return this.current;
     }
     let raw;
-    try { raw = this.tabStorage().getItem(this.slot); }
-    catch {
-      this.warning = "Tab storage is unavailable. Keep this page open to retain an unconfirmed request.";
-      return memory;
-    }
-    this.observedRaw = raw;
-    if (raw === null) return memory;
     try {
-      // A canonical request is at most 64 KiB, plus the quoted seed tokens
-      // and source identity. Never parse an unbounded value from tab storage.
-      if (raw.length > EXPERIMENT_LIMITS.maxRequestBytes + 4096) throw new Error();
-      const [identity, request] = JSON.parse(raw);
-      const prepared = prepareExperimentRequest(request);
-      if (identity !== this.identity || this.encode(prepared) !== raw
-          || (memory && memory.body !== prepared.body)) throw new Error();
+      const storage = this.tabStorage();
+      raw = storage.getItem(this.slot);
+      this.observedRaw = raw;
+      if (raw === null) {
+        try { this.storageFull = this.full(storage); }
+        catch (error) { this.storageFull = !memory; this.warning = errorText(error); }
+      }
+    } catch {
+      // An inaccessible slot may contain an earlier admitted request. Only a
+      // known original can be retried; a fresh key could start duplicate work.
+      this.blocked = !memory;
+      this.warning = "Tab storage is unavailable. Keep this page open to retain an unconfirmed request.";
+      return this.current;
+    }
+    if (raw === null) return this.current;
+    try {
+      const prepared = this.decode(raw);
+      if (memory && memory.body !== prepared.body) throw new Error("Conflicting original");
       if (!this.capacityReached) this.pending.set(this.identity, { prepared, possiblySaved: true });
-      return prepared;
+      this.current = prepared;
     } catch {
       this.blocked = true;
       this.warning = "The saved experiment request is invalid or conflicts with the in-memory request. Inspect the host catalog before forgetting the reference.";
-      return memory;
     }
+    return this.current;
   }
 
-  encode(prepared) { return JSON.stringify([this.identity, prepared.request]); }
-
   get capacityReached() {
-    return this.pending.size >= MAX_PENDING_EXPERIMENT_OWNERS && !this.pending.has(this.identity);
+    return this.storageFull || (this.pending.size >= MAX_PENDING_EXPERIMENT_OWNERS && !this.pending.has(this.identity));
   }
 
   retain(prepared) {
+    const raw = this.encode(prepared);
     const prior = this.read();
     if (this.blocked || this.capacityReached || (prior && prior.body !== prepared.body)) return false;
     const reference = this.pending.get(this.identity) ?? { prepared, possiblySaved: false };
     this.pending.set(this.identity, reference);
+    this.current = reference.prepared;
     if (this.tabStorage && this.slot && !this.warning) {
       try {
-        const raw = this.encode(prepared);
         reference.possiblySaved = true;
         this.tabStorage().setItem(this.slot, raw);
         this.observedRaw = raw;
@@ -100,35 +165,39 @@ class ExperimentAdmissions {
   release(prepared, forget = false) {
     // A response can settle only its own original. Preserve a conflicting
     // saved record until the operator explicitly forgets it.
+    let retained = null;
     if (this.tabStorage && this.slot) {
       try {
         const storage = this.tabStorage();
         const raw = storage.getItem(this.slot);
-        if (forget && raw !== null && raw !== this.observedRaw) {
+        const expected = forget ? this.observedRaw : this.encode(prepared);
+        if (forget ? raw !== expected : raw !== null && raw !== expected) {
+          const observed = this.observedRaw;
           this.read();
+          // Observing a replacement during a failed removal does not approve
+          // it for the next click. Only an explicit refresh establishes that.
+          this.observedRaw = observed;
           this.blocked = true;
-          this.warning = "The saved request changed before it could be forgotten. Review the current reference first.";
+          this.warning = "The saved request changed. Refresh recovery storage and review it before forgetting anything.";
           return false;
         }
-        if (raw !== null && !forget && this.encode(prepared) !== raw) {
-          this.pending.delete(this.identity);
-          this.read();
-          return;
-        }
+        const memory = this.pending.get(this.identity);
+        if (forget && raw !== null && memory && this.encode(memory.prepared) !== raw) retained = memory;
         if (raw !== null) storage.removeItem(this.slot);
       } catch {
         this.warning = "The tab could not confirm clearing the experiment reference. It may reappear after reload.";
         // Only a freshly generated original for which no write was attempted
         // can be explicitly forgotten while the storage API itself is failing.
-        if (forget && (this.blocked || this.pending.get(this.identity)?.possiblySaved !== false)) return false;
-        this.pending.delete(this.identity);
-        this.blocked = false;
-        return true;
+        if (!forget || this.blocked || this.pending.get(this.identity)?.possiblySaved !== false) return false;
       }
     }
-    this.pending.delete(this.identity);
+    if (retained) retained.possiblySaved = false;
+    else this.pending.delete(this.identity);
+    this.current = retained?.prepared ?? null;
     this.blocked = false;
+    this.storageFull = false;
     this.warning = "";
+    this.observedRaw = null;
     return true;
   }
 }
@@ -272,15 +341,15 @@ export class ExperimentController {
   get busy() { return this.operation !== null; }
   get canOperate() { return this.enabled && this.source !== null && !this.busy; }
   get canSelect() { return this.canOperate && this.creation?.state !== "unconfirmed"; }
-  get canLaunch() { return this.canSelect && !this.admissions.blocked && !this.admissions.capacityReached; }
+  get canLaunch() { return this.canSelect && !this.admissions.current && !this.admissions.blocked && !this.admissions.capacityReached; }
   get canRetry() { return this.canOperate && this.creation?.state === "unconfirmed"
     && !this.admissions.blocked && !this.admissions.capacityReached && this.creation.sessionId === this.source.sessionId; }
-  get canForget() { return this.canOperate && (this.admissions.blocked || this.creation?.state === "unconfirmed"); }
+  get canForget() { return this.canOperate && (this.admissions.blocked || this.admissions.current !== null || this.creation?.state === "unconfirmed"); }
   get recoveryWarning() {
     if (!this.source) return "";
-    return this.admissions.capacityReached
-      ? "This page is tracking 16 unresolved experiment requests. Reconnect to one of those owners to resolve or explicitly forget its request."
-      : this.admissions.warning;
+    return [this.admissions.warning, this.admissions.capacityReached
+      ? "Recovery holds " + MAX_PENDING_EXPERIMENT_OWNERS + " unresolved experiment requests or cannot verify its capacity. Resolve or explicitly forget an older reference before creating another."
+      : ""].filter(Boolean).join(" ");
   }
   get canCancel() { return this.canOperate && ACTIVE.has(this.selected?.status); }
   get canResume() { return this.canOperate && this.selected !== null && experimentCanResume(this.selected); }
@@ -443,8 +512,11 @@ export class ExperimentController {
   forgetLaunch() {
     if (!this.canForget) return;
     if (this.admissions.release(this.creation?.prepared, true)) {
-      this.creation = null;
-      this.notice = "Experiment request forgotten in this tab. Check the host catalog for any batch it admitted.";
+      const original = this.admissions.current;
+      this.creation = original ? { prepared: original, sessionId: this.source.sessionId, state: "unconfirmed" } : null;
+      this.notice = original
+        ? "The stored conflict was forgotten. A different original experiment request remains retained; resolve it before starting another."
+        : "Experiment request forgotten in this tab. This does not cancel server work; check the host catalog for any batch it admitted.";
     }
     this.emit();
   }

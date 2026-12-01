@@ -159,6 +159,8 @@ function familyComparison(observed, spec) {
 function tabFixture() {
   const data = new Map();
   return { data, tabStorage: () => ({
+    get length() { return data.size; },
+    key: (index) => [...data.keys()][index] ?? null,
     getItem: (key) => data.get(key) ?? null,
     setItem: (key, value) => data.set(key, value),
     removeItem: (key) => data.delete(key),
@@ -268,10 +270,10 @@ test("a later controller cannot overwrite a new original that appeared after its
   assert.equal(tab.data.size, 0, "first definite refusal retires the reference");
 });
 
-test("restricted storage and private endpoints retain same-page retries without persisting private URLs", async () => {
+test("private endpoints retain same-page retries without persisting private URLs", async () => {
   const tab = tabFixture();
-  for (const options of [{ tabStorage: () => { throw new Error("denied"); }, source: SOURCE },
-    { ...tab, source: SOURCE + "?access=private" }, { ...tab, source: SOURCE + "#private" }]) {
+  for (const options of [{ ...tab, source: SOURCE + "?access=private" },
+    { ...tab, source: SOURCE + "#private" }]) {
     const h = await harness(catalog(), options);
     const pending = h.controller.launch(request());
     const original = h.calls.create[0];
@@ -288,6 +290,129 @@ test("restricted storage and private endpoints retain same-page retries without 
     h.controller.forgetLaunch();
     assert.equal(h.controller.canLaunch, true, "an explicit local forget still works with restricted storage");
     assert.equal(h.calls.cancel.length, 0);
+  }
+});
+
+test("an unreadable saved original blocks replacement after reload while its known request remains retryable", async () => {
+  const tab = tabFixture();
+  let readable = true;
+  const tabStorage = () => ({ ...tab.tabStorage(), getItem: (key) => {
+    if (!readable) throw new Error("read access denied");
+    return tab.data.get(key) ?? null;
+  } });
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("receipt lost"));
+  await pending;
+  const saved = [...tab.data];
+  readable = false;
+  const reloaded = await harness(catalog(), { tabStorage });
+  assert.equal(reloaded.controller.canLaunch, false, "unknown saved work cannot be replaced by a new key");
+  assert.equal(await reloaded.controller.launch({ ...request(), description: "replacement" }), null);
+  assert.equal(reloaded.calls.create.length, 0);
+  assert.match(reloaded.controller.recoveryWarning, /storage.*unavailable/i);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request, "the known exact original can still be retried");
+  h.calls.create[1].reject(new Error("still unconfirmed"));
+  await retry;
+  assert.deepEqual([...tab.data], saved, "read failure never overwrites the hidden original");
+});
+
+test("saved owner references enforce the sixteen-owner bound across page reloads", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 16; owner += 1) {
+    const h = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = h.controller.launch(request());
+    assert.equal(h.calls.create.length, 1);
+    h.calls.create[0].reject(new Error("lost response"));
+    await pending;
+  }
+  const saved = [...tab.data];
+  const extra = await harness(catalog(), { ...tab, sessionId: "17" });
+  assert.equal(extra.controller.canLaunch, false);
+  assert.equal(await extra.controller.launch(request()), null);
+  assert.equal(extra.calls.create.length, 0);
+  assert.deepEqual([...tab.data], saved);
+  const existing = await harness(catalog(), { ...tab, sessionId: "1" });
+  assert.equal(existing.controller.canRetry, true, "an existing original still has a resolution path at capacity");
+  const privateSource = await harness(catalog(), { ...tab, source: SOURCE + "?private", sessionId: "17" });
+  assert.equal(privateSource.controller.canLaunch, false, "memory-only sources share the saved-owner bound");
+});
+
+test("inventory failure blocks new owners but preserves a known original after a failed storage write", async () => {
+  const tab = tabFixture();
+  let inventoryReadable = true;
+  const tabStorage = () => ({ ...tab.tabStorage(),
+    get length() {
+      if (!inventoryReadable) throw new Error("inventory unavailable");
+      return tab.data.size;
+    },
+    setItem: () => { throw new Error("storage full"); },
+  });
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("receipt lost"));
+  await pending;
+  assert.equal(tab.data.size, 0);
+  inventoryReadable = false;
+  const fresh = await harness(catalog(), { tabStorage, sessionId: "42" });
+  assert.equal(fresh.controller.canLaunch, false);
+  assert.equal(await fresh.controller.launch(request()), null);
+  assert.equal(fresh.calls.create.length, 0);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request);
+  h.calls.create[1].reject(new Error("still unresolved"));
+  await retry;
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+});
+
+test("forgetting a conflicting saved reference preserves the different in-memory original", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("lost admission"));
+  await pending;
+  const [slot, raw] = [...tab.data][0];
+  const conflict = JSON.parse(raw);
+  conflict[1].idempotency_key = "other-original";
+  conflict[1].description = "Another unresolved study";
+  tab.data.set(slot, JSON.stringify(conflict));
+  assert.equal(await h.controller.retryLaunch(), null, "conflicting storage blocks delivery");
+  assert.equal(h.calls.create.length, 1);
+  h.controller.forgetLaunch();
+  assert.equal(tab.data.size, 0, "only the reviewed stored conflict was forgotten");
+  assert.equal(h.controller.canRetry, true, "the earlier in-memory original is still unresolved");
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request);
+  h.calls.create[1].reject(new Error("still unresolved"));
+  await retry;
+});
+
+test("failed forget comparisons never authorize a later click against unreviewed replacement or deletion", async () => {
+  for (const deleted of [false, true]) {
+    const tab = tabFixture();
+    const h = await harness(catalog(), tab);
+    const pending = h.controller.launch(request());
+    const original = h.calls.create[0];
+    original.reject(new Error("lost response"));
+    await pending;
+    const [slot, raw] = [...tab.data][0];
+    const replacement = JSON.parse(raw);
+    replacement[1].idempotency_key = "changed-after-review";
+    if (deleted) tab.data.delete(slot);
+    else tab.data.set(slot, JSON.stringify(replacement));
+    const changed = [...tab.data];
+    h.controller.forgetLaunch();
+    h.controller.forgetLaunch();
+    assert.equal(h.controller.creation?.prepared.body, original.request.body,
+      "a stale observation cannot discard the known original");
+    assert.deepEqual([...tab.data], changed, "a second click is not a fresh review of the changed reference");
+    assert.match(h.controller.recoveryWarning, /changed|refresh/i);
   }
 });
 
