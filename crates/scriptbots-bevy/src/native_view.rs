@@ -7,7 +7,9 @@ use scriptbots_core::{AccessibilityPalette, RenderQuality, RenderTonemapMode};
 use scriptbots_runtime::lab_workflows::{LabPanel, LabReplayReview};
 use serde::{Deserialize, Serialize};
 
-pub use super::observatory::{PanelMode as ObservatoryMode, WatchSignal as ObservatorySignal};
+pub use super::observatory::{
+    CohortSelection, PanelMode as ObservatoryMode, WatchSignal as ObservatorySignal,
+};
 
 use super::{CameraRig, CameraView, FitCommand, FollowMode};
 
@@ -73,6 +75,8 @@ pub struct NativeViewUpdate {
     pub observatory_mode: Option<ObservatoryMode>,
     /// Signal plotted and ranked on the Lineages tab.
     pub observatory_signal: Option<ObservatorySignal>,
+    /// Absolute group, trait and optional bin on the Population tab.
+    pub cohort_selection: Option<CohortSelection>,
     /// Named camera pitch.
     pub preset: Option<ViewPreset>,
     /// Camera yaw in radians.
@@ -226,6 +230,8 @@ pub struct NativeViewState {
     pub observatory_mode: ObservatoryMode,
     /// Signal plotted and ranked on the Lineages tab.
     pub observatory_signal: ObservatorySignal,
+    /// Current group, trait and optional bin on the Population tab.
+    pub cohort_selection: Option<CohortSelection>,
     /// Current camera yaw in radians.
     pub yaw: f32,
     /// Current camera pitch in radians.
@@ -389,6 +395,12 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
     {
         return Err("history_window must be between 1 and 2048");
     }
+    if update
+        .cohort_selection
+        .is_some_and(|selection| !selection.is_valid())
+    {
+        return Err("cohort_selection group or bin is outside its partition or trait");
+    }
     if (update.preset.is_some() && update.pitch.is_some())
         || (update.frame.is_some() && (update.focus.is_some() || update.distance.is_some()))
         || (update.focus.is_some()
@@ -405,6 +417,7 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
         && update.history_window.is_none()
         && update.observatory_mode.is_none()
         && update.observatory_signal.is_none()
+        && update.cohort_selection.is_none()
         && update.preset.is_none()
         && update.yaw.is_none()
         && update.pitch.is_none()
@@ -558,6 +571,9 @@ fn apply(
     if let Some(signal) = update.observatory_signal {
         dashboard.select_signal(signal);
     }
+    if let Some(selection) = update.cohort_selection {
+        dashboard.select_cohort(selection);
+    }
     let follow = update.follow.map(|follow| match follow {
         ViewFollow::Off => FollowMode::Off,
         ViewFollow::Selected => FollowMode::Selected,
@@ -705,6 +721,7 @@ fn publish(
         history_window: dashboard.window(),
         observatory_mode: dashboard.mode(),
         observatory_signal: dashboard.signal(),
+        cohort_selection: dashboard.cohort_selection(),
         yaw: rig.yaw,
         pitch: rig.pitch,
         distance: rig.distance_smoothed,

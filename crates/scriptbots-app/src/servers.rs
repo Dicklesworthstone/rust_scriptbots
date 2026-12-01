@@ -5912,7 +5912,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_observatory",
-            "Read the live ecosystem from one publication. The analysis includes reserve histograms and tail counts by diet, binned Wasserstein distances, pooled district stress, a shuffled reference for spatial diet association, and rank comparisons of adjacent tick windows. The watch includes retained generation trends, recorded parent and founder lines, block-based anomaly references, and inspectable current contributors. Includes sample sizes and rounding bounds. Never advances the simulation.",
+            "Read the live ecosystem from one publication. Cohorts measure eight living traits by diet, generation and age, with distributions, measured counts, cohort-versus-rest rank and overlap, and stable creature representatives. Analysis includes condition, reserve, spatial and recent-shift comparisons. Atlas provides current habitat profiles. Watch includes retained generation trends, parent and founder lines, anomaly references and current contributors. Never advances the simulation.",
             json!({"type":"object", "properties":{"window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW,"default":480}},"additionalProperties":false}),
             ControlToolKind::GetObservatory,
         ),
@@ -5928,8 +5928,15 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
-                "observatory_mode":{"enum":["analysis","lineages","history","evidence"]},
+                "observatory_mode":{"enum":["cohorts","analysis","lineages","history","evidence"]},
                 "observatory_signal":{"enum":["health","energy"]},
+                "cohort_selection":{"type":"object","additionalProperties":false,
+                    "required":["partition","group","trait_key"],"properties":{
+                        "partition":{"enum":["diet","generation","age"]},
+                        "group":{"type":"integer","minimum":0,"maximum":4},
+                        "trait_key":{"enum":["health","reserve","speed","spike","plant_bias","age","joint_stress","boost"]},
+                        "bin":{"type":"integer","minimum":0,"maximum":11}
+                    }},
                 "preset":{"enum":["overhead","isometric","low"]},
                 "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
                 "distance":{"type":"number","minimum":40,"maximum":6000},

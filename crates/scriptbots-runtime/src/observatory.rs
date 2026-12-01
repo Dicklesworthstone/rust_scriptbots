@@ -7,9 +7,14 @@ use serde::Serialize;
 
 use crate::{ProjectionSourceKey, RenderSnapshot, projection_source_key};
 
+mod cohorts;
 mod condition;
 mod ecology;
 mod lineages;
+pub use cohorts::{
+    CohortExplorer, CohortPartition, CohortTrait, TRAIT_BINS, TRAIT_COUNT, TraitBin, TraitCohort,
+    TraitContrast, TraitDefinition, TraitProfile, TraitScale,
+};
 pub use condition::{
     CONDITION_BINS, ConditionCell, ConditionCohort, ConditionExample, ConditionTotals, LOW_HEALTH,
     PopulationCondition,
@@ -272,6 +277,8 @@ pub struct Observatory {
     pub pulses: Vec<Pulse>,
     /// Distribution comparisons and spatial evidence from this same publication.
     pub analysis: EcosystemAnalysis,
+    /// Living trait profiles by diet, generation, and age.
+    pub cohorts: CohortExplorer,
     /// Regional population, resources and condition at the current publication.
     pub atlas: EcosystemAtlas,
     /// Retained lifecycle and empirical anomaly evidence.
@@ -310,6 +317,7 @@ impl Observatory {
         let mut density = vec![0; MAP_COLUMNS * MAP_ROWS];
         let mut unplaced = 0;
         let mut analysis = AnalysisAccumulator::default();
+        let mut cohorts = cohorts::CohortBuilder::default();
         let mut atlas = ecology::AtlasBuilder::default();
         for agent in &world.agents {
             let diet = agent.herbivore_tendency;
@@ -329,6 +337,7 @@ impl Observatory {
                 .zip(map_index(y, height, DISTRICT_ROWS))
                 .map(|(column, row)| row * DISTRICT_COLUMNS + column);
             analysis.observe(agent, diet_bin, generation_bin, district);
+            cohorts.observe(agent, diet_bin, generation_bin);
             atlas.observe(agent, [width, height], diet_bin);
         }
         let history_count = snapshot.summary_history.len().min(window.min(MAX_WINDOW));
@@ -399,6 +408,7 @@ impl Observatory {
             pulse_samples,
             pulses,
             analysis: analysis.finish(history, world.tick),
+            cohorts: cohorts.finish(),
             atlas: atlas.finish(
                 [snapshot.layers.food.width, snapshot.layers.food.height],
                 &snapshot.layers.food.cells,

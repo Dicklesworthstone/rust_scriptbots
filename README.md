@@ -2896,8 +2896,13 @@ digest evidence within its window.
 - In the native field, left-drag around the point you grab, right-drag to pan,
   and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
   finer movement or Alt while right-dragging to dolly.
-- Open **Observatory** from the native World toolbar or press `O`. **Analysis**
-  opens on six synchronized history tracks and a live habitat atlas. Click a
+- Open **Observatory** from the native World toolbar or press `O`. **Population**
+  compares living health, reserves, speed, spike reach, plant bias, age, joint
+  stress and boost across diets, generations or age bands. Select a cell
+  to compare its group with the rest of the measured creatures. Both histogram
+  series use the same percentage scale. A bin shows the exact counts and a
+  living representative you can follow. **Time & place** opens six synchronized
+  history tracks and the live habitat atlas. Click a
   time column to pin its readings, use either arrow to step across buckets,
   and select **Latest** to return to the live edge. The atlas has crowding,
   forage, stress, and movement layers. Select a region to compare its diet,
@@ -2910,7 +2915,7 @@ digest evidence within its window.
   living generation counts through time, shows first-parent founder families and
   recent reproductive parents, and charts unusually high or low health and
   energy. Click a living row to open that creature's dashboard in the field.
-  **History** shows the timelines and density map. **Evidence** shows the inputs,
+  **History** shows the timelines and density map. **Methods** shows the inputs,
   calculations, and limits behind the analysis.
   **Back to field** or `Escape` returns to the running scene. Changing the displayed
   window does not change the underlying simulation.
@@ -2924,8 +2929,14 @@ digest evidence within its window.
   - Observation: `get_status` → current simulation status; `get_command_status` → two-axis status by command ID;
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
   - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
-    to 480. The same `analysis` object feeds the native view. Counts include every
-    living creature in the named publication. The `analysis.condition` census
+    to 480. The same `cohorts` and `analysis` objects feed the native view.
+    Cohort profiles include measured counts, means, bins and decimal creature
+    UIDs for the lowest UID in each occupied bin. Each profile compares its
+    group with all measured creatures outside it using the share of cross-group
+    pairs in a higher bin, with half credit for a tie, and the shared mass of
+    their normalized histograms. Trait scales and profile order are in
+    `cohorts.definitions`. Counts include every eligible living creature in
+    the named publication. The `analysis.condition` census
     pairs valid 0–2 health and energy readings
     for the same creature. Quarter-unit bins include their upper endpoints.
     The report counts health ≤ 0.50 and energy ≤ 0.25 separately and together,
@@ -2978,7 +2989,13 @@ digest evidence within its window.
   - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
     or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
     It also controls the Observatory range and the settings and diagnostics panels.
-    Use `observatory_mode` to select `analysis`, `lineages`, `history`, or `evidence`.
+    Use `observatory_mode` to select `cohorts`, `analysis` (Time & place),
+    `lineages`, `history`, or `evidence` (Methods). Set `cohort_selection`
+    with `partition`, zero-based `group`, `trait_key`, and optional zero-based
+    `bin`. Diet groups are meat, mixed and plant. Generation and age groups
+    are 0, 1, 2–3, 4–7 and 8+. Flags have bins 0 and 1. The other traits have
+    twelve bins. Omitting `bin` clears its selection. Read `state.cohort_selection`
+    to confirm the applied selection.
     Use `observatory_signal` to switch between `health` and `energy`.
     Use `display` to set the manual quality tier, accessibility palette, tone curve,
     exposure compensation, auto exposure or World dashboard visibility. The observed

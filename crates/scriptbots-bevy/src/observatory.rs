@@ -12,9 +12,11 @@ use winit::{
     keyboard::{KeyCode as WindowKeyCode, ModifiersState, PhysicalKey},
 };
 
+mod cohorts;
 mod condition;
 mod ecology;
 mod lineages;
+pub use cohorts::CohortSelection;
 pub use lineages::WatchSignal;
 
 const BACKDROP: Color = Color::srgb(0.035, 0.057, 0.070);
@@ -38,6 +40,7 @@ struct ObservatoryText;
 #[derive(Resource)]
 pub(super) struct PanelState {
     hub: SnapshotHub,
+    cohorts: cohorts::Dashboard,
     condition: condition::Dashboard,
     ecology: ecology::Dashboard,
     watch: Option<telemetry::PopulationWatch>,
@@ -82,6 +85,14 @@ impl PanelState {
         self.watch_notice = "";
     }
 
+    pub(super) fn cohort_selection(&self) -> Option<CohortSelection> {
+        self.cohorts.selection()
+    }
+
+    pub(super) fn select_cohort(&mut self, selection: CohortSelection) {
+        self.cohorts.select(selection);
+    }
+
     pub(super) fn request(&mut self, open: Option<bool>, window: Option<usize>) {
         self.requested_open = open;
         if let Some(window) = window {
@@ -100,6 +111,8 @@ pub(super) enum PanelAction {
     Window(usize),
     Mode(PanelMode),
     Signal(WatchSignal),
+    CohortPartition(telemetry::CohortPartition),
+    FollowCohort,
     ConditionCohort(usize),
     FollowCondition,
     AtlasLayer(ecology::Layer),
@@ -112,6 +125,8 @@ pub(super) enum PanelAction {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelMode {
+    /// Living trait profiles with cohort-versus-rest comparisons.
+    Cohorts,
     /// Current distribution and spatial analysis.
     Analysis,
     /// Retained lineage trends and anomalous population signals.
@@ -127,6 +142,9 @@ struct Page(PanelMode);
 
 #[derive(Component)]
 struct AnalysisColumns;
+
+#[derive(Component)]
+struct HistoryRanges;
 
 #[derive(Component, Clone, Copy)]
 enum Readout {
@@ -338,6 +356,7 @@ pub(super) fn install(
     app.insert_non_send_resource(ProjectionWorker::start(events)?)
         .insert_resource(PanelState {
             hub,
+            cohorts: cohorts::Dashboard::default(),
             condition: condition::Dashboard::default(),
             ecology: ecology::Dashboard::default(),
             watch: None,
@@ -349,7 +368,7 @@ pub(super) fn install(
             sampled: None,
             refresh_after: 0.0,
             requested_open: None,
-            mode: PanelMode::Analysis,
+            mode: PanelMode::Cohorts,
         })
         .init_resource::<OShortcutInput>()
         .add_systems(
@@ -365,6 +384,7 @@ pub(super) fn install(
                     .before(super::handle_selection_input)
                     .before(super::close_on_esc),
                 refresh.after(interact),
+                cohorts::update.after(refresh),
                 condition::update.after(refresh),
                 ecology::update.after(refresh),
                 lineages::refresh.after(refresh),
@@ -457,6 +477,7 @@ mod tests {
             })
             .insert_resource(PanelState {
                 hub: hub.clone(),
+                cohorts: cohorts::Dashboard::default(),
                 condition: condition::Dashboard::default(),
                 ecology: ecology::Dashboard::default(),
                 watch: None,
@@ -603,43 +624,57 @@ fn setup(mut commands: Commands) {
                         ..default()
                     });
                     for (name, mode) in [
-                        ("Analysis", PanelMode::Analysis),
+                        ("Population", PanelMode::Cohorts),
+                        ("Time & place", PanelMode::Analysis),
                         ("Lineages", PanelMode::Lineages),
                         ("History", PanelMode::History),
-                        ("Evidence", PanelMode::Evidence),
+                        ("Methods", PanelMode::Evidence),
                     ] {
                         button(header, name, PanelAction::Mode(mode));
                     }
-                    for (name, window) in [
-                        ("120 ticks", 120),
-                        ("480 ticks", 480),
-                        ("Full window", telemetry::MAX_WINDOW),
-                    ] {
-                        button(header, name, PanelAction::Window(window));
-                    }
+                    header
+                        .spawn((
+                            HistoryRanges,
+                            Node {
+                                display: Display::None,
+                                ..row(5.0)
+                            },
+                        ))
+                        .with_children(|ranges| {
+                            for (name, window) in [
+                                ("120 ticks", 120),
+                                ("480 ticks", 480),
+                                ("Full window", telemetry::MAX_WINDOW),
+                            ] {
+                                button(ranges, name, PanelAction::Window(window));
+                            }
+                        });
                     button(header, "Back to field", PanelAction::Back);
                 });
             panel
                 .spawn(Node {
-                    align_items: AlignItems::Stretch,
-                    ..row(12.0)
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: Val::Px(4.0),
+                    padding: UiRect::vertical(Val::Px(3.0)),
+                    ..row(20.0)
                 })
                 .with_children(|cards| {
                     for (label_text, readout, color) in [
-                        ("Living creatures", Readout::Population, MINT),
-                        ("Low energy reserves", Readout::LowReserve, AMBER),
+                        ("Living", Readout::Population, MINT),
+                        ("Low reserves", Readout::LowReserve, AMBER),
                         (
-                            "Diet separation vs. shuffle",
+                            "Diet clustering vs. shuffle",
                             Readout::SpatialHeadline,
                             BLUE,
                         ),
                     ] {
-                        cards.spawn(card()).with_children(|card| {
+                        cards.spawn(row(6.0)).with_children(|card| {
                             card.spawn(label(label_text, 12.0, MUTED));
-                            card.spawn((label("—", 23.0, color), readout));
+                            card.spawn((label("—", 15.0, color), readout));
                         });
                     }
                 });
+            cohorts::page(panel);
             analysis_page(panel);
             lineages::page(panel);
             evidence_page(panel);
@@ -1017,6 +1052,7 @@ fn layout_pages(
     mut columns: Query<(&Children, &mut Node), (With<AnalysisColumns>, Without<Page>)>,
     mut cards: Query<&mut Node, (Without<AnalysisColumns>, Without<Page>)>,
     mut pages: Query<(&Page, &mut Node, Option<&mut ScrollPosition>, &ComputedNode)>,
+    history_ranges: Single<Entity, With<HistoryRanges>>,
     mut events: MessageReader<MouseWheel>,
 ) {
     let window = windows.single().ok();
@@ -1027,6 +1063,15 @@ fn layout_pages(
     } else {
         FlexDirection::Row
     };
+    if let Ok(node) = cards.get_mut(*history_ranges) {
+        node.map_unchanged(|style| &mut style.display).set_if_neq(
+            if state.mode == PanelMode::Cohorts {
+                Display::None
+            } else {
+                Display::Flex
+            },
+        );
+    }
     for (children, mut node) in &mut columns {
         if node.flex_direction != direction {
             node.flex_direction = direction;
@@ -1217,6 +1262,7 @@ pub(super) fn interact(
 ) {
     state.closed_this_frame = false;
     let mut open = state.open;
+    let mut follow_cohort = false;
     let mut follow_condition = false;
     let mut visit_atlas = false;
     let requested_open = state.requested_open.take();
@@ -1245,6 +1291,8 @@ pub(super) fn interact(
                     state.select_signal(signal)
                 }
                 PanelAction::Signal(_) => {}
+                PanelAction::CohortPartition(partition) => state.cohorts.set_partition(partition),
+                PanelAction::FollowCohort => follow_cohort = interaction.is_changed(),
                 PanelAction::ConditionCohort(cohort) => state.condition.select_cohort(cohort),
                 PanelAction::FollowCondition => follow_condition = true,
                 PanelAction::AtlasLayer(layer) => state.ecology.select_layer(layer),
@@ -1259,6 +1307,7 @@ pub(super) fn interact(
         let selected = matches!(action, PanelAction::Window(window) if window == state.window)
             || matches!(action, PanelAction::Mode(mode) if mode == state.mode)
             || matches!(action, PanelAction::Signal(signal) if signal == state.signal)
+            || matches!(action, PanelAction::CohortPartition(partition) if partition == state.cohorts.partition())
             || matches!(action, PanelAction::ConditionCohort(cohort) if cohort == state.condition.cohort())
             || matches!(action, PanelAction::AtlasLayer(layer) if layer == state.ecology.layer());
         let color = if selected || *interaction != Interaction::None {
@@ -1289,7 +1338,7 @@ pub(super) fn interact(
             .iter()
             .find(|(_, interaction)| **interaction == Interaction::Pressed)
             .map(|(cell, _)| (cell.0, telemetry::MAP_COLUMNS, telemetry::MAP_ROWS)),
-        PanelMode::Lineages | PanelMode::Evidence => None,
+        PanelMode::Cohorts | PanelMode::Lineages | PanelMode::Evidence => None,
     };
     if open && let Some((index, columns, rows)) = target {
         let snapshot = state.hub.latest();
@@ -1306,7 +1355,9 @@ pub(super) fn interact(
     }
     let mut creature_target = None;
     if open && state.sampled.is_some() {
-        if state.mode == PanelMode::Analysis {
+        if state.mode == PanelMode::Cohorts && follow_cohort {
+            creature_target = state.cohorts.target(state.hub.latest().session_id);
+        } else if state.mode == PanelMode::Analysis {
             if let Some((cell, _)) = condition_bins
                 .iter()
                 .find(|(_, interaction)| **interaction == Interaction::Pressed)
@@ -1352,6 +1403,8 @@ pub(super) fn interact(
                 });
         if submitted {
             open = false;
+        } else if state.mode == PanelMode::Cohorts {
+            state.cohorts.unavailable();
         } else if state.mode == PanelMode::Analysis {
             state.condition.unavailable();
         } else {
@@ -1389,7 +1442,11 @@ fn refresh(
     }
     let is_lineages = state.mode == PanelMode::Lineages;
     let mut view = result
-        .filter(|result| result.window == state.window && result.lineages == is_lineages)
+        .filter(|result| {
+            result.window == state.window
+                && result.lineages == is_lineages
+                && result.data.source.session_id == state.hub.latest().session_id
+        })
         .map(|result| result.data);
     if let Some(view) = &view {
         state.sampled = Some(view.source.snapshot);
@@ -1603,7 +1660,9 @@ fn refresh(
             "Observatory chart refresh"
         );
     }
-    if state.mode == PanelMode::Analysis {
+    if state.mode == PanelMode::Cohorts {
+        state.cohorts.publish(view.source.session_id, view.cohorts);
+    } else if state.mode == PanelMode::Analysis {
         let window = state.window;
         state.ecology.publish(&view, window);
         state.condition.replace(view);
