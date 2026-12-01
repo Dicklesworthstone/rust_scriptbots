@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run a living ecosystem in 3D. Follow creatures as they forage, compete, and pass on their neural controllers.">
+  <meta name="theme-color" content="#101a18">
+  <meta property="og:title" content="ScriptBots · Artificial life in your browser">
+  <meta property="og:description" content="Run, explore, and follow creatures in a living 3D ecosystem.">
+  <meta property="og:type" content="website">
+  <link rel="canonical" href="https://scriptbots.org/">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <title>ScriptBots · Artificial life in your browser</title>
+</head>
+<body>
+  <a class="skip" href="#field">Skip to the field</a>
+  <header class="mast wrap">
+    <a class="wordmark" href="./" aria-label="ScriptBots home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>ScriptBots</a>
+    <nav aria-label="Site">
+      <a href="#field">Live field</a>
+      <a href="#desktop">Desktop</a>
+      <a class="source" href="https://github.com/Dicklesworthstone/rust_scriptbots">Source <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main class="wrap">
+    <section class="intro" aria-labelledby="title">
+      <div>
+        <p class="eyebrow">Artificial life simulator</p>
+        <h1 id="title">A world that evolves.</h1>
+      </div>
+      <p class="summary">Creatures forage, compete, and pass on their neural controllers. Run the Meadow and follow an individual as the ecosystem changes around it.</p>
+    </section>
+
+    <section class="field" id="field" aria-labelledby="field-title">
+      <div class="field-header">
+        <div class="field-name"><h2 id="field-title">Meadow</h2><span>Seed <span id="seed">42</span></span></div>
+        <span class="state" id="status" role="status"><i></i> Loading WebAssembly and WebGPU…</span>
+      </div>
+      <div class="viewport" id="viewport">
+        <canvas id="scene" tabindex="0" aria-label="Meadow 3D view. Drag to orbit, right drag to pan, scroll to zoom, or use arrow keys and plus or minus."></canvas>
+        <div class="scene-message" id="scene-message">
+          <p id="scene-title">Opening the field</p>
+          <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
+        </div>
+        <div class="view-tools" aria-label="Camera controls">
+          <button id="iso" type="button" aria-pressed="true" disabled>Isometric</button>
+          <button id="overhead" type="button" aria-pressed="false" disabled>Overhead</button>
+          <button id="frame" type="button" disabled>Frame world</button>
+        </div>
+        <aside class="specimen" id="specimen" aria-labelledby="creature-title" hidden>
+          <div class="specimen-header">
+            <div><span id="diet"></span><h3 id="creature-title">Creature</h3></div>
+            <button id="clear" type="button" aria-label="Clear creature selection">×</button>
+          </div>
+          <div class="measure"><span>Health</span><meter id="health" min="0" max="2" value="0"></meter><output id="health-value">—</output></div>
+          <div class="measure"><span>Reserve</span><meter id="energy" min="0" max="2" value="0"></meter><output id="energy-value">—</output></div>
+          <dl><div><dt>Generation</dt><dd id="generation">—</dd></div><div><dt>Age cycles</dt><dd id="age">—</dd></div><div><dt>Speed / tick</dt><dd id="velocity">—</dd></div></dl>
+          <button id="follow" type="button" aria-pressed="true">Following</button>
+        </aside>
+      </div>
+      <div class="dock">
+        <div class="playback" aria-label="Simulation controls">
+          <button type="button" id="run" class="run" disabled>Run</button>
+          <button type="button" id="step" disabled>Step</button>
+          <label class="speed"><span class="sr-only">Simulation speed</span><select id="speed" disabled><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+          <button id="reset" type="button" disabled>Reset</button>
+        </div>
+        <dl class="telemetry" aria-label="Live simulation telemetry">
+          <div><dt>Tick</dt><dd id="tick">—</dd></div>
+          <div><dt>Living</dt><dd id="population">—</dd></div>
+          <div><dt>Births / tick</dt><dd id="births">—</dd></div>
+          <div><dt>Deaths / tick</dt><dd id="deaths">—</dd></div>
+        </dl>
+      </div>
+      <div class="field-footer">
+        <p class="desktop-help">Drag to orbit · Right-drag to pan · Scroll to zoom · Click to follow · Ctrl for precision · Alt-drag to dolly</p>
+        <p class="touch-help">Drag to orbit · Two fingers to pan and zoom · Tap a creature to follow</p>
+        <span>Rust / Wasm · FrankenThreeD / WebGPU</span>
+      </div>
+    </section>
+
+    <section class="desktop" id="desktop" aria-labelledby="desktop-title">
+      <div>
+        <p class="eyebrow">Native edition</p>
+        <h2 id="desktop-title">Take the simulation further.</h2>
+        <p>The desktop app adds the Observatory, a detailed creature dashboard, experimental controls, and replay tools.</p>
+      </div>
+      <div class="platforms">
+        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><span>macOS</span><span>Build instructions ↗</span></a>
+        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><span>Linux</span><span>Build instructions ↗</span></a>
+        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12"><span>Windows</span><span>Build instructions ↗</span></a>
+        <a class="release" href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">View the latest desktop release ↗</a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>ScriptBots · An open artificial life project</span>
+    <a href="./licenses/">Licenses and credits</a>
+  </footer>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

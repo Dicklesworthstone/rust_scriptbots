@@ -1,0 +1,233 @@
+// Run with DSR against a staged directory or the deployed HTTPS site.
+import assert from "node:assert/strict";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { extname, resolve, sep } from "node:path";
+import { once } from "node:events";
+
+const [target, output] = process.argv.slice(2);
+assert(target && output, "Usage: node web/test-live.mjs STAGED_DIRECTORY_OR_HTTPS_URL NEW_EVIDENCE_DIRECTORY");
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.SCRIPTBOTS_PLAYWRIGHT ?? "playwright");
+const mime = {
+  ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8",
+};
+
+async function serve(directory) {
+  const root = resolve(directory);
+  const lines = (await readFile(resolve(root, "_headers"), "utf8")).split("\n");
+  const headers = Object.fromEntries(lines.filter((line) => /^  [\w-]+:/.test(line)).map((line) => {
+    const colon = line.indexOf(":");
+    return [line.slice(2, colon), line.slice(colon + 1).trim()];
+  }));
+  const server = createServer(async (request, response) => {
+    let requestPath = new URL(request.url, "http://localhost").pathname;
+    if (requestPath.endsWith("/")) requestPath += "index.html";
+    const path = resolve(root, "." + requestPath);
+    if (!path.startsWith(root + sep)) { response.writeHead(403).end(); return; }
+    try {
+      const data = await readFile(path);
+      response.writeHead(200, { ...headers, "Content-Type": mime[extname(path)] ?? "application/octet-stream" });
+      response.end(data);
+    } catch {
+      response.writeHead(404, { ...headers, "Content-Type": "text/html; charset=utf-8" });
+      response.end(await readFile(resolve(root, "404.html")));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return { server, url: `http://127.0.0.1:${server.address().port}/` };
+}
+
+const distance = (a, b) => Math.hypot(...a.map((value, i) => value - b[i]));
+await mkdir(output);
+const hosted = /^https:\/\//.test(target);
+const { server, url } = hosted ? { url: new URL(target).href } : await serve(target);
+const errors = [];
+const requests = new Set();
+const screenshots = [];
+let browser;
+let page;
+
+async function waitRead(predicate, argument) {
+  const handle = await page.waitForFunction(predicate, argument, { timeout: 15_000 });
+  return handle.jsonValue();
+}
+
+function observe(probe) {
+  return page.evaluate(async (input) => (await import("/app.mjs")).observeMeadow(input), probe);
+}
+
+async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
+
+async function save(name) {
+  await page.screenshot({ path: resolve(output, name) });
+  screenshots.push(name);
+}
+
+async function drag(x, y, dx, dy, button, modifiers = []) {
+  for (const modifier of modifiers) await page.keyboard.down(modifier);
+  await page.mouse.move(x, y);
+  await page.mouse.down({ button });
+  await page.mouse.move(x + dx, y + dy, { steps: 8 });
+  await page.mouse.up({ button });
+  for (const modifier of modifiers) await page.keyboard.up(modifier);
+}
+
+try {
+  browser = await chromium.launch({
+    executablePath: process.env.SCRIPTBOTS_CHROMIUM,
+    headless: true,
+    args: process.env.SCRIPTBOTS_SOFTWARE_GPU === "1"
+      ? ["--use-angle=swiftshader", "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader"]
+      : [],
+  });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
+  page = await context.newPage();
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
+  context.on("request", (request) => requests.add(request.url()));
+  const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  assert.equal(response.status(), 200);
+  await waitRead(() => {
+    const field = document.getElementById("field");
+    const status = document.getElementById("status");
+    if (status.dataset.tone === "error") throw Error(document.getElementById("scene-detail").textContent);
+    return field.dataset.renderer && BigInt(field.dataset.tick) >= 12n;
+  });
+  const initial = await observe();
+  assert.equal(initial.route, "general-webgpu");
+  assert(initial.presentedRenders > 0 && initial.nativeDrawCalls > 0);
+  assert(initial.terrain.every((size) => size > 60));
+  assert(Number(await page.locator("#population").innerText()) >= 10);
+  await save("meadow-live.png");
+  console.log(`Live scene: ${browser.version()}, ${initial.route}, tick ${initial.tick}, ${initial.nativeDrawCalls} native draw calls`);
+
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  const paused = await tick();
+  await page.waitForTimeout(280);
+  assert.equal(await tick(), paused, "Pause must hold the scientific tick");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(paused));
+  assert.equal(await tick(), paused + 1n, "Step must advance exactly one tick");
+
+  const rect = await page.locator("canvas").boundingBox();
+  const x = rect.x + rect.width * .51;
+  const y = rect.y + rect.height * .58;
+  const anchor = (await observe({ pointer: [x, y] })).groundPoint;
+  assert(anchor, "The orbit test must grab actual terrain");
+  await drag(x, y, 96, -23, "left");
+  const orbit = await observe({ world: anchor });
+  assert(distance(initial.rotation, orbit.rotation) > .15, "Left-drag did not orbit");
+  assert.equal(orbit.selection, null);
+  assert(Math.hypot(orbit.projectedPoint.x - x, orbit.projectedPoint.y - y) < 1, "The orbit pivot slipped from the grab point");
+  await drag(x, y, 60, 25, "right");
+  const panned = await observe();
+  assert(distance(orbit.position, panned.position) > 1, "Right-drag did not pan");
+  assert(distance(orbit.rotation, panned.rotation) < .0001, "Pan changed orientation");
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, -180);
+  await page.waitForTimeout(160);
+  const zoomed = await observe();
+  assert(zoomed.range < panned.range * .87, "Wheel did not zoom in");
+  await drag(x, y, 0, 42, "left", ["Alt"]);
+  const dolly = await observe();
+  assert(dolly.range > zoomed.range * 1.2, "Alt-drag did not dolly");
+  await drag(x, y, 40, 0, "left", ["Control"]);
+  const precise = await observe();
+  assert(distance(dolly.rotation, precise.rotation) > .01 && distance(dolly.rotation, precise.rotation) < .053);
+  await page.getByRole("button", { name: "Overhead", exact: true }).click();
+  assert.equal(await page.locator("#overhead").getAttribute("aria-pressed"), "true");
+  await save("meadow-overhead.png");
+  await page.getByRole("button", { name: "Isometric", exact: true }).click();
+  console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
+
+  const candidates = (await observe()).visible
+    .filter((point) => point.y > rect.y + 88 && point.y < rect.y + rect.height - 30)
+    .sort((a, b) => a.depth - b.depth);
+  for (const point of candidates.slice(0, 8)) {
+    await page.mouse.click(point.x, point.y);
+    if ((await observe()).following) break;
+  }
+  const selected = await observe();
+  assert(selected.following && selected.selection, "An actual pixel click did not follow a creature");
+  await page.getByRole("heading", { name: `Creature ${selected.selection}`, exact: true }).waitFor();
+  assert.equal(await page.locator("#follow").getAttribute("aria-pressed"), "true");
+  await context.setOffline(true);
+  // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
+  const offline = await page.evaluate(async () => {
+    try {
+      await fetch(`/build.json?offline-probe=${Date.now()}`, { cache: "no-store" });
+      return false;
+    } catch {
+      return !navigator.onLine;
+    }
+  });
+  assert(offline, "Chromium did not block the network");
+  const tickBefore = await tick();
+  const offlineStart = await observe();
+  await page.getByLabel("Simulation speed").selectOption("2");
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) >= BigInt(start) + 18n, String(tickBefore));
+  const offlineEnd = await observe();
+  assert(offlineEnd.following && offlineEnd.selection === selected.selection, "Follow did not persist offline");
+  assert(distance(offlineStart.position, offlineEnd.position) > .035, "The follow camera did not move with its creature");
+  assert(offlineEnd.presentedRenders > offlineStart.presentedRenders, "Offline GPU presentation did not progress");
+  await save("meadow-offline-follow.png");
+  console.log(`Offline tick ${tickBefore} → ${offlineEnd.tick}, following creature ${selected.selection}`);
+
+  const panel = await page.locator("#specimen").boundingBox();
+  assert(panel && panel.x >= rect.x && panel.y >= rect.y);
+  await drag(x, y, 50, -15, "right");
+  assert.equal((await observe()).following, false);
+  await page.getByRole("button", { name: "Follow creature", exact: true }).click();
+  assert.equal((await observe()).following, true);
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "0");
+  assert.equal(await page.locator("#specimen").isVisible(), false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const touch = await context.newCDPSession(page);
+  await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.getByRole("button", { name: "Isometric", exact: true }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
+  await save("meadow-narrow.png");
+  const narrowRect = await page.locator("canvas").boundingBox();
+  const midX = narrowRect.x + narrowRect.width / 2;
+  const midY = narrowRect.y + narrowRect.height * .57;
+  const touchPoints = (radius) => [
+    { x: midX - radius, y: midY, id: 1 }, { x: midX + radius, y: midY, id: 2 },
+  ];
+  const beforePinch = (await observe()).range;
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touchPoints(30) });
+  for (const radius of [38, 46, 57]) {
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touchPoints(radius) });
+  }
+  await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  assert((await observe()).range < beforePinch * .8, "Two-finger pinch did not zoom");
+  console.log("Narrow layout and two-finger pinch passed");
+
+  assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
+  const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
+  assert.deepEqual(applicationErrors, [], "Browser reported an application error");
+  const result = { browser: browser.version(), url, offline: true, renderer: initial.route,
+    startTick: String(tickBefore), offlineTick: offlineEnd.tick, draws: offlineEnd.nativeDrawCalls, screenshots, requests: [...requests] };
+  console.log(JSON.stringify(result, null, 2));
+  await writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
+} catch (error) {
+  console.error(error, errors);
+  if (page) {
+    const failure = await page.locator("#scene-detail").textContent({ timeout: 1000 }).catch(() => null);
+    if (failure) console.error(failure);
+    await save("failure.png").catch(() => {});
+  }
+  process.exitCode = 1;
+} finally {
+  await browser?.close();
+  server?.close();
+}

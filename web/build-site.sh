@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Assemble Cloudflare Static Assets through DSR. Every runtime dependency is local to the output.
+set -euo pipefail
+
+if [[ $# != 4 || "$4" != /* || -e "$4" || -L "$4" ]]; then
+    printf 'Usage: %s FRANKEN_THREED_TAR THREE_TARBALL WASM_DIRECTORY /absolute/fresh/output\n' "$0" >&2
+    exit 64
+fi
+
+franken="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+three="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+wasm="$(cd "$3" && pwd)"
+output="$4"
+cd "$(dirname "$0")/.."
+
+franken_revision=5f71c67c5a63e78a576e307dabf0418d8fb5ec01
+franken_integrity=ef6f6aaf48043d108e2a55b88356640ee44e1e3ea6743c628adfc97f7ca6024f
+three_revision=148ef33ecb6d2502ff796d4554abd1549c95d519
+three_integrity=cr/fIM2ddMSVbYVgkfD4jLJv7Fh/8ZTjvo+7gQeSVGUZHxpx9FDwoL5iC7hUz/LiRA8wMbqfnb90xKfm1/HHkQ==
+if [[ "$(openssl dgst -sha256 -r "$franken" | cut -d ' ' -f 1)" != "$franken_integrity" ]]; then
+    printf 'FrankenThreeD source archive integrity mismatch\n' >&2
+    exit 65
+fi
+actual="$(openssl dgst -sha512 -binary "$three" | openssl base64 -A)"
+if [[ "$actual" != "$three_integrity" ]]; then
+    printf 'Three.js r186 tarball integrity mismatch\n' >&2
+    exit 65
+fi
+
+wasm_revision="$(cat "$wasm/source-revision.txt")"
+git cat-file -e "$wasm_revision^{commit}"
+git diff --quiet "$wasm_revision" -- Cargo.toml Cargo.lock crates rust-toolchain.toml .cargo
+site_revision="$(git rev-parse HEAD)"
+work="$(mktemp -d "${output}.inputs.XXXXXX")"
+mkdir "$work/franken" "$work/three"
+tar -xf "$franken" -C "$work/franken"
+tar -xf "$three" -C "$work/three" package/build/three.webgpu.js package/build/three.core.js package/LICENSE
+cat > "$work/engine.mjs" <<'ENGINE'
+export * from "./three/package/build/three.webgpu.js";
+export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer.mjs";
+ENGINE
+
+mkdir -p "$output/assets/wasm" "$output/lib" "$output/licenses"
+cp web/index.html web/404.html web/style.css web/app.mjs web/simulation.worker.mjs web/_headers "$output/"
+cp web/lib/*.mjs "$output/lib/"
+cp web/licenses/index.html "$output/licenses/"
+cp LICENSE "$output/licenses/scriptbots.txt"
+cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
+cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
+cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$output/assets/wasm/"
+bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$output/assets/engine.mjs"
+python3 - "$output" "$site_revision" "$wasm_revision" "$franken_revision" "$three_revision" <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tomllib
+
+out = pathlib.Path(sys.argv[1])
+scenario = tomllib.loads(pathlib.Path("scenarios/meadow.scenario.toml").read_text())
+meadow = {"seed": scenario["seeds"][0], "config": scenario["config"]}
+(out / "assets/meadow.mjs").write_text("export const meadow = " + json.dumps(meadow, separators=(",", ":")) + ";\n")
+paths = sorted(path for path in out.rglob("*") if path.is_file())
+manifest = dict(zip(("site", "wasm", "frankenThreeD", "three"), sys.argv[2:], strict=True))
+manifest["sourceTreeClean"] = not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]).strip()
+manifest["assets"] = {path.relative_to(out).as_posix(): {"bytes": path.stat().st_size, "sha256": hashlib.file_digest(path.open("rb"), "sha256").hexdigest()} for path in paths}
+(out / "build.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY

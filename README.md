@@ -4,6 +4,14 @@ ScriptBots is a modern Rust reimagining of Andrej Karpathy’s classic agent-bas
 
 The authoritative roadmap is `PLAN_TO_REARCHITECT_AND_REVIVE_RUST_SCRIPTBOTS.md`. The older GPUI port plan is retained as historical design evidence, and a sibling WebAssembly plan lives in `PLAN_TO_CREATE_SIBLING_APP_CRATE_TARGETING_WASM.md`.
 
+### Play Meadow in your browser
+
+[Open ScriptBots](https://scriptbots.org/) to run the Meadow scenario in 3D.
+Orbit, pan, zoom and follow individual creatures. The Rust simulation runs
+locally in WebAssembly and keeps running in the loaded tab after it goes
+offline. The [website source and build instructions](web/README.md) live in
+this repository.
+
 ### First-run Lab guide
 
 The terminal and GPUI open the Lab guide on the first interactive launch with a

@@ -38,6 +38,7 @@ and CI feedback are not release evidence. See `docs/wasm/` for the roadmap.
 The crate exposes the following wasm-bindgen surface:
 
 - `default_init_options() -> JsValue` — returns the JSON-serialisable `InitOptions` structure with defaults applied.
+- `default_config() -> JsValue` — returns the full default scientific configuration as a plain JavaScript object for applying scenario overrides.
 - `init_sim(options: JsValue) -> SimHandle` — constructs a simulation using the supplied options. Recognised fields include:
   - `population` (usize): initial spawn count (defaults to 64).
   - `seed` (u64): explicit RNG seed. It overrides `config.rng_seed`; when omitted,
