@@ -384,6 +384,9 @@ try {
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
   await page.setViewportSize({ width: 320, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "Narrow Observatory horizontally overflows");
+  const buttonTops = await page.locator("#run, #step, #speed, #reset").evaluateAll((buttons) =>
+    buttons.map((button) => button.getBoundingClientRect().top));
+  assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");

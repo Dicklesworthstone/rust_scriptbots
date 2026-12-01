@@ -274,8 +274,10 @@ footer { border-top: 1px solid var(--line); padding: 24px 0 40px; display: flex;
   .site-nav a[href="#field"] { display: none; }
   .atlas-cells, .condition-cells { gap: 2px; }
   .view-tools { gap: 0; }
+  .playback button, .playback select { padding-inline: 8px; }
+  .playback .run { min-width: 64px; }
 }
-@media (pointer: coarse) {
+@media (max-width: 660px), (pointer: coarse) {
   .desktop-help { display: none; }
   .touch-help { display: block; }
   button, select, .tabs button, .experiment-form input { min-height: 44px; }

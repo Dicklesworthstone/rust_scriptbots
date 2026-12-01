@@ -91,7 +91,7 @@ export function observatory({ follow, visit }) {
     const bottom = height * .65;
     const turnover = height - 18;
     const peak = Math.max(1, ...points.map((point) => Number(point.peak_population)));
-    const maxTurnover = Math.max(1, ...points.map((point) => Math.max(Number(point.births), Number(point.deaths))));
+    const maxTurnover = Math.max(0, ...points.map((point) => Math.max(Number(point.births), Number(point.deaths))));
     const step = (right - left) / Math.max(1, points.length);
     const x = (index) => left + (index + .5) * step;
     const y = (population) => bottom - (bottom - top) * Number(population) / peak;
@@ -107,7 +107,7 @@ export function observatory({ follow, visit }) {
     context.stroke();
     context.fillText(compact.format(peak), 0, top);
     context.fillText("0", 0, bottom);
-    context.fillText(compact.format(maxTurnover), 0, bottom + 12);
+    if (maxTurnover) context.fillText(compact.format(maxTurnover), 0, bottom + 12);
     const shadow = context.createLinearGradient(0, top, 0, bottom);
     shadow.addColorStop(0, "#72e5a149");
     shadow.addColorStop(1, "#72e5a103");
@@ -130,10 +130,10 @@ export function observatory({ follow, visit }) {
     const span = turnover - bottom - 11;
     points.forEach((point, index) => {
       context.fillStyle = colors[1];
-      const births = Number(point.births) / maxTurnover * span;
+      const births = Number(point.births) / Math.max(1, maxTurnover) * span;
       context.fillRect(x(index) - bar, turnover - births, bar, births);
       context.fillStyle = "#f09b90";
-      const deaths = Number(point.deaths) / maxTurnover * span;
+      const deaths = Number(point.deaths) / Math.max(1, maxTurnover) * span;
       context.fillRect(x(index), turnover - deaths, bar, deaths);
     });
     context.strokeStyle = "#bad5c7";
@@ -239,7 +239,7 @@ export function observatory({ follow, visit }) {
     });
     mix.setAttribute("aria-label", generations.map((label, index) =>
       "Generation " + label + ": " + count.format(report.generations[index])).join(", "));
-    const rows = report.watch.founders.map((founder) => [
+    const rows = report.watch.founders.filter((founder) => founder.descendants > 0).map((founder) => [
       "Founder " + founder.uid + " · " + count.format(founder.descendants) + " living descendants", founder.example.uid,
     ]);
     showRows(founders, rows.length ? rows : [["No descendant lineages observed in retained history.", null]]);

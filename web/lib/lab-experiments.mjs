@@ -108,7 +108,8 @@ export function labExperiments(request) {
       const difference = control[metric] == null || treatment[metric] == null ? null : treatment[metric] - control[metric];
       for (const [index, value] of [control[metric], treatment[metric], difference].entries()) {
         const cell = document.createElement("td");
-        cell.textContent = (index === 2 && value > 0 ? "+" : "") + format(value, integer);
+        const smallChange = index === 2 && !integer && value && Math.abs(value) < .01;
+        cell.textContent = (index === 2 && value > 0 ? "+" : "") + (smallChange ? value.toPrecision(2) : format(value, integer));
         if (index === 2) cell.dataset.delta = value > 0 ? "higher" : value < 0 ? "lower" : "";
         row.append(cell);
       }
