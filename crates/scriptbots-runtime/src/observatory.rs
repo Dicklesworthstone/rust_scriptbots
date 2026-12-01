@@ -7,7 +7,12 @@ use serde::Serialize;
 
 use crate::{ProjectionSourceKey, RenderSnapshot, projection_source_key};
 
+mod condition;
 mod lineages;
+pub use condition::{
+    CONDITION_BINS, ConditionCell, ConditionCohort, ConditionExample, ConditionTotals, LOW_HEALTH,
+    PopulationCondition,
+};
 pub use lineages::{
     CreatureEvidence, Driver, Founder, GenerationCut, Parent, PopulationWatch, Signal,
 };
@@ -153,6 +158,8 @@ pub struct ShiftComparison {
 /// Source-bound statistics derived from the same immutable population and history.
 #[derive(Debug, Serialize)]
 pub struct EcosystemAnalysis {
+    /// Paired health and reserve distributions and cohort-level exposure.
+    pub condition: PopulationCondition,
     /// Inclusive low-reserve cutoff in simulation energy units.
     pub low_reserve_threshold: f32,
     /// Absolute error bound for a binned reserve quantile.
@@ -311,7 +318,7 @@ impl Observatory {
             let district = map_index(x, width, DISTRICT_COLUMNS)
                 .zip(map_index(y, height, DISTRICT_ROWS))
                 .map(|(column, row)| row * DISTRICT_COLUMNS + column);
-            analysis.observe(agent, diet_bin, district);
+            analysis.observe(agent, diet_bin, generation_bin, district);
         }
         let history_count = snapshot.summary_history.len().min(window.min(MAX_WINDOW));
         let history = &snapshot.summary_history[snapshot.summary_history.len() - history_count..];
@@ -389,6 +396,7 @@ fn diet_index(diet: f32) -> usize {
 
 #[derive(Default)]
 struct AnalysisAccumulator {
+    condition: condition::Accumulator,
     reserves: ReserveDistribution,
     diet_reserves: [ReserveDistribution; 3],
     districts: [DistrictReserve; DISTRICTS],
@@ -402,9 +410,19 @@ impl AnalysisAccumulator {
         &mut self,
         agent: &scriptbots_core::DynamicAgentSnapshot,
         diet: usize,
+        generation: usize,
         district: Option<usize>,
     ) {
         let valid_diet = (0.0..=1.0).contains(&agent.herbivore_tendency);
+        self.condition.observe(
+            ConditionExample {
+                uid: agent.uid,
+                health: agent.health,
+                energy: agent.energy,
+            },
+            valid_diet.then_some(diet),
+            generation,
+        );
         if let Some(bin) = map_index(agent.energy, 2, ENERGY_BINS) {
             self.reserves.observe(agent.energy, bin);
             if valid_diet {
@@ -459,6 +477,7 @@ impl AnalysisAccumulator {
             }
         }
         EcosystemAnalysis {
+            condition: self.condition.finish(),
             low_reserve_threshold: LOW_RESERVE,
             quantile_error_bound: ENERGY_BIN_WIDTH / 2.0,
             distance_error_bound: ENERGY_BIN_WIDTH,
@@ -837,6 +856,7 @@ mod tests {
                 state.observe(
                     &agent,
                     diet_index(agent.herbivore_tendency),
+                    0,
                     Some(index % 2),
                 );
             }

@@ -2897,7 +2897,10 @@ digest evidence within its window.
   and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
   finer movement or Alt while right-dragging to dolly.
 - Open **Observatory** from the native World toolbar or press `O`. **Analysis**
-  shows recent shifts, energy-reserve distributions by diet, and districts with
+  opens on a joint health and energy census, population turnover, and the share
+  of each diet and generation with both low health and low reserves. Choose a
+  diet, pick a bin, and follow the lowest-health creature in that bin. Scroll
+  down for recent shifts, energy distributions by diet, or districts with
   unusually low reserves. Click a district to visit it. **Lineages** stacks
   living generation counts through time, shows first-parent founder families and
   recent reproductive parents, and charts unusually high or low health and
@@ -2917,8 +2920,15 @@ digest evidence within its window.
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
   - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
     to 480. The same `analysis` object feeds the native view. Counts include every
-    living creature in the named publication. Energy analysis uses finite reserves
-    from 0 to 2 and defines low reserve as at most 0.25. The report includes the
+    living creature in the named publication. The `analysis.condition` census
+    pairs valid 0–2 health and energy readings
+    for the same creature. Quarter-unit bins include their upper endpoints.
+    The report counts health ≤ 0.50 and energy ≤ 0.25 separately and together,
+    and compares the joint count with the count expected if the two cutoff
+    events were independent within the cohort. The Pearson correlation is
+    available with at least three paired readings and variation on both axes.
+    Both summaries describe the published census. The reserve histogram also
+    uses finite values from 0 to 2 and defines low reserve as at most 0.25. It includes the
     number measured, cohort histograms, estimated nearest-rank quantiles, and
     Wasserstein-1 distances. With 16 equal bins, rounding changes a quantile by
     at most 0.0625 energy units and a distance by at most 0.125.

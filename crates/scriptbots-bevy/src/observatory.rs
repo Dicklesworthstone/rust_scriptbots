@@ -12,6 +12,7 @@ use winit::{
     keyboard::{KeyCode as WindowKeyCode, ModifiersState, PhysicalKey},
 };
 
+mod condition;
 mod lineages;
 pub use lineages::WatchSignal;
 
@@ -36,6 +37,7 @@ struct ObservatoryText;
 #[derive(Resource)]
 pub(super) struct PanelState {
     hub: SnapshotHub,
+    condition: condition::Dashboard,
     watch: Option<telemetry::PopulationWatch>,
     watch_notice: &'static str,
     signal: WatchSignal,
@@ -96,6 +98,8 @@ pub(super) enum PanelAction {
     Window(usize),
     Mode(PanelMode),
     Signal(WatchSignal),
+    ConditionCohort(usize),
+    FollowCondition,
 }
 
 /// Available views in the Observatory.
@@ -328,6 +332,7 @@ pub(super) fn install(
     app.insert_non_send_resource(ProjectionWorker::start(events)?)
         .insert_resource(PanelState {
             hub,
+            condition: condition::Dashboard::default(),
             watch: None,
             watch_notice: "",
             signal: WatchSignal::Health,
@@ -353,8 +358,10 @@ pub(super) fn install(
                     .before(super::handle_selection_input)
                     .before(super::close_on_esc),
                 refresh.after(interact),
+                condition::update.after(refresh),
                 lineages::refresh.after(refresh),
                 layout_pages.after(interact),
+                condition::layout.after(layout_pages),
                 reserve_dock_space.after(super::layout_hud_panels),
             ),
         );
@@ -442,6 +449,7 @@ mod tests {
             })
             .insert_resource(PanelState {
                 hub: hub.clone(),
+                condition: condition::Dashboard::default(),
                 watch: None,
                 watch_notice: "",
                 signal: WatchSignal::Health,
@@ -715,137 +723,148 @@ fn analysis_page(panel: &mut ChildSpawnerCommands) {
             },
         ))
         .with_children(|page| {
-            page.spawn((
-                AnalysisColumns,
-                Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Percent(100.0),
-                    column_gap: Val::Px(10.0),
-                    row_gap: Val::Px(10.0),
-                    ..default()
-                },
-            ))
-            .with_children(|columns| {
-                columns.spawn(card()).with_children(|left| {
-                    left.spawn(label("What changed recently?", 17.0, TEXT));
-                    left.spawn((label("", 11.0, MUTED), Readout::ShiftWindow));
-                    for index in 0..5 {
-                        left.spawn(Node {
-                            min_height: Val::Px(22.0),
-                            ..row(9.0)
-                        })
-                        .with_children(|metric| {
-                            metric.spawn((
-                                Node {
-                                    flex_grow: 1.0,
-                                    ..default()
-                                },
-                                label("", 12.0, TEXT),
-                                Readout::ShiftRow(index),
-                            ));
-                            metric
-                                .spawn(Node {
-                                    width: Val::Percent(26.0),
-                                    height: Val::Px(8.0),
-                                    column_gap: Val::Px(2.0),
-                                    ..default()
-                                })
-                                .with_children(|meter| {
-                                    for (right, tint) in [(false, AMBER), (true, MINT)] {
-                                        meter
-                                            .spawn((
-                                                Node {
-                                                    flex_basis: Val::Px(0.0),
-                                                    flex_grow: 1.0,
-                                                    justify_content: if right {
-                                                        JustifyContent::Start
-                                                    } else {
-                                                        JustifyContent::End
-                                                    },
-                                                    ..default()
-                                                },
-                                                BackgroundColor(TRACK),
-                                            ))
-                                            .with_child((
-                                                Node {
-                                                    width: Val::Px(0.0),
-                                                    height: Val::Percent(100.0),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(tint),
-                                                Bar {
-                                                    series: Series::Shift(index, right),
-                                                    index,
-                                                },
-                                            ));
-                                    }
-                                });
-                        });
-                    }
-                    left.spawn((
-                        Node {
-                            margin: UiRect::top(Val::Px(8.0)),
-                            ..default()
-                        },
-                        label("Energy reserves by diet", 17.0, TEXT),
-                    ));
-                    left.spawn(label("Shared histogram scale · reserves 0–2", 11.0, MUTED));
-                    for (diet, tint) in [AMBER, BLUE, MINT].into_iter().enumerate() {
-                        left.spawn((label("", 12.0, tint), Readout::ReserveRow(diet)));
-                        histogram(left, diet, tint);
-                    }
-                    left.spawn((label("", 11.0, MUTED), Readout::ReserveDistance));
-                });
-                columns.spawn(card()).with_children(|right| {
-                    right.spawn(label("Where are reserves running low?", 17.0, TEXT));
-                    right.spawn(label(
-                        "Low / measured in each district · click to visit",
-                        11.0,
-                        MUTED,
-                    ));
-                    right.spawn((label("", 11.0, MUTED), Readout::DistrictScale));
-                    right
-                        .spawn(Node {
-                            min_height: Val::Px(180.0),
-                            flex_grow: 1.0,
-                            ..column()
-                        })
-                        .with_children(|grid| {
-                            for y in 0..telemetry::DISTRICT_ROWS {
-                                grid.spawn(Node {
-                                    column_gap: Val::Px(4.0),
-                                    flex_grow: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    for x in 0..telemetry::DISTRICT_COLUMNS {
-                                        let index = y * telemetry::DISTRICT_COLUMNS + x;
-                                        row.spawn((
-                                            Button,
+            page.spawn(Node {
+                width: Val::Percent(100.0),
+                row_gap: Val::Px(10.0),
+                ..column()
+            })
+            .with_children(|sections| {
+                condition::section(sections);
+                sections.spawn(label("Spatial analysis and recent shifts", 15.0, MUTED));
+                analysis_comparisons(sections);
+            });
+        });
+}
+
+fn analysis_comparisons(sections: &mut ChildSpawnerCommands) {
+    sections
+        .spawn((
+            AnalysisColumns,
+            Node {
+                width: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                column_gap: Val::Px(10.0),
+                row_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .with_children(|columns| {
+            columns.spawn(card()).with_children(|left| {
+                left.spawn(label("What changed recently?", 17.0, TEXT));
+                left.spawn((label("", 11.0, MUTED), Readout::ShiftWindow));
+                for index in 0..5 {
+                    left.spawn(Node {
+                        min_height: Val::Px(22.0),
+                        ..row(9.0)
+                    })
+                    .with_children(|metric| {
+                        metric.spawn((
+                            Node {
+                                flex_grow: 1.0,
+                                ..default()
+                            },
+                            label("", 12.0, TEXT),
+                            Readout::ShiftRow(index),
+                        ));
+                        metric
+                            .spawn(Node {
+                                width: Val::Percent(26.0),
+                                height: Val::Px(8.0),
+                                column_gap: Val::Px(2.0),
+                                ..default()
+                            })
+                            .with_children(|meter| {
+                                for (right, tint) in [(false, AMBER), (true, MINT)] {
+                                    meter
+                                        .spawn((
                                             Node {
                                                 flex_basis: Val::Px(0.0),
                                                 flex_grow: 1.0,
-                                                justify_content: JustifyContent::Center,
-                                                align_items: AlignItems::Center,
-                                                min_height: Val::Px(44.0),
+                                                justify_content: if right {
+                                                    JustifyContent::Start
+                                                } else {
+                                                    JustifyContent::End
+                                                },
                                                 ..default()
                                             },
                                             BackgroundColor(TRACK),
-                                            BorderRadius::all(Val::Px(5.0)),
-                                            DistrictCell(index),
                                         ))
                                         .with_child((
-                                            label("", 16.0, TEXT),
-                                            Readout::District(index),
+                                            Node {
+                                                width: Val::Px(0.0),
+                                                height: Val::Percent(100.0),
+                                                ..default()
+                                            },
+                                            BackgroundColor(tint),
+                                            Bar {
+                                                series: Series::Shift(index, right),
+                                                index,
+                                            },
                                         ));
-                                    }
-                                });
-                            }
-                        });
-                    right.spawn(label("Do diets gather in different places?", 15.0, TEXT));
-                    spatial_comparison(right);
-                    right.spawn((label("", 12.0, MUTED), Readout::SpatialReference));
-                });
+                                }
+                            });
+                    });
+                }
+                left.spawn((
+                    Node {
+                        margin: UiRect::top(Val::Px(8.0)),
+                        ..default()
+                    },
+                    label("Energy reserves by diet", 17.0, TEXT),
+                ));
+                left.spawn(label("Shared histogram scale · reserves 0–2", 11.0, MUTED));
+                for (diet, tint) in [AMBER, BLUE, MINT].into_iter().enumerate() {
+                    left.spawn((label("", 12.0, tint), Readout::ReserveRow(diet)));
+                    histogram(left, diet, tint);
+                }
+                left.spawn((label("", 11.0, MUTED), Readout::ReserveDistance));
+            });
+            columns.spawn(card()).with_children(|right| {
+                right.spawn(label("Where are reserves running low?", 17.0, TEXT));
+                right.spawn(label(
+                    "Low / measured in each district · click to visit",
+                    11.0,
+                    MUTED,
+                ));
+                right.spawn((label("", 11.0, MUTED), Readout::DistrictScale));
+                right
+                    .spawn(Node {
+                        min_height: Val::Px(180.0),
+                        flex_grow: 1.0,
+                        ..column()
+                    })
+                    .with_children(|grid| {
+                        for y in 0..telemetry::DISTRICT_ROWS {
+                            grid.spawn(Node {
+                                column_gap: Val::Px(4.0),
+                                flex_grow: 1.0,
+                                ..default()
+                            })
+                            .with_children(|row| {
+                                for x in 0..telemetry::DISTRICT_COLUMNS {
+                                    let index = y * telemetry::DISTRICT_COLUMNS + x;
+                                    row.spawn((
+                                        Button,
+                                        Node {
+                                            flex_basis: Val::Px(0.0),
+                                            flex_grow: 1.0,
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            min_height: Val::Px(44.0),
+                                            ..default()
+                                        },
+                                        BackgroundColor(TRACK),
+                                        BorderRadius::all(Val::Px(5.0)),
+                                        DistrictCell(index),
+                                    ))
+                                    .with_child((label("", 16.0, TEXT), Readout::District(index)));
+                                }
+                            });
+                        }
+                    });
+                right.spawn(label("Do diets gather in different places?", 15.0, TEXT));
+                spatial_comparison(right);
+                right.spawn((label("", 12.0, MUTED), Readout::SpatialReference));
             });
         });
 }
@@ -1158,6 +1177,7 @@ pub(super) fn interact(
     cells: Query<(&DensityCell, &Interaction), Changed<Interaction>>,
     districts: Query<(&DistrictCell, &Interaction), Changed<Interaction>>,
     creatures: Query<(&lineages::CreatureButton, &Interaction), Changed<Interaction>>,
+    condition_bins: Query<(&condition::CellButton, &Interaction), Changed<Interaction>>,
     drilldown: (
         Res<super::SnapshotState>,
         Option<Res<super::CommandSubmitter>>,
@@ -1166,6 +1186,7 @@ pub(super) fn interact(
 ) {
     state.closed_this_frame = false;
     let mut open = state.open;
+    let mut follow_condition = false;
     let requested_open = state.requested_open.take();
     if !super::lab_workflows::world_controls_allowed(lab) {
         open = false;
@@ -1192,11 +1213,14 @@ pub(super) fn interact(
                     state.select_signal(signal)
                 }
                 PanelAction::Signal(_) => {}
+                PanelAction::ConditionCohort(cohort) => state.condition.select_cohort(cohort),
+                PanelAction::FollowCondition => follow_condition = true,
             }
         }
         let selected = matches!(action, PanelAction::Window(window) if window == state.window)
             || matches!(action, PanelAction::Mode(mode) if mode == state.mode)
-            || matches!(action, PanelAction::Signal(signal) if signal == state.signal);
+            || matches!(action, PanelAction::Signal(signal) if signal == state.signal)
+            || matches!(action, PanelAction::ConditionCohort(cohort) if cohort == state.condition.cohort());
         let color = if selected || interaction != Interaction::None {
             Color::srgb(0.17, 0.31, 0.33)
         } else {
@@ -1236,15 +1260,28 @@ pub(super) fn interact(
         rig.distance = rig.distance.min(900.0);
         open = false;
     }
-    if open
-        && state.mode == PanelMode::Lineages
-        && state.sampled.is_some()
-        && let Some(uid) = creatures.iter().find_map(|(button, interaction)| {
-            (*interaction == Interaction::Pressed)
-                .then_some(button.target)
-                .flatten()
-        })
-    {
+    let mut creature_target = None;
+    if open && state.sampled.is_some() {
+        if state.mode == PanelMode::Analysis {
+            if let Some((cell, _)) = condition_bins
+                .iter()
+                .find(|(_, interaction)| **interaction == Interaction::Pressed)
+            {
+                state.condition.select_bin(cell);
+            }
+            if follow_condition {
+                let session = state.hub.latest().session_id;
+                creature_target = state.condition.target(session);
+            }
+        } else if state.mode == PanelMode::Lineages {
+            creature_target = creatures.iter().find_map(|(button, interaction)| {
+                (*interaction == Interaction::Pressed)
+                    .then_some(button.target)
+                    .flatten()
+            });
+        }
+    }
+    if let Some(uid) = creature_target {
         let (world, submitter) = &drilldown;
         let submitted =
             world
@@ -1271,6 +1308,8 @@ pub(super) fn interact(
                 });
         if submitted {
             open = false;
+        } else if state.mode == PanelMode::Analysis {
+            state.condition.unavailable();
         } else {
             state.watch_notice = "This creature could not be followed. Choose a living row.";
         }
@@ -1519,6 +1558,9 @@ fn refresh(
                 .count(),
             "Observatory chart refresh"
         );
+    }
+    if state.mode == PanelMode::Analysis {
+        state.condition.replace(view);
     }
 }
 
