@@ -1075,7 +1075,13 @@ pub fn run_renderer_with_view_control(
             handle_auto_exposure_toggle,
             handle_exposure_adjust_buttons,
             handle_palette_shortcuts,
-            (scroll_hud_panels, layout_hud_panels, handle_selection_input).chain(),
+            (
+                scroll_hud_panels,
+                layout_hud_panels,
+                update_scene_scrollbar,
+                handle_selection_input,
+            )
+                .chain(),
             (
                 handle_follow_button_interactions,
                 handle_camera_view_buttons,
@@ -4010,6 +4016,7 @@ struct HudElements {
 #[derive(Resource)]
 struct CreatureCardElements {
     panel: Entity,
+    header: Entity,
     root: Entity,
     identity: Entity,
     context: Entity,
@@ -4346,7 +4353,7 @@ fn toggle_creature_details(
     buttons: Query<&Interaction, (Changed<Interaction>, With<CreatureDetailsButton>)>,
     mut sections: Query<&mut Node, With<CreatureDetailsSection>>,
     mut labels: Query<&mut Text, With<CreatureDetailsButtonLabel>>,
-    mut panels: Query<&mut ScrollPosition, With<HudScenePanel>>,
+    mut panels: Query<&mut ScrollPosition, With<HudSceneScroll>>,
 ) {
     for interaction in &buttons {
         if *interaction == Interaction::Pressed {
@@ -4389,6 +4396,15 @@ struct HudControlDock;
 struct HudScenePanel;
 
 #[derive(Component)]
+struct HudSceneScroll;
+
+#[derive(Component)]
+struct HudSceneScrollTrack;
+
+#[derive(Component)]
+struct HudSceneScrollThumb;
+
+#[derive(Component)]
 struct HudToggleButton;
 
 #[derive(Resource, Default)]
@@ -4414,8 +4430,9 @@ type HudScrollQuery<'w, 's> = Query<
         &'static UiGlobalTransform,
         &'static Visibility,
         &'static mut ScrollPosition,
+        Option<&'static HudSceneScroll>,
     ),
-    HudPanelFilter,
+    Or<(With<HudSceneScroll>, With<HudControlDock>)>,
 >;
 
 /// Style uses UI units, while Bevy's computed bounds and cursor use physical pixels.
@@ -4553,6 +4570,7 @@ fn scroll_hud_panels(
     lab: Option<Res<lab_workflows::LabPresentation>>,
     mut capture: ResMut<HudPointerCapture>,
     mut panels: HudScrollQuery<'_, '_>,
+    scene_chrome: Query<(&ComputedNode, &UiGlobalTransform, &Visibility), With<HudScenePanel>>,
 ) {
     // Consume modal gestures and leave the world dashboard at its current
     // scroll position, including on the frame that closes the modal.
@@ -4565,13 +4583,26 @@ fn scroll_hud_panels(
     }
     let window = windows.single().ok();
     let cursor = window.and_then(|(_, window)| window.physical_cursor_position());
-    let mut captured = false;
-    for (computed, transform, visibility, mut scroll) in &mut panels {
+    let scene_hovered = cursor.is_some_and(|cursor| {
+        scene_chrome
+            .iter()
+            .any(|(computed, transform, visibility)| {
+                *visibility != Visibility::Hidden && computed.contains_point(*transform, cursor)
+            })
+    });
+    let hovered = |computed: &ComputedNode, transform: &UiGlobalTransform, scene_body| {
+        if scene_body {
+            scene_hovered
+        } else {
+            cursor.is_some_and(|cursor| computed.contains_point(*transform, cursor))
+        }
+    };
+    let mut captured = scene_hovered;
+    for (computed, transform, visibility, mut scroll, scene_body) in &mut panels {
         if *visibility == Visibility::Hidden {
             continue;
         }
-        let hovered = cursor.is_some_and(|cursor| computed.contains_point(*transform, cursor));
-        captured |= hovered;
+        captured |= hovered(computed, transform, scene_body.is_some());
         if scroll.0.y == HUD_SCROLL_END {
             continue;
         }
@@ -4602,9 +4633,9 @@ fn scroll_hud_panels(
         if !event.y.is_finite() || window.is_none_or(|(id, _)| event.window != id) {
             continue;
         }
-        for (computed, transform, visibility, mut scroll) in &mut panels {
+        for (computed, transform, visibility, mut scroll, scene_body) in &mut panels {
             if *visibility == Visibility::Hidden
-                || !cursor.is_some_and(|cursor| computed.contains_point(*transform, cursor))
+                || !hovered(computed, transform, scene_body.is_some())
             {
                 continue;
             }
@@ -4635,6 +4666,39 @@ fn scroll_hud_panels(
                 }
             }
         }
+    }
+}
+
+/// Draw the position indicator beside the scroll view so it stays still as content moves.
+fn update_scene_scrollbar(
+    view: Single<&ComputedNode, With<HudSceneScroll>>,
+    mut track: Single<&mut Visibility, With<HudSceneScrollTrack>>,
+    mut thumb: Single<&mut Node, With<HudSceneScrollThumb>>,
+) {
+    let viewport = view.size.y;
+    let content = view.content_size.y;
+    let range = content - viewport;
+    let visible = viewport.is_finite() && viewport > 1.0 && range.is_finite() && range > 1.0;
+    let visibility = if visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if **track != visibility {
+        **track = visibility;
+    }
+    if !visible {
+        return;
+    }
+    let height = (viewport / content).clamp(0.10, 1.0);
+    let progress = view.scroll_position.y.max(0.0).min(range) / range;
+    let top = Val::Percent(100.0 * progress * (1.0 - height));
+    let height = Val::Percent(100.0 * height);
+    if thumb.top != top {
+        thumb.top = top;
+    }
+    if thumb.height != height {
+        thumb.height = height;
     }
 }
 
@@ -5405,6 +5469,7 @@ mod hud_diagnostics_tests {
                 Interaction::Hovered,
                 ScrollPosition::default(),
                 HudScenePanel,
+                HudSceneScroll,
             ))
             .id();
         let original_distance = app.world().resource::<CameraRig>().distance;
@@ -5493,6 +5558,7 @@ mod hud_diagnostics_tests {
                 Visibility::Visible,
                 ScrollPosition::default(),
                 HudScenePanel,
+                HudSceneScroll,
             ))
             .id();
         let send_wheel = |app: &mut App| {
@@ -7481,7 +7547,7 @@ fn setup_scene(
                 left: Val::Px(12.0),
                 width: Val::Px(272.0),
                 max_width: Val::Percent(45.0),
-                overflow: Overflow::scroll_y(),
+                overflow: Overflow::clip(),
                 max_height: Val::Percent(96.0),
                 padding: UiRect::all(Val::Px(14.0)),
                 border: UiRect::all(Val::Px(1.0)),
@@ -7495,7 +7561,6 @@ fn setup_scene(
             Interaction::default(),
             FocusPolicy::Pass,
             HudScenePanel,
-            ScrollPosition::default(),
         ))
         .id();
 
@@ -7548,9 +7613,113 @@ fn setup_scene(
         flex_shrink: 0.0,
         ..default()
     };
-    let hud_content = commands.spawn(panel_content_node.clone()).id();
     let panel_text_layout = TextLayout::new_with_linebreak(bevy::text::LineBreak::WordOrCharacter);
-    commands.entity(hud_root).add_child(hud_content);
+    let card_header = commands
+        .spawn(Node {
+            display: Display::None,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(8.0),
+            flex_shrink: 0.0,
+            padding: UiRect::right(Val::Px(8.0)),
+            ..default()
+        })
+        .with_children(|heading| {
+            heading.spawn((
+                Node {
+                    width: Val::Px(4.0),
+                    height: Val::Px(24.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(FIELD_MUTED),
+                BorderRadius::all(Val::Px(2.0)),
+                CreatureIdentityAccent,
+            ));
+            card_identity = heading
+                .spawn((
+                    Text::default(),
+                    panel_text_layout,
+                    ui_font(24.0),
+                    TextColor(FIELD_INK),
+                    Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    },
+                ))
+                .id();
+            heading
+                .spawn((
+                    Button,
+                    toolbar_button.clone(),
+                    BackgroundColor(follow_idle_color()),
+                    BorderRadius::all(Val::Px(6.0)),
+                    ClearSelectionButton,
+                ))
+                .with_children(|button| {
+                    button.spawn((
+                        Text::new("Clear"),
+                        panel_text_layout,
+                        secondary_font.clone(),
+                        TextColor(FIELD_MUTED),
+                    ));
+                });
+        })
+        .id();
+    let hud_body = commands
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            min_height: Val::Px(0.0),
+            ..default()
+        })
+        .id();
+    let hud_scroll = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(0.0),
+                overflow: Overflow::scroll_y(),
+                padding: UiRect::right(Val::Px(8.0)),
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            HudSceneScroll,
+            ScrollPosition::default(),
+        ))
+        .id();
+    let scroll_track = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(2.0),
+                bottom: Val::Px(2.0),
+                right: Val::Px(0.0),
+                width: Val::Px(3.0),
+                ..default()
+            },
+            HudSceneScrollTrack,
+            Visibility::Hidden,
+            BackgroundColor(Color::srgba(0.58, 0.73, 0.71, 0.14)),
+            BorderRadius::all(Val::Px(1.5)),
+        ))
+        .with_child((
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                ..default()
+            },
+            HudSceneScrollThumb,
+            BackgroundColor(Color::srgba(0.63, 0.82, 0.79, 0.72)),
+            BorderRadius::all(Val::Px(1.5)),
+        ))
+        .id();
+    let hud_content = commands.spawn(panel_content_node.clone()).id();
+    commands
+        .entity(hud_root)
+        .add_children(&[card_header, hud_body]);
+    commands
+        .entity(hud_body)
+        .add_children(&[hud_scroll, scroll_track]);
+    commands.entity(hud_scroll).add_child(hud_content);
     commands.entity(hud_content).with_children(|parent| {
         parent.spawn((
             Text::new("World"),
@@ -7654,52 +7823,6 @@ fn setup_scene(
                 ..default()
             },))
             .with_children(|card| {
-                card.spawn(Node {
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(8.0),
-                    ..default()
-                })
-                .with_children(|heading| {
-                    heading.spawn((
-                        Node {
-                            width: Val::Px(4.0),
-                            height: Val::Px(24.0),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        BackgroundColor(FIELD_MUTED),
-                        BorderRadius::all(Val::Px(2.0)),
-                        CreatureIdentityAccent,
-                    ));
-                    card_identity = heading
-                        .spawn((
-                            Text::default(),
-                            panel_text_layout,
-                            ui_font(24.0),
-                            TextColor(FIELD_INK),
-                            Node {
-                                flex_grow: 1.0,
-                                ..default()
-                            },
-                        ))
-                        .id();
-                    heading
-                        .spawn((
-                            Button,
-                            toolbar_button.clone(),
-                            BackgroundColor(follow_idle_color()),
-                            BorderRadius::all(Val::Px(6.0)),
-                            ClearSelectionButton,
-                        ))
-                        .with_children(|button| {
-                            button.spawn((
-                                Text::new("Clear"),
-                                panel_text_layout,
-                                secondary_font.clone(),
-                                TextColor(FIELD_MUTED),
-                            ));
-                        });
-                });
                 card_context = card
                     .spawn((
                         Text::default(),
@@ -9571,7 +9694,8 @@ fn setup_scene(
         brain,
     });
     commands.insert_resource(CreatureCardElements {
-        panel: hud_root,
+        panel: hud_scroll,
+        header: card_header,
         root: card_root,
         identity: card_identity,
         context: card_context,
@@ -11025,25 +11149,31 @@ fn update_creature_card(
             .iter()
             .find(|agent| agent.selection == SelectionState::Selected)
     });
-    if let Ok(mut root) = nodes.get_mut(card.root) {
-        let display = if selected.is_some() && !diagnostics.as_ref().is_some_and(|d| d.0) {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if root.display != display {
-            root.display = display;
-            if let Ok(mut position) = scroll.get_mut(card.panel)
-                && position.0.y != 0.0
-            {
-                position.0.y = 0.0;
-            }
+    let inspecting = selected.is_some() && !diagnostics.as_ref().is_some_and(|d| d.0);
+    let display = if inspecting {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if let Ok(mut header) = nodes.get_mut(card.header)
+        && header.display != display
+    {
+        header.display = display;
+    }
+    if let Ok(mut body) = nodes.get_mut(card.root)
+        && body.display != display
+    {
+        body.display = display;
+        if let Ok(mut position) = scroll.get_mut(card.panel)
+            && position.0.y != 0.0
+        {
+            position.0.y = 0.0;
         }
     }
     if let Some(hud) = hud
         && let Ok(mut node) = nodes.get_mut(hud.selection)
     {
-        let display = if selected.is_some() && !diagnostics.as_ref().is_some_and(|d| d.0) {
+        let display = if inspecting {
             Display::None
         } else {
             Display::Flex
@@ -12413,6 +12543,7 @@ mod hud_inspector_tests {
                 Visibility::Visible,
                 ScrollPosition::default(),
                 HudScenePanel,
+                HudSceneScroll,
             ))
             .id();
         let overview = app.world_mut().spawn(Node::default()).id();
@@ -15198,8 +15329,18 @@ mod adaptive_governor_tests {
                 "reserve the observed notice height in UI units"
             );
             assert!(top + max_height <= viewport.y - 12.0);
-            assert_eq!(node.overflow.y, OverflowAxis::Scroll);
-            assert!(app.world().get::<ScrollPosition>(root).is_some());
+            let card = app.world().resource::<CreatureCardElements>();
+            let viewport = app.world().get::<Node>(card.panel).unwrap();
+            assert_eq!(viewport.overflow.y, OverflowAxis::Scroll);
+            assert!(app.world().get::<ScrollPosition>(card.panel).is_some());
+            assert_eq!(
+                app.world().get::<ChildOf>(card.header).unwrap().parent(),
+                root
+            );
+            assert_ne!(
+                app.world().get::<ChildOf>(card.panel).unwrap().parent(),
+                card.header
+            );
             let dock = app
                 .world_mut()
                 .query_filtered::<&Node, With<HudControlDock>>()
@@ -15307,6 +15448,7 @@ mod adaptive_governor_tests {
                 .spawn((
                     Node::default(),
                     HudScenePanel,
+                    HudSceneScroll,
                     ScrollPosition::default(),
                     Visibility::Visible,
                     ComputedNode {
@@ -20092,6 +20234,50 @@ mod owner_inspector_tests {
     }
 
     #[test]
+    fn creature_scroll_indicator_tracks_hidden_content() {
+        let mut app = App::new();
+        app.add_systems(Update, update_scene_scrollbar);
+        let viewport = app
+            .world_mut()
+            .spawn((
+                HudSceneScroll,
+                ComputedNode {
+                    size: Vec2::new(180.0, 100.0),
+                    content_size: Vec2::new(180.0, 400.0),
+                    scroll_position: Vec2::new(0.0, 150.0),
+                    ..default()
+                },
+            ))
+            .id();
+        let track = app
+            .world_mut()
+            .spawn((HudSceneScrollTrack, Visibility::Hidden))
+            .id();
+        let thumb = app
+            .world_mut()
+            .spawn((HudSceneScrollThumb, Node::default()))
+            .id();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(track).unwrap(),
+            Visibility::Inherited
+        );
+        let style = app.world().get::<Node>(thumb).unwrap();
+        assert_eq!(style.top, Val::Percent(37.5));
+        assert_eq!(style.height, Val::Percent(25.0));
+        app.world_mut()
+            .get_mut::<ComputedNode>(viewport)
+            .unwrap()
+            .content_size
+            .y = 100.0;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(track).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
     fn creature_panel_width_tracks_selection_and_diagnostics() {
         let owner = TestOwner::new();
         let frame = owner.frame();
@@ -20116,10 +20302,12 @@ mod owner_inspector_tests {
             .world_mut()
             .spawn((Node::default(), Visibility::Visible, HudScenePanel))
             .id();
+        let header = app.world_mut().spawn(Node::default()).id();
         let root = app.world_mut().spawn(Node::default()).id();
         let mut label = || app.world_mut().spawn(Text::default()).id();
         let card = CreatureCardElements {
             panel,
+            header,
             root,
             identity: label(),
             context: label(),
@@ -20164,6 +20352,10 @@ mod owner_inspector_tests {
             Display::Flex
         );
         assert_eq!(
+            app.world().get::<Node>(header).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(
             app.world().get::<Node>(selection).unwrap().display,
             Display::None
         );
@@ -20189,6 +20381,10 @@ mod owner_inspector_tests {
         );
         assert_eq!(
             app.world().get::<Node>(root).unwrap().display,
+            Display::None
+        );
+        assert_eq!(
+            app.world().get::<Node>(header).unwrap().display,
             Display::None
         );
         assert_eq!(
@@ -20236,6 +20432,7 @@ mod owner_inspector_tests {
         let mut label = || app.world_mut().spawn(Text::default()).id();
         let card = CreatureCardElements {
             panel: root,
+            header: Entity::PLACEHOLDER,
             root,
             identity: label(),
             context: label(),
@@ -21385,6 +21582,7 @@ mod owner_inspector_tests {
         let mut label = || app.world_mut().spawn(Text::default()).id();
         let card = CreatureCardElements {
             panel: root,
+            header: Entity::PLACEHOLDER,
             root,
             identity: label(),
             context: label(),
