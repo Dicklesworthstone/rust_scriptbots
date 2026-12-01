@@ -79,6 +79,16 @@
               <aside class="specimen-placeholder" id="specimen-empty">
                 <h3>Creature inspector</h3>
                 <p>Select a creature in the field to follow it and see the signals its brain reads and sends.</p>
+                <button id="follow-oldest" class="secondary-action" type="button" disabled>Follow oldest creature</button>
+                <div class="diet-census">
+                  <h4>Living diet mix</h4>
+                  <div class="diet-track" aria-hidden="true"><span></span><span></span><span></span></div>
+                  <dl>
+                    <div><dt>Hunters</dt><dd id="diet-hunters">—</dd></div>
+                    <div><dt>Generalists</dt><dd id="diet-generalists">—</dd></div>
+                    <div><dt>Grazers</dt><dd id="diet-grazers">—</dd></div>
+                  </dl>
+                </div>
                 <a href="#guide">Camera and keyboard controls <span aria-hidden="true">↓</span></a>
               </aside>
               <aside class="specimen" id="specimen" aria-labelledby="creature-title" hidden>
@@ -89,7 +99,7 @@
                 <div class="measure"><label for="health">Health</label><meter id="health" min="0" max="2" value="0"></meter><output id="health-value" aria-live="off">—</output></div>
                 <div class="measure"><label for="energy">Reserve</label><meter id="energy" min="0" max="2" value="0"></meter><output id="energy-value" aria-live="off">—</output></div>
                 <dl class="specimen-vitals"><div><dt>Generation</dt><dd id="generation">—</dd></div><div><dt>Age</dt><dd id="age">—</dd></div><div><dt>Speed / tick</dt><dd id="velocity">—</dd></div></dl>
-                <div class="sample-heading"><h4>Brain signals</h4><span id="specimen-sample">Reading…</span></div>
+                <div class="sample-heading"><h4>Brain outputs</h4><span id="specimen-sample">Reading…</span></div>
                 <p id="brain-model" class="quiet"></p>
                 <div id="actuators" class="signals" aria-label="Brain outputs"></div>
                 <details id="sensor-details">
@@ -183,6 +193,39 @@
             </section>
           </div>
           <p id="lab-receipt" class="lab-receipt" role="status" hidden></p>
+          <section class="instrument event-history" aria-labelledby="intervention-title">
+            <div class="instrument-heading"><h4 id="intervention-title">Interventions and comparisons</h4></div>
+            <p class="subtle">Stage a change for the next tick, or test it against a copy of the current world.</p>
+            <form id="experiment-form" class="experiment-form">
+              <label>Action<select id="intervention-kind">
+                <option value="bloom">Food bloom</option>
+                <option value="drought">Drought</option>
+                <option value="close">Close world</option>
+                <option value="open">Open world</option>
+              </select></label>
+              <label id="strength-field"><span id="strength-label">Food per cell</span><input id="effect-strength" type="number" min="0" max="1" step="0.01" value="0.2" required></label>
+              <label id="duration-field" hidden>Duration in ticks<input id="effect-duration" type="number" min="1" max="10000" value="60" required></label>
+              <label>Comparison ticks<input id="study-ticks" type="number" min="1" max="512" value="96" required></label>
+              <label>Treatment delay<input id="study-delay" type="number" min="0" max="95" value="0" required></label>
+              <div class="inline-actions">
+                <button id="stage-intervention" type="button" disabled>Stage action</button>
+                <button id="retry-intervention" type="button" hidden>Retry action</button>
+                <button id="run-study" class="secondary-action" type="button" disabled>Run comparison</button>
+              </div>
+            </form>
+            <p id="intervention-receipt" class="subtle" role="status"></p>
+            <p id="intervention-effect" class="subtle"></p>
+            <div id="study-result" class="study-result" hidden>
+              <p id="study-source" class="subtle"></p>
+              <table>
+                <caption class="sr-only">Measurements from both comparison arms at the selected tick</caption>
+                <thead><tr><th scope="col">Measure</th><th scope="col">Control</th><th scope="col">Treatment</th><th scope="col">Change</th></tr></thead>
+                <tbody id="study-measures"></tbody>
+              </table>
+              <label for="study-cursor">Comparison interval</label><input id="study-cursor" type="range" min="0" max="0" value="0">
+            </div>
+            <p id="study-status" class="subtle" role="status"></p>
+          </section>
           <section class="instrument event-history" aria-labelledby="timeline-title">
             <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>
             <p id="timeline-source" class="subtle"></p>

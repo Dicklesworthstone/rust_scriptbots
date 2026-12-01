@@ -200,7 +200,9 @@ try {
   await waitRead(() => document.querySelectorAll("#sensors .signal").length === 25);
   await page.getByRole("button", { name: "Read brain activity" }).click();
   await waitRead(() => Boolean(document.getElementById("brain-activity").textContent.trim()));
+  assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
   await page.locator("#sensor-details summary").click();
+  await waitRead(() => document.getElementById("field").dataset.studyReady === "true");
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
   const offline = await page.evaluate(async () => {
@@ -272,25 +274,45 @@ try {
 
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await waitRead(() => /Observed at tick/.test(document.getElementById("timeline-source").textContent));
+  await page.getByLabel("Comparison ticks").fill("24");
+  await page.getByLabel("Treatment delay").fill("4");
+  await page.getByRole("button", { name: "Run comparison" }).click();
+  await page.locator("#study-result").waitFor();
+  assert.equal(await tick(), offlineStep, "The separate comparison advanced the live world");
+  assert.equal(await page.locator("#study-measures tr").count(), 3);
+  const studyEndpoint = await page.locator("#study-source").textContent();
+  assert(studyEndpoint.endsWith("viewing tick " + String(offlineStep + 24n)), studyEndpoint);
+  await page.locator("#study-cursor").focus();
+  await page.keyboard.press("Home");
+  assert((await page.locator("#study-source").textContent()).endsWith("viewing tick " + String(offlineStep)));
+  await page.locator("#intervention-title").scrollIntoViewIfNeeded();
+  await save("workbench-comparison.png");
+  await page.getByRole("button", { name: "Stage action" }).click();
+  await waitRead(() => /Queued at completed tick/.test(document.getElementById("intervention-receipt").textContent));
+  assert.equal(await tick(), offlineStep, "Staging an intervention advanced scientific time");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  const savedTick = offlineStep + 1n;
+  await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(savedTick));
+  await waitRead(() => /Observed effect at tick .* bloom/.test(document.getElementById("intervention-effect").textContent));
   const [download] = await Promise.all([
-    page.waitForEvent("download"),
+    page.waitForEvent("download", { timeout: 12000 }),
     page.getByRole("button", { name: "Save checkpoint" }).click(),
   ]);
-  assert.equal(download.suggestedFilename(), `scriptbots-tick-${offlineStep}.sbcheckpoint`);
+  assert.equal(download.suggestedFilename(), `scriptbots-tick-${savedTick}.sbcheckpoint`);
   const saved = await download.path();
   assert(saved, "Chromium did not write the checkpoint");
   await page.getByRole("button", { name: "Step", exact: true }).click();
-  await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(offlineStep + 1n));
+  await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(savedTick + 1n));
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "Load checkpoint" }).click(),
   ]);
   await chooser.setFiles(saved);
   await waitRead((tick) => document.getElementById("field-title").textContent === "Restored world"
-    && document.getElementById("field").dataset.tick === tick, String(offlineStep));
+    && document.getElementById("field").dataset.tick === tick, String(savedTick));
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
-  assert.equal(await tick(), offlineStep, "A refused checkpoint changed the live owner");
+  assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
   await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"
@@ -358,14 +380,18 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
-    draws: offlineEnd.nativeDrawCalls, restoredTick: String(offlineStep), atlasTotal, screenshots, requests: [...requests] };
+    draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), atlasTotal, studyEndpoint, screenshots, requests: [...requests] };
   console.log(JSON.stringify(result, null, 2));
   await writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
 } catch (error) {
   console.error(error, errors);
   if (page) {
     const failure = await page.locator("#scene-detail").textContent({ timeout: 1000 }).catch(() => null);
-    if (failure) console.error(failure);
+    for (const id of ["lab-receipt", "study-status", "intervention-receipt", "observatory-source"]) {
+      const note = await page.locator("#" + id).textContent({ timeout: 1000 }).catch(() => null);
+      if (note) console.error(id, note);
+    }
+    if (failure && await page.locator("#scene-message").isVisible()) console.error(failure);
     await save("failure.png").catch(() => {});
   }
   process.exitCode = 1;

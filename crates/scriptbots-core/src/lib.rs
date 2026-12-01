@@ -48449,24 +48449,14 @@ mod tests {
         let bytes = world.checkpoint_v1().unwrap().encode().unwrap();
         let checkpoint = WorldCheckpointV1::decode(&bytes).unwrap();
         let mut registry = BrainRegistry::new();
-        assert_eq!(
-            registry
-                .register_family(
-                    "body-primary",
-                    Box::new(FixtureBrainFamily::with_policy(
-                        "body-primary",
-                        OffspringStatePolicy::Reset,
-                    )),
-                )
-                .unwrap(),
-            primary_key
-        );
-        assert_eq!(
-            registry
-                .register_family("body-other", Box::new(FixtureBrainFamily::new("body-other")))
-                .unwrap(),
-            other_key
-        );
+        for (family, key) in [("body-primary", primary_key), ("body-other", other_key)] {
+            assert_eq!(
+                registry
+                    .register_family(family, Box::new(FixtureBrainFamily::new(family)))
+                    .unwrap(),
+                key
+            );
+        }
         let mut restored = WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
         assert_eq!(restored.checkpoint_v1().unwrap().encode().unwrap(), bytes);
         for owner in [&mut world, &mut restored] {

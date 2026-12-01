@@ -1,4 +1,5 @@
 import { observatory } from "./observatory.mjs";
+import { labExperiments } from "./lab-experiments.mjs";
 import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
 
@@ -113,6 +114,7 @@ export function workbench({ request, changeView, follow, visit }) {
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
+  const experiments = labExperiments(request);
   let active = "world";
   let enabled = false;
   let busy = false;
@@ -177,7 +179,9 @@ export function workbench({ request, changeView, follow, visit }) {
     const sample = byId("specimen-sample");
     sample.textContent = "Tick " + count.format(BigInt(detail.source.tick));
     sample.dataset.tick = detail.source.tick;
-    byId("brain-model").textContent = detail.brain;
+    const model = byId("brain-model");
+    model.textContent = detail.brain.startsWith("registry:") ? "Heritable controller" : detail.brain;
+    model.title = detail.brain;
     signalRows(byId("actuators"), detail.outputs);
     if (details.open) showSensors();
   }
@@ -265,6 +269,7 @@ export function workbench({ request, changeView, follow, visit }) {
       timeline.setEnabled(!document.hidden);
       timeline.observe(latest, latest.world.id);
     } else timeline.setEnabled(false);
+    experiments.enable(view === "lab" && !document.hidden);
     void refresh(true);
   }
 
@@ -298,6 +303,7 @@ export function workbench({ request, changeView, follow, visit }) {
   document.addEventListener("visibilitychange", () => {
     timeline.setEnabled(enabled && active === "lab" && !document.hidden);
     if (active === "lab" && latest && !document.hidden) timeline.observe(latest, latest.world.id);
+    experiments.enable(enabled && active === "lab" && !document.hidden);
     void refresh(true);
   });
   details.addEventListener("toggle", () => { if (details.open) showSensors(); });
@@ -352,6 +358,7 @@ export function workbench({ request, changeView, follow, visit }) {
       enabled = value;
       for (const tab of tabs) tab.disabled = !value;
       if (!value) timeline.setEnabled(false);
+      if (!value) experiments.enable(false);
       updateLab();
     },
     show,
@@ -362,6 +369,7 @@ export function workbench({ request, changeView, follow, visit }) {
         timeline.reset();
       }
       latest = frame;
+      experiments.frame(frame);
       if (active === "lab") timeline.observe(frame, frame.world.id);
       updateLab();
       void refresh();

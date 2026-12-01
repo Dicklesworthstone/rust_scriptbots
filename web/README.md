@@ -1,12 +1,27 @@
 # ScriptBots on the web
 
-[Open Meadow](https://scriptbots.org/) in a WebGPU-capable browser. Drag the
-terrain to orbit about the grabbed point, right-drag to pan, and scroll to
-zoom at the pointer. Ctrl slows a drag. Alt-drag dollies the camera. On touch
-screens, one finger orbits and two fingers pan or pinch. Click or tap a
-creature to follow it and see its health, reserves, diet and lineage
-generation. The camera presets, Run/Pause, Step, speed and Reset use the same
-live simulation.
+[Open ScriptBots](https://scriptbots.org/) in a WebGPU-capable browser.
+Run, Pause, Step, speed and Reset are available in all three views.
+
+- **World.** Drag to orbit about the grabbed point, right-drag to pan, and
+  scroll to zoom at the pointer. Ctrl slows a drag and Alt-drag dollies
+  the camera. On touch screens, drag, pan with two fingers, or pinch.
+  Click a creature to follow it and read its vitals, nine outputs,
+  25 inputs, inherited traits and available recorded brain activity.
+- **Observatory.** The browser uses the same Rust projection as the native
+  Observatory. Choose 120 or 480 completed ticks and pin a chart interval.
+  Visit an atlas region from the crowding, forage, stress or movement
+  layer. Follow a living example from the condition map or lineage and
+  anomaly reports.
+- **Lab.** Start Meadow or Food-funded Meadow. Read the scientific
+  timeline, stage ecological actions at a paused tick, and compare a
+  control and treatment from one saved cut. Comparison arms run in a
+  separate worker and leave the live owner independent. Save and load
+  browser continuations or compatible scientific world cuts using
+  local files.
+
+With the workbench focused outside a form, Space toggles playback, O and L
+open Observatory and Lab, and F toggles follow for a selected creature.
 
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
 `scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
@@ -17,9 +32,10 @@ lighting are visual. The same triangular height surface grounds the creatures
 and their selection marker. FrankenThreeD presents the scene through WebGPU.
 
 Fetching the static files on first launch requires a connection. After Meadow
-opens, the loaded tab keeps simulating and rendering offline. Reloading offline
-depends on the browser cache. The site has no API, account, or telemetry
-service. Desktop builds and release notes are linked under Native edition.
+opens, the loaded tab can simulate, analyze, stage actions, run comparisons,
+and exchange files offline. Reloading offline depends on the browser cache.
+The site has no API, account, or telemetry service. The desktop edition
+provides native control servers and recorded-run review.
 
 ## Build and verify
 
@@ -44,9 +60,9 @@ revision for the Wasm build and the public site.
 6. Run `node web/test-live.mjs /scratch/site /scratch/local-proof` with
    Playwright available. Set `SCRIPTBOTS_PLAYWRIGHT` to an existing Playwright
    module path and `SCRIPTBOTS_CHROMIUM` to a Chromium executable if needed.
-   The test drives the real canvas, blocks network access and writes live
-   screenshots to the evidence directory. It accepts an HTTPS URL in place
-   of the local directory to qualify the deployed site.
+   The test drives the real canvas and lab, blocks network access, checks the
+   Observatory against the census, and writes live screenshots to the evidence
+   directory. It accepts an HTTPS URL in place of the local directory.
 
 ## Host
 

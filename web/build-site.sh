@@ -42,7 +42,7 @@ ENGINE
 
 release="$output/releases/$site_revision"
 mkdir -p "$release/assets/wasm" "$release/lib" "$output/licenses"
-cp web/style.css web/app.mjs web/simulation.worker.mjs "$release/"
+cp web/style.css web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
 cp web/lib/*.mjs "$release/lib/"
 cp web/_headers "$output/"
 cp LICENSE "$output/licenses/scriptbots.txt"
@@ -50,7 +50,7 @@ cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
 cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
-for module in inspector narrative; do
+for module in inspector narrative interventions local-study; do
     bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
         --outfile "$release/lib/$module.js"
 done

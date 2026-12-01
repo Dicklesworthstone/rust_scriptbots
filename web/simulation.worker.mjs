@@ -3,6 +3,7 @@ import init, {
   restore_checkpoint, world_checkpoint_byte_limit,
 } from "./assets/wasm/scriptbots_web.js";
 import { scenarios } from "./assets/meadow.mjs";
+import { captureLocalStudy } from "./lib/local-study.js";
 
 const FRAME_INTERVAL = 50;
 const DRIVE_INTERVAL = 24;
@@ -116,6 +117,17 @@ function handleRequest(data) {
     case "brain": return sim.inspectBrain(data.uid);
     case "observatory": return sim.observatory(data.window === 480 ? 480 : 120);
     case "timeline": return sim.narrativePage(data.after, data.session);
+    case "intervene":
+      dirty = true;
+      return sim.intervene(data.intervention);
+    case "interventionStatus":
+      dirty = true;
+      return sim.interventionStatus(data.commandId, data.session);
+    case "interventionHistory":
+      return sim.interventionHistory(data.sessionId, data.epoch, data.afterSeq, data.limit);
+    case "captureStudy":
+      if (speed !== 0) throw new Error("Pause the world before capturing a comparison.");
+      return captureLocalStudy(sim, data.intervention, data.ticks, checkpoint_byte_limit(), data.delay);
     case "checkpointLimit": return data.scientific ? world_checkpoint_byte_limit() : checkpoint_byte_limit();
     case "save": {
       if (speed !== 0) throw new Error("Pause the world before saving a checkpoint.");

@@ -39,6 +39,7 @@ let layout = false;
 let compiling = false;
 let compileNeeded = false;
 let worldVisible = true;
+let censusAt = -Infinity;
 let cssWidth = 0;
 let cssHeight = 0;
 let pixelRatio = 0;
@@ -60,6 +61,7 @@ function fail(error) {
   desk.show("world");
   desk.enable(false);
   controls.forEach((control) => { control.disabled = true; });
+  byId("follow-oldest").disabled = true;
   setStatus("Field unavailable", "error");
   byId("scene-title").textContent = "Meadow couldn’t start";
   byId("scene-detail").textContent = error.message || String(error);
@@ -145,6 +147,22 @@ function showCreature(agent) {
   byId("follow").setAttribute("aria-pressed", String(following));
 }
 
+function showDietMix(now) {
+  if (selection !== null || now - censusAt < 250) return;
+  censusAt = now;
+  const agents = latest.snapshot.agents;
+  const diets = [0, 0, 0];
+  for (const { herbivoreTendency: diet } of agents) {
+    diets[diet < 1 / 3 ? 0 : diet > 2 / 3 ? 2 : 1]++;
+  }
+  const track = document.querySelector(".diet-track");
+  ["diet-hunters", "diet-generalists", "diet-grazers"].forEach((id, index) => {
+    track.children[index].style.flexGrow = diets[index];
+    byId(id).textContent = tickFormat.format(diets[index]);
+  });
+  byId("follow-oldest").disabled = !ready || !agents.length;
+}
+
 function fillMeter(id, value) {
   byId(id).value = value;
   byId(`${id}-value`).textContent = value.toFixed(2);
@@ -157,6 +175,10 @@ function select(uid) {
   following = Boolean(agent);
   showCreature(agent);
   desk.select(selection);
+  if (!agent && latest) {
+    censusAt = -Infinity;
+    showDietMix(performance.now());
+  }
   dirty = layout = true;
 }
 
@@ -174,7 +196,10 @@ function stopFollowing() {
 
 function accept(frame, now) {
   const sameWorld = latest?.world.id === frame.world.id;
-  if (latest && !sameWorld) select(null);
+  if (latest && !sameWorld) {
+    select(null);
+    censusAt = -Infinity;
+  }
   if (frame.terrain) mountWorld(frame);
   latest = frame;
   if (selection !== null) {
@@ -182,7 +207,10 @@ function accept(frame, now) {
     if (selected) showCreature(selected);
     else select(null);
   }
-  if (worldVisible) applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+  if (worldVisible) {
+    applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    showDietMix(now);
+  }
   reportChanges(frame);
   desk.frame(frame);
 }
@@ -286,6 +314,8 @@ async function start(frame) {
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   new ResizeObserver(resized).observe(viewport);
   ready = true;
+  censusAt = -Infinity;
+  showDietMix(performance.now());
   field.dataset.renderer = renderer.info.f3d.route;
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
@@ -305,6 +335,13 @@ function bindControls() {
   });
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
+  byId("follow-oldest").addEventListener("click", () => {
+    const oldest = latest.snapshot.agents.reduce((best, agent) =>
+      !best || agent.age > best.age ? agent : best, null);
+    if (!oldest) return;
+    select(oldest.uid);
+    clearPreset();
+  });
   byId("follow").addEventListener("click", () => {
     if (following) stopFollowing();
     else {
@@ -358,6 +395,7 @@ const desk = workbench({
     if (worldVisible && ready && !failed) {
       resized();
       applyCreatures(performance.now(), false);
+      showDietMix(performance.now());
     }
   },
   follow(uid) {
