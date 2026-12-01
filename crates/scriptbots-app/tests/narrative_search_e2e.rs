@@ -1609,15 +1609,21 @@ fn population_across_all_surfaces(
     run_id: RunId,
     island_id: u32,
     limit: usize,
+    through_tick: Option<&str>,
 ) -> NarrativePopulationDto {
     let query = NarrativePopulationQuery {
         run_id: run_id.to_string(), island_id, limit: Some(limit),
+        through_tick: through_tick.map(str::to_owned),
     };
     let direct = execute_narrative_population(Some(&fixture.db_path), query.clone())
         .expect("read the explicitly selected stored population");
     let expected = serde_json::to_value(&direct).expect("population JSON");
-    let (status, body) = http_request(fixture.rest_addr, "GET",
-        &format!("/api/narrative/population?run_id={run_id}&island_id={island_id}&limit={limit}"),
+    let mut path = format!("/api/narrative/population?run_id={run_id}&island_id={island_id}&limit={limit}");
+    if let Some(tick) = through_tick {
+        path.push_str("&through_tick=");
+        path.push_str(tick);
+    }
+    let (status, body) = http_request(fixture.rest_addr, "GET", &path,
         &[], None).expect("REST population history");
     assert_eq!(status, 200, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body).expect("REST population JSON"), expected);
@@ -1636,6 +1642,9 @@ fn population_across_all_surfaces(
         }
         command.args(["narrative", "population", "--run-id", &run_id.to_string(),
             "--island-id", &island_id.to_string(), "--limit", &limit.to_string(), "--json"]);
+        if let Some(tick) = through_tick {
+            command.args(["--through-tick", tick]);
+        }
         if local {
             command.arg("--db").arg(&fixture.db_path);
         }
@@ -1653,11 +1662,13 @@ fn population_across_all_surfaces(
 fn recorded_population_preserves_scope_actual_ticks_and_omissions_across_all_surfaces() {
     let fixture = setup_population_fixture();
     let (first, second) = append_second_narrative_run(&fixture);
-    let recent = population_across_all_surfaces(&fixture, first, 0, 2);
-    assert_eq!(recent.schema, "scriptbots.narrative-population.v1");
+    let recent = population_across_all_surfaces(&fixture, first, 0, 2, None);
+    assert_eq!(recent.schema, "scriptbots.narrative-population.v2");
     assert_eq!(recent.run_id, first.to_string());
     assert_eq!(recent.island_id, 0);
     assert_eq!(recent.row_limit, 2);
+    assert_eq!(recent.through_tick, None);
+    assert_eq!(recent.next_through_tick.as_deref(), Some("9007199254740992"));
     assert!(recent.truncated, "a third older summary was actually recorded");
     assert_eq!(recent.ticks.iter().map(|row| row.tick.as_str()).collect::<Vec<_>>(),
         ["9007199254740993", "9223372036854775807"]);
@@ -1665,20 +1676,46 @@ fn recorded_population_preserves_scope_actual_ticks_and_omissions_across_all_sur
         ["20", "12"]);
     assert!(recent.ticks.iter().all(|row| row.epoch == i64::MAX.to_string()
         && row.births == "0" && row.deaths == "2" && row.average_health == 0.5 && !row.closed));
-    let other_island = population_across_all_surfaces(&fixture, first, 7, 3);
+    let other_island = population_across_all_surfaces(&fixture, first, 7, 3, None);
     assert!(!other_island.truncated, "an exactly full page has no invented older row");
+    assert_eq!(other_island.next_through_tick, None);
     assert_eq!(other_island.ticks[0].tick, "10");
     assert_eq!(other_island.ticks.iter().map(|row| row.agent_count.as_str()).collect::<Vec<_>>(),
         ["37", "27", "19"]);
     assert!(other_island.ticks.iter().all(|row| row.births == "7"
         && row.average_health == 0.75 && row.closed));
-    let other_run = population_across_all_surfaces(&fixture, second, 0, 2);
+    let other_run = population_across_all_surfaces(&fixture, second, 0, 2, None);
     assert!(!other_run.truncated);
     assert_eq!(other_run.ticks.len(), 1);
     assert_eq!(other_run.ticks[0].tick, "10");
     assert_eq!(other_run.ticks[0].agent_count, "50");
+    let older = population_across_all_surfaces(&fixture, first, 0, 2,
+        recent.next_through_tick.as_deref());
+    assert_eq!(older.through_tick, recent.next_through_tick);
+    assert!(!older.truncated);
+    assert_eq!(older.next_through_tick, None);
+    assert_eq!(older.ticks.len(), 1);
+    assert_eq!(older.ticks[0].tick, "10");
+    assert_eq!(older.ticks[0].agent_count, "30");
+    let inclusive = population_across_all_surfaces(&fixture, first, 7, 2,
+        Some("9007199254740993"));
+    assert_eq!(inclusive.ticks.iter().map(|row| row.tick.as_str()).collect::<Vec<_>>(),
+        ["10", "9007199254740993"]);
+    assert_eq!(inclusive.ticks[1].agent_count, "27");
+    assert!(!inclusive.truncated);
+    assert_eq!(inclusive.next_through_tick, None);
+    let empty = population_across_all_surfaces(&fixture, first, 0, 2, Some("0"));
+    assert_eq!(empty.through_tick.as_deref(), Some("0"));
+    assert!(empty.ticks.is_empty());
+    assert_eq!(empty.next_through_tick, None);
+    let above_storage = population_across_all_surfaces(&fixture, first, 7, 3,
+        Some("18446744073709551615"));
+    assert_eq!(above_storage.through_tick.as_deref(), Some("18446744073709551615"));
+    assert_eq!(above_storage.ticks, other_island.ticks);
+    assert!(!above_storage.truncated);
     assert!(execute_narrative_population(Some(&fixture.db_path), NarrativePopulationQuery {
         run_id: second.to_string(), island_id: 7, limit: Some(2),
+        through_tick: Some("10".to_owned()),
     }).is_err(), "an island in a different run cannot supply this population");
 }
 
@@ -1704,6 +1741,14 @@ fn population_history_refuses_missing_or_malformed_scope_through_rest_mcp_and_cl
         ("run_id=wrong&island_id=0".to_owned(),
             serde_json::json!({"run_id": "wrong", "island_id": 0}),
             vec!["--run-id".to_owned(), "wrong".to_owned(), "--island-id".to_owned(), "0".to_owned()]),
+        (format!("run_id={run_id}&island_id=0&through_tick=01"),
+            serde_json::json!({"run_id": run_id, "island_id": 0, "through_tick": "01"}),
+            vec!["--run-id".to_owned(), run_id.clone(), "--island-id".to_owned(), "0".to_owned(),
+                "--through-tick".to_owned(), "01".to_owned()]),
+        (format!("run_id={run_id}&island_id=0&through_tick=18446744073709551616"),
+            serde_json::json!({"run_id": run_id, "island_id": 0, "through_tick": "18446744073709551616"}),
+            vec!["--run-id".to_owned(), run_id.clone(), "--island-id".to_owned(), "0".to_owned(),
+                "--through-tick".to_owned(), "18446744073709551616".to_owned()]),
     ] {
         let (status, body) = http_request(fixture.rest_addr, "GET",
             &format!("/api/narrative/population?{suffix}"), &[], None).expect("REST refusal");

@@ -1013,16 +1013,23 @@
                         <p id="narrative-islands-detail"></p>
                         <button id="narrative-islands-use" type="button" disabled>Use selected island</button>
                         <h4>Recorded population</h4>
-                        <p>Choose an exact run and island above, then inspect their newest population, birth, death, energy and health summaries. Rows use actual recorded ticks; gaps between samples remain gaps. Births and deaths belong to each recorded summary, not the interval between rows.</p>
-                        <label>Newest summaries to load
+                        <p>Choose an exact run and island above, then inspect population, birth, death, energy and health summaries from any recorded period. Rows use actual recorded ticks; gaps between samples remain gaps. Births and deaths belong to each recorded summary, not the interval between rows.</p>
+                        <label>Summaries per window
                             <select id="narrative-population-limit">
                                 <option value="64">64 summaries</option>
                                 <option value="128">128 summaries</option>
                                 <option value="256">256 summaries</option>
                             </select>
                         </label>
+                        <label>Through tick (inclusive, optional)
+                            <input id="narrative-population-through" type="text" inputmode="numeric" maxlength="20" placeholder="Newest recorded summaries">
+                        </label>
                         <button id="narrative-population-load" type="button" disabled>Load recorded population</button>
+                        <button id="narrative-population-older" type="button" disabled>Older summaries</button>
+                        <button id="narrative-population-back" type="button" disabled>Back to previous window</button>
+                        <button id="narrative-population-newest" type="button" disabled>Newest summaries</button>
                         <button id="narrative-population-cancel" type="button" disabled>Cancel population read</button>
+                        <p>Enter a tick to inspect summaries at or before it. Older summaries continues from the oldest displayed observation; Back revisits recent window selections. Search results can open population history at an event’s exact tick.</p>
                         <p id="narrative-population-status" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
                         <div id="narrative-population-results" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
                         <p>This view reads retained evidence and does not confirm a complete history, a finished run or durable storage. Use “Events at tick” to investigate an observed change in the same population.</p>

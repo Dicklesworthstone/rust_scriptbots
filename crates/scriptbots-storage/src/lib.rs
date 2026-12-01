@@ -6307,7 +6307,7 @@ pub struct PersistedTick {
     pub average_health: f64,
 }
 
-/// Newest bounded tick summaries from exactly one run and island.
+/// Bounded tick summaries from exactly one run and island, optionally ending at a past tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentTickPage {
     /// Selected run shared by every row; not a durability claim.
@@ -16309,6 +16309,23 @@ impl StorageReader {
         limit: usize,
         island: Option<IslandId>,
     ) -> Result<RecentTickPage, StorageError> {
+        self.tick_page_through(limit, island, None)
+    }
+
+    /// Read a bounded history window ending at an inclusive recorded-tick upper bound.
+    ///
+    /// `None` selects the newest summaries. Scope and the optional tick bound are applied
+    /// before limiting rows, within the same transaction as membership and lookahead.
+    /// A truncated window has a genuinely older summary; its first tick minus one can be
+    /// used as the next inclusive upper bound without overlapping the previous window.
+    /// Bounds above the signed storage range include every representable recorded tick;
+    /// they never manufacture observations or advance the selected population.
+    pub fn tick_page_through(
+        &self,
+        limit: usize,
+        island: Option<IslandId>,
+        through_tick: Option<u64>,
+    ) -> Result<RecentTickPage, StorageError> {
         let bound = checked_query_limit("recent_ticks.limit", limit)?;
         if limit == 0 {
             return Err(StorageError::InvalidData {
@@ -16316,23 +16333,37 @@ impl StorageReader {
                 reason: "a tick page requires a positive row limit".to_owned(),
             });
         }
+        let through_tick = through_tick.map_or(i64::MAX, |tick| {
+            i64::try_from(tick).unwrap_or(i64::MAX)
+        });
         let connection = self.connection()?;
         connection.execute("BEGIN DEFERRED")?;
         let result: Result<RecentTickPage, StorageError> = (|| {
             let island_id = self.select_science_island(island, "recent_ticks.island_scope")?;
-            let rows = connection.query_with_params(
+            let mut parameters = vec![
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                (bound + 1).into(),
+            ];
+            let sql = if through_tick < i64::MAX {
+                parameters.push(through_tick.into());
+                "SELECT tick, epoch, closed, agent_count, births, deaths,
+                    total_energy, average_energy, average_health
+                 FROM tick_summaries
+                 WHERE run_id = ?1 AND island_id = ?2 AND tick <= ?4
+                 ORDER BY tick DESC
+                 LIMIT ?3"
+            } else {
+                // Preserve the unbounded newest-page query, including its refusal of
+                // noninteger tick rows that a numeric upper predicate could conceal.
                 "SELECT tick, epoch, closed, agent_count, births, deaths,
                     total_energy, average_energy, average_health
                  FROM tick_summaries
                  WHERE run_id = ?1 AND island_id = ?2
                  ORDER BY tick DESC
-                 LIMIT ?3",
-                &[
-                    sqlite_run_id(self.run_id),
-                    i64::from(island_id.0).into(),
-                    (bound + 1).into(),
-                ],
-            )?;
+                 LIMIT ?3"
+            };
+            let rows = connection.query_with_params(sql, &parameters)?;
 
             let truncated = rows.len() > limit;
             let mut ticks = Vec::with_capacity(rows.len().min(limit));
@@ -35831,6 +35862,147 @@ mod tests {
             reader.recent_tick_page(1, Some(IslandId(0))),
             "recent_ticks.island_scope",
         );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_tick_pages_seek_without_crossing_run_or_island_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-historical-tick-pages");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(611);
+        let other_run = RunId::new(612);
+        let maximum_tick = u64::try_from(i64::MAX)?;
+        let mut storage =
+            Storage::create_new_file_for_run(&path_string, RunManifestRecord::unattributed(run))?;
+        for (tick, energy) in [(0, 10.0), (5, 20.0), (9, 30.0), (maximum_tick, 40.0)] {
+            let zero = sample_batch(tick, energy);
+            let seven = sample_batch(tick, energy + 100.0);
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.close()?;
+        let mut other =
+            Storage::append_run(&path_string, RunManifestRecord::unattributed(other_run))?;
+        other.persist_for_island(&sample_batch(5, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, run)?;
+        let newest = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(
+            newest.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [9, maximum_tick]
+        );
+        assert!(newest.truncated);
+        for through_tick in [maximum_tick, maximum_tick + 1, u64::MAX] {
+            assert_eq!(
+                reader.tick_page_through(2, Some(IslandId(7)), Some(through_tick))?,
+                newest,
+                "upper bounds retain their mathematical meaning above the storage range"
+            );
+        }
+
+        let exact = reader.tick_page_through(2, Some(IslandId(7)), Some(5))?;
+        assert_eq!(exact.run_id, run);
+        assert_eq!(exact.island_id, IslandId(7));
+        assert_eq!(exact.row_limit, 2);
+        assert_eq!(
+            exact.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [0, 5],
+            "the upper tick is inclusive and rows stay chronological"
+        );
+        assert_eq!(
+            exact.ticks.iter().map(|row| row.total_energy).collect::<Vec<_>>(),
+            [110.0, 120.0]
+        );
+        assert!(!exact.truncated, "newer rows do not fabricate older history");
+        let before_newest = newest.ticks[0].tick.checked_sub(1).expect("older page bound");
+        assert_eq!(
+            reader.tick_page_through(2, Some(IslandId(7)), Some(before_newest))?,
+            exact,
+            "seek pagination must cross cadence gaps without duplicates or omissions"
+        );
+        let one = reader.tick_page_through(1, Some(IslandId(7)), Some(5))?;
+        assert_eq!(one.ticks[0].tick, 5);
+        assert!(one.truncated, "lookahead observes tick zero beyond this row cap");
+        let beginning = reader.tick_page_through(2, Some(IslandId(7)), Some(0))?;
+        assert_eq!(beginning.ticks.len(), 1);
+        assert_eq!(beginning.ticks[0].tick, 0);
+        assert!(!beginning.truncated, "tick zero cannot have an older continuation");
+        let zero = reader.tick_page_through(2, Some(IslandId(0)), Some(5))?;
+        assert_eq!(zero.ticks[1].total_energy, 20.0);
+        assert_invalid_data_context(
+            reader.tick_page_through(1, None, Some(0)),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.tick_page_through(1, Some(IslandId(99)), Some(0)),
+            "recent_ticks.island_scope",
+        );
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                reader.tick_page_through(limit, Some(IslandId(7)), Some(5)),
+                "recent_ticks.limit",
+            );
+        }
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, other_run)?;
+        assert!(reader.tick_page_through(2, Some(IslandId(7)), Some(0))?.ticks.is_empty());
+        assert_invalid_data_context(
+            reader.tick_page_through(2, None, Some(0)),
+            "recent_ticks.island_scope",
+        );
+        let page = reader.tick_page_through(2, Some(IslandId(7)), Some(5))?;
+        assert_eq!(page.run_id, other_run);
+        assert_eq!(page.ticks.len(), 1);
+        assert_eq!(page.ticks[0].total_energy, 900.0);
+        assert!(!page.truncated);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_tick_pages_validate_selected_rows_and_release_refused_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-historical-tick-refusals");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.persist(&sample_batch(5, 20.0))?;
+        storage.persist(&sample_batch(9, 30.0))?;
+        storage.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE tick_summaries SET tick = 'invalid-tick' WHERE tick = 9")?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        for through_tick in [None, Some(u64::try_from(i64::MAX)?), Some(u64::MAX)] {
+            assert!(
+                reader.tick_page_through(2, None, through_tick).is_err(),
+                "full-range queries must retain the existing typed-row refusal"
+            );
+            assert!(!reader.connection()?.in_transaction());
+        }
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE tick_summaries SET tick = 9 WHERE tick = 'invalid-tick'")?;
+        connection.execute_with_params(
+            "UPDATE tick_summaries SET total_energy = ?1 WHERE tick = 1",
+            &[f64::INFINITY.into()],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        assert_invalid_data_context(
+            reader.tick_page_through(1, None, Some(5)),
+            "tick_summaries.total_energy",
+        );
+        assert!(!reader.connection()?.in_transaction());
+        let empty = reader.tick_page_through(2, None, Some(0))?;
+        assert!(empty.ticks.is_empty());
+        assert!(!empty.truncated);
         reader.close()?;
         Ok(())
     }

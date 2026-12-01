@@ -206,18 +206,34 @@ export function bindNarrativeInvestigation(panel, {
     submit: field("context-form").querySelector('button[type="submit"]') };
   const catalog = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
   const islands = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
-  const population = { page: null, request: null, generation: 0, error: null };
+  // Keep bounded cursor metadata for Back, never a growing cache of historical rows.
+  const populationHistoryLimit = 64;
+  const population = { page: null, request: null, generation: 0, error: null, back: [] };
   const ready = () => client && sessionId !== null && panel.open && !panel.hidden;
-  function populationSelection() {
+  function populationScope() {
     const runId = value("run"), islandId = value("island"), limit = Number(value("population-limit"));
     if (!/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)
         || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_POPULATION_PAGE_SIZE) return null;
     try { decimal(islandId, 32); } catch { return null; }
     return { runId, islandId, limit };
   }
+  function populationSelection() {
+    const scope = populationScope(), throughTick = value("population-through") || null;
+    if (!scope) return null;
+    try { if (throughTick !== null) decimal(throughTick); } catch { return null; }
+    return { ...scope, throughTick };
+  }
+  function populationMatchesScope(scope, page) {
+    return scope && page && scope.runId === page.run_id
+      && Number(scope.islandId) === page.island_id && scope.limit === page.row_limit;
+  }
   function renderPopulation() {
-    const query = populationSelection(), page = population.page;
+    const scope = populationScope(), query = populationSelection(), page = population.page;
+    const canNavigate = ready() && !population.request && populationMatchesScope(scope, page);
     field("population-load").disabled = !ready() || !query || !!population.request;
+    field("population-older").disabled = !canNavigate || page.next_through_tick === null;
+    field("population-back").disabled = !canNavigate || !population.back.length;
+    field("population-newest").disabled = !ready() || !scope || !!population.request;
     field("population-cancel").disabled = !population.request
       || population.request.generation !== population.generation || population.request.timedOut;
     if (population.renderedPage !== page) {
@@ -247,7 +263,8 @@ export function bindNarrativeInvestigation(panel, {
           }
           const action = document.createElement("td");
           action.append(button("Events at tick", () => {
-            if (!ready() || population.page !== page || context.request) return;
+            if (!ready() || population.page !== page || context.request
+                || !populationMatchesScope(populationScope(), page)) return;
             field("center").value = row.tick;
             void run(context, { runId: page.run_id, islandId: String(page.island_id),
               tick: row.tick, window: value("window") });
@@ -260,43 +277,57 @@ export function bindNarrativeInvestigation(panel, {
       }
       population.renderedPage = page;
     }
-    let message = !query ? "Choose an exact stored run and island to read their recorded population."
+    let message = !scope ? "Choose an exact stored run and island to read their recorded population."
       : page ? `Run ${page.run_id} · island ${page.island_id} · ${page.ticks.length} recorded summaries.`
+        + (page.through_tick === null ? " Newest recorded window." : ` Window through tick ${page.through_tick} inclusive.`)
         + (page.ticks.length ? ` Actual ticks ${page.ticks[0].tick}–${page.ticks.at(-1).tick}.`
-          : " This island has no retained population summaries.")
-        + (page.truncated ? ` Older summaries were omitted; showing the newest ${page.row_limit}.`
+          : page.through_tick === null ? " This island has no retained population summaries."
+            : " No retained population summaries were observed at or before this tick.")
+        + (page.truncated ? ` Older summaries were omitted; load Older summaries to continue through tick ${page.next_through_tick}.`
           : " No older summary was observed beyond this window.")
-      : "Load the newest recorded summaries for this exact population.";
+      : "Load recorded summaries for this exact population, optionally through a selected tick.";
+    if (scope && !query) message += " Enter an unsigned whole tick, or leave it blank for the newest summaries.";
+    else if (page && query && page.through_tick !== query.throughTick) {
+      message += " The displayed observations are retained from the previous window; Load applies the entered tick.";
+    }
     if (population.request) message = population.request.timedOut
       ? "Population history took too long; cancellation was requested. Waiting for the outstanding read to finish before retrying."
       : population.request.generation === population.generation
-        ? `Reading recorded population for run ${population.request.query.runId} · island ${population.request.query.islandId}…`
+        ? `Reading recorded population for run ${population.request.query.runId} · island ${population.request.query.islandId}`
+          + (population.request.query.throughTick === null ? " · newest summaries…" : ` · through tick ${population.request.query.throughTick}…`)
         : "Cancelling the previous population read. Waiting for it to finish before another read can start.";
     else if (population.error) message = `Population history unavailable: ${population.error}.${page ? " Previous observed window retained; load again to retry." : ""}`;
     field("population-status").textContent = message;
   }
-  function resetPopulation() {
+  function resetPopulation(keepThrough = false) {
     population.generation += 1;
     population.request?.abort.abort();
     population.page = null;
     population.error = null;
+    population.back = [];
+    if (!keepThrough) field("population-through").value = "";
     // Invalidating the view does not free an outstanding transport operation.
     renderPopulation();
   }
-  async function loadPopulation() {
-    const query = populationSelection();
-    if (!ready() || !query || population.request) return;
+  async function loadPopulation({ throughTick = value("population-through") || null, navigation = "seek" } = {}) {
+    const scope = populationScope();
+    if (!ready() || !scope || population.request) return;
+    try { if (throughTick !== null) decimal(throughTick); } catch { renderPopulation(); return; }
+    const query = { ...scope, throughTick };
+    field("population-through").value = throughTick ?? "";
     const request = { abort: new AbortController(), generation: population.generation,
-      client, sessionId, query, timedOut: false };
+      client, sessionId, query, timedOut: false, navigation, page: population.page, back: population.back.slice() };
     population.request = request;
     population.error = null;
     renderPopulation();
-    const current = () => {
+    const matchesSelection = () => {
       const selected = populationSelection();
       return request.generation === population.generation && request.client === client
-        && request.sessionId === sessionId && ready() && !request.timedOut && selected
-        && selected.runId === query.runId && selected.islandId === query.islandId && selected.limit === query.limit;
+        && request.sessionId === sessionId && ready() && selected
+        && selected.runId === query.runId && selected.islandId === query.islandId && selected.limit === query.limit
+        && selected.throughTick === query.throughTick;
     };
+    const current = () => population.request === request && matchesSelection() && !request.timedOut;
     const timeout = scheduleTimeout(() => {
       if (population.request !== request) return;
       request.timedOut = true;
@@ -307,14 +338,20 @@ export function bindNarrativeInvestigation(panel, {
       const result = await request.client.narrativePopulation({ ...query,
         sessionId: request.sessionId, signal: request.abort.signal });
       if (!current()) return;
-      population.page = validateNarrativePopulation(result, query);
+      const page = validateNarrativePopulation(result, query);
+      if (request.navigation === "back") population.back = request.back.slice(0, -1);
+      else if (request.navigation === "newest" || !populationMatchesScope(query, request.page)) population.back = [];
+      else if (request.page.through_tick !== page.through_tick) {
+        population.back = [...request.back, request.page.through_tick].slice(-populationHistoryLimit);
+      }
+      population.page = page;
     } catch (error) {
       if (current()) population.error = String(error?.message || error).slice(0, 512);
     } finally {
       cancelTimeout(timeout);
       if (population.request === request) {
         population.request = null;
-        if (request.timedOut && request.generation === population.generation) {
+        if (request.timedOut && matchesSelection()) {
           population.error = "The previous read timed out; load explicitly to retry";
         }
       }
@@ -545,13 +582,31 @@ export function bindNarrativeInvestigation(panel, {
       const source = row.island_id == null ? "island unknown" : `island ${row.island_id}`;
       const rank = row.score == null ? "" : ` · score ${row.score}`;
       li.textContent = `Tick ${row.tick} · ${source} · ${row.kind} · ${row.metric} · severity ${row.severity}${rank}: ${row.human_text}`;
-      if (view === search) li.append(button("Show context", () => {
-        if (view.result !== result || context.request || !ready()) return;
-        field("center").value = row.tick;
-        void run(context, { runId: query.runId,
-          islandId: row.island_id == null ? query.islandId : String(row.island_id),
-          tick: row.tick, window: value("window") });
-      }));
+      if (view === search) {
+        li.append(button("Show context", () => {
+          if (view.result !== result || context.request || !ready()) return;
+          field("center").value = row.tick;
+          void run(context, { runId: query.runId,
+            islandId: row.island_id == null ? query.islandId : String(row.island_id),
+            tick: row.tick, window: value("window") });
+        }));
+        const exactPopulation = /^[0-9a-f]{32}$/.test(query.runId) && query.runId !== "0".repeat(32)
+          && Number.isInteger(row.island_id) && row.island_id >= 0 && row.island_id <= 0xffffffff;
+        const populationAction = button("Population at tick", () => {
+          if (!exactPopulation || view.result !== result || population.request || !ready()) return;
+          invalidate();
+          field("run").value = query.runId;
+          field("island").value = String(row.island_id);
+          catalog.chosen = null;
+          resetIslands();
+          resetPopulation();
+          void loadPopulation({ throughTick: row.tick });
+        });
+        populationAction.disabled = !exactPopulation;
+        populationAction.title = exactPopulation ? "Inspect this recorded population at or before the event"
+          : "Choose an exact stored run and an event with a recorded island to inspect population history";
+        li.append(populationAction);
+      }
       view.list.append(li);
     }
     if (rows.length > NARRATIVE_ROW_LIMIT) {
@@ -651,7 +706,26 @@ export function bindNarrativeInvestigation(panel, {
     renderScope();
   });
   field("population-load").addEventListener("click", () => { void loadPopulation(); });
-  field("population-limit").addEventListener("change", resetPopulation);
+  field("population-older").addEventListener("click", () => {
+    if (population.page?.next_through_tick != null && populationMatchesScope(populationScope(), population.page)) {
+      void loadPopulation({ throughTick: population.page.next_through_tick, navigation: "older" });
+    }
+  });
+  field("population-back").addEventListener("click", () => {
+    if (population.back.length && populationMatchesScope(populationScope(), population.page)) {
+      void loadPopulation({ throughTick: population.back.at(-1), navigation: "back" });
+    }
+  });
+  field("population-newest").addEventListener("click", () => {
+    void loadPopulation({ throughTick: null, navigation: "newest" });
+  });
+  field("population-through").addEventListener("input", () => {
+    population.generation += 1;
+    population.request?.abort.abort();
+    population.error = null;
+    renderPopulation();
+  });
+  field("population-limit").addEventListener("change", () => resetPopulation(true));
   field("population-cancel").addEventListener("click", () => {
     if (!population.request) return;
     population.generation += 1;

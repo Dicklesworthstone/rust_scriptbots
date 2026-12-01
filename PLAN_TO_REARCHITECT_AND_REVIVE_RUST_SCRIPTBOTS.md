@@ -2,6 +2,38 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Historical population seek and event investigation (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5`, `bd-2z0.12.2` and `bd-2z0.12.3`; browser regressions passed,
+native qualification pending]
+
+The previously completed population service and browser workflow are published
+on `main` in `c3532aa` and `1dbcfaa`. Historical investigation now extends beyond
+the newest window: `through_tick` selects an inclusive recorded upper tick and
+`next_through_tick` continues backward without repeating boundary rows. Storage
+applies scope and tick selection before the row cap, retains actual older-row
+lookahead and preserves the existing full-range typed-row refusals. Bounds above
+the signed storage range include all representable observations.
+
+Population schema v2 carries explicit nullable bound and continuation fields
+through the shared service, REST, MCP and `control_cli --through-tick`. Browser
+Older, Back, Newest and exact-tick seeking retain one bounded page and bounded
+cursor history. Recorded narrative results can open Population at tick, while
+population rows open Events at tick in the same run and island. Failed reads
+preserve prior observations and navigation; stale results cannot replace a
+changed source or tick selection. Each page reads current retained evidence,
+without claiming a frozen history across requests.
+
+Final scoped DSR execution passed the full narrative and remote suites:
+34 + 84 = 118 tests, zero failed/skipped/cancelled; source/configuration hashes
+were unchanged during execution. Receipt:
+`/workspace/scratch/21d12ac47552/validation/quality-logs/scriptbots-history-navigation/20261201T152819-4tOkmLAe/receipt.json`.
+All nine changed Rust files also parsed through DSR using the available
+nightly-2026-07-06 formatter. This is syntax evidence, not pinned formatting or
+type checking. Native regressions, workspace compilation, strict Clippy, UBS
+and full pinned DSR acceptance remain unverified under the unchanged build
+storage constraint. Original acceptance criteria and bead statuses remain open.
+
 **Recorded population investigation and island endpoint comparisons (2026-12-01):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-16g.5`, `bd-2z0.11.9`, `bd-2z0.12.2` and `bd-2z0.12.3`;

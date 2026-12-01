@@ -294,8 +294,8 @@ function storedIslandPage(islands, { run_id = storedRun().run_id, more = false }
 }
 
 function storedPopulation(ticks = ["10", "9007199254740993"], changes = {}) {
-  return { schema: "scriptbots.narrative-population.v1", run_id: storedRun().run_id, island_id: 0,
-    row_limit: 64, truncated: false, ticks: ticks.map((tick) => ({ tick,
+  return { schema: "scriptbots.narrative-population.v2", run_id: storedRun().run_id, island_id: 0,
+    row_limit: 64, through_tick: null, next_through_tick: null, truncated: false, ticks: ticks.map((tick) => ({ tick,
       epoch: "18446744073709551615", closed: true, agent_count: "9007199254740993", births: "2", deaths: "3",
       total_energy: 125.5, average_energy: 1.25, average_health: 0.75 })), ...changes };
 }
@@ -322,7 +322,7 @@ test("recorded population reads only explicit scope and connects exact observed 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].kind, "population");
   assert.deepEqual({ ...calls[0].args, signal: undefined }, {
-    runId: storedRun().run_id, islandId: "0", limit: 64, sessionId: SESSION, signal: undefined,
+    runId: storedRun().run_id, islandId: "0", limit: 64, throughTick: null, sessionId: SESSION, signal: undefined,
   });
   calls[0].resolve(storedPopulation());
   await flush();
@@ -351,11 +351,12 @@ test("population tables expose newest-window omissions, remain bounded and prese
   field("population-limit").fire("change");
   field("population-load").fire("click");
   assert.equal(calls[0].args.limit, 128);
-  calls[0].resolve(storedPopulation(Array.from({ length: 128 }, (_, i) => String(i * 10)), { row_limit: 128, truncated: true }));
+  calls[0].resolve(storedPopulation(Array.from({ length: 128 }, (_, i) => String(100 + i * 10)),
+    { row_limit: 128, truncated: true, next_through_tick: "99" }));
   await flush();
   const table = field("population-results").children[0];
   assert.equal(table.children[2].children.length, 128);
-  assert.match(field("population-status").textContent, /Older summaries were omitted; showing the newest 128/);
+  assert.match(field("population-status").textContent, /Older summaries were omitted.*continue through tick 99/);
   field("population-load").fire("click");
   calls[1].resolve(storedPopulation([], { row_limit: 128, run_id: storedRun(1).run_id }));
   await flush();
@@ -434,6 +435,159 @@ test("population results also fence programmatic selector changes without an inp
   await flush();
   assert.equal(field("population-results").children.length, 0);
   assert.equal(field("population-load").disabled, false);
+});
+
+test("historical population navigation preserves gaps and only commits successful window selections", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  choosePopulation(h);
+  const newest = storedPopulation(Array.from({ length: 64 }, (_, i) => String(1000 + i * 10)),
+    { truncated: true, next_through_tick: "999" });
+  field("population-load").fire("click");
+  calls[0].resolve(newest);
+  await flush();
+  assert.equal(field("population-older").disabled, false);
+  assert.equal(field("population-back").disabled, true);
+  const firstTable = field("population-results").children[0];
+  field("population-older").fire("click");
+  field("population-older").fire("click");
+  assert.equal(calls.length, 2, "a page transition retains the one actual read slot");
+  assert.equal(calls[1].args.throughTick, "999");
+  assert.equal(field("population-through").value, "999");
+  assert.equal(field("population-results").children[0], firstTable, "pending navigation retains observed evidence");
+  assert.equal(field("population-back").disabled, true);
+  calls[1].resolve(storedPopulation(Array.from({ length: 64 }, (_, i) => String(100 + i * 10)),
+    { through_tick: "999", truncated: true, next_through_tick: "99" }));
+  await flush();
+  const olderTable = field("population-results").children[0];
+  const olderRows = olderTable.children[2].children;
+  assert.equal(olderRows[0].children[0].textContent, "100");
+  assert.equal(olderRows.at(-1).children[0].textContent, "730", "an unobserved tick 999 is never fabricated");
+  assert.equal(field("population-back").disabled, false);
+  assert.match(field("population-status").textContent, /Window through tick 999 inclusive/);
+  field("population-older").fire("click");
+  assert.equal(calls[2].args.throughTick, "99");
+  calls[2].reject(new Error("Recorded history unavailable"));
+  await flush();
+  assert.equal(field("population-results").children[0], olderTable);
+  assert.equal(field("population-back").disabled, false);
+  assert.equal(field("population-older").disabled, false);
+  field("population-back").fire("click");
+  assert.equal(calls[3].args.throughTick, null, "a failed older read must not enter back history");
+  calls[3].resolve(storedPopulation(Array.from({ length: 64 }, (_, i) => String(2000 + i * 10)),
+    { truncated: true, next_through_tick: "1999" }));
+  await flush();
+  assert.equal(field("population-through").value, "");
+  assert.equal(field("population-back").disabled, true);
+  assert.equal(field("population-results").children[0].children[2].children[0].children[0].textContent, "2000",
+    "Back re-reads the earlier request, without pretending cached latest rows are a fixed snapshot");
+  field("population-through").value = "75";
+  field("population-through").fire("input");
+  field("population-load").fire("click");
+  assert.equal(calls[4].args.throughTick, "75");
+  calls[4].resolve(storedPopulation([], { through_tick: "75" }));
+  await flush();
+  assert.match(field("population-status").textContent, /No retained population summaries were observed at or before this tick/);
+  assert.equal(field("population-older").disabled, true);
+  assert.equal(field("population-back").disabled, false);
+  field("population-newest").fire("click");
+  calls[5].reject(new Error("Refresh unavailable"));
+  await flush();
+  assert.equal(field("population-back").disabled, false, "a failed newest read retains useful navigation");
+  field("population-newest").fire("click");
+  assert.equal(calls[6].args.throughTick, null);
+  calls[6].resolve(newest);
+  await flush();
+  assert.equal(field("population-back").disabled, true, "successful newest starts a fresh navigation history");
+});
+
+test("historical tick edits fence unsettled reads and keep full-width bounds exact", async () => {
+  for (const inputEvent of [true, false]) {
+    const h = investigationHarness(), { field, calls } = h;
+    choosePopulation(h);
+    field("population-through").value = "18446744073709551615";
+    field("population-through").fire("input");
+    field("population-load").fire("click");
+    assert.equal(calls[0].args.throughTick, "18446744073709551615");
+    field("population-through").value = "18446744073709551614";
+    if (inputEvent) field("population-through").fire("input");
+    assert.equal(calls[0].args.signal.aborted, inputEvent);
+    field("population-load").fire("click");
+    field("population-newest").fire("click");
+    assert.equal(calls.length, 1, "editing a cursor cannot release an unsettled transport slot");
+    assert.equal(field("population-through").value, "18446744073709551614");
+    calls[0].resolve(storedPopulation(["18446744073709551615"], { through_tick: "18446744073709551615" }));
+    await flush();
+    assert.equal(field("population-results").children.length, 0, "stale cursor results cannot paint the changed window");
+    field("population-load").fire("click");
+    assert.equal(calls[1].args.throughTick, "18446744073709551614");
+    calls[1].resolve(storedPopulation(["18446744073709551614"], { through_tick: "18446744073709551614" }));
+    await flush();
+    assert.equal(field("population-results").children[0].children[2].children[0].children[0].textContent,
+      "18446744073709551614");
+    for (const invalid of ["01", "-1", "+1", "1.5", "18446744073709551616"]) {
+      field("population-through").value = invalid;
+      field("population-through").fire("input");
+      field("population-load").fire("click");
+      assert.equal(field("population-load").disabled, true);
+    }
+    assert.equal(calls.length, 2, "invalid tick bounds never contact the source");
+    field("population-newest").fire("click");
+    assert.equal(calls[2].args.throughTick, null, "Newest clears even an invalid draft tick");
+    calls[2].resolve(storedPopulation());
+    await flush();
+    assert.equal(field("population-through").value, "");
+    assert.equal(field("population-back").disabled, true);
+  }
+});
+
+test("recorded search events open their exact historical population without guessing or replacing an unsettled read", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  choosePopulation(h);
+  field("population-load").fire("click");
+  field("island").value = "";
+  field("island").fire("input");
+  field("query").value = "extinction";
+  field("search-form").fire("submit");
+  assert.equal(calls[1].args.islandId, "", "the event result belongs to a query across recorded islands");
+  calls[1].resolve([historicalHit]);
+  await flush();
+  const action = field("search-results").children[0].children[1];
+  assert.equal(action.textContent, "Population at tick");
+  assert.equal(action.disabled, false);
+  action.fire("click");
+  assert.equal(calls.length, 2, "an event action cannot replace an outstanding population operation");
+  assert.equal(field("island").value, "");
+  assert.equal(field("population-through").value, "");
+  calls[0].resolve(storedPopulation());
+  await flush();
+  action.fire("click");
+  assert.equal(calls[2].kind, "population");
+  assert.equal(calls[2].args.runId, storedRun().run_id);
+  assert.equal(calls[2].args.islandId, "7");
+  assert.equal(calls[2].args.throughTick, "9007199254740993");
+  assert.equal(field("island").value, "7");
+  assert.equal(field("population-through").value, "9007199254740993");
+  calls[2].resolve(storedPopulation(["9007199254740993"], { island_id: 7, through_tick: "9007199254740993" }));
+  await flush();
+  action.fire("click");
+  assert.equal(calls.length, 3, "an old result action is invalidated after it changes the source selection");
+  const table = field("population-results").children[0];
+  assert.match(table.children[0].textContent, /island 7/);
+  assert.equal(table.children[2].children[0].children[0].textContent, "9007199254740993");
+  for (const [runId, islandId] of [["", 7], [storedRun().run_id, null]]) {
+    field("run").value = runId;
+    field("run").fire("input");
+    field("island").value = "";
+    field("island").fire("input");
+    field("search-form").fire("submit");
+    calls.at(-1).resolve([{ ...historicalHit, island_id: islandId }]);
+    await flush();
+    const unavailable = field("search-results").children[0].children[1];
+    assert.equal(unavailable.disabled, true);
+    const count = calls.length;
+    unavailable.fire("click");
+    assert.equal(calls.length, count, "neither a default run nor an unknown island identifies a recorded population");
+  }
 });
 
 test("island discovery requires an explicit run and changes the search only after an explicit island choice", async () => {

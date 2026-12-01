@@ -1781,27 +1781,42 @@ In the browser, open **Investigate recorded populations and events**, choose a
 stored run and island, then select **Load recorded population**. The table shows
 population, births, deaths, energy, health, epoch and closed-world state at each
 recorded tick. Choose 64, 128 or 256 summaries; **Events at tick** opens narrative
-context for that exact tick in the same run and island.
+context for that exact tick in the same run and island. Enter a **Through tick**
+to inspect a historical window ending at or before that tick. **Older** follows
+the recorded continuation, **Back** revisits a prior window and **Newest** returns
+to the latest observations. **Population at tick** on a recorded narrative opens
+the same population's history through that event's tick.
 
 The CLI reads either a local database or the service at `CONTROL_URL`:
 
 ```bash
 control_cli narrative population --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --limit 64 --json
 control_cli --base-url "$CONTROL_URL" narrative population --run-id "$RUN_ID" --island-id 7 --limit 128
+control_cli narrative population --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --through-tick 600 --json
 ```
 
 Set `RUN_ID` to an identity discovered above and `CONTROL_URL` to the running
 service's base URL. Omit `--json` for a table. Every population request requires
 both a canonical nonzero run ID and an explicit island ID, including island zero.
 REST exposes `GET /api/narrative/population?run_id=<run-id>&island_id=7&limit=64`;
-MCP exposes `narrative_population` with `run_id`, `island_id` and optional `limit`.
+append `&through_tick=600` for a historical window. MCP exposes
+`narrative_population` with `run_id`, `island_id` and optional `limit` and
+`through_tick`. The upper bound is inclusive and uses a canonical decimal u64
+string; omit it to select the latest window.
 
-The `scriptbots.narrative-population.v1` response identifies the selected run,
-island and `row_limit`, with chronological `ticks` and a `truncated` flag. It
-returns the newest 64 recorded summaries by default, with a limit of 1–256 rows
-and a 128 KiB response cap. `truncated` is true only when an older omitted summary
-was observed. Tick, epoch, population, birth and death values are exact decimal
-strings. Gaps between recorded ticks are preserved; births and deaths belong to
+The `scriptbots.narrative-population.v2` response identifies the selected run,
+island and `row_limit`, echoes `through_tick`, and includes chronological `ticks`,
+`truncated` and `next_through_tick`. Both tick-bound fields are always present:
+`through_tick: null` means latest, and `next_through_tick: null` means no older
+summary was observed beyond this window. Otherwise, use `next_through_tick` as
+the next request's `through_tick` (CLI `--through-tick`) to continue backward
+without repeating a row. The continuation is one less than the oldest returned
+tick and exists only when an additional older summary was actually observed.
+The service returns the newest 64 recorded summaries by default, with a limit of 1–256 rows
+and a 128 KiB response cap. Each page reads the currently retained evidence; a
+sequence of pages is not a frozen database snapshot. Tick, epoch, population,
+birth and death values are exact decimal strings. Gaps between recorded ticks
+are preserved; births and deaths belong to
 each summary, not the interval between rows. Known islands without summaries
 return an empty window; unknown islands fail. These reads do not advance the
 live world, interpolate missing observations, or certify complete or durable

@@ -2281,8 +2281,9 @@ function populationRow(tick = "9007199254740993", changes = {}) {
 }
 
 function recordedPopulation(ticks = [populationRow()], changes = {}) {
-  return { schema: "scriptbots.narrative-population.v1", run_id: "a".repeat(32), island_id: 0,
-    row_limit: NARRATIVE_POPULATION_PAGE_SIZE, truncated: false, ticks, ...changes };
+  return { schema: "scriptbots.narrative-population.v2", run_id: "a".repeat(32), island_id: 0,
+    row_limit: NARRATIVE_POPULATION_PAGE_SIZE, through_tick: null, next_through_tick: null,
+    truncated: false, ticks, ...changes };
 }
 
 test("recorded population preserves full-width science, observed cadence gaps and immutable provenance", () => {
@@ -2302,7 +2303,8 @@ test("recorded population preserves full-width science, observed cadence gaps an
 
 test("recorded population refuses foreign scope, fabricated omissions, rounded counts and nonfinite observations", () => {
   const options = { runId: "a".repeat(32), islandId: "0", limit: 2 };
-  const good = recordedPopulation([populationRow(), populationRow("18446744073709551615")], { row_limit: 2, truncated: true });
+  const good = recordedPopulation([populationRow(), populationRow("18446744073709551615")],
+    { row_limit: 2, truncated: true, next_through_tick: "9007199254740992" });
   assert.equal(validateNarrativePopulation(good, options).truncated, true);
   for (const change of [
     { tick: 9007199254740993 }, { tick: "01" }, { tick: "18446744073709551616" },
@@ -2311,11 +2313,43 @@ test("recorded population refuses foreign scope, fabricated omissions, rounded c
     { closed: "true" }, { unknown: 1 },
   ]) assert.throws(() => validateNarrativePopulation(recordedPopulation([populationRow(undefined, change)], { row_limit: 2 }), options));
   for (const change of [
-    { schema: "future" }, { run_id: "b".repeat(32) }, { island_id: 7 }, { island_id: "0" },
+    { schema: "future" }, { schema: "scriptbots.narrative-population.v1" },
+    { run_id: "b".repeat(32) }, { island_id: 7 }, { island_id: "0" },
     { row_limit: 3 }, { row_limit: "2" }, { truncated: "false" }, { ticks: [] },
+    { through_tick: "0" }, { through_tick: undefined }, { next_through_tick: undefined },
     { ticks: [populationRow()] }, { ticks: [...good.ticks, populationRow()] },
     { ticks: [...good.ticks].reverse() }, { ticks: [populationRow(), populationRow()] }, { unknown: true },
   ]) assert.throws(() => validateNarrativePopulation({ ...good, ...change }, options));
+});
+
+test("historical population windows bind inclusive ticks and nonoverlapping continuation at full integer width", () => {
+  const options = { runId: "a".repeat(32), islandId: "0", limit: 2, throughTick: "9007199254740993" };
+  const input = recordedPopulation([populationRow("12"), populationRow("9007199254740993")], {
+    row_limit: 2, through_tick: "9007199254740993", truncated: true, next_through_tick: "11",
+  });
+  const page = validateNarrativePopulation(input, options);
+  assert.equal(page.through_tick, "9007199254740993");
+  assert.equal(page.next_through_tick, "11");
+  assert.deepEqual(page.ticks.map((row) => row.tick), ["12", "9007199254740993"]);
+  for (const change of [
+    { through_tick: null }, { through_tick: "9007199254740992" },
+    { through_tick: 9007199254740993 }, { next_through_tick: "12" }, { next_through_tick: "10" },
+    { next_through_tick: 11 }, { next_through_tick: "011" }, { next_through_tick: null },
+    { truncated: false }, { ticks: [populationRow("12"), populationRow("9007199254740994")] },
+    { ticks: [populationRow("0"), populationRow("9007199254740993")], next_through_tick: "0" },
+  ]) assert.throws(() => validateNarrativePopulation({ ...input, ...change }, options));
+  const zero = recordedPopulation([populationRow("0")], { row_limit: 1, through_tick: "0" });
+  assert.equal(validateNarrativePopulation(zero, { ...options, limit: 1, throughTick: "0" }).next_through_tick, null);
+  assert.throws(() => validateNarrativePopulation({ ...zero, truncated: true, next_through_tick: "0" },
+    { ...options, limit: 1, throughTick: "0" }));
+  const maximum = recordedPopulation([populationRow("18446744073709551615")], {
+    row_limit: 1, through_tick: "18446744073709551615", truncated: true, next_through_tick: "18446744073709551614",
+  });
+  assert.equal(validateNarrativePopulation(maximum,
+    { ...options, limit: 1, throughTick: "18446744073709551615" }).next_through_tick, "18446744073709551614");
+  const empty = recordedPopulation([], { row_limit: 2, through_tick: "11" });
+  assert.deepEqual(validateNarrativePopulation(empty, { ...options, throughTick: "11" }).ticks, []);
+  assert.throws(() => validateNarrativePopulation({ ...empty, next_through_tick: "0" }, { ...options, throughTick: "11" }));
 });
 
 test("population HTTP requires exact run and island before network work and fences replaced owners", async () => {
@@ -2327,6 +2361,7 @@ test("population HTTP requires exact run and island before network work and fenc
     calls.push([parsed, options]);
     return Response.json(recordedPopulation(undefined, {
       island_id: Number(parsed.searchParams.get("island_id")), row_limit: Number(parsed.searchParams.get("limit")),
+      through_tick: parsed.searchParams.get("through_tick"),
     }));
   };
   try {
@@ -2339,11 +2374,15 @@ test("population HTTP requires exact run and island before network work and fenc
     assert.equal(calls[0][1].method, "GET");
     assert.equal(calls[0][1].credentials, "omit");
     await client.narrativePopulation({ sessionId, runId, islandId: "4294967295", limit: MAX_NARRATIVE_POPULATION_PAGE_SIZE });
+    await client.narrativePopulation({ sessionId, runId, islandId: "0", throughTick: "18446744073709551615" });
+    assert.equal(calls.at(-1)[0].searchParams.get("through_tick"), "18446744073709551615");
     const count = calls.length;
     for (const patch of [
       { runId: undefined }, { runId: "" }, { runId: "0".repeat(32) }, { runId: "A".repeat(32) },
       { islandId: undefined }, { islandId: "" }, { islandId: 0 }, { islandId: "-1" }, { islandId: "4294967296" },
       { sessionId: "7" }, { limit: 0 }, { limit: MAX_NARRATIVE_POPULATION_PAGE_SIZE + 1 }, { limit: "64" },
+      { throughTick: "" }, { throughTick: "01" }, { throughTick: "-1" }, { throughTick: "+1" },
+      { throughTick: "1.5" }, { throughTick: "18446744073709551616" }, { throughTick: 42 },
     ]) await assert.rejects(client.narrativePopulation({ sessionId, runId, islandId: "0", ...patch }));
     assert.equal(calls.length, count, "invalid population selectors must not touch the network");
     globalThis.fetch = async () => { client.generation += 1; return Response.json(recordedPopulation()); };

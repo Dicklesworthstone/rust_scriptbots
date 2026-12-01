@@ -413,7 +413,7 @@ enum ArtifactSubcommand {
 
 #[derive(Subcommand, Debug)]
 enum NarrativeSubcommand {
-    /// Inspect the newest recorded population summaries for one exact run and island.
+    /// Inspect a latest or historical population window for one exact recorded run and island.
     Population {
         /// Required stored run ID (32 lowercase hexadecimal characters).
         #[arg(long)]
@@ -424,6 +424,9 @@ enum NarrativeSubcommand {
         /// Number of newest recorded summaries (1..=256, default 64).
         #[arg(long, short)]
         limit: Option<usize>,
+        /// Inclusive maximum recorded tick (canonical decimal u64); omit for the latest window.
+        #[arg(long)]
+        through_tick: Option<String>,
         /// Emit exact scope, counts, actual ticks and omission evidence as JSON.
         #[arg(long)]
         json: bool,
@@ -3582,6 +3585,10 @@ async fn narrative_population(
 fn format_narrative_population(page: &NarrativePopulationDto) -> String {
     let mut out = format!("Recorded population for run {}, island {}\n",
         page.run_id.escape_debug(), page.island_id);
+    if let Some(through_tick) = &page.through_tick {
+        out.push_str(&format!("Recorded summaries through tick {} (inclusive)\n",
+            through_tick.escape_debug()));
+    }
     out.push_str("TICK  POPULATION  BIRTHS  DEATHS  TOTAL ENERGY  MEAN ENERGY  MEAN HEALTH  EPOCH  CLOSED\n");
     for row in &page.ticks {
         out.push_str(&format!("{}  {}  {}  {}  {}  {}  {}  {}  {}\n",
@@ -3593,10 +3600,14 @@ fn format_narrative_population(page: &NarrativePopulationDto) -> String {
         out.push_str("This recorded island has no retained population summaries.\n");
     }
     out.push_str(if page.truncated {
-        "Older recorded summaries were omitted; this is the newest bounded window.\n"
+        "Older recorded summaries were omitted from this bounded window.\n"
     } else {
         "No older summary was observed beyond this window.\n"
     });
+    if let Some(next) = &page.next_through_tick {
+        out.push_str(&format!("For the next older window, keep the same run/island and use --through-tick {}\n",
+            next.escape_debug()));
+    }
     out.push_str("Rows retain actual summary ticks and cadence gaps. Births/deaths are per recorded summary; this is not a complete lifecycle or durability certificate.\n");
     out
 }
@@ -3693,9 +3704,9 @@ async fn narrative_command(
     sub: NarrativeSubcommand,
 ) -> Result<()> {
     match sub {
-        NarrativeSubcommand::Population { run_id, island_id, limit, json, db } => {
+        NarrativeSubcommand::Population { run_id, island_id, limit, through_tick, json, db } => {
             let page = narrative_population(client, base_url, db,
-                NarrativePopulationQuery { run_id, island_id, limit }).await?;
+                NarrativePopulationQuery { run_id, island_id, limit, through_tick }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
             } else {

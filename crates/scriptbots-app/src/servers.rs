@@ -6444,7 +6444,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "narrative_population",
-        "Read newest recorded population, birth, death, energy and health summaries for one explicit run and island. Rows preserve their actual ticks and cadence gaps; truncated means older summaries were observed. This read does not advance science or certify complete history or durability.",
+        "Read latest or historical population, birth, death, energy and health summaries for one explicit run and island. Optional through_tick is an inclusive upper tick bound; follow next_through_tick to inspect older observations. Rows preserve actual ticks and cadence gaps; truncated means older summaries were observed. Each page reads current retained evidence without advancing science or certifying complete history or durability.",
         json!({
             "type": "object",
             "properties": {
@@ -6453,7 +6453,9 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                 "island_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
                 "limit": { "type": "integer", "minimum": 1,
                     "maximum": crate::narrative_search::MAX_NARRATIVE_POPULATION_LIMIT,
-                    "default": crate::narrative_search::DEFAULT_NARRATIVE_POPULATION_LIMIT }
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_POPULATION_LIMIT },
+                "through_tick": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$",
+                    "description": "Optional inclusive maximum recorded tick as canonical decimal u64; omit for latest, or copy next_through_tick to read the next older window" }
             },
             "required": ["run_id", "island_id"],
             "additionalProperties": false

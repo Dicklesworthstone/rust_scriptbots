@@ -184,7 +184,7 @@ impl From<IslandCatalogPage> for NarrativeIslandCatalogDto {
 }
 
 /// Versioned retained population-summary contract, independent of live snapshots.
-pub const NARRATIVE_POPULATION_SCHEMA: &str = "scriptbots.narrative-population.v1";
+pub const NARRATIVE_POPULATION_SCHEMA: &str = "scriptbots.narrative-population.v2";
 /// Maximum retained summary rows in one population-history response.
 pub const MAX_NARRATIVE_POPULATION_LIMIT: usize = 256;
 /// Default number of newest recorded summaries to inspect.
@@ -203,6 +203,9 @@ pub struct NarrativePopulationQuery {
     /// Number of newest summaries, from 1 through 256, default 64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Inclusive maximum recorded tick as a canonical decimal u64; omit for the latest window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_tick: Option<String>,
 }
 
 /// One recorded summary. Integer science uses exact decimal strings on every transport.
@@ -241,20 +244,45 @@ pub struct NarrativePopulationDto {
     pub island_id: u32,
     /// Requested maximum number of newest retained summary rows.
     pub row_limit: usize,
+    /// Exact requested inclusive upper tick bound, null for the latest window.
+    #[serde(deserialize_with = "deserialize_required_population_tick")]
+    #[schema(required = true)]
+    pub through_tick: Option<String>,
     /// True only when storage observed an omitted older summary.
     pub truncated: bool,
+    /// Inclusive upper bound for the next older window, null without actual older lookahead.
+    #[serde(deserialize_with = "deserialize_required_population_tick")]
+    #[schema(required = true)]
+    pub next_through_tick: Option<String>,
     /// Actual retained summaries in strictly increasing tick order.
     pub ticks: Vec<NarrativePopulationTickDto>,
 }
 
-impl From<RecentTickPage> for NarrativePopulationDto {
-    fn from(page: RecentTickPage) -> Self {
+// A response must explicitly supply null for an absent bound or continuation. Unlike
+// optional query input, a missing response member must not silently become None.
+fn deserialize_required_population_tick<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+impl NarrativePopulationDto {
+    fn from_page(page: RecentTickPage, through_tick: Option<String>) -> Self {
+        let next_through_tick = if page.truncated {
+            page.ticks.first().and_then(|row| row.tick.checked_sub(1))
+                .map(|tick| tick.to_string())
+        } else {
+            None
+        };
         Self {
             schema: NARRATIVE_POPULATION_SCHEMA.to_owned(),
             run_id: page.run_id.to_string(),
             island_id: page.island_id.0,
             row_limit: page.row_limit,
+            through_tick,
             truncated: page.truncated,
+            next_through_tick,
             ticks: page.ticks.into_iter().map(|row| NarrativePopulationTickDto {
                 tick: row.tick.to_string(),
                 epoch: row.epoch.to_string(),
@@ -397,6 +425,9 @@ pub enum NarrativeSearchError {
 
     #[error("population history limit {limit} must be between 1 and {max}")]
     InvalidPopulationLimit { limit: usize, max: usize },
+
+    #[error("population history through_tick must be a canonical unsigned decimal u64")]
+    InvalidPopulationThroughTick,
 
     #[error("invalid population history response: {0}")]
     InvalidPopulationResponse(String),
@@ -637,7 +668,7 @@ pub fn execute_narrative_island_catalog(
 /// Refuse ambiguous scope and excessive work before opening storage or contacting a peer.
 pub fn validate_population_query(
     query: &NarrativePopulationQuery,
-) -> Result<(usize, RunId), NarrativeSearchError> {
+) -> Result<(usize, RunId, Option<u64>), NarrativeSearchError> {
     let limit = query.limit.unwrap_or(DEFAULT_NARRATIVE_POPULATION_LIMIT);
     if !(1..=MAX_NARRATIVE_POPULATION_LIMIT).contains(&limit) {
         return Err(NarrativeSearchError::InvalidPopulationLimit {
@@ -650,7 +681,15 @@ pub fn validate_population_query(
     if run_id.get() == 0 {
         return Err(NarrativeSearchError::InvalidRunId);
     }
-    Ok((limit, run_id))
+    let through_tick = query.through_tick.as_ref().map(|text| {
+        let tick = text.parse::<u64>()
+            .map_err(|_| NarrativeSearchError::InvalidPopulationThroughTick)?;
+        if tick.to_string() != *text {
+            return Err(NarrativeSearchError::InvalidPopulationThroughTick);
+        }
+        Ok(tick)
+    }).transpose()?;
+    Ok((limit, run_id, through_tick))
 }
 
 /// Validate scope, exact identities, sample ordering and omission evidence for every consumer.
@@ -658,10 +697,11 @@ pub fn validate_population_response(
     page: &NarrativePopulationDto,
     query: &NarrativePopulationQuery,
 ) -> Result<(), NarrativeSearchError> {
-    let (limit, run_id) = validate_population_query(query)?;
+    let (limit, run_id, through_tick) = validate_population_query(query)?;
     let invalid = |reason: &str| NarrativeSearchError::InvalidPopulationResponse(reason.to_owned());
     if page.schema != NARRATIVE_POPULATION_SCHEMA || page.run_id != run_id.to_string()
         || page.island_id != query.island_id || page.row_limit != limit
+        || page.through_tick != query.through_tick
         || page.ticks.len() > limit || (page.truncated && page.ticks.len() != limit)
     {
         return Err(invalid("schema, selected population, row bound or truncation disagrees with the request"));
@@ -676,8 +716,10 @@ pub fn validate_population_response(
     let mut previous_tick = None;
     for row in &page.ticks {
         let tick = decimal(&row.tick)?;
-        if previous_tick.is_some_and(|previous| tick <= previous) {
-            return Err(invalid("recorded ticks must be distinct and increasing"));
+        if previous_tick.is_some_and(|previous| tick <= previous)
+            || through_tick.is_some_and(|upper| tick > upper)
+        {
+            return Err(invalid("recorded ticks must be distinct, increasing and within the requested bound"));
         }
         previous_tick = Some(tick);
         for value in [&row.epoch, &row.agent_count, &row.births, &row.deaths] {
@@ -687,6 +729,17 @@ pub fn validate_population_response(
             return Err(invalid("summary energy and health must be finite observations"));
         }
     }
+    let expected_next = if page.truncated {
+        let first = page.ticks.first()
+            .ok_or_else(|| invalid("an empty window cannot have older observations"))?;
+        Some(decimal(&first.tick)?.checked_sub(1)
+            .ok_or_else(|| invalid("tick zero cannot have older observations"))?.to_string())
+    } else {
+        None
+    };
+    if page.next_through_tick != expected_next {
+        return Err(invalid("older-window continuation disagrees with the observed window"));
+    }
     let bytes = serde_json::to_vec(page)
         .map_err(|error| invalid(&format!("unable to encode population history: {error}")))?;
     if bytes.len() > MAX_NARRATIVE_POPULATION_RESPONSE_BYTES {
@@ -695,7 +748,7 @@ pub fn validate_population_response(
     Ok(())
 }
 
-/// Read one population's newest retained summaries on the existing bounded data-work lane.
+/// Read one population's latest or historical summaries on the bounded data-work lane.
 ///
 /// Scope validation and summaries share the storage reader's transaction. A known island
 /// without summaries is empty; unknown islands refuse. No live fallback, tick interpolation,
@@ -704,12 +757,15 @@ pub fn execute_narrative_population(
     database_path: Option<&Path>,
     query: NarrativePopulationQuery,
 ) -> Result<NarrativePopulationDto, NarrativeSearchError> {
-    let (limit, run_id) = validate_population_query(&query)?;
+    let (limit, run_id, through_tick) = validate_population_query(&query)?;
     let reader = open_narrative_reader(database_path, Some(run_id), Some(IslandId(query.island_id)))?
         .ok_or_else(|| NarrativeSearchError::StorageUnavailable(
             "population history requires a recorded database; live snapshots are not retained evidence".to_owned(),
         ))?;
-    let page = reader.recent_tick_page(limit, Some(IslandId(query.island_id)))?.into();
+    let page = NarrativePopulationDto::from_page(
+        reader.tick_page_through(limit, Some(IslandId(query.island_id)), through_tick)?,
+        query.through_tick.clone(),
+    );
     validate_population_response(&page, &query)?;
     Ok(page)
 }
@@ -956,6 +1012,7 @@ mod tests {
     fn population_history_requires_explicit_valid_scope_before_storage() {
         let query = NarrativePopulationQuery {
             run_id: RunId::new(7).to_string(), island_id: u32::MAX, limit: None,
+            through_tick: None,
         };
         assert_eq!(validate_population_query(&query).unwrap().0, DEFAULT_NARRATIVE_POPULATION_LIMIT);
         for limit in [0, MAX_NARRATIVE_POPULATION_LIMIT + 1, usize::MAX] {
@@ -968,11 +1025,24 @@ mod tests {
                 run_id, ..query.clone()
             }), Err(NarrativeSearchError::InvalidRunId)));
         }
+        for through_tick in ["", "01", "+1", "-1", "1.0", "18446744073709551616"] {
+            assert!(matches!(execute_narrative_population(None, NarrativePopulationQuery {
+                through_tick: Some(through_tick.to_owned()), ..query.clone()
+            }), Err(NarrativeSearchError::InvalidPopulationThroughTick)));
+        }
+        for through_tick in ["0", "9007199254740993", "18446744073709551615"] {
+            let selected = NarrativePopulationQuery {
+                through_tick: Some(through_tick.to_owned()), ..query.clone()
+            };
+            assert_eq!(validate_population_query(&selected).unwrap().2,
+                Some(through_tick.parse::<u64>().unwrap()));
+        }
         assert!(matches!(execute_narrative_population(None, query),
             Err(NarrativeSearchError::StorageUnavailable(_))));
         for value in [serde_json::json!({"run_id": "00000000000000000000000000000007"}),
             serde_json::json!({"island_id": 0}),
-            serde_json::json!({"run_id": "00000000000000000000000000000007", "island_id": 0, "extra": true})] {
+            serde_json::json!({"run_id": "00000000000000000000000000000007", "island_id": 0, "extra": true}),
+            serde_json::json!({"run_id": "00000000000000000000000000000007", "island_id": 0, "through_tick": 10})] {
             assert!(serde_json::from_value::<NarrativePopulationQuery>(value).is_err());
         }
     }
@@ -981,6 +1051,7 @@ mod tests {
     fn population_history_preserves_full_width_values_and_refuses_foreign_or_false_pages() {
         let query = NarrativePopulationQuery {
             run_id: RunId::new(7).to_string(), island_id: u32::MAX, limit: Some(2),
+            through_tick: Some(u64::MAX.to_string()),
         };
         let row = NarrativePopulationTickDto {
             tick: "9007199254740993".to_owned(), epoch: u64::MAX.to_string(), closed: true,
@@ -990,16 +1061,37 @@ mod tests {
         let good = NarrativePopulationDto {
             schema: NARRATIVE_POPULATION_SCHEMA.to_owned(), run_id: query.run_id.clone(),
             island_id: query.island_id, row_limit: 2, truncated: false,
+            through_tick: query.through_tick.clone(), next_through_tick: None,
             ticks: vec![row.clone(), NarrativePopulationTickDto { tick: u64::MAX.to_string(), ..row }],
         };
         assert!(validate_population_response(&good, &query).is_ok());
         let roundtrip: NarrativePopulationDto = serde_json::from_slice(&serde_json::to_vec(&good).unwrap()).unwrap();
         assert_eq!(roundtrip, good);
+        let encoded = serde_json::to_value(&good).unwrap();
+        for field in ["through_tick", "next_through_tick"] {
+            let mut missing = encoded.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<NarrativePopulationDto>(missing).is_err(),
+                "a v2 response must include {field}, even when null");
+            let mut numeric = encoded.clone();
+            numeric[field] = serde_json::json!(10);
+            assert!(serde_json::from_value::<NarrativePopulationDto>(numeric).is_err(),
+                "{field} must retain an exact decimal string or explicit null");
+        }
+        let schema = serde_json::to_value(
+            <NarrativePopulationDto as utoipa::PartialSchema>::schema()).unwrap();
+        for field in ["through_tick", "next_through_tick"] {
+            assert!(schema["required"].as_array().unwrap().contains(&serde_json::json!(field)),
+                "OpenAPI must expose the same required-nullable response contract");
+        }
         for mutate in [
             |page: &mut NarrativePopulationDto| page.run_id = "0".repeat(32),
             |page| page.island_id = 0,
             |page| page.row_limit = 3,
             |page| page.schema = "future".to_owned(),
+            |page| page.through_tick = None,
+            |page| page.through_tick = Some("9007199254740993".to_owned()),
+            |page| page.next_through_tick = Some("9007199254740992".to_owned()),
             |page| page.ticks[0].tick = "01".to_owned(),
             |page| page.ticks[0].epoch = "18446744073709551616".to_owned(),
             |page| page.ticks[0].agent_count = "-1".to_owned(),
@@ -1022,6 +1114,50 @@ mod tests {
         assert!(validate_population_response(&empty, &query).is_ok());
         empty.truncated = true;
         assert!(validate_population_response(&empty, &query).is_err());
+    }
+
+    #[test]
+    fn population_history_validates_exact_historical_bounds_and_older_continuations() {
+        let mut query = NarrativePopulationQuery {
+            run_id: RunId::new(7).to_string(), island_id: 0, limit: Some(2),
+            through_tick: Some("9007199254740993".to_owned()),
+        };
+        let row = NarrativePopulationTickDto {
+            tick: "10".to_owned(), epoch: "0".to_owned(), closed: false,
+            agent_count: "25".to_owned(), births: "2".to_owned(), deaths: "3".to_owned(),
+            total_energy: 10.0, average_energy: 0.4, average_health: 0.8,
+        };
+        let mut page = NarrativePopulationDto {
+            schema: NARRATIVE_POPULATION_SCHEMA.to_owned(), run_id: query.run_id.clone(),
+            island_id: 0, row_limit: 2, through_tick: query.through_tick.clone(),
+            truncated: true, next_through_tick: Some("9".to_owned()),
+            ticks: vec![row.clone(), NarrativePopulationTickDto {
+                tick: "9007199254740993".to_owned(), ..row
+            }],
+        };
+        assert!(validate_population_response(&page, &query).is_ok(),
+            "an exact upper endpoint is included even past the JavaScript safe integer range");
+        for next in [None, Some("10"), Some("8"), Some("09")] {
+            let mut invalid = page.clone();
+            invalid.next_through_tick = next.map(str::to_owned);
+            assert!(validate_population_response(&invalid, &query).is_err());
+        }
+        page.through_tick = Some("9007199254740992".to_owned());
+        query.through_tick.clone_from(&page.through_tick);
+        assert!(validate_population_response(&page, &query).is_err(),
+            "a response above an accurately echoed bound still refuses");
+        page.through_tick = Some("0".to_owned());
+        query.through_tick.clone_from(&page.through_tick);
+        page.ticks.truncate(1);
+        page.ticks[0].tick = "0".to_owned();
+        page.row_limit = 1;
+        query.limit = Some(1);
+        page.truncated = false;
+        page.next_through_tick = None;
+        assert!(validate_population_response(&page, &query).is_ok());
+        page.truncated = true;
+        assert!(validate_population_response(&page, &query).is_err(),
+            "tick zero cannot have an older continuation");
     }
 
     #[test]

@@ -189,7 +189,7 @@ export const NARRATIVE_POPULATION_PAGE_SIZE = 64;
 export const MAX_NARRATIVE_POPULATION_PAGE_SIZE = 256;
 const MAX_NARRATIVE_POPULATION_BYTES = 128 * 1024;
 
-function narrativePopulationRequest(runId, islandId, limit) {
+function narrativePopulationRequest(runId, islandId, limit, throughTick) {
   if (typeof runId !== "string" || !/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)) {
     throw new Error("Choose an exact nonzero stored run ID before reading its population");
   }
@@ -197,19 +197,22 @@ function narrativePopulationRequest(runId, islandId, limit) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_POPULATION_PAGE_SIZE) {
     throw new Error("Invalid bounded recorded-population page size");
   }
+  if (throughTick !== null) decimal(throughTick);
 }
 
 /** Actual retained ticks and exact counts, without inventing observations in cadence gaps. */
-export function validateNarrativePopulation(value, { runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE } = {}) {
-  narrativePopulationRequest(runId, islandId, limit);
-  const fields = ["schema", "run_id", "island_id", "row_limit", "truncated", "ticks"];
-  if (value?.schema !== "scriptbots.narrative-population.v1" || value.run_id !== runId
+export function validateNarrativePopulation(value, { runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE, throughTick = null } = {}) {
+  narrativePopulationRequest(runId, islandId, limit, throughTick);
+  const fields = ["schema", "run_id", "island_id", "row_limit", "through_tick", "next_through_tick", "truncated", "ticks"];
+  if (value?.schema !== "scriptbots.narrative-population.v2" || value.run_id !== runId
       || value.island_id !== Number(islandId) || value.row_limit !== limit || typeof value.truncated !== "boolean"
+      || value.through_tick !== throughTick
       || !Array.isArray(value.ticks) || value.ticks.length > limit
       || (value.truncated && value.ticks.length !== limit) || Object.keys(value).some((key) => !fields.includes(key))) {
     throw new Error("Invalid recorded-population source, row bound or omission evidence");
   }
   const rowFields = ["tick", "epoch", "closed", "agent_count", "births", "deaths", "total_energy", "average_energy", "average_health"];
+  const upper = throughTick === null ? null : decimal(throughTick);
   let previous = -1n;
   const ticks = value.ticks.map((row) => {
     if (!row || typeof row.closed !== "boolean" || Object.keys(row).some((key) => !rowFields.includes(key))
@@ -218,15 +221,25 @@ export function validateNarrativePopulation(value, { runId, islandId, limit = NA
     }
     const tick = decimal(row.tick);
     if (tick <= previous) throw new Error("Recorded-population ticks must be distinct and chronological");
+    if (upper !== null && tick > upper) throw new Error("Recorded-population tick exceeds the requested historical window");
     previous = tick;
     for (const key of ["epoch", "agent_count", "births", "deaths"]) decimal(row[key]);
     return Object.freeze(Object.fromEntries(rowFields.map((key) => [key, row[key]])));
   });
+  if (value.truncated) {
+    const first = decimal(ticks[0].tick);
+    if (first === 0n || value.next_through_tick !== (first - 1n).toString()) {
+      throw new Error("Recorded-population continuation must precede the oldest observed tick exactly");
+    }
+  } else if (value.next_through_tick !== null) {
+    throw new Error("Recorded-population continuation requires an observed older summary");
+  }
   if (encoder.encode(JSON.stringify(value)).length > MAX_NARRATIVE_POPULATION_BYTES) {
     throw new Error("Recorded-population response exceeds its byte bound");
   }
   return Object.freeze({ schema: value.schema, run_id: runId, island_id: Number(islandId),
-    row_limit: limit, truncated: value.truncated, ticks: Object.freeze(ticks) });
+    row_limit: limit, through_tick: throughTick, next_through_tick: value.next_through_tick,
+    truncated: value.truncated, ticks: Object.freeze(ticks) });
 }
 
 function narrativeIslandCatalogRequest(runId, afterIslandId, limit) {
@@ -1410,12 +1423,13 @@ export class RemoteStreamClient {
   }
 
   /** Read one explicitly selected stored population; the connected owner is never advanced. */
-  async narrativePopulation({ sessionId, runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE, signal } = {}) {
-    narrativePopulationRequest(runId, islandId, limit);
+  async narrativePopulation({ sessionId, runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE, throughTick = null, signal } = {}) {
+    narrativePopulationRequest(runId, islandId, limit, throughTick);
     const result = await this.labJson("/api/narrative/population", sessionId, MAX_NARRATIVE_POPULATION_BYTES, {
-      query: { run_id: runId, island_id: islandId, limit: String(limit) }, signal,
+      query: { run_id: runId, island_id: islandId, limit: String(limit),
+        ...(throughTick === null ? {} : { through_tick: throughTick }) }, signal,
     });
-    return validateNarrativePopulation(result, { runId, islandId, limit });
+    return validateNarrativePopulation(result, { runId, islandId, limit, throughTick });
   }
 
   /** A bounded search over the negotiated host's saved run or live narrative. */
