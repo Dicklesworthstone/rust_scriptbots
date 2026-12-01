@@ -2026,6 +2026,15 @@ pub fn default_init_options() -> Result<JsValue, JsValue> {
     .map_err(js_error)
 }
 
+/// Encode the complete default scientific configuration as a plain JavaScript object.
+/// A frontend can layer named scenario values onto it before calling `init_sim`.
+#[wasm_bindgen]
+pub fn default_config() -> Result<JsValue, JsValue> {
+    ScriptBotsConfig::default()
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_error)
+}
+
 /// Decode a postcard world snapshot and expose its JavaScript representation.
 #[wasm_bindgen]
 pub fn decode_snapshot_binary(bytes: &[u8]) -> Result<JsValue, JsValue> {
