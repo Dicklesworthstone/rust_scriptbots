@@ -5619,6 +5619,7 @@ impl ControlHandle {
                 "narrative_search".into(),
                 "narrative_run_catalog".into(),
                 "narrative_island_catalog".into(),
+                "narrative_population_history".into(),
             ],
         }
     }
@@ -5660,6 +5661,7 @@ impl ControlHandle {
                 "/api/v1/artifacts/{artifact_id}/download".into(),
                 "/api/narrative/runs".into(),
                 "/api/narrative/islands".into(),
+                "/api/narrative/population".into(),
             ],
             mcp_tools: vec![
                 "list_presets".into(),
@@ -5682,6 +5684,7 @@ impl ControlHandle {
                 "narrative_around".into(),
                 "narrative_runs".into(),
                 "narrative_islands".into(),
+                "narrative_population".into(),
                 "get_version".into(),
                 "get_schema".into(),
                 "experiment_create".into(),
@@ -5736,6 +5739,8 @@ impl ControlHandle {
                 "NarrativeRunCatalogEntryDto".into(),
                 "NarrativeIslandCatalogDto".into(),
                 "NarrativeIslandCatalogEntryDto".into(),
+                "NarrativePopulationDto".into(),
+                "NarrativePopulationTickDto".into(),
             ],
         }
     }
@@ -9066,6 +9071,17 @@ impl ControlHandle {
         query: crate::narrative_search::NarrativeIslandCatalogQuery,
     ) -> Result<crate::narrative_search::NarrativeIslandCatalogDto, ControlError> {
         Ok(crate::narrative_search::execute_narrative_island_catalog(
+            self.database_path.as_deref(),
+            query,
+        )?)
+    }
+
+    /// Read one explicitly selected recorded population on the bounded data lane.
+    pub fn narrative_population(
+        &self,
+        query: crate::narrative_search::NarrativePopulationQuery,
+    ) -> Result<crate::narrative_search::NarrativePopulationDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_population(
             self.database_path.as_deref(),
             query,
         )?)

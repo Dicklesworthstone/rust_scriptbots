@@ -22,10 +22,11 @@ use scriptbots_app::{
     narrative_search::{
         MAX_NARRATIVE_PAGE_LIMIT, MAX_NARRATIVE_QUERY_BYTES, NarrativeAroundQuery,
         NarrativeIslandCatalogDto, NarrativeIslandCatalogQuery,
+        NarrativePopulationDto, NarrativePopulationQuery,
         NarrativeRunCatalogDto, NarrativeRunCatalogQuery, NarrativeSearchError,
         NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
         execute_narrative_island_catalog, execute_narrative_run_catalog,
-        execute_narrative_search, format_hits_table,
+        execute_narrative_population, execute_narrative_search, format_hits_table,
     },
 };
 use scriptbots_core::{
@@ -306,6 +307,32 @@ fn setup_island_narrative_fixture() -> NarrativeFixture {
         .expect("persist the complete same-tick island barrier");
     storage.flush().expect("flush island events");
     storage.close().expect("close island writer");
+    launch_narrative_fixture(tempdir, db_path)
+}
+
+fn setup_population_fixture() -> NarrativeFixture {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let db_path = tempdir.path().join("recorded_population_e2e.sqlite");
+    let mut storage = Storage::create_unattributed_file_with_thresholds(
+        db_path.to_str().expect("database path"), 1_000, 1_000, 1_000, 1_000,
+    ).expect("population storage");
+    for (tick, count) in [(10, 30), (9_007_199_254_740_993, 20), (u64::MAX, 12)] {
+        let batches = [0, 7].map(|island| {
+            let mut batch = narrative_batch(tick, Vec::new());
+            batch.epoch = u64::MAX;
+            batch.closed = island == 7;
+            batch.summary.agent_count = count + island;
+            batch.summary.births = island;
+            batch.summary.deaths = 2;
+            batch.summary.total_energy = 10.0 * batch.summary.agent_count as f64;
+            batch.summary.average_health = if island == 0 { 0.5 } else { 0.75 };
+            batch
+        });
+        storage.persist_barrier(&[(IslandId(0), &batches[0]), (IslandId(7), &batches[1])])
+            .expect("record distinct same-tick populations");
+    }
+    storage.flush().expect("flush recorded populations");
+    storage.close().expect("close recorded population writer");
     launch_narrative_fixture(tempdir, db_path)
 }
 
@@ -1573,6 +1600,130 @@ fn island_discovery_refuses_malformed_scope_through_rest_mcp_and_cli() {
             let output = command.output().expect("CLI refusal");
             assert!(!output.status.success());
             assert!(serde_json::from_slice::<NarrativeIslandCatalogDto>(&output.stdout).is_err());
+        }
+    }
+}
+
+fn population_across_all_surfaces(
+    fixture: &NarrativeFixture,
+    run_id: RunId,
+    island_id: u32,
+    limit: usize,
+) -> NarrativePopulationDto {
+    let query = NarrativePopulationQuery {
+        run_id: run_id.to_string(), island_id, limit: Some(limit),
+    };
+    let direct = execute_narrative_population(Some(&fixture.db_path), query.clone())
+        .expect("read the explicitly selected stored population");
+    let expected = serde_json::to_value(&direct).expect("population JSON");
+    let (status, body) = http_request(fixture.rest_addr, "GET",
+        &format!("/api/narrative/population?run_id={run_id}&island_id={island_id}&limit={limit}"),
+        &[], None).expect("REST population history");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).expect("REST population JSON"), expected);
+    let (_, response) = mcp_json_rpc(fixture.mcp_addr, Some(711), "tools/call",
+        Some(serde_json::json!({
+            "name": "narrative_population",
+            "arguments": serde_json::to_value(query).expect("population query")
+        }))).expect("MCP population history");
+    let text = response["result"]["content"][0]["text"].as_str()
+        .unwrap_or_else(|| panic!("MCP population request failed: {response}"));
+    assert_eq!(serde_json::from_str::<Value>(text).expect("MCP population JSON"), expected);
+    for local in [true, false] {
+        let mut command = control_cli_cmd();
+        if !local {
+            command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+        }
+        command.args(["narrative", "population", "--run-id", &run_id.to_string(),
+            "--island-id", &island_id.to_string(), "--limit", &limit.to_string(), "--json"]);
+        if local {
+            command.arg("--db").arg(&fixture.db_path);
+        }
+        let output = command.output().expect("CLI population history");
+        assert!(output.status.success(), "CLI local={local}: {}",
+            String::from_utf8_lossy(&output.stderr));
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).expect("CLI population JSON"),
+            expected, "CLI local={local}");
+    }
+    direct
+}
+
+#[test]
+#[serial]
+fn recorded_population_preserves_scope_actual_ticks_and_omissions_across_all_surfaces() {
+    let fixture = setup_population_fixture();
+    let (first, second) = append_second_narrative_run(&fixture);
+    let recent = population_across_all_surfaces(&fixture, first, 0, 2);
+    assert_eq!(recent.schema, "scriptbots.narrative-population.v1");
+    assert_eq!(recent.run_id, first.to_string());
+    assert_eq!(recent.island_id, 0);
+    assert_eq!(recent.row_limit, 2);
+    assert!(recent.truncated, "a third older summary was actually recorded");
+    assert_eq!(recent.ticks.iter().map(|row| row.tick.as_str()).collect::<Vec<_>>(),
+        ["9007199254740993", "18446744073709551615"]);
+    assert_eq!(recent.ticks.iter().map(|row| row.agent_count.as_str()).collect::<Vec<_>>(),
+        ["20", "12"]);
+    assert!(recent.ticks.iter().all(|row| row.epoch == u64::MAX.to_string()
+        && row.births == "0" && row.deaths == "2" && row.average_health == 0.5 && !row.closed));
+    let other_island = population_across_all_surfaces(&fixture, first, 7, 3);
+    assert!(!other_island.truncated, "an exactly full page has no invented older row");
+    assert_eq!(other_island.ticks[0].tick, "10");
+    assert_eq!(other_island.ticks.iter().map(|row| row.agent_count.as_str()).collect::<Vec<_>>(),
+        ["37", "27", "19"]);
+    assert!(other_island.ticks.iter().all(|row| row.births == "7"
+        && row.average_health == 0.75 && row.closed));
+    let other_run = population_across_all_surfaces(&fixture, second, 0, 2);
+    assert!(!other_run.truncated);
+    assert_eq!(other_run.ticks.len(), 1);
+    assert_eq!(other_run.ticks[0].tick, "10");
+    assert_eq!(other_run.ticks[0].agent_count, "50");
+    assert!(execute_narrative_population(Some(&fixture.db_path), NarrativePopulationQuery {
+        run_id: second.to_string(), island_id: 7, limit: Some(2),
+    }).is_err(), "an island in a different run cannot supply this population");
+}
+
+#[test]
+#[serial]
+fn population_history_refuses_missing_or_malformed_scope_through_rest_mcp_and_cli() {
+    let fixture = setup_narrative_fixture();
+    let run_id = StorageReader::open(fixture.db_path.to_str().expect("database path"))
+        .expect("fixture reader").run_id().to_string();
+    for (suffix, arguments, cli_args) in [
+        (format!("run_id={run_id}"), serde_json::json!({"run_id": run_id}),
+            vec!["--run-id".to_owned(), run_id.clone()]),
+        ("island_id=0".to_owned(), serde_json::json!({"island_id": 0}),
+            vec!["--island-id".to_owned(), "0".to_owned()]),
+        (format!("run_id={run_id}&island_id=0&limit=0"),
+            serde_json::json!({"run_id": run_id, "island_id": 0, "limit": 0}),
+            vec!["--run-id".to_owned(), run_id.clone(), "--island-id".to_owned(), "0".to_owned(),
+                "--limit".to_owned(), "0".to_owned()]),
+        (format!("run_id={run_id}&island_id=0&limit=257"),
+            serde_json::json!({"run_id": run_id, "island_id": 0, "limit": 257}),
+            vec!["--run-id".to_owned(), run_id.clone(), "--island-id".to_owned(), "0".to_owned(),
+                "--limit".to_owned(), "257".to_owned()]),
+        ("run_id=wrong&island_id=0".to_owned(),
+            serde_json::json!({"run_id": "wrong", "island_id": 0}),
+            vec!["--run-id".to_owned(), "wrong".to_owned(), "--island-id".to_owned(), "0".to_owned()]),
+    ] {
+        let (status, body) = http_request(fixture.rest_addr, "GET",
+            &format!("/api/narrative/population?{suffix}"), &[], None).expect("REST refusal");
+        assert_eq!(status, 400, "{body}");
+        let (_, response) = mcp_json_rpc(fixture.mcp_addr, Some(712), "tools/call",
+            Some(serde_json::json!({"name": "narrative_population", "arguments": arguments})))
+            .expect("MCP refusal");
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        for local in [true, false] {
+            let mut command = control_cli_cmd();
+            if !local {
+                command.args(["--base-url", &format!("http://{}", fixture.rest_addr)]);
+            }
+            command.args(["narrative", "population", "--json"]).args(&cli_args);
+            if local {
+                command.arg("--db").arg(&fixture.db_path);
+            }
+            let output = command.output().expect("CLI refusal");
+            assert!(!output.status.success());
+            assert!(serde_json::from_slice::<NarrativePopulationDto>(&output.stdout).is_err());
         }
     }
 }

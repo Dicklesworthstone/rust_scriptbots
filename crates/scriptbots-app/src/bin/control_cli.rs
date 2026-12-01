@@ -42,12 +42,15 @@ use scriptbots_app::{
     KnobEntry, KnobKind, KnobUpdate, STORAGE_SIDECAR_SUFFIXES, default_control_rest_base_url,
     narrative_search::{
         MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES, MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES,
+        MAX_NARRATIVE_POPULATION_RESPONSE_BYTES,
         NARRATIVE_RUN_CATALOG_SCHEMA, NarrativeIslandCatalogDto, NarrativeIslandCatalogQuery,
         NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogQuery,
         NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
+        NarrativePopulationDto, NarrativePopulationQuery, execute_narrative_population,
         execute_narrative_island_catalog, execute_narrative_run_catalog,
         execute_narrative_search, format_hits_table, validate_island_catalog_query,
         validate_island_catalog_response, validate_run_catalog_query,
+        validate_population_query, validate_population_response,
     },
 };
 use scriptbots_core::rng_domains::IslandId;
@@ -410,6 +413,24 @@ enum ArtifactSubcommand {
 
 #[derive(Subcommand, Debug)]
 enum NarrativeSubcommand {
+    /// Inspect the newest recorded population summaries for one exact run and island.
+    Population {
+        /// Required stored run ID (32 lowercase hexadecimal characters).
+        #[arg(long)]
+        run_id: String,
+        /// Required recorded island, including an explicit zero.
+        #[arg(long)]
+        island_id: u32,
+        /// Number of newest recorded summaries (1..=256, default 64).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Emit exact scope, counts, actual ticks and omission evidence as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Read a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Discover recorded runs before selecting one for historical event queries.
     Runs {
         /// Maximum number of runs in this page (1..=32, default 16).
@@ -3534,6 +3555,52 @@ async fn narrative_runs(
     Ok(page)
 }
 
+async fn narrative_population(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativePopulationQuery,
+) -> Result<NarrativePopulationDto> {
+    validate_population_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-population".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_population(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-population reader thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-population reader panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client.get(join_url(base_url, "/api/narrative/population")).query(&query);
+    let page: NarrativePopulationDto =
+        data_response_with_limit(request, MAX_NARRATIVE_POPULATION_RESPONSE_BYTES).await?;
+    validate_population_response(&page, &query)?;
+    Ok(page)
+}
+
+fn format_narrative_population(page: &NarrativePopulationDto) -> String {
+    let mut out = format!("Recorded population for run {}, island {}\n",
+        page.run_id.escape_debug(), page.island_id);
+    out.push_str("TICK  POPULATION  BIRTHS  DEATHS  TOTAL ENERGY  MEAN ENERGY  MEAN HEALTH  EPOCH  CLOSED\n");
+    for row in &page.ticks {
+        out.push_str(&format!("{}  {}  {}  {}  {}  {}  {}  {}  {}\n",
+            row.tick.escape_debug(), row.agent_count.escape_debug(), row.births.escape_debug(),
+            row.deaths.escape_debug(), row.total_energy, row.average_energy, row.average_health,
+            row.epoch.escape_debug(), row.closed));
+    }
+    if page.ticks.is_empty() {
+        out.push_str("This recorded island has no retained population summaries.\n");
+    }
+    out.push_str(if page.truncated {
+        "Older recorded summaries were omitted; this is the newest bounded window.\n"
+    } else {
+        "No older summary was observed beyond this window.\n"
+    });
+    out.push_str("Rows retain actual summary ticks and cadence gaps. Births/deaths are per recorded summary; this is not a complete lifecycle or durability certificate.\n");
+    out
+}
+
 async fn narrative_islands(
     client: &Client,
     base_url: &str,
@@ -3626,6 +3693,15 @@ async fn narrative_command(
     sub: NarrativeSubcommand,
 ) -> Result<()> {
     match sub {
+        NarrativeSubcommand::Population { run_id, island_id, limit, json, db } => {
+            let page = narrative_population(client, base_url, db,
+                NarrativePopulationQuery { run_id, island_id, limit }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_population(&page));
+            }
+        }
         NarrativeSubcommand::Islands { run_id, after_island_id, limit, json, db } => {
             let page = narrative_islands(
                 client,

@@ -59,6 +59,7 @@ use crate::narrative_search::{
     NarrativeAroundQuery, NarrativeIslandCatalogDto, NarrativeIslandCatalogEntryDto,
     NarrativeIslandCatalogQuery, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
     NarrativeRunCatalogQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
+    NarrativePopulationDto, NarrativePopulationTickDto, NarrativePopulationQuery,
 };
 use crate::{ScenarioIdentityV0, ScenarioInterventionV1};
 use scriptbots_core::{
@@ -1726,6 +1727,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_narrative_around,
         get_narrative_runs,
         get_narrative_islands,
+        get_narrative_population,
         get_scoreboard,
         get_agents_debug,
         get_agent_inspection,
@@ -1806,6 +1808,8 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             NarrativeRunCatalogEntryDto,
             NarrativeIslandCatalogDto,
             NarrativeIslandCatalogEntryDto,
+            NarrativePopulationDto,
+            NarrativePopulationTickDto,
             EventKind,
             DietClassDto,
             SelectionStateDto,
@@ -2012,7 +2016,8 @@ impl From<ControlError> for AppError {
                     Self::service_unavailable(error.to_string())
                 }
                 crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
-                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message) => {
+                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message)
+                | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(message) => {
                     Self::internal(message)
                 }
                 other => Self::bad_request(other.to_string()),
@@ -3664,6 +3669,28 @@ async fn get_narrative_islands(
         state.handle.narrative_islands(query)
     })
     .await?;
+    Ok(Json(page))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/narrative/population",
+    tag = "control",
+    params(NarrativePopulationQuery),
+    responses(
+        (status = 200, body = NarrativePopulationDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_population(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativePopulationQuery>,
+) -> Result<Json<NarrativePopulationDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_population(query)
+    }).await?;
     Ok(Json(page))
 }
 
@@ -5866,6 +5893,7 @@ fn prepare_rest_server(
         )
         .route("/api/narrative/runs", get(get_narrative_runs))
         .route("/api/narrative/islands", get(get_narrative_islands))
+        .route("/api/narrative/population", get(get_narrative_population))
         .route("/api/narrative/search", get(get_narrative_search))
         .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/v1/owner/status", get(get_v1_owner_status))
@@ -6410,6 +6438,27 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
             "additionalProperties": false
         }),
         ControlToolKind::NarrativeIslands,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "narrative_population",
+        "Read newest recorded population, birth, death, energy and health summaries for one explicit run and island. Rows preserve their actual ticks and cadence gaps; truncated means older summaries were observed. This read does not advance science or certify complete history or durability.",
+        json!({
+            "type": "object",
+            "properties": {
+                "run_id": { "type": "string", "pattern": "^[0-9a-f]{32}$",
+                    "description": "Required canonical nonzero stored run ID" },
+                "island_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                "limit": { "type": "integer", "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_POPULATION_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_POPULATION_LIMIT }
+            },
+            "required": ["run_id", "island_id"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativePopulation,
         handle.clone(),
     );
 
@@ -7249,6 +7298,7 @@ enum ControlToolKind {
     NarrativeAround,
     NarrativeRuns,
     NarrativeIslands,
+    NarrativePopulation,
     GetVersion,
     GetSchema,
     ExperimentCreate,
@@ -7297,6 +7347,7 @@ impl ControlToolKind {
             "narrative_around" => Self::NarrativeAround,
             "narrative_runs" => Self::NarrativeRuns,
             "narrative_islands" => Self::NarrativeIslands,
+            "narrative_population" => Self::NarrativePopulation,
             "get_version" => Self::GetVersion,
             "get_schema" => Self::GetSchema,
             "experiment_create" => Self::ExperimentCreate,
@@ -7350,6 +7401,7 @@ impl ControlToolKind {
             | Self::NarrativeAround
             | Self::NarrativeRuns
             | Self::NarrativeIslands
+            | Self::NarrativePopulation
             | Self::ExperimentCreate
             | Self::ExperimentList
             | Self::ExperimentStatus
@@ -7422,6 +7474,7 @@ impl ToolHandler for ControlTool {
                 | ControlToolKind::CheckpointBranchCancel
                 | ControlToolKind::NarrativeRuns
                 | ControlToolKind::NarrativeIslands
+                | ControlToolKind::NarrativePopulation
         ) && !arguments.is_object()
         {
             return Err(McpError::new(
@@ -7736,6 +7789,16 @@ impl ToolHandler for ControlTool {
                     })?;
                 let handle = self.handle.clone();
                 let page = run_control_mcp_sync(move || handle.narrative_runs(query))?;
+                make_tool_result(page)
+            }
+            ControlToolKind::NarrativePopulation => {
+                let query: NarrativePopulationQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(McpErrorCode::InvalidParams,
+                            format!("invalid narrative_population parameters: {error}"))
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_population(query))?;
                 make_tool_result(page)
             }
             ControlToolKind::NarrativeIslands => {
@@ -8171,7 +8234,8 @@ fn map_control_error(err: ControlError) -> McpError {
                 McpError::new(McpErrorCode::ToolExecutionError, error.to_string())
             }
             crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
-            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message) => {
+            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message)
+            | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(message) => {
                 McpError::new(McpErrorCode::InternalError, message)
             }
             other => McpError::new(McpErrorCode::InvalidParams, other.to_string()),
@@ -14653,6 +14717,8 @@ mod tests {
             "NarrativeRunCatalogEntryDto",
             "NarrativeIslandCatalogDto",
             "NarrativeIslandCatalogEntryDto",
+            "NarrativePopulationDto",
+            "NarrativePopulationTickDto",
         ] {
             assert!(discovery.schemas.iter().any(|name| name == schema));
         }
@@ -14699,6 +14765,7 @@ mod tests {
             "narrative_around",
             "narrative_runs",
             "narrative_islands",
+            "narrative_population",
             "get_version",
             "get_schema",
             "experiment_create",
