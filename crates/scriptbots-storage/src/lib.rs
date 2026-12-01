@@ -6834,15 +6834,21 @@ impl CleanupTask {
         if self.overflow_slot.is_some() {
             return true;
         }
-        if self
-            .accounting
-            .overflow_workers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_CLEANUP_OVERFLOW_WORKERS).then_some(active + 1)
-            })
-            .is_err()
-        {
-            return false;
+        let workers = &self.accounting.overflow_workers;
+        let mut active = workers.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_CLEANUP_OVERFLOW_WORKERS {
+                return false;
+            }
+            match workers.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
         }
         self.overflow_slot = Some(CleanupOverflowSlot {
             accounting: Arc::clone(&self.accounting),

@@ -660,7 +660,7 @@ mod tests {
         {
             let simulation = owner.inner.borrow();
             assert!(simulation.spec.mixed_brains);
-            assert!(simulation.spec.continuation_brains.is_empty());
+            assert_eq!(simulation.spec.continuation_brains, [] as [BrainPreset; 0]);
             assert_eq!(simulation.spec.brain_families(), BrainPreset::ALL);
             assert_eq!(simulation.core.world().agent_count(), population);
             for (index, id) in simulation.core.world().agents().iter_handles().enumerate() {

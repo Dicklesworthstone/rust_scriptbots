@@ -454,6 +454,10 @@ pub(super) fn install(app: &mut App, control: NativeViewControl) {
         .add_systems(Update, (apply, publish));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Bevy control adapter borrows each independently managed view resource."
+)]
 fn apply(
     control: Res<NativeViewControl>,
     mut rig: ResMut<CameraRig>,
@@ -681,6 +685,10 @@ fn navigation(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Bevy publication reads each independently managed view resource."
+)]
 fn publish(
     control: Res<NativeViewControl>,
     rig: Res<CameraRig>,

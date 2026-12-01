@@ -2783,10 +2783,8 @@ mod tests {
             .into_iter()
             .map(|preset| checkpoint_world(Some(preset), SeedStrategy::None))
             .collect();
-        sources.extend([
-            checkpoint_world(None, SeedStrategy::None),
-            mixed_checkpoint_world(&BrainPreset::ALL, 2, false),
-        ]);
+        sources.push(checkpoint_world(None, SeedStrategy::None));
+        sources.push(mixed_checkpoint_world(&BrainPreset::ALL, 2, false));
         for mut original in sources {
             let before = original.core.scientific_digest_v1().unwrap();
             let science = original.world_checkpoint().unwrap();
@@ -3284,7 +3282,10 @@ mod tests {
         assert!(!continued.inner.borrow().spec.mixed_brains);
         continued.register_brain_js("mixed").unwrap();
         assert!(continued.inner.borrow().spec.mixed_brains);
-        assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+        assert_eq!(
+            continued.inner.borrow().spec.continuation_brains,
+            [] as [BrainPreset; 0]
+        );
         assert!(continued.launch_info().shareable);
         continued.inner.borrow_mut().reset(Some(97)).unwrap();
         assert_eq!(continued.launch_info().recipe_version, Some(2));
@@ -3292,7 +3293,10 @@ mod tests {
             continued.register_brain_js("mixed").unwrap();
             continued.register_brain_js(preset).unwrap();
             assert!(!continued.inner.borrow().spec.mixed_brains);
-            assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+            assert_eq!(
+                continued.inner.borrow().spec.continuation_brains,
+                [] as [BrainPreset; 0]
+            );
             assert_eq!(continued.brain_preset_js(), preset);
             assert_eq!(continued.launch_info().recipe_version, Some(1));
         }
@@ -3529,7 +3533,7 @@ mod tests {
         assert!(handle.launch_info().shareable);
         assert!(handle.permalink_string().is_ok());
         let simulation = handle.inner.borrow();
-        assert!(simulation.spec.continuation_brains.is_empty());
+        assert_eq!(simulation.spec.continuation_brains, [] as [BrainPreset; 0]);
         assert_eq!(simulation.core.world_tick().0, 0);
         assert_eq!(simulation.core.world().agent_count(), 4);
         for id in simulation.core.world().agents().iter_handles() {

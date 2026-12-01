@@ -1049,13 +1049,23 @@ fn evidence_page(panel: &mut ChildSpawnerCommands) {
         });
 }
 
+type AnalysisPages<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Page,
+        &'static mut Node,
+        Option<&'static mut ScrollPosition>,
+        &'static ComputedNode,
+    ),
+>;
+
 fn layout_pages(
     state: Res<PanelState>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    scale: Option<Res<UiScale>>,
+    (windows, scale): (Query<&Window, With<PrimaryWindow>>, Option<Res<UiScale>>),
     mut columns: Query<(&Children, &mut Node), (With<AnalysisColumns>, Without<Page>)>,
     mut cards: Query<&mut Node, (Without<AnalysisColumns>, Without<Page>)>,
-    mut pages: Query<(&Page, &mut Node, Option<&mut ScrollPosition>, &ComputedNode)>,
+    mut pages: AnalysisPages<'_, '_>,
     history_ranges: Single<Entity, With<HistoryRanges>>,
     mut events: MessageReader<MouseWheel>,
 ) {
@@ -1246,6 +1256,10 @@ fn distribution(
         });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy tracks the independent panel, historical views and drilldown queries."
+)]
 pub(super) fn interact(
     keys: Res<ButtonInput<KeyCode>>,
     shortcut: Option<Res<OShortcutInput>>,
@@ -1423,6 +1437,10 @@ pub(super) fn interact(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each Observatory visual element declares its own Bevy query access."
+)]
 fn refresh(
     time: Res<Time<Real>>,
     change_tick: SystemChangeTick,

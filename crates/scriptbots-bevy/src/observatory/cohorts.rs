@@ -526,19 +526,22 @@ fn distribution(parent: &mut ChildSpawnerCommands) {
     parent.spawn((label("", 10.5, MUTED), Reading::ComparisonNote));
 }
 
+type CohortSlots<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Slot,
+        Option<Ref<'static, Interaction>>,
+        &'static mut Node,
+        Option<&'static mut BackgroundColor>,
+        Option<&'static mut BorderColor>,
+    ),
+>;
+type CohortUiStamp = (u64, Partition, Option<CohortSelection>, Option<Slot>, bool);
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct ExplorerUi<'w, 's> {
-    slots: Query<
-        'w,
-        's,
-        (
-            &'static Slot,
-            Option<Ref<'static, Interaction>>,
-            &'static mut Node,
-            Option<&'static mut BackgroundColor>,
-            Option<&'static mut BorderColor>,
-        ),
-    >,
+    slots: CohortSlots<'w, 's>,
     readings: Query<'w, 's, (&'static Reading, &'static mut Text)>,
     graphics: Query<
         'w,
@@ -555,7 +558,7 @@ pub(super) struct ExplorerUi<'w, 's> {
 pub(super) fn update(
     mut state: ResMut<PanelState>,
     mut ui: ExplorerUi,
-    mut previous: Local<Option<(u64, Partition, Option<CohortSelection>, Option<Slot>, bool)>>,
+    mut previous: Local<Option<CohortUiStamp>>,
 ) {
     if !state.open() || state.mode() != PanelMode::Cohorts {
         return;
@@ -607,7 +610,7 @@ pub(super) fn update(
         view.selection.trait_key.scale().bins()
     });
     let pinned = view.and_then(|view| view.selection.bin);
-    let shown_bin = pinned.or_else(|| match hovered {
+    let shown_bin = pinned.or(match hovered {
         Some(Slot::Bin(bin)) if bin < bin_count => Some(bin),
         _ => None,
     });

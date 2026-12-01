@@ -4455,6 +4455,10 @@ type HudScrollQuery<'w, 's> = Query<
 >;
 
 /// Style uses UI units, while Bevy's computed bounds and cursor use physical pixels.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The layout system explicitly declares its independent window, input and HUD borrows."
+)]
 fn layout_hud_panels(
     windows: Query<&Window, With<PrimaryWindow>>,
     scale: Option<Res<UiScale>>,
@@ -5307,6 +5311,10 @@ struct HudFollowMenuPanel;
 #[derive(Component)]
 struct HudDiagnosticsPageControls;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy tracks each independent menu query and its mutations."
+)]
 fn handle_follow_menu(
     (mut menu, rig): (ResMut<HudFollowMenu>, Res<CameraRig>),
     state: Option<Res<SnapshotState>>,
@@ -15349,8 +15357,8 @@ mod adaptive_governor_tests {
             );
             assert!(top + max_height <= viewport.y - 12.0);
             let card = app.world().resource::<CreatureCardElements>();
-            let viewport = app.world().get::<Node>(card.panel).unwrap();
-            assert_eq!(viewport.overflow.y, OverflowAxis::Scroll);
+            let card_viewport = app.world().get::<Node>(card.panel).unwrap();
+            assert_eq!(card_viewport.overflow.y, OverflowAxis::Scroll);
             assert!(app.world().get::<ScrollPosition>(card.panel).is_some());
             assert_eq!(
                 app.world().get::<ChildOf>(card.header).unwrap().parent(),
@@ -23084,12 +23092,12 @@ fn submit_creature_selection(
     submitter: &CommandSubmitter,
     rig: &mut CameraRig,
     snapshot: &WorldSnapshot,
-    agent_id: u64,
-    uid: AgentUid,
+    agent: &AgentVisual,
     mode: SelectionMode,
     intent: &str,
     follow: bool,
 ) -> bool {
+    let agent_id = encode_agent_id(agent.id);
     let command = ControlCommand::UpdateSelection(SelectionUpdate {
         mode,
         agent_ids: vec![agent_id],
@@ -23108,7 +23116,7 @@ fn submit_creature_selection(
         {
             rig.pending_clicked_follow = Some(PendingClickedFollow {
                 command_id,
-                uid,
+                uid: agent.uid,
                 session: source.session_id,
                 epoch,
                 applied: None,
@@ -23123,6 +23131,10 @@ fn submit_creature_selection(
     true
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy tracks ordered pointer events, input state and UI capture separately."
+)]
 fn handle_selection_input(
     (mut mouse_buttons, keys): (MessageReader<MouseButtonInput>, Res<ButtonInput<KeyCode>>),
     (ordered, frame): (
@@ -23392,7 +23404,6 @@ fn handle_selection_input(
     rig.clicked_follow_notice = None;
 
     if let Some(agent) = best {
-        let agent_id = encode_agent_id(agent.id);
         // The intent is NAMED here but not announced. These logs used to fire
         // during command construction, before the submitter had been asked, so
         // the log claimed a selection change that a full queue then dropped
@@ -23406,9 +23417,7 @@ fn handle_selection_input(
         } else {
             (SelectionMode::Replace, "replace")
         };
-        submit_creature_selection(
-            &submitter, &mut rig, snapshot, agent_id, agent.uid, mode, intent, !extend,
-        );
+        submit_creature_selection(&submitter, &mut rig, snapshot, agent, mode, intent, !extend);
     } else if !extend {
         let command = ControlCommand::UpdateSelection(SelectionUpdate {
             mode: SelectionMode::Clear,
@@ -23653,18 +23662,29 @@ fn handle_follow_button_interactions(
     }
 }
 
+type FrameWorldButton<'w, 's> = Query<
+    'w,
+    's,
+    (Ref<'static, Interaction>, &'static mut BackgroundColor),
+    (With<CameraFrameButton>, Without<CameraViewButton>),
+>;
+type CameraViewButtons<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static CameraViewButton,
+        Ref<'static, Interaction>,
+        &'static mut BackgroundColor,
+    ),
+    Without<CameraFrameButton>,
+>;
+
 fn handle_camera_view_buttons(
     mut rig: ResMut<CameraRig>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     state: Option<Res<SnapshotState>>,
-    mut frame_button: Query<
-        (Ref<Interaction>, &mut BackgroundColor),
-        (With<CameraFrameButton>, Without<CameraViewButton>),
-    >,
-    mut buttons: Query<
-        (&CameraViewButton, Ref<Interaction>, &mut BackgroundColor),
-        Without<CameraFrameButton>,
-    >,
+    mut frame_button: FrameWorldButton<'_, '_>,
+    mut buttons: CameraViewButtons<'_, '_>,
 ) {
     if let Some(keys) = keys {
         for (key, view) in [
@@ -24384,16 +24404,18 @@ fn settle_clicked_follow(
     rig.pending_clicked_follow = Some(pending);
 }
 
+type CameraWorld<'w, 's> = (
+    Res<'w, SnapshotState>,
+    Option<Res<'w, AgentRegistry>>,
+    Query<'w, 's, &'static AgentDisplayPose>,
+    Option<Res<'w, terrain_cover::Cover>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn control_camera(
     time: Res<Time>,
     mut rig: ResMut<CameraRig>,
-    (state, registry, display_poses, cover): (
-        Res<SnapshotState>,
-        Option<Res<AgentRegistry>>,
-        Query<&AgentDisplayPose>,
-        Option<Res<terrain_cover::Cover>>,
-    ),
+    (state, registry, display_poses, cover): CameraWorld<'_, '_>,
     mut observed_selection: Local<bool>,
     mut pointer_drag: Local<Option<CameraDrag>>,
     motion: Option<Res<AgentMotionSettings>>,

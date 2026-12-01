@@ -486,10 +486,12 @@ pub(super) struct EcologyUi<'w, 's> {
     diet: Query<'w, 's, (&'static DietLength, &'static mut Node)>,
 }
 
+type EcologyUiStamp = (u64, Option<usize>, Option<usize>, bool, bool);
+
 pub(super) fn update(
     mut state: ResMut<PanelState>,
     mut ui: EcologyUi,
-    mut presented: Local<Option<(u64, Option<usize>, Option<usize>, bool, bool)>>,
+    mut presented: Local<Option<EcologyUiStamp>>,
 ) {
     if !state.open() || state.mode() != PanelMode::Analysis {
         return;

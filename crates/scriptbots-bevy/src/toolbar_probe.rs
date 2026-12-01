@@ -71,6 +71,20 @@ pub(super) fn install(app: &mut App, directory: PathBuf) -> std::io::Result<()> 
     Ok(())
 }
 
+type ToolbarLabels<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Text,
+        &'static TextLayoutInfo,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        &'static InheritedVisibility,
+        Option<&'static CalculatedClip>,
+    ),
+    With<ToolbarLabel>,
+>;
+
 fn capture(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -78,17 +92,7 @@ fn capture(
     frame: Res<FrameCount>,
     snapshots: Res<SnapshotState>,
     mut probe: ResMut<Probe>,
-    labels: Query<
-        (
-            &Text,
-            &TextLayoutInfo,
-            &ComputedNode,
-            &UiGlobalTransform,
-            &InheritedVisibility,
-            Option<&CalculatedClip>,
-        ),
-        With<ToolbarLabel>,
-    >,
+    labels: ToolbarLabels<'_, '_>,
 ) {
     let tick = snapshots.latest.as_ref().map(|snapshot| snapshot.tick);
     if probe.remaining == 0 {

@@ -175,8 +175,7 @@ fn sync(
     mut cover: ResMut<Cover>,
     snapshots: Res<SnapshotState>,
     accessibility: Res<AccessibilityState>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     mut landscape_materials: ResMut<Assets<TerrainMaterial>>,
     mut skip_landscape_cover: Local<Option<bool>>,
 ) {
@@ -721,7 +720,7 @@ fn landscape_groundcover(
     let mut geometry = Geometry::default();
     let cell = input.terrain.cell_size as f32;
     let center = input.size * 0.5;
-    for (index, triangle) in indices.chunks_exact(3).enumerate() {
+    for (index, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
         let draw = |salt| {
             groundcover_study_random(input.seed ^ (index as u64).wrapping_mul(0xa076_1d64) ^ salt)
         };

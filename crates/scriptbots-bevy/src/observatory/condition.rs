@@ -486,11 +486,18 @@ pub(super) fn update(state: Res<PanelState>, mut ui: DashboardUi, mut shown: Loc
     }
 }
 
+type ConditionTargets<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, Has<FollowButton>),
+    Or<(With<CellButton>, With<FollowButton>)>,
+>;
+
 pub(super) fn layout(
     state: Res<PanelState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     scale: Res<UiScale>,
-    mut targets: Query<(&mut Node, Has<FollowButton>), Or<(With<CellButton>, With<FollowButton>)>>,
+    mut targets: ConditionTargets<'_, '_>,
     mut last_narrow: Local<Option<bool>>,
 ) {
     if !state.open() || state.mode() != PanelMode::Analysis {
