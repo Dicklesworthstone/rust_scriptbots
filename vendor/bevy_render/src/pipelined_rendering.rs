@@ -23,6 +23,7 @@ pub struct RenderAppChannels {
     app_to_render_sender: Sender<SubApp>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
+    main_thread_executor: Option<MainThreadExecutor>,
 }
 
 impl RenderAppChannels {
@@ -35,6 +36,7 @@ impl RenderAppChannels {
             app_to_render_sender,
             render_to_app_receiver,
             render_app_in_render_thread: false,
+            main_thread_executor: None,
         }
     }
 
@@ -60,7 +62,17 @@ impl Drop for RenderAppChannels {
             // So on dropping the main world and ending the app, we block and wait for
             // the render world to return to drop it. Which allows the non-send data
             // drop methods to run on the correct thread.
-            self.render_to_app_receiver.recv_blocking().ok();
+            if let Some(executor) = &self.main_thread_executor {
+                // The final render schedule may still need to run main-thread
+                // systems. Drive its executor just as renderer_extract does.
+                ComputeTaskPool::get().scope_with_executor(
+                    true,
+                    Some(executor.0.as_ref()),
+                    |scope| scope.spawn(self.render_to_app_receiver.recv()),
+                );
+            } else {
+                self.render_to_app_receiver.recv_blocking().ok();
+            }
         }
     }
 }
@@ -136,15 +148,14 @@ impl Plugin for PipelinedRenderingPlugin {
             .expect("Unable to get RenderApp. Another plugin may have removed the RenderApp before PipelinedRenderingPlugin");
 
         // clone main thread executor to render world
-        let executor = app.world().get_resource::<MainThreadExecutor>().unwrap();
+        let executor = app.world().resource::<MainThreadExecutor>().clone();
         render_app.world_mut().insert_resource(executor.clone());
 
         render_to_app_sender.send_blocking(render_app).unwrap();
 
-        app.insert_resource(RenderAppChannels::new(
-            app_to_render_sender,
-            render_to_app_receiver,
-        ));
+        let mut channels = RenderAppChannels::new(app_to_render_sender, render_to_app_receiver);
+        channels.main_thread_executor = Some(executor);
+        app.insert_resource(channels);
 
         std::thread::spawn(move || {
             #[cfg(feature = "trace")]
@@ -201,4 +212,36 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn shutdown_runs_final_render_work_on_the_main_thread() {
+        ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        let executor = MainThreadExecutor::new();
+        let (to_render, render_requests) = async_channel::bounded(1);
+        let (render_results, from_render) = async_channel::bounded(1);
+        let mut channels = RenderAppChannels::new(to_render, from_render);
+        channels.main_thread_executor = Some(executor.clone());
+        let (finished, observed) = mpsc::sync_channel(1);
+        executor
+            .0
+            .spawn(async move { finished.send(thread::current().id()).unwrap() })
+            .detach();
+        let render = thread::spawn(move || {
+            let render_app = render_requests.recv_blocking().unwrap();
+            // Return the app after the deadline even on regression, so the
+            // test can report a failure instead of deadlocking.
+            let ran_on = observed.recv_timeout(Duration::from_secs(5)).ok();
+            render_results.send_blocking(render_app).unwrap();
+            ran_on
+        });
+        channels.send_blocking(SubApp::new());
+        drop(channels);
+        assert_eq!(render.join().unwrap(), Some(thread::current().id()));
+    }
 }
