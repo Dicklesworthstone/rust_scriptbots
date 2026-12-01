@@ -2059,7 +2059,7 @@ null p-values and no FDR discoveries. Unknown or mismatched seed provenance is
 explicit in `seed_pairing`. Differences use shared endpoint metrics; conditionally
 emitted metrics found in only one run are disclosed in `control_only_metrics` or
 `treatment_only_metrics` and retained in that source's values. `compare-runs` now
-uses report envelope schema **2** and machine schema `scriptbots.run-comparison.v3`.
+uses report envelope schema **3** and machine schema `scriptbots.run-comparison.v4`.
 Each inferential row records `p_value_procedure` and `sign_assignments_evaluated`:
 cohorts of at most twelve independent seed pairs enumerate all `2^n` sign
 assignments; larger cohorts retain seeded Monte Carlo sampling. The configured
@@ -2068,6 +2068,45 @@ evaluation count. Descriptive rows have no procedure and evaluate zero assignmen
 Both paired tests require within-pair exchangeability under the null; matched
 seeds alone do not establish that assumption. Consumers of the old trajectory-based
 inference must migrate to the cohort contract.
+
+### Descriptive island comparisons
+
+Select an exact island from each source with `control_island_id` and
+`treatment_island_id`. Island IDs accept the full unsigned 32-bit range. Each
+mixed-island source requires an explicit selector; omitting one retains the
+island-zero-only refusal. The same source can supply two different islands:
+
+```bash
+sb-analyze runs/archipelago.sqlite run compare-runs --params treatment_db=runs/archipelago.sqlite --params control_island_id=0 --params treatment_island_id=7 --params endpoint_tick=600 --json islands.json
+```
+
+To compare islands recorded in different runs or files, combine the selectors
+with the existing database and run selection options:
+
+```bash
+sb-analyze runs/control.sqlite run compare-runs --params treatment_db=runs/treatment.sqlite --params control_island_id=7 --params treatment_island_id=7 --params endpoint_tick=600 --json island-pair.json
+```
+
+The default endpoint is the selected islands' common terminal tick. If those
+ticks differ, declare `endpoint_tick` explicitly. A longer-lived neighboring
+island cannot supply missing observations or extend the selected island's
+terminal tick. Unknown islands, empty endpoints and selecting the same run and
+island twice are refused.
+
+Two islands in one run report `seed_pairing: "shared_run"`,
+`inference_status: "shared_run_not_independent"` and `independent_pairs: 0`.
+Shared conditions and possible migration prevent treating these islands as
+independent seed replication. Their observed differences remain descriptive,
+with null confidence intervals and p-values. Cohort v1 continues to require
+independent runs and refuses island selectors.
+
+Each v4 source records its `island_id`, `explicit_island_selection`, selected
+`terminal_tick` and whole-run `run_terminal_tick`. Retained construction metadata
+provides the validated `island_config` and `island_config_digest`; missing island
+configuration stays absent. `uses_run_configuration` identifies the fallback
+available only for an attributable island-zero-only run. The separately named
+`run_config_digest` and `run_condition_digest` describe the run manifest, not a
+neighboring island's configuration.
 
 ### Pipeline and maintenance
 

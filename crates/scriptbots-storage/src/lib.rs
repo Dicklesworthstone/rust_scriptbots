@@ -5923,6 +5923,31 @@ pub struct RecentMetricPage {
     pub readings: Vec<PersistedMetric>,
 }
 
+/// Complete exact-tick metrics from one population in a leased finished run.
+///
+/// A missing endpoint is empty rather than replaced with a nearby observation. The
+/// terminal tick belongs to this island alone. Configuration, when retained, is the
+/// validated construction configuration; it does not describe subsequent interventions
+/// or establish independent experimental replication between islands.
+#[derive(Debug, Clone)]
+pub struct MetricEndpoint {
+    /// Selected run shared by all endpoint evidence.
+    pub run_id: RunId,
+    /// Selected island shared by all endpoint evidence.
+    pub island_id: IslandId,
+    /// Last retained tick summary for this island, not the longest neighboring island.
+    pub terminal_tick: Option<u64>,
+    /// Complete bounded metric set in ascending name order.
+    pub readings: Vec<PersistedMetric>,
+    /// Canonical retained island construction configuration, if available.
+    pub island_config: Option<scriptbots_core::ScriptBotsConfig>,
+    /// BLAKE3 identity of the canonical retained construction bytes.
+    pub island_config_digest: Option<String>,
+    /// True only when no island configuration exists, the run is entirely island zero,
+    /// and its revalidated attributed manifest supplies the launch configuration.
+    pub uses_run_configuration: bool,
+}
+
 /// Canonical identity of one narrative event within a run and island.
 ///
 /// The enclosing [`StorageReader`] supplies the run identity. Island identity is required
@@ -11202,6 +11227,113 @@ fn require_island_zero_science_for_run(
     Ok(())
 }
 
+/// Resolve scientific scope inside a read transaction or finished-run lease.
+fn select_science_island_for_run(
+    connection: &Connection,
+    run_id: RunId,
+    island: Option<IslandId>,
+    context: &'static str,
+) -> Result<IslandId, StorageError> {
+    let Some(island_id) = island else {
+        require_island_zero_science_for_run(connection, run_id, context)?;
+        return Ok(IslandId(0));
+    };
+    let evidence = connection.query_with_params(
+        "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
+         LIMIT 1",
+        &[sqlite_run_id(run_id), i64::from(island_id.0).into()],
+    )?;
+    if evidence.is_empty() {
+        return Err(StorageError::InvalidData {
+            context,
+            reason: format!(
+                "island {} has no retained configuration or metric/tick/narrative evidence in run {run_id}",
+                island_id.0,
+            ),
+        });
+    }
+    Ok(island_id)
+}
+
+fn max_tick_for_run_island(
+    connection: &Connection,
+    run_id: RunId,
+    island: IslandId,
+) -> Result<Option<u64>, StorageError> {
+    let row = connection.query_row_with_params(
+        "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    decode::<Option<i64>>(&row, 0, "tick_summaries.max_tick")?
+        .map(|tick| checked_u64("tick_summaries.max_tick", tick))
+        .transpose()
+}
+
+/// The caller holds a finished-run lease, so metadata and payload cannot change between reads.
+fn metric_endpoint_configuration(
+    connection: &Connection,
+    run_id: RunId,
+    island: IslandId,
+) -> Result<Option<(scriptbots_core::ScriptBotsConfig, String)>, StorageError> {
+    const MAX_CONFIG_BYTES: i64 = 1_048_576;
+    let invalid = |reason: String| StorageError::InvalidData {
+        context: "metric_endpoint.island_configuration",
+        reason,
+    };
+    let metadata = connection.query_with_params(
+        "SELECT length(CAST(config_hash AS BLOB)), length(CAST(config_json AS BLOB)) FROM islands
+         WHERE run_id = ?1 AND island_id = ?2 LIMIT 2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    if metadata.is_empty() {
+        return Ok(None);
+    }
+    let [row] = metadata.as_slice() else {
+        return Err(invalid("expected one retained construction record".to_owned()));
+    };
+    let size: i64 = decode(row, 1, "islands.config_json.bytes")?;
+    if !(1..=MAX_CONFIG_BYTES).contains(&size) {
+        return Err(invalid(format!(
+            "construction configuration has {size} bytes; expected 1..={MAX_CONFIG_BYTES}"
+        )));
+    }
+    let hash_size: i64 = decode(row, 0, "islands.config_hash.bytes")?;
+    let expected_hash_size = i64::from(u64::BITS / u8::BITS);
+    if hash_size != expected_hash_size {
+        return Err(invalid(format!(
+            "construction hash has {hash_size} bytes; expected {expected_hash_size}"
+        )));
+    }
+    let payload = connection.query_row_with_params(
+        "SELECT config_hash, config_json FROM islands WHERE run_id = ?1 AND island_id = ?2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    let hash: Vec<u8> = decode(&payload, 0, "islands.config_hash")?;
+    let hash: [u8; 8] = hash.try_into().map_err(|_| {
+        invalid("construction hash differs from its admitted byte length".to_owned())
+    })?;
+    let json: String = decode(&payload, 1, "islands.config_json")?;
+    let config: scriptbots_core::ScriptBotsConfig =
+        serde_json::from_str(&json).map_err(|error| invalid(error.to_string()))?;
+    config.validate().map_err(|error| invalid(error.to_string()))?;
+    let canonical = serde_json::to_vec(&config).map_err(|error| invalid(error.to_string()))?;
+    let computed = canonical
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    if computed != u64::from_be_bytes(hash) || canonical != json.as_bytes() {
+        return Err(invalid(
+            "effective configuration is noncanonical or disagrees with its construction hash"
+                .to_owned(),
+        ));
+    }
+    Ok(Some((config, blake3::hash(&canonical).to_hex().to_string())))
+}
+
 fn metrics_at_tick_for_run(
     connection: &Connection,
     run_id: RunId,
@@ -11362,6 +11494,115 @@ impl FinishedRunView<'_> {
     /// Return the maximum durable tick in this run.
     pub fn max_tick(&self) -> Result<Option<u64>, StorageError> {
         max_tick_for_run(self.connection, self.run_id)
+    }
+
+    /// Last retained summary tick for one explicit island, or for an island-zero-only run.
+    ///
+    /// An unknown explicit island is refused. A known island with no summaries returns
+    /// `None`; the terminal tick of another population never substitutes for it.
+    pub fn max_tick_for_island(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<Option<u64>, StorageError> {
+        let island = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_endpoint.island_scope",
+        )?;
+        max_tick_for_run_island(self.connection, self.run_id, island)
+    }
+
+    /// Read a complete, bounded metric endpoint with explicit population provenance.
+    ///
+    /// An omitted island keeps the scalar reader's complete-run island-zero guard.
+    /// Explicit selection, including zero, requires retained evidence in this exact run.
+    /// Filtering precedes the row cap and a lookahead row refuses incomplete endpoints.
+    /// The finished-run lease binds scope, terminal tick, configuration and metric rows
+    /// to one immutable database; no additional connection or reader lease is acquired.
+    /// This bounds returned rows and configuration bytes, not SQL execution time.
+    pub fn metric_endpoint(
+        &self,
+        tick: u64,
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<MetricEndpoint, StorageError> {
+        let tick_sql = encode_u64("metric_endpoint.tick", tick)?;
+        let limit_sql = checked_query_limit("metric_endpoint.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "metric_endpoint.limit",
+                reason: "a complete endpoint requires a positive row limit".to_owned(),
+            });
+        }
+        let island_id = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_endpoint.island_scope",
+        )?;
+        let rows = self.connection.query_with_params(
+            "SELECT name, value FROM metrics
+             WHERE run_id = ?1 AND island_id = ?2 AND tick = ?3
+             ORDER BY name ASC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                tick_sql.into(),
+                (limit_sql + 1).into(),
+            ],
+        )?;
+        if rows.len() > limit {
+            return Err(StorageError::InvalidData {
+                context: "metric_endpoint.limit",
+                reason: format!(
+                    "island {} at tick {tick} contains more than {limit} metrics; refusing an incomplete endpoint",
+                    island_id.0,
+                ),
+            });
+        }
+        let readings = rows
+            .into_iter()
+            .map(|row| {
+                let name: String = decode(&row, 0, "metrics.name")?;
+                let value: f64 = decode(&row, 1, "metrics.value")?;
+                if !value.is_finite() {
+                    return Err(StorageError::InvalidData {
+                        context: "metrics.value",
+                        reason: format!("metric {name:?} at tick {tick} is not finite"),
+                    });
+                }
+                Ok(PersistedMetric { tick, name, value })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let configuration = metric_endpoint_configuration(self.connection, self.run_id, island_id)?;
+        let uses_run_configuration = if configuration.is_none() && island_id == IslandId(0) {
+            match require_island_zero_science_for_run(
+                self.connection,
+                self.run_id,
+                "metric_endpoint.configuration_scope",
+            ) {
+                Ok(()) => load_run_manifest(self.connection, self.run_id)?.manifest_schema_version != 0,
+                Err(StorageError::InvalidData {
+                    context: "metric_endpoint.configuration_scope",
+                    ..
+                }) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let (island_config, island_config_digest) = configuration
+            .map_or((None, None), |(config, digest)| (Some(config), Some(digest)));
+        Ok(MetricEndpoint {
+            run_id: self.run_id,
+            island_id,
+            terminal_tick: max_tick_for_run_island(self.connection, self.run_id, island_id)?,
+            readings,
+            island_config,
+            island_config_digest,
+            uses_run_configuration,
+        })
     }
 
     /// Read a complete exact-tick metric set, preserving the island and row-limit refusals of
@@ -14004,28 +14245,7 @@ impl StorageReader {
         island: Option<IslandId>,
         context: &'static str,
     ) -> Result<IslandId, StorageError> {
-        let Some(island_id) = island else {
-            self.require_island_zero_science(context)?;
-            return Ok(IslandId(0));
-        };
-        let evidence = self.connection()?.query_with_params(
-            "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
-             UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
-             UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
-             UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
-             LIMIT 1",
-            &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
-        )?;
-        if evidence.is_empty() {
-            return Err(StorageError::InvalidData {
-                context,
-                reason: format!(
-                    "island {} has no retained configuration or metric/tick/narrative evidence in run {}",
-                    island_id.0, self.run_id
-                ),
-            });
-        }
-        Ok(island_id)
+        select_science_island_for_run(self.connection()?, self.run_id, island, context)
     }
 
     /// Load every directed interaction edge in a complete half-open tick window.
@@ -36082,6 +36302,148 @@ mod tests {
                 ..
             })
         ));
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoints_keep_exact_island_and_run_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-selected-metric-endpoints");
+        let path = path.to_str().ok_or("UTF-8 fixture path")?;
+        let first_id = RunId::new(101);
+        let second_id = RunId::new(202);
+        let mut storage = Storage::create_new_file_for_run(
+            path,
+            RunManifestRecord::unattributed(first_id),
+        )?;
+        let zero = sample_batch(1, 10.0);
+        let seven = sample_batch(1, 70.0);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        storage.persist_for_island(&sample_batch(9, 90.0), IslandId(7))?;
+        storage.persist_for_island(&sample_batch(10, 100.0), IslandId(u32::MAX))?;
+        storage.close()?;
+        let mut other = Storage::append_run(path, RunManifestRecord::unattributed(second_id))?;
+        other.persist_for_island(&sample_batch(1, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(path, first_id)?;
+        let first = reader.select_finished_run(Some(first_id))?;
+        for (island, terminal, value) in [(0, 1, 10.0), (7, 9, 70.0)] {
+            let endpoint = first.metric_endpoint(1, 3, Some(IslandId(island)))?;
+            assert_eq!(endpoint.run_id, first_id);
+            assert_eq!(endpoint.island_id, IslandId(island));
+            assert_eq!(endpoint.terminal_tick, Some(terminal));
+            assert_eq!(first.max_tick_for_island(Some(IslandId(island)))?, Some(terminal));
+            assert_eq!(endpoint.readings.len(), 3);
+            assert_eq!(endpoint.readings[0].name, "average_energy");
+            assert_eq!(endpoint.readings[0].value, value);
+            assert!(endpoint.readings.iter().all(|row| row.tick == 1));
+            assert!(endpoint.island_config.is_none());
+            assert!(!endpoint.uses_run_configuration);
+        }
+        assert_eq!(first.max_tick()?, Some(10));
+        assert_eq!(
+            first.metric_endpoint(10, 3, Some(IslandId(u32::MAX)))?.island_id,
+            IslandId(u32::MAX)
+        );
+        assert!(first.metric_endpoint(9, 3, Some(IslandId(0)))?.readings.is_empty());
+        assert!(first.metric_endpoint(8, 3, Some(IslandId(7)))?.readings.is_empty());
+        for limit in [0, 2, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                first.metric_endpoint(1, limit, Some(IslandId(7))),
+                "metric_endpoint.limit",
+            );
+        }
+        assert_invalid_data_context(first.metric_endpoint(1, 3, None), "metric_endpoint.island_scope");
+        assert_invalid_data_context(first.max_tick_for_island(None), "metric_endpoint.island_scope");
+        assert_invalid_data_context(
+            first.metric_endpoint(1, 3, Some(IslandId(99))),
+            "metric_endpoint.island_scope",
+        );
+        assert!(first.metric_endpoint(u64::MAX, 3, Some(IslandId(7))).is_err());
+        let second = reader.select_finished_run(Some(second_id))?;
+        let endpoint = second.metric_endpoint(1, 3, Some(IslandId(7)))?;
+        assert_eq!(endpoint.run_id, second_id);
+        assert_eq!(endpoint.terminal_tick, Some(1));
+        assert_eq!(endpoint.readings[0].value, 900.0);
+        assert_invalid_data_context(
+            second.metric_endpoint(1, 3, Some(IslandId(0))),
+            "metric_endpoint.island_scope",
+        );
+        assert_eq!(reader.run_id(), first_id);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoint_configuration_is_canonical_and_optional()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = narrative_island_page_fixture()?;
+        let reader = StorageReader::open_finished(&path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        for (island, terminal) in [(0, 5), (7, 7)] {
+            let endpoint = view.metric_endpoint(3, 3, Some(IslandId(island)))?;
+            assert_eq!(endpoint.terminal_tick, Some(terminal));
+            let config = endpoint.island_config.as_ref().ok_or("retained configuration")?;
+            let expected = blake3::hash(&serde_json::to_vec(config)?).to_hex().to_string();
+            assert_eq!(endpoint.island_config_digest.as_deref(), Some(expected.as_str()));
+            assert!(!endpoint.uses_run_configuration);
+        }
+        reader.close()?;
+
+        let path = temp_db_path("storage-scalar-metric-configuration");
+        let path = path.to_str().ok_or("UTF-8 fixture path")?;
+        let mut storage = Storage::create_unattributed_file(path)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        for selection in [None, Some(IslandId(0))] {
+            let endpoint = view.metric_endpoint(1, 3, selection)?;
+            assert!(!endpoint.uses_run_configuration, "unattributed metadata has no launch configuration");
+            assert!(endpoint.island_config.is_none());
+            assert!(endpoint.island_config_digest.is_none());
+        }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoint_refuses_corrupt_construction_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for update in [
+            "UPDATE islands SET config_hash = X'00' WHERE island_id = 7",
+            "UPDATE islands SET config_hash = X'0000000000000000' WHERE island_id = 7",
+            "UPDATE islands SET config_json = '{}' WHERE island_id = 7",
+            "UPDATE islands SET config_json = config_json || ' ' WHERE island_id = 7",
+        ] {
+            let path = narrative_island_page_fixture()?;
+            let connection = Connection::open_existing(&path)?;
+            connection.execute(update)?;
+            connection.close()?;
+            let reader = StorageReader::open_finished(&path)?;
+            let view = reader.select_finished_run(Some(reader.run_id()))?;
+            assert_invalid_data_context(
+                view.metric_endpoint(3, 3, Some(IslandId(7))),
+                "metric_endpoint.island_configuration",
+            );
+            assert_eq!(view.metric_endpoint(3, 3, Some(IslandId(0)))?.readings.len(), 3);
+            reader.close()?;
+        }
+        let path = narrative_island_page_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "UPDATE islands SET config_json = ?1 WHERE island_id = 7",
+            &["x".repeat(1_048_577).into()],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        assert_invalid_data_context(
+            view.metric_endpoint(3, 3, Some(IslandId(7))),
+            "metric_endpoint.island_configuration",
+        );
         reader.close()?;
         Ok(())
     }

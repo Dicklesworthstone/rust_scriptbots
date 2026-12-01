@@ -527,7 +527,7 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
             assert_eq!(output.schema_version, 2, "canonical evidence report schema");
         }
         if *name == "compare-runs" {
-            assert_eq!(output.schema_version, 2, "seed-level comparison schema");
+            assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
             assert_eq!(output.machine["mode"], "descriptive_pair");
             assert_eq!(
                 output.machine["inference_status"],
@@ -1171,7 +1171,7 @@ fn report_suite_on_a_real_seeded_simulation_matches_the_simulation_ground_truth(
             assert_eq!(output.schema_version, 2, "canonical evidence report schema");
         }
         if name == "compare-runs" {
-            assert_eq!(output.schema_version, 2, "seed-level comparison schema");
+            assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
             assert_eq!(output.machine["mode"], "descriptive_pair");
             assert_eq!(
                 output.machine["inference_status"],

@@ -10,15 +10,18 @@ use std::path::Path;
 
 use scriptbots_analytics::{
     AnalyticsError, MAX_COMPARISON_COHORT_BYTES, MAX_COMPARISON_METRICS, MAX_COMPARISON_PAIRS,
-    RUN_COMPARISON_COHORT_SCHEMA_V1, RUN_COMPARISON_SCHEMA_V3, ReaderCtx, Registry, ReportOutput,
+    RUN_COMPARISON_COHORT_SCHEMA_V1, RUN_COMPARISON_SCHEMA_V4, ReaderCtx, Registry, ReportOutput,
     ReportParams,
 };
 use scriptbots_core::narrative::NarrativeInputRecordV1;
+use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::{
     MetricSample, PersistenceBatch, ReplayEvent, ReplayEventKind, ScriptBotsConfig, Tick,
     TickSummary, WorldState,
 };
-use scriptbots_runtime::RunId;
+use scriptbots_runtime::{
+    Archipelago, ArchipelagoConfig, HostCoreOptions, IslandMeta, IslandSpec, RunId, Topology,
+};
 use scriptbots_storage::{RunManifestRecord, Storage, StorageReader};
 
 const fn batch(tick: u64, metrics: Vec<MetricSample>) -> PersistenceBatch {
@@ -74,6 +77,71 @@ fn run_db(
     storage.flush().expect("flush");
     storage.close().expect("close");
     path
+}
+
+/// Synthetic exact endpoints have deliberately different scales on each island. Metadata
+/// comes from the real runtime constructor so provenance validation uses production hashes.
+fn island_run_db(
+    dir: &tempfile::TempDir,
+    file: &str,
+    retain_config: bool,
+    longer_neighbor: bool,
+) -> (String, Vec<IslandMeta>) {
+    let path = dir.path().join(file).display().to_string();
+    let config = ScriptBotsConfig {
+        world_width: 40,
+        world_height: 40,
+        food_cell_size: 10,
+        initial_food: 0.0,
+        food_respawn_interval: 0,
+        population_minimum: 0,
+        population_spawn_interval: 0,
+        ..ScriptBotsConfig::default()
+    };
+    let construction = Archipelago::new(ArchipelagoConfig {
+        islands: [0, 7, 99, u32::MAX]
+            .map(|id| IslandSpec::new(IslandId(id), format!("island-{id}"), config.clone()))
+            .to_vec(),
+        topology: Topology::Ring,
+        barrier_interval: std::num::NonZeroU64::MIN,
+        master_seed: 23,
+        host_options: HostCoreOptions::default(),
+        migration: None,
+    })
+    .expect("island construction metadata");
+    let metadata: Vec<_> = construction.islands().cloned().collect();
+    let mut storage = Storage::create_unattributed_file(&path).expect("island database");
+    if retain_config {
+        storage.persist_islands(&metadata).expect("construction identity");
+    }
+    for tick in [1_u32, 2] {
+        let records = [10.0, 110.0, 510.0].map(|base| {
+            batch(
+                u64::from(tick),
+                vec![
+                    MetricSample::new("shifting", base + f64::from(tick)),
+                    MetricSample::new("flat", 7.0),
+                ],
+            )
+        });
+        storage
+            .persist_barrier(&[
+                (IslandId(0), &records[0]),
+                (IslandId(7), &records[1]),
+                (IslandId(u32::MAX), &records[2]),
+            ])
+            .expect("whole-island endpoint barrier");
+    }
+    if longer_neighbor {
+        storage
+            .persist_barrier(&[(
+                IslandId(0),
+                &batch(5, vec![MetricSample::new("shifting", 10_005.0)]),
+            )])
+            .expect("later neighboring endpoint");
+    }
+    storage.close().expect("finished islands");
+    (path, metadata)
 }
 
 fn compare(control: &str, params: &[String]) -> Result<ReportOutput, AnalyticsError> {
@@ -459,7 +527,7 @@ fn independent_seed_endpoints_detect_the_planted_effect_and_preserve_the_null() 
     let value = cohort_value(2, &control, &treatment);
     let path = write_cohort(dir.path(), "study.json", &value);
     let report = compare_cohort(&control[0], &path).expect("matched-seed comparison");
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert!(report.human_md.contains("paired_sign_flip_exact | 4096"));
     assert!(
         report
@@ -467,7 +535,7 @@ fn independent_seed_endpoints_detect_the_planted_effect_and_preserve_the_null() 
             .contains("requested Monte Carlo budget is 4000")
     );
     let machine = report.machine;
-    assert_eq!(machine["schema"], RUN_COMPARISON_SCHEMA_V3);
+    assert_eq!(machine["schema"], RUN_COMPARISON_SCHEMA_V4);
     assert_eq!(machine["mode"], "matched_seed_cohort");
     assert_eq!(machine["inference_status"], "computed");
     assert_eq!(machine["independent_pairs"], control.len());
@@ -525,6 +593,9 @@ fn independent_seed_endpoints_detect_the_planted_effect_and_preserve_the_null() 
         machine["pairs"][0]["control"]["manifest_digest"],
         durable_digest
     );
+    assert_eq!(machine["pairs"][0]["control"]["island_id"], 0);
+    assert_eq!(machine["pairs"][0]["control"]["uses_run_configuration"], true);
+    assert!(machine["pairs"][0]["control"]["island_config"].is_null());
 
     let mut reordered = value;
     reordered["control"].as_array_mut().unwrap().reverse();
@@ -568,7 +639,7 @@ fn five_seed_cohort_reports_the_complete_null_and_actual_assignment_count() {
     let value = cohort_value(1, &control, &treatment);
     let path = write_cohort(dir.path(), "five-seed-study.json", &value);
     let report = compare_cohort(&control[0], &path).expect("small matched-seed comparison");
-    assert_eq!(report.machine["schema"], RUN_COMPARISON_SCHEMA_V3);
+    assert_eq!(report.machine["schema"], RUN_COMPARISON_SCHEMA_V4);
     assert_eq!(report.machine["independent_pairs"], 5);
     assert_eq!(report.machine["n_permutations"], 4_000);
     let shifting = metric(&report.machine, "shifting").unwrap();
@@ -586,7 +657,7 @@ fn arbitrarily_many_ticks_in_one_pair_remain_descriptive() {
     let control = run_db(&dir, "control.sqlite", &ticks, 10.0, 1);
     let treatment = run_db(&dir, "treatment.sqlite", &ticks, 15.0, 2);
     let output = compare(&control, &[format!("treatment_db={treatment}")]).unwrap();
-    assert_eq!(output.schema_version, 2);
+    assert_eq!(output.schema_version, 3);
     assert!(
         output
             .human_md
@@ -1170,6 +1241,170 @@ fn same_database_aliases_preserve_finished_reader_path_refusals() {
         error.to_string().contains("SYMLINK"),
         "unexpected refusal: {error}"
     );
+}
+
+#[test]
+fn selected_island_endpoints_do_not_borrow_neighbor_values_or_terminal_ticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, _) = island_run_db(&dir, "control-islands.sqlite", false, true);
+    let (treatment, _) = island_run_db(&dir, "treatment-islands.sqlite", false, true);
+    let params = [
+        format!("treatment_db={treatment}"),
+        "control_island_id=7".to_owned(),
+        format!("treatment_island_id={}", u32::MAX),
+    ];
+    let report = compare(&control, &params).unwrap();
+    assert_eq!(report.machine["endpoint_tick"], 2);
+    assert_eq!(
+        metric(&report.machine, "shifting").unwrap()["mean_difference"],
+        400.0
+    );
+    let pair = &report.machine["pairs"][0];
+    assert_eq!(pair["control"]["values"]["shifting"], 112.0);
+    assert_eq!(pair["treatment"]["values"]["shifting"], 512.0);
+    assert_eq!(pair["treatment"]["island_id"], u32::MAX);
+    for arm in ["control", "treatment"] {
+        assert_eq!(pair[arm]["terminal_tick"], 2);
+        assert_eq!(pair[arm]["run_terminal_tick"], 5);
+        assert_eq!(pair[arm]["explicit_island_selection"], true);
+        assert_eq!(pair[arm]["uses_run_configuration"], false);
+        assert!(pair[arm]["island_config"].is_null());
+        assert!(pair[arm]["island_config_digest"].is_null());
+        assert!(pair[arm]["run_config_digest"].is_string());
+        assert!(pair[arm]["run_condition_digest"].is_string());
+        assert!(pair[arm].get("config_digest").is_none());
+    }
+    assert!(report.human_md.contains("no island configuration is inferred"));
+
+    let mut beyond_selected = params.to_vec();
+    beyond_selected.push("endpoint_tick=5".to_owned());
+    let error = compare(&control, &beyond_selected).unwrap_err();
+    assert!(error.to_string().contains("island 7 ends at tick 2"), "{error}");
+    for omitted in [
+        vec![format!("treatment_db={treatment}")],
+        vec![format!("treatment_db={treatment}"), "control_island_id=7".to_owned()],
+        vec![format!("treatment_db={treatment}"), "treatment_island_id=7".to_owned()],
+    ] {
+        let error = compare(&control, &omitted).unwrap_err();
+        assert!(error.to_string().contains("island_scope"), "{error}");
+    }
+    let mismatched = [
+        format!("treatment_db={treatment}"),
+        "control_island_id=0".to_owned(),
+        "treatment_island_id=7".to_owned(),
+    ];
+    let error = compare(&control, &mismatched).unwrap_err();
+    assert!(error.to_string().contains("declare endpoint_tick explicitly"));
+    let mut exact = mismatched.to_vec();
+    exact.push("endpoint_tick=2".to_owned());
+    assert_eq!(
+        metric(&compare(&control, &exact).unwrap().machine, "shifting").unwrap()["mean_difference"],
+        100.0
+    );
+}
+
+#[test]
+fn islands_of_one_run_are_descriptive_and_retain_their_own_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, metadata) = island_run_db(&dir, "shared-islands.sqlite", true, false);
+    let report = compare(
+        &db,
+        &[
+            format!("treatment_db={db}"),
+            "control_island_id=0".to_owned(),
+            "treatment_island_id=7".to_owned(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(report.machine["schema"], RUN_COMPARISON_SCHEMA_V4);
+    assert_eq!(report.machine["mode"], "descriptive_pair");
+    assert_eq!(report.machine["seed_pairing"], "shared_run");
+    assert_eq!(report.machine["inference_status"], "shared_run_not_independent");
+    assert_eq!(report.machine["independent_pairs"], 0);
+    assert_eq!(report.machine["pairs"][0]["shared_run"], true);
+    let shifting = metric(&report.machine, "shifting").unwrap();
+    assert_eq!(shifting["mean_difference"], 100.0);
+    assert_eq!(shifting["sign_assignments_evaluated"], 0);
+    assert!(shifting["p_value"].is_null());
+    assert!(shifting["ci_lower"].is_null());
+    assert!(shifting["ci_upper"].is_null());
+    for (arm, id) in [("control", IslandId(0)), ("treatment", IslandId(7))] {
+        let source = &report.machine["pairs"][0][arm];
+        let retained = metadata.iter().find(|meta| meta.id == id).unwrap();
+        let expected_digest = blake3::hash(&serde_json::to_vec(&retained.effective_config).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(source["island_config_digest"], expected_digest);
+        assert_eq!(source["uses_run_configuration"], false);
+        assert_eq!(source["island_config"], serde_json::to_value(&retained.effective_config).unwrap());
+    }
+    assert!(report.human_md.contains("possible migration"));
+    for selectors in [
+        vec!["control_island_id=7", "treatment_island_id=7"],
+        vec!["control_island_id=0"],
+        vec!["treatment_island_id=0"],
+    ] {
+        let mut params = vec![format!("treatment_db={db}")];
+        params.extend(selectors.into_iter().map(str::to_owned));
+        let error = compare(&db, &params).unwrap_err();
+        assert!(error.to_string().contains("distinct run identities"), "{error}");
+    }
+}
+
+#[test]
+fn island_selection_refuses_unknown_empty_and_invalid_scopes_without_enabling_cohorts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = island_run_db(&dir, "selected-islands.sqlite", true, false);
+    for (island, reason) in [(98, "island_scope"), (99, "no recorded summary tick")] {
+        let error = compare(
+            &db,
+            &[
+                format!("treatment_db={db}"),
+                "control_island_id=0".to_owned(),
+                format!("treatment_island_id={island}"),
+                "endpoint_tick=2".to_owned(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    for name in ["control_island_id", "treatment_island_id"] {
+        for invalid in ["-1", "+1", "4294967296", "1.0", "island"] {
+            assert!(matches!(
+                compare(&db, &[format!("treatment_db={db}"), format!("{name}={invalid}")]),
+                Err(AnalyticsError::BadParam { .. })
+            ));
+        }
+        let error = compare(&db, &["cohort_file=unused.json".to_owned(), format!("{name}=7")])
+            .unwrap_err();
+        assert!(error.to_string().contains("do not combine"), "{error}");
+    }
+    let mut cohort = cohort_value(2, std::slice::from_ref(&db), std::slice::from_ref(&db));
+    cohort["control"][0]["island_id"] = serde_json::json!(7);
+    let spec = write_cohort(dir.path(), "unsupported-island-cohort.json", &cohort);
+    assert_refused(&db, &spec, "unknown field");
+}
+
+#[test]
+fn comparison_cli_selects_two_islands_of_one_finished_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = island_run_db(&dir, "cli-islands.sqlite", true, false);
+    let report = dir.path().join("island-comparison.json");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&db)
+        .args(["run", "compare-runs", "--params"])
+        .arg(format!("treatment_db={db}"))
+        .args(["--params", "control_island_id=0", "--params", "treatment_island_id=7"])
+        .arg("--json")
+        .arg(&report)
+        .output()
+        .expect("island comparison CLI");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let output: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(output["schema_version"], 3);
+    assert_eq!(output["machine"]["seed_pairing"], "shared_run");
+    assert_eq!(output["machine"]["pairs"][0]["treatment"]["island_id"], 7);
+    assert_eq!(metric(&output["machine"], "shifting").unwrap()["mean_difference"], 100.0);
 }
 
 #[test]

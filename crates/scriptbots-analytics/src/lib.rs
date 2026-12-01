@@ -28,11 +28,11 @@ use std::time::Instant;
 
 use scriptbots_core::narrative::{EventRecord, NarrativeInputRecordV1, NarrativeReplay};
 use scriptbots_core::rng_domains::IslandId;
-use scriptbots_core::{AgentUid, Tick};
+use scriptbots_core::{AgentUid, ScriptBotsConfig, Tick};
 use scriptbots_runtime::RunId;
 use scriptbots_storage::{
     FinishedIslandNarrativeInputs, FinishedRunView, IslandNarrativeInputBindingV1,
-    IslandNarrativeInputCursorV1, NarrativeInputBindingV1, NarrativeInputCursorV1,
+    IslandNarrativeInputCursorV1, MetricEndpoint, NarrativeInputBindingV1, NarrativeInputCursorV1,
     NarrativeInputPageV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
     PersistedAgentObservation, PersistedInteraction, PersistedInteractionCapture, PersistedMetric,
     PersistedRunEvent, PersistenceBatchId, RunEventBindingV1, RunEventCursorV1, RunEventIdentity,
@@ -1746,20 +1746,23 @@ struct ScientificSource {
     truncated: bool,
 }
 
-fn report_island_selection(params: &ReportParams) -> Result<Option<IslandId>, AnalyticsError> {
+fn report_island_selection(
+    params: &ReportParams,
+    name: &str,
+) -> Result<Option<IslandId>, AnalyticsError> {
     params
-        .get("island_id")
+        .get(name)
         .map(|raw| {
             if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(AnalyticsError::BadParam {
-                    name: "island_id".to_owned(),
+                    name: name.to_owned(),
                     reason: "expected an unsigned decimal island ID".to_owned(),
                 });
             }
             raw.parse::<u32>()
                 .map(IslandId)
                 .map_err(|error| AnalyticsError::BadParam {
-                    name: "island_id".to_owned(),
+                    name: name.to_owned(),
                     reason: error.to_string(),
                 })
         })
@@ -1770,7 +1773,7 @@ fn report_metric_page(
     cx: &ReaderCtx,
     params: &ReportParams,
 ) -> Result<(Vec<PersistedMetric>, ScientificSource), AnalyticsError> {
-    let island = report_island_selection(params)?;
+    let island = report_island_selection(params, "island_id")?;
     let page = cx
         .reader
         .recent_metric_page(METRIC_SUMMARY_ROW_LIMIT, island)?;
@@ -2202,8 +2205,8 @@ impl Report for MetricChangepoints {
 
 /// Input contract for a predeclared matched-seed endpoint comparison.
 pub const RUN_COMPARISON_COHORT_SCHEMA_V1: &str = "scriptbots.run-comparison-cohort.v1";
-/// Report contract identifying the actual seed-level p-value procedure and evaluation count.
-pub const RUN_COMPARISON_SCHEMA_V3: &str = "scriptbots.run-comparison.v3";
+/// Report contract retaining exact run/island endpoint provenance and independent-pair status.
+pub const RUN_COMPARISON_SCHEMA_V4: &str = "scriptbots.run-comparison.v4";
 
 /// Maximum encoded cohort JSON size; enforced again while reading a growing file.
 pub const MAX_COMPARISON_COHORT_BYTES: usize = 1_048_576;
@@ -2288,6 +2291,13 @@ struct RunComparisonMachine {
 struct RunComparisonSource {
     db: String,
     run_id: RunId,
+    island_id: u32,
+    explicit_island_selection: bool,
+    /// Exact retained island-construction configuration, when that evidence exists.
+    island_config: Option<ScriptBotsConfig>,
+    island_config_digest: Option<String>,
+    /// The validated run manifest applies only to an island-zero-only source.
+    uses_run_configuration: bool,
     root_seed_hex: Option<String>,
     experiment_id: Option<String>,
     variant_id: Option<String>,
@@ -2295,15 +2305,18 @@ struct RunComparisonSource {
     scenario_version: u16,
     manifest_schema_version: u16,
     manifest_digest: String,
-    config_digest: String,
-    condition_digest: String,
+    /// These identify the run manifest; they do not describe neighboring islands.
+    run_config_digest: String,
+    run_condition_digest: String,
     source_revision: Option<String>,
     source_tree_digest: Option<String>,
     rust_toolchain: String,
     cargo_lock_digest: String,
     target_triple: String,
     reproducible: bool,
+    /// Last retained summary for the selected island, not the longest neighboring island.
     terminal_tick: u64,
+    run_terminal_tick: u64,
     requested_tick_budget: Option<u64>,
     values: BTreeMap<String, f64>,
 }
@@ -2311,6 +2324,8 @@ struct RunComparisonSource {
 #[derive(Debug, Serialize)]
 struct RunComparisonPair {
     seed_hex: Option<String>,
+    /// Different islands in one run never constitute independent seed replication.
+    shared_run: bool,
     control: RunComparisonSource,
     treatment: RunComparisonSource,
 }
@@ -2447,10 +2462,52 @@ fn comparison_condition_digest(
     ))
 }
 
+fn comparison_endpoint_values(
+    endpoint: &mut MetricEndpoint,
+    endpoint_tick: u64,
+    metrics: Option<&[String]>,
+) -> Result<(u64, BTreeMap<String, f64>), AnalyticsError> {
+    let terminal_tick = endpoint.terminal_tick.ok_or_else(|| {
+        comparison_error(format!(
+            "run {} island {} has no recorded summary tick",
+            endpoint.run_id, endpoint.island_id.0
+        ))
+    })?;
+    if endpoint_tick > terminal_tick {
+        return Err(comparison_error(format!(
+            "run {} island {} ends at tick {terminal_tick}, before declared endpoint {endpoint_tick}",
+            endpoint.run_id, endpoint.island_id.0
+        )));
+    }
+    let mut values: BTreeMap<String, f64> = std::mem::take(&mut endpoint.readings)
+        .into_iter()
+        .map(|metric| (metric.name, metric.value))
+        .collect();
+    if let Some(metrics) = metrics {
+        for name in metrics {
+            if !values.contains_key(name) {
+                return Err(comparison_error(format!(
+                    "run {} island {} has no exact value for metric {name:?} at endpoint {endpoint_tick}; recent values are not substituted",
+                    endpoint.run_id, endpoint.island_id.0
+                )));
+            }
+        }
+        values.retain(|name, _| metrics.contains(name));
+    }
+    if values.is_empty() {
+        return Err(comparison_error(format!(
+            "run {} island {} has no metrics at exact endpoint {endpoint_tick}",
+            endpoint.run_id, endpoint.island_id.0
+        )));
+    }
+    Ok((terminal_tick, values))
+}
+
 fn read_comparison_source(
     reader: &FinishedRunView<'_>,
     db: &str,
     endpoint_tick: u64,
+    island: Option<IslandId>,
     metrics: Option<&[String]>,
     require_cohort_evidence: bool,
 ) -> Result<(Option<u64>, RunComparisonSource), AnalyticsError> {
@@ -2467,46 +2524,20 @@ fn read_comparison_source(
             manifest.run_id
         )));
     }
-    let terminal_tick = reader.max_tick()?.ok_or_else(|| {
+    let run_terminal_tick = reader.max_tick()?.ok_or_else(|| {
         comparison_error(format!(
             "run {} in {db} has no durable tick",
             manifest.run_id
         ))
     })?;
-    if endpoint_tick > terminal_tick {
+    if require_cohort_evidence && manifest.requested_tick_budget != Some(run_terminal_tick) {
         return Err(comparison_error(format!(
-            "run {} ends at tick {terminal_tick}, before declared endpoint {endpoint_tick}",
-            manifest.run_id
-        )));
-    }
-    if require_cohort_evidence && manifest.requested_tick_budget != Some(terminal_tick) {
-        return Err(comparison_error(format!(
-            "run {} has not completed an attributable finite tick budget: requested {:?}, durable terminal tick {terminal_tick}",
+            "run {} has not completed an attributable finite tick budget: requested {:?}, durable terminal tick {run_terminal_tick}",
             manifest.run_id, manifest.requested_tick_budget
         )));
     }
-    let mut values: BTreeMap<String, f64> = reader
-        .metrics_at_tick(endpoint_tick, MAX_COMPARISON_ENDPOINT_ROWS)?
-        .into_iter()
-        .map(|metric| (metric.name, metric.value))
-        .collect();
-    if let Some(metrics) = metrics {
-        for name in metrics {
-            if !values.contains_key(name) {
-                return Err(comparison_error(format!(
-                    "run {} in {db} has no exact value for metric {name:?} at endpoint {endpoint_tick}; recent values are not substituted",
-                    manifest.run_id
-                )));
-            }
-        }
-        values.retain(|name, _| metrics.contains(name));
-    }
-    if values.is_empty() {
-        return Err(comparison_error(format!(
-            "run {} in {db} has no metrics at exact endpoint {endpoint_tick}",
-            manifest.run_id
-        )));
-    }
+    let mut endpoint = reader.metric_endpoint(endpoint_tick, MAX_COMPARISON_ENDPOINT_ROWS, island)?;
+    let (terminal_tick, values) = comparison_endpoint_values(&mut endpoint, endpoint_tick, metrics)?;
 
     let condition_digest =
         comparison_condition_digest(&manifest, &manifest_value, config, require_cohort_evidence)?;
@@ -2517,6 +2548,11 @@ fn read_comparison_source(
         RunComparisonSource {
             db: db.to_owned(),
             run_id: manifest.run_id,
+            island_id: endpoint.island_id.0,
+            explicit_island_selection: island.is_some(),
+            island_config: endpoint.island_config,
+            island_config_digest: endpoint.island_config_digest,
+            uses_run_configuration: endpoint.uses_run_configuration,
             root_seed_hex: seed.map(|value| format!("{value:016x}")),
             experiment_id: manifest.experiment_id,
             variant_id: manifest.variant_id,
@@ -2524,8 +2560,8 @@ fn read_comparison_source(
             scenario_version: manifest.scenario_version,
             manifest_schema_version: manifest.manifest_schema_version,
             manifest_digest,
-            config_digest: manifest.config_digest,
-            condition_digest,
+            run_config_digest: manifest.config_digest,
+            run_condition_digest: condition_digest,
             source_revision: manifest.source_revision,
             source_tree_digest: manifest.source_tree_digest,
             rust_toolchain: manifest.rust_toolchain,
@@ -2533,6 +2569,7 @@ fn read_comparison_source(
             target_triple: manifest.target_triple,
             reproducible: manifest.reproducible,
             terminal_tick,
+            run_terminal_tick,
             requested_tick_budget: manifest.requested_tick_budget,
             values,
         },
@@ -2563,6 +2600,7 @@ impl ComparisonInputReader<'_> {
                 &self.context.reader.select_finished_run(input.run_id)?,
                 db,
                 self.endpoint_tick,
+                None,
                 Some(self.metrics),
                 true,
             )?
@@ -2577,6 +2615,7 @@ impl ComparisonInputReader<'_> {
                     &reader.select_finished_run(Some(reader.run_id()))?,
                     db,
                     self.endpoint_tick,
+                    None,
                     Some(self.metrics),
                     true,
                 )
@@ -2617,13 +2656,13 @@ impl ComparisonInputReader<'_> {
             }
             if condition
                 .as_ref()
-                .is_some_and(|value| value != &source.condition_digest)
+                .is_some_and(|value| value != &source.run_condition_digest)
             {
                 return Err(comparison_error(format!(
                     "{label} arm mixes conditions: configuration excluding rng_seed, brain roster, build and execution policies must agree"
                 )));
             }
-            condition.get_or_insert_with(|| source.condition_digest.clone());
+            condition.get_or_insert_with(|| source.run_condition_digest.clone());
             includes_context |= is_context;
             runs.insert(seed, source);
         }
@@ -2751,10 +2790,17 @@ fn comparison_machine(
     cohort: Option<(String, String)>,
 ) -> Result<RunComparisonMachine, AnalyticsError> {
     let matched = pairs.iter().all(|pair| pair.seed_hex.is_some());
-    let independent_pairs = if matched { pairs.len() } else { 0 };
+    let shared_run = pairs.iter().any(|pair| pair.shared_run);
+    let independent_pairs = if matched && !shared_run {
+        pairs.len()
+    } else {
+        0
+    };
     let infer = cohort.is_some() && independent_pairs > 1;
     let metrics = compare_endpoint_metrics(&pairs, names, params, infer)?;
-    let seed_pairing = if matched {
+    let seed_pairing = if shared_run {
+        "shared_run"
+    } else if matched {
         "matched"
     } else if pairs
         .iter()
@@ -2782,7 +2828,7 @@ fn comparison_machine(
         .cloned()
         .collect();
     Ok(RunComparisonMachine {
-        schema: RUN_COMPARISON_SCHEMA_V3,
+        schema: RUN_COMPARISON_SCHEMA_V4,
         mode: if infer {
             "matched_seed_cohort"
         } else {
@@ -2790,6 +2836,8 @@ fn comparison_machine(
         },
         inference_status: if infer {
             "computed"
+        } else if shared_run {
+            "shared_run_not_independent"
         } else {
             "insufficient_independent_pairs"
         },
@@ -2853,6 +2901,7 @@ fn compare_cohort_file(
             .ok_or_else(|| comparison_error("treatment root seed is missing"))?;
         pairs.push(RunComparisonPair {
             seed_hex: Some(format!("{seed:016x}")),
+            shared_run: false,
             control,
             treatment,
         });
@@ -2864,6 +2913,46 @@ fn compare_cohort_file(
         params,
         Some((cohort_path.display().to_string(), digest)),
     )
+}
+
+fn render_run_comparison_sources(md: &mut String, pairs: &[RunComparisonPair]) {
+    let _ = writeln!(md, "\n## Source runs\n");
+    for pair in pairs {
+        let _ = writeln!(
+            md,
+            "- Seed `{}`: control `{}` island **{}** (`{}`); treatment `{}` island **{}** (`{}`).",
+            pair.seed_hex.as_deref().unwrap_or("unknown or unmatched"),
+            pair.control.run_id,
+            pair.control.island_id,
+            pair.control.db,
+            pair.treatment.run_id,
+            pair.treatment.island_id,
+            pair.treatment.db,
+        );
+        for (arm, source) in [("Control", &pair.control), ("Treatment", &pair.treatment)] {
+            let selection = if source.explicit_island_selection {
+                "explicitly selected"
+            } else {
+                "verified island-zero run"
+            };
+            let configuration = source.island_config_digest.as_ref().map_or_else(
+                || {
+                    if source.uses_run_configuration {
+                        "validated run manifest".to_owned()
+                    } else {
+                        "unavailable; no island configuration is inferred".to_owned()
+                    }
+                },
+                |digest| format!("retained island construction `{digest}`"),
+            );
+            let _ = writeln!(
+                md,
+                "  {arm} scope: {selection}; selected island terminal tick {}; whole-run \
+                 terminal tick {}. Configuration evidence: {configuration}.\n",
+                source.terminal_tick, source.run_terminal_tick,
+            );
+        }
+    }
 }
 
 fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
@@ -2894,6 +2983,14 @@ fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
              not provide independent seed replication.\n",
             machine.seed_pairing
         );
+        if machine.inference_status == "shared_run_not_independent" {
+            let _ = writeln!(
+                md,
+                "These endpoints belong to different islands of the same run. Shared \
+                 conditions and possible migration prevent treating those islands as \
+                 independent seed pairs. This comparison reports their observed difference.\n"
+            );
+        }
     }
     if !machine.control_only_metrics.is_empty() || !machine.treatment_only_metrics.is_empty() {
         let _ = writeln!(
@@ -2948,19 +3045,15 @@ fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
             },
         );
     }
-    let _ = writeln!(md, "\n## Source runs\n");
-    for pair in &machine.pairs {
-        let _ = writeln!(
-            md,
-            "- Seed `{}`: control `{}` (`{}`); treatment `{}` (`{}`).",
-            pair.seed_hex.as_deref().unwrap_or("unknown or unmatched"),
-            pair.control.run_id,
-            pair.control.db,
-            pair.treatment.run_id,
-            pair.treatment.db,
-        );
-    }
+    render_run_comparison_sources(&mut md, &machine.pairs);
     md
+}
+
+#[derive(Clone, Copy)]
+struct DescriptivePairSelection {
+    control_island: Option<IslandId>,
+    treatment_island: Option<IslandId>,
+    same_database: bool,
 }
 
 fn read_descriptive_pair(
@@ -2969,26 +3062,44 @@ fn read_descriptive_pair(
     treatment_reader: &FinishedRunView<'_>,
     treatment_db: &str,
     endpoint_tick: Option<u64>,
+    selection: DescriptivePairSelection,
     comparison_params: &compare::CompareParams,
 ) -> Result<RunComparisonMachine, AnalyticsError> {
     let endpoint_tick = match endpoint_tick {
         Some(tick) => tick,
-        None => match (control_reader.max_tick()?, treatment_reader.max_tick()?) {
+        None => match (
+            control_reader.max_tick_for_island(selection.control_island)?,
+            treatment_reader.max_tick_for_island(selection.treatment_island)?,
+        ) {
             (Some(control), Some(treatment)) if control == treatment => control,
             _ => {
                 return Err(comparison_error(
-                    "runs have no shared terminal tick; declare endpoint_tick explicitly or use cohort_file",
+                    "selected populations have no shared terminal tick; declare endpoint_tick explicitly",
                 ));
             }
         },
     };
-    let (control_seed, control) =
-        read_comparison_source(control_reader, control_db, endpoint_tick, None, false)?;
-    let (treatment_seed, treatment) =
-        read_comparison_source(treatment_reader, treatment_db, endpoint_tick, None, false)?;
-    if control_seed.is_some() && treatment_seed.is_some() && control.run_id == treatment.run_id {
+    let (control_seed, control) = read_comparison_source(
+        control_reader,
+        control_db,
+        endpoint_tick,
+        selection.control_island,
+        None,
+        false,
+    )?;
+    let (treatment_seed, treatment) = read_comparison_source(
+        treatment_reader,
+        treatment_db,
+        endpoint_tick,
+        selection.treatment_island,
+        None,
+        false,
+    )?;
+    let shared_run = control.run_id == treatment.run_id
+        && (selection.same_database || (control_seed.is_some() && treatment_seed.is_some()));
+    if shared_run && control.island_id == treatment.island_id {
         return Err(comparison_error(
-            "control and treatment reuse the same attributed run identity",
+            "control and treatment reuse the same attributed run and island identity",
         ));
     }
     let names: Vec<String> = control
@@ -3008,6 +3119,7 @@ fn read_descriptive_pair(
     comparison_machine(
         vec![RunComparisonPair {
             seed_hex,
+            shared_run,
             control,
             treatment,
         }],
@@ -3032,12 +3144,20 @@ fn compare_descriptive_pair(
         .transpose()
         .map_err(|error| comparison_error(format!("invalid treatment_run_id: {error}")))?;
     let endpoint_tick = params.get_u64("endpoint_tick")?;
+    let selection = DescriptivePairSelection {
+        control_island: report_island_selection(params, "control_island_id")?,
+        treatment_island: report_island_selection(params, "treatment_island_id")?,
+        same_database: std::fs::canonicalize(path)? == std::fs::canonicalize(&cx.db_path)?,
+    };
     let control = cx.reader.select_finished_run(Some(cx.reader.run_id()))?;
-    if std::fs::canonicalize(path)? == std::fs::canonicalize(&cx.db_path)? {
+    if selection.same_database {
         let treatment = cx.reader.select_finished_run(run_id)?;
-        if treatment.run_id() == control.run_id() {
+        if treatment.run_id() == control.run_id()
+            && selection.control_island.unwrap_or(IslandId(0))
+                == selection.treatment_island.unwrap_or(IslandId(0))
+        {
             return Err(comparison_error(
-                "control and treatment in the same database must select distinct run identities",
+                "control and treatment in the same database must select distinct run identities or distinct explicit islands",
             ));
         }
         return read_descriptive_pair(
@@ -3046,6 +3166,7 @@ fn compare_descriptive_pair(
             &treatment,
             path,
             endpoint_tick,
+            selection,
             comparison_params,
         );
     }
@@ -3060,6 +3181,7 @@ fn compare_descriptive_pair(
             &reader.select_finished_run(Some(reader.run_id()))?,
             path,
             endpoint_tick,
+            selection,
             comparison_params,
         )
     })();
@@ -3075,7 +3197,7 @@ impl Report for RunComparison {
     }
 
     fn description(&self) -> &'static str {
-        "Matched-seed endpoint inference (cohort_file), or descriptive two-run differences (treatment_db)"
+        "Matched-seed endpoint inference (cohort_file), or descriptive run/island differences (treatment_db, optional control_island_id/treatment_island_id)"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
@@ -3083,6 +3205,8 @@ impl Report for RunComparison {
             "cohort_file",
             "treatment_db",
             "treatment_run_id",
+            "control_island_id",
+            "treatment_island_id",
             "endpoint_tick",
             "fdr",
         ])?;
@@ -3106,12 +3230,18 @@ impl Report for RunComparison {
         };
         let started = Instant::now();
         let machine = if let Some(path) = params.get("cohort_file") {
-            if ["treatment_db", "treatment_run_id", "endpoint_tick"]
+            if [
+                "treatment_db",
+                "treatment_run_id",
+                "endpoint_tick",
+                "control_island_id",
+                "treatment_island_id",
+            ]
                 .iter()
                 .any(|key| params.get(key).is_some())
             {
                 return Err(comparison_error(
-                    "cohort_file declares all runs and the endpoint; do not combine it with treatment_db, treatment_run_id or endpoint_tick",
+                    "cohort_file declares all runs and the endpoint; do not combine it with descriptive run, island or endpoint selectors",
                 ));
             }
             compare_cohort_file(cx, path, &comparison_params)?
@@ -3130,7 +3260,7 @@ impl Report for RunComparison {
             serde_json::to_value(&machine)?,
             md,
         )?;
-        output.schema_version = 2;
+        output.schema_version = 3;
         output
             .input_databases
             .extend(machine.pairs.iter().flat_map(|pair| {
@@ -3497,7 +3627,7 @@ impl Report for RunSummary {
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
         params.validate_keys(&["island_id"])?;
-        let island = report_island_selection(params)?;
+        let island = report_island_selection(params, "island_id")?;
         let read_started = Instant::now();
         let page = cx.reader.recent_tick_page(RUN_SUMMARY_TICK_LIMIT, island)?;
         // ReaderCtx holds a finished-run lease across the page and complete ledger reads.
