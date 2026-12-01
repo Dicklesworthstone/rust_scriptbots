@@ -111,8 +111,8 @@ impl NarrativeBudget {
                     }
                     if expected[..index].iter().any(|previous| {
                         previous.kind == window.kind
-                            && previous.first_tick <= window.last_tick
-                            && window.first_tick <= previous.last_tick
+                            && previous.first_tick.max(window.first_tick)
+                                <= previous.last_tick.min(window.last_tick)
                     }) {
                         return Err(invalid("windows for the same event kind must be disjoint"));
                     }
@@ -383,7 +383,7 @@ mod tests {
         for tick in 1..=QUIET_TICKS {
             tally.input(input(tick, 16, 1), tick.saturating_sub(63).max(1));
         }
-        assert!(tally.violations().is_empty());
+        assert_eq!(tally.violations(), [] as [&str; 0]);
         assert_eq!(tally.measurements.detector_passes, 625);
         tally.event(EventKind::EnergyRecovery, 1);
         tally.event(EventKind::PopulationBoom, 10_000);
@@ -438,7 +438,7 @@ mod tests {
                 if retained == 8 {
                     // Each eligible live-kernel window is constant. Only the
                     // missing pairs connect the alternating populations.
-                    assert!(events.is_empty());
+                    assert_eq!(events, [] as [scriptbots_core::narrative::EventRecord; 0]);
                 }
             }
             tally.finish_input_coverage(QUIET_TICKS);

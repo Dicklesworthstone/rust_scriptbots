@@ -56,6 +56,7 @@ fn bad(reason: &str) -> AnalyticsError {
 
 impl NarrativeCohort {
     /// Resolve the input database of each replicate using the same paths as verification.
+    #[must_use]
     pub fn database_paths(&self, default_database: &Path, spec_directory: &Path) -> Vec<PathBuf> {
         self.members
             .iter()
@@ -179,10 +180,11 @@ pub struct NarrativeCohortReport<'a> {
     pub members: Vec<CohortResult<'a>>,
 }
 
-/// Qualify a budget against independent saved runs. One lease per input file
-/// stays held until all comparisons complete, including multiple runs in a
-/// shared database. A failed budget never skips a remaining replicate.
-/// This measures finite runs; it does not estimate population-wide efficacy.
+/// Qualify a budget against independent saved runs.
+///
+/// The verifier holds one lease per input file across all comparisons and
+/// checks every replicate, including when runs share a database or a budget fails.
+/// The result describes the finite set of runs examined.
 pub fn verify_cohort<'a>(
     spec: &'a NarrativeCohort,
     default_database: &Path,

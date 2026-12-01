@@ -2882,6 +2882,10 @@ struct TimelineReviewJob {
 }
 
 /// Launch the two-window shell with shared controls, map editing and checkpoint review.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the native shell entry point and its independently supplied service adapters."
+)]
 pub fn run_demo(
     host: ChannelHostPort,
     analytics: AnalyticsSnapshotProvider,
