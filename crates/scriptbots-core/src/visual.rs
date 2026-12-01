@@ -40,6 +40,32 @@ use crate::{AccessibilityPalette, AgentUid, BirthOrigin, DeathCause, Position, T
 /// Renderer-neutral sRGB triplet.
 pub type Srgb = [f32; 3];
 
+/// Identity of the scientific terrain behind a baked presentation mesh.
+///
+/// Hash the authored cells before adding the renderer's relief, so a seed or
+/// dimensions match alone cannot select a stale mesh for an edited world.
+#[must_use]
+pub fn terrain_scene_key(
+    seed: u64,
+    extent: [u32; 2],
+    grid: [u32; 3],
+    tiles: impl IntoIterator<Item = (TerrainKind, [f32; 5])>,
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"scriptbots.terrain-scene.v1");
+    hash.update(&seed.to_le_bytes());
+    for dimension in extent.into_iter().chain(grid) {
+        hash.update(&dimension.to_le_bytes());
+    }
+    for (kind, surface) in tiles {
+        hash.update(&(terrain_kind_index(kind) as u64).to_le_bytes());
+        for value in surface {
+            hash.update(&value.to_bits().to_le_bytes());
+        }
+    }
+    hash.finalize().to_hex().to_string()
+}
+
 /// Physical material response shared by every renderer.
 ///
 /// Colors remain bounded sRGB values while `emissive_gain` is an independent

@@ -170,6 +170,35 @@ fn flooded(depth: f32) -> bool {
     !depth.is_finite() || depth > 0.0
 }
 
+pub(super) fn browser_meshes(snapshot: &WorldSnapshot) -> Option<(Mesh, Vec<Mesh>, Cover)> {
+    let input = CoverInput {
+        seed: snapshot.world_seed.unwrap_or_default(),
+        size: snapshot.world_size,
+        palette: ColorPaletteMode::Natural,
+        terrain: snapshot.terrain_height.clone(),
+    };
+    let (mesh, grass, surface) = surrounding_landscape(&input, true)?;
+    let mut foliage: Vec<_> = grass.into_iter().collect();
+    let dims = input.terrain.dims;
+    for y in (0..dims.y).step_by(CHUNK_SIDE as usize) {
+        for x in (0..dims.x).step_by(CHUNK_SIDE as usize) {
+            let origin = UVec2::new(x, y);
+            let end = (origin + UVec2::splat(CHUNK_SIDE)).min(dims);
+            foliage.extend(build_chunk(&input, origin, end));
+        }
+    }
+    let cover = Cover {
+        landscape: Some(Landscape {
+            entity: Entity::PLACEHOLDER,
+            mesh: Handle::default(),
+            material: Handle::default(),
+            surface,
+        }),
+        ..default()
+    };
+    Some((mesh, foliage, cover))
+}
+
 fn sync(
     mut commands: Commands,
     mut cover: ResMut<Cover>,

@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod appearance;
+pub mod browser_scene;
 pub mod capture;
 pub mod creature_meshes;
 mod food_forage;

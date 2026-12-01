@@ -266,7 +266,7 @@ impl SurfaceMesh {
     }
 }
 
-fn build_mesh(
+pub(super) fn build_mesh(
     terrain: &TerrainHeightSnapshot,
     size: Vec2,
     palette: ColorPaletteMode,

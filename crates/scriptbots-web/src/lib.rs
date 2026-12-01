@@ -1565,6 +1565,35 @@ impl SimHandle {
         to_value(&BrowserFrame::new(&publication)).map_err(js_error)
     }
 
+    /// Identify the unedited terrain behind a compatible desktop mesh.
+    #[wasm_bindgen(js_name = terrainSceneKey)]
+    #[must_use]
+    pub fn terrain_scene_key(&self) -> Option<String> {
+        let publication = self.inner.borrow().core.latest_snapshot();
+        if publication.layers.hydrology.is_some() {
+            return None;
+        }
+        let tiles = &publication.layers.terrain;
+        let config = &publication.config;
+        Some(scriptbots_core::visual::terrain_scene_key(
+            publication.visual_seed,
+            [config.world_width, config.world_height],
+            [tiles.width, tiles.height, tiles.cell_size],
+            tiles.tiles.iter().map(|tile| {
+                (
+                    tile.kind,
+                    [
+                        tile.elevation,
+                        tile.moisture,
+                        tile.accent,
+                        tile.fertility_bias,
+                        tile.temperature_bias,
+                    ],
+                )
+            }),
+        ))
+    }
+
     /// Read the same bounded census and completed-tick analysis as the native Observatory.
     /// The browser worker requests this independently of presentation frames.
     #[wasm_bindgen(js_name = observatory)]
