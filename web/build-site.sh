@@ -50,6 +50,10 @@ cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
 cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
+for module in inspector narrative; do
+    bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
+        --outfile "$release/lib/$module.js"
+done
 python3 - "$output" "$site_revision" "$wasm_revision" "$franken_revision" "$three_revision" <<'PY'
 import hashlib
 import json
@@ -75,9 +79,15 @@ for page, links in {
             raise ValueError(f"{page} must reference {old} exactly once")
         html = html.replace(source, f'"{prefix}{new}"')
     (out / page).write_text(html)
-scenario = tomllib.loads(pathlib.Path("scenarios/meadow.scenario.toml").read_text())
-meadow = {"seed": scenario["seeds"][0], "config": scenario["config"]}
-(release / "assets/meadow.mjs").write_text("export const meadow = " + json.dumps(meadow, separators=(",", ":")) + ";\n")
+scenarios = {}
+for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded Meadow")):
+    source = pathlib.Path("scenarios", f"{name}.scenario.toml")
+    scenario = tomllib.loads(source.read_text())
+    scenarios[name] = {"label": label, "seed": scenario["seeds"][0], "config": scenario["config"]}
+(release / "assets/meadow.mjs").write_text(
+    "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))
+    + ";\nexport const meadow = scenarios.meadow;\n"
+)
 paths = sorted(path for path in out.rglob("*") if path.is_file())
 manifest = dict(zip(("site", "wasm", "frankenThreeD", "three"), sys.argv[2:], strict=True))
 manifest["sourceTreeClean"] = not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]).strip()

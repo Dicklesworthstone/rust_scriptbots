@@ -1565,6 +1565,25 @@ impl SimHandle {
         to_value(&BrowserFrame::new(&publication)).map_err(js_error)
     }
 
+    /// Read the same bounded census and completed-tick analysis as the native Observatory.
+    /// The browser worker requests this independently of presentation frames.
+    #[wasm_bindgen(js_name = observatory)]
+    pub fn observatory_js(&self, window: u32) -> Result<JsValue, JsValue> {
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        let events = simulation.core.event_hub();
+        scriptbots_runtime::observatory::Observatory::read_with_events(
+            &publication,
+            window as usize,
+            &events,
+        )
+        .serialize(
+            &serde_wasm_bindgen::Serializer::json_compatible()
+                .serialize_large_number_types_as_bigints(true),
+        )
+        .map_err(js_error)
+    }
+
     /// Inspect one stable creature UID without advancing science or changing selection state.
     /// The result includes its actual owner/session/epoch/revisions; a missing UID yields null.
     #[wasm_bindgen(js_name = inspectAgent)]

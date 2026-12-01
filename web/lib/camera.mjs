@@ -21,6 +21,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const yaw = new THREE.Quaternion();
   const pitch = new THREE.Quaternion();
   const touches = new Map();
+  const listeners = new AbortController();
   let drag = null;
   let followPosition = null;
   let framingDirection = null;
@@ -218,7 +219,11 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     return { ...point, panX: point.x, panY: point.y };
   }
 
-  canvas.addEventListener("pointerdown", (event) => {
+  function listen(type, handle, options) {
+    canvas.addEventListener(type, handle, { ...options, signal: listeners.signal });
+  }
+
+  listen("pointerdown", (event) => {
     if (event.button !== 0 && event.button !== 2 && event.button !== 1) return;
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
@@ -237,7 +242,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     };
   });
 
-  canvas.addEventListener("pointermove", (event) => {
+  listen("pointermove", (event) => {
     const { clientX: x, clientY: y } = event;
     if (touches.has(event.pointerId)) {
       touches.set(event.pointerId, { x, y });
@@ -272,16 +277,16 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     }
     drag = null;
   }
-  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(type, release);
-  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
-  canvas.addEventListener("wheel", (event) => {
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) listen(type, release);
+  listen("contextmenu", (event) => event.preventDefault());
+  listen("wheel", (event) => {
     event.preventDefault();
     const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
     const delta = THREE.MathUtils.clamp(event.deltaY * multiplier, -280, 280);
     zoom(delta * (event.ctrlKey ? .0005 : .0018), pivotAt(event.clientX, event.clientY));
   }, { passive: false });
 
-  canvas.addEventListener("keydown", (event) => {
+  listen("keydown", (event) => {
     const step = event.ctrlKey ? 8 : 32;
     if (event.key === "ArrowLeft") pan(step, 0);
     else if (event.key === "ArrowRight") pan(-step, 0);
@@ -297,11 +302,29 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   return {
     preset, follow, stopFollowing, focus,
     get camera() { return camera; },
+    visit(x, y) {
+      const [groundX, groundZ] = terrain.point([x, y]);
+      camera = perspective;
+      camera.up.copy(UP);
+      focus.set(groundX, terrain.surface(groundX, groundZ), groundZ);
+      offset.set(-.34, .83, .44).normalize().multiplyScalar(Math.min(35, terrain.sizeX * .54));
+      camera.position.copy(focus).add(offset);
+      camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + 1.15);
+      camera.lookAt(focus);
+      framingDirection = followPosition = null;
+      updateProjection();
+    },
     resize(aspect) {
       perspective.aspect = aspect;
       if (framingDirection) frameBounds(framingDirection);
       updateProjection();
     },
     groundPoint: (x, y) => hit(x, y)?.point,
+    dispose() {
+      listeners.abort();
+      if (touchUpdate) cancelAnimationFrame(touchUpdate);
+      for (const id of touches.keys()) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      if (drag && canvas.hasPointerCapture(drag.id)) canvas.releasePointerCapture(drag.id);
+    },
   };
 }

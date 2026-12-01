@@ -144,7 +144,7 @@ try {
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(paused));
   assert.equal(await tick(), paused + 1n, "Step must advance exactly one tick");
 
-  const rect = await page.locator("canvas").boundingBox();
+  const rect = await page.locator("#scene").boundingBox();
   const x = rect.x + rect.width * .51;
   const y = rect.y + rect.height * .58;
   const anchor = (await observe({ pointer: [x, y] })).groundPoint;
@@ -181,13 +181,26 @@ try {
   assert(Math.max(...spans) - Math.min(...spans) < .0001, "Isometric view lacks equal axis angles");
   await save("meadow-isometric.png");
   await showView("Perspective");
-  const ocean = (await observe({ pointer: [rect.x + rect.width * .24, rect.y + rect.height * .22] })).groundPoint;
-  assert(ocean && Math.abs(ocean[1] - .037) < .001, "The ocean is not a usable orbit pivot");
+  let foundWater = false;
+  for (const [x, y] of [[.24, .22], [.13, .33], [.9, .35], [.88, .64], [.6, .14]]) {
+    const water = (await observe({ pointer: [rect.x + rect.width * x, rect.y + rect.height * y] })).groundPoint;
+    if (water && Math.abs(water[1] - .037) < .001) {
+      foundWater = true;
+      break;
+    }
+  }
+  assert(foundWater, "The ocean is not a usable orbit pivot");
   console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
 
   const selected = await followVisibleCreature(rect);
   await page.getByRole("heading", { name: `Creature ${selected.selection}`, exact: true }).waitFor();
   assert.equal(await page.locator("#follow").getAttribute("aria-pressed"), "true");
+  await waitRead(() => document.querySelectorAll("#actuators .signal").length === 9);
+  await page.locator("#sensor-details summary").click();
+  await waitRead(() => document.querySelectorAll("#sensors .signal").length === 25);
+  await page.getByRole("button", { name: "Read brain activity" }).click();
+  await waitRead(() => Boolean(document.getElementById("brain-activity").textContent.trim()));
+  await page.locator("#sensor-details summary").click();
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
   const offline = await page.evaluate(async () => {
@@ -224,6 +237,76 @@ try {
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(offlinePaused));
   const offlineStep = await tick();
   assert.equal(offlineStep, offlinePaused + 1n, "Step must advance exactly one tick offline");
+
+  await page.locator("#scene").focus();
+  await page.keyboard.press("o");
+  await page.getByRole("tabpanel", { name: "Observatory" }).waitFor();
+  await waitRead((tick) => document.getElementById("observatory-source").dataset.tick === tick, String(offlineStep));
+  assert.equal(await page.locator("#obs-living").textContent(), await page.locator("#population").textContent());
+  assert.equal(await page.locator("#atlas-cells button").count(), 50);
+  assert.equal(await page.locator("#condition-cells button").count(), 64);
+  const atlasTotal = await page.locator("#atlas-cells button").evaluateAll((cells) =>
+    cells.reduce((sum, cell) => sum + Number(cell.textContent || 0), 0));
+  assert.equal(String(atlasTotal), await page.locator("#population").textContent(), "Atlas counts should account for the living census");
+  await page.getByRole("button", { name: "480 ticks" }).click();
+  await waitRead(() => document.getElementById("observatory-source").dataset.window === "480");
+  await page.locator("#trend-cursor").focus();
+  await page.keyboard.press("Home");
+  await page.getByRole("button", { name: "Latest", exact: true }).click();
+  for (const name of ["Forage", "Stress", "Movement"]) await page.getByRole("button", { name, exact: true }).click();
+  await page.getByRole("button", { name: "Crowding", exact: true }).click();
+  await page.locator("#atlas-cells button").nth(14).click();
+  await page.locator("#field").scrollIntoViewIfNeeded();
+  await save("workbench-observatory.png");
+  await page.getByRole("button", { name: "Visit region" }).click();
+  await page.getByRole("tabpanel", { name: "World" }).waitFor();
+  const visited = await observe();
+  assert.equal(visited.following, false);
+  assert(Math.abs(visited.focus[0] + visited.terrain[0] * .05) < .001);
+  assert(Math.abs(visited.focus[2] + visited.terrain[1] * .2) < .001);
+  await page.getByRole("tab", { name: "Observatory" }).click();
+  await page.locator("#condition-cells button:enabled").first().click();
+  await page.getByRole("tabpanel", { name: "World" }).waitFor();
+  assert.equal((await observe()).following, true, "The condition census did not follow its living example");
+  assert.equal(await tick(), offlineStep, "Observatory navigation changed scientific time");
+
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await waitRead(() => /Observed at tick/.test(document.getElementById("timeline-source").textContent));
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Save checkpoint" }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), `scriptbots-tick-${offlineStep}.sbcheckpoint`);
+  const saved = await download.path();
+  assert(saved, "Chromium did not write the checkpoint");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(offlineStep + 1n));
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Load checkpoint" }).click(),
+  ]);
+  await chooser.setFiles(saved);
+  await waitRead((tick) => document.getElementById("field-title").textContent === "Restored world"
+    && document.getElementById("field").dataset.tick === tick, String(offlineStep));
+  await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
+  await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
+  assert.equal(await tick(), offlineStep, "A refused checkpoint changed the live owner");
+  await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"
+    && document.getElementById("field").dataset.tick === "0");
+  await page.locator("#field").scrollIntoViewIfNeeded();
+  await save("workbench-lab.png");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await showView("Isometric");
+  assert((await observe()).terrain[0] < initial.terrain[0], "Scenario used the old scene dimensions");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Scenario", { exact: true }).selectOption("meadow");
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field-title").textContent === "Meadow");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
+
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0");
   assert.equal(await page.locator("#specimen").isVisible(), false);
@@ -239,7 +322,7 @@ try {
   await showView("Perspective");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
   await save("meadow-narrow.png");
-  const narrowRect = await page.locator("canvas").boundingBox();
+  const narrowRect = await page.locator("#scene").boundingBox();
   await followVisibleCreature(narrowRect);
   const narrowPanel = await page.locator("#specimen").boundingBox();
   assert(narrowPanel && narrowPanel.y >= narrowRect.y + narrowRect.height, "The mobile inspector covers the playing field");
@@ -259,6 +342,12 @@ try {
   await page.locator("#field").scrollIntoViewIfNeeded();
   await save("meadow-mobile-follow.png");
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
+  await page.getByRole("tab", { name: "Observatory", exact: true }).click();
+  await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "Narrow Observatory horizontally overflows");
+  await page.locator("#observatory-panel").scrollIntoViewIfNeeded();
+  await save("workbench-mobile-observatory.png");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
   const prefix = entry.slice(0, entry.lastIndexOf("/") + 1);
@@ -269,7 +358,7 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
-    draws: offlineEnd.nativeDrawCalls, screenshots, requests: [...requests] };
+    draws: offlineEnd.nativeDrawCalls, restoredTick: String(offlineStep), atlasTotal, screenshots, requests: [...requests] };
   console.log(JSON.stringify(result, null, 2));
   await writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
 } catch (error) {

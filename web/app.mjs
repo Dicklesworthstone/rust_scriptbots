@@ -1,8 +1,8 @@
 import * as THREE from "./assets/engine.mjs";
-import { meadow } from "./assets/meadow.mjs";
 import { buildTerrain } from "./lib/terrain.mjs";
 import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
+import { workbench } from "./lib/workbench.mjs";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scene");
@@ -18,14 +18,17 @@ const controls = [run, byId("step"), speed, byId("reset"), ...viewButtons.map(by
 const scene = new THREE.Scene();
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
+const requests = new Map();
 
 let worker;
 let renderer;
 let terrain;
 let creatures;
 let cameraControls;
+let worldGroup;
 let latest;
 let pending;
+let nextRequest = 0;
 let selection = null;
 let following = false;
 let ready = false;
@@ -34,6 +37,8 @@ let dirty = true;
 let animate = false;
 let layout = false;
 let compiling = false;
+let compileNeeded = false;
+let worldVisible = true;
 let cssWidth = 0;
 let cssHeight = 0;
 let pixelRatio = 0;
@@ -50,12 +55,29 @@ function fail(error) {
   if (failed) return;
   failed = true;
   worker?.terminate();
+  for (const { reject } of requests.values()) reject(error);
+  requests.clear();
+  desk.show("world");
+  desk.enable(false);
   controls.forEach((control) => { control.disabled = true; });
   setStatus("Field unavailable", "error");
   byId("scene-title").textContent = "Meadow couldn’t start";
   byId("scene-detail").textContent = error.message || String(error);
   message.hidden = false;
   console.error(error);
+}
+
+function request(action, params, transfer = [], worldId = latest?.world.id) {
+  if (failed || !ready) return Promise.reject(new Error("The simulation is not available."));
+  return new Promise((resolve, reject) => {
+    const id = ++nextRequest;
+    requests.set(id, { resolve, reject });
+    try { worker.postMessage({ type: "request", id, action, worldId, ...params }, transfer); }
+    catch (error) {
+      requests.delete(id);
+      reject(error);
+    }
+  });
 }
 
 function configureScene() {
@@ -93,8 +115,12 @@ function resized() {
   dirty = true;
 }
 
-function reportChanges({ identity, snapshot, playback }) {
+function reportChanges({ identity, snapshot, playback, world }) {
   field.dataset.tick = identity.tick;
+  field.dataset.world = world.id;
+  byId("field-title").textContent = world.label;
+  byId("seed-label").hidden = world.seed == null;
+  byId("seed").textContent = world.seed ?? "";
   byId("tick").textContent = tickFormat.format(BigInt(identity.tick));
   byId("population").textContent = tickFormat.format(snapshot.agents.length);
   byId("births").textContent = tickFormat.format(snapshot.summary.births);
@@ -105,6 +131,7 @@ function reportChanges({ identity, snapshot, playback }) {
 
 function showCreature(agent) {
   specimen.hidden = !agent;
+  byId("specimen-empty").hidden = Boolean(agent);
   if (!agent) return;
   byId("creature-title").textContent = `Creature ${agent.uid}`;
   const diet = agent.herbivoreTendency;
@@ -125,9 +152,11 @@ function fillMeter(id, value) {
 
 function select(uid) {
   cameraControls.stopFollowing();
-  selection = uid;
-  following = uid !== null;
-  showCreature(latest.snapshot.agents.find((agent) => agent.uid === uid));
+  const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
+  selection = agent?.uid ?? null;
+  following = Boolean(agent);
+  showCreature(agent);
+  desk.select(selection);
   dirty = layout = true;
 }
 
@@ -144,27 +173,34 @@ function stopFollowing() {
 }
 
 function accept(frame, now) {
-  const sameSession = latest?.identity.sessionId === frame.identity.sessionId;
-  if (latest && !sameSession) select(null);
+  const sameWorld = latest?.world.id === frame.world.id;
+  if (latest && !sameWorld) select(null);
+  if (frame.terrain) mountWorld(frame);
   latest = frame;
-  const rebuild = creatures.setAgents(frame.snapshot.agents, now, sameSession && ready && !frame.playback.paused);
-  const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
-  if (selection !== null && !selected) select(null);
-  showCreature(selected);
+  if (selection !== null) {
+    const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
+    if (selected) showCreature(selected);
+    else select(null);
+  }
+  if (worldVisible) applyCreatures(now, sameWorld && ready && !frame.playback.paused);
   reportChanges(frame);
+  desk.frame(frame);
+}
+
+function applyCreatures(now, interpolate) {
+  compileNeeded = creatures.setAgents(latest.snapshot.agents, now, interpolate) || compileNeeded;
   layout = dirty = true;
-  return rebuild;
 }
 
 async function animateScene(now = performance.now()) {
   if (failed || compiling) return;
   try {
-    let rebuild = false;
     if (pending) {
-      rebuild = accept(pending, now);
+      accept(pending, now);
       pending = null;
       worker.postMessage({ type: "ack" });
     }
+    if (!worldVisible) return;
     if (layout || animate) {
       animate = creatures.layout(now, selection);
       layout = false;
@@ -172,12 +208,13 @@ async function animateScene(now = performance.now()) {
       if (pose) cameraControls.follow(pose.x, pose.y, pose.z);
       dirty = true;
     }
-    if (rebuild) {
+    if (compileNeeded) {
+      compileNeeded = false;
       compiling = true;
       try { await renderer.compileAsync(scene, cameraControls.camera); }
       finally { compiling = false; }
     }
-    if (dirty) {
+    if (dirty && worldVisible) {
       dirty = false;
       const camera = cameraControls.camera;
       scene.fog.density = camera.isOrthographicCamera ? .0012 : .0038;
@@ -189,10 +226,34 @@ async function animateScene(now = performance.now()) {
   }
 }
 
-async function start(frame) {
-  if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
-  terrain = buildTerrain(scene, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(scene, terrain);
+function disposeWorld(group) {
+  const materials = new Set();
+  const geometries = new Set();
+  const textures = new Set();
+  group.traverse((object) => {
+    if (!object.isMesh) return;
+    if (object.isInstancedMesh) object.dispose();
+    geometries.add(object.geometry);
+    const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of meshMaterials) {
+      materials.add(material);
+      if (material.map) textures.add(material.map);
+    }
+  });
+  for (const resource of [...geometries, ...materials, ...textures]) resource.dispose();
+}
+
+function mountWorld(frame) {
+  const group = new THREE.Group();
+  terrain = buildTerrain(group, frame.terrain, frame.snapshot.world);
+  creatures = creatureLayer(group, terrain);
+  cameraControls?.dispose();
+  if (worldGroup) {
+    scene.remove(worldGroup);
+    disposeWorld(worldGroup);
+  }
+  worldGroup = group;
+  scene.add(worldGroup);
   cameraControls = meadowCamera(canvas, terrain, {
     pick(ray, pointer, width, height, camera) {
       select(creatures.pick(ray, pointer, width, height, camera));
@@ -205,11 +266,20 @@ async function start(frame) {
       dirty = true;
     },
   });
+  cssWidth = 0;
   resized();
   cameraControls.preset("perspective");
+  clearPreset();
+  byId("perspective").setAttribute("aria-pressed", "true");
+  compileNeeded = true;
+}
+
+async function start(frame) {
+  if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   accept(frame, performance.now());
   creatures.layout(performance.now(), null);
   layout = false;
+  compileNeeded = false;
   await renderer.compileAsync(scene, cameraControls.camera);
   renderer.render(scene, cameraControls.camera);
   await renderer.waitForGPU();
@@ -219,6 +289,7 @@ async function start(frame) {
   field.dataset.renderer = renderer.info.f3d.route;
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
+  desk.enable(true);
   worker.postMessage({ type: "ack" });
   worker.postMessage({ type: "speed", value: Number(speed.value) });
   await renderer.setAnimationLoop(animateScene);
@@ -256,7 +327,6 @@ function bindControls() {
 }
 
 async function boot() {
-  byId("seed").textContent = meadow.seed;
   if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
@@ -268,12 +338,45 @@ async function boot() {
   worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
   worker.addEventListener("message", ({ data }) => {
     if (data.type === "error") fail(new Error(data.message));
+    if (data.type === "reply") {
+      const entry = requests.get(data.id);
+      requests.delete(data.id);
+      if (data.error) entry?.reject(new Error(data.error));
+      else entry?.resolve(data);
+    }
     if (data.type !== "frame" || failed) return;
     if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
     else pending = data;
   });
   await rendererReady;
 }
+
+const desk = workbench({
+  request,
+  changeView(view) {
+    worldVisible = view === "world";
+    if (worldVisible && ready && !failed) {
+      resized();
+      applyCreatures(performance.now(), false);
+    }
+  },
+  follow(uid) {
+    if (!latest?.snapshot.agents.some((agent) => agent.uid === uid)) {
+      byId("observatory-source").textContent = "Creature " + uid + " is no longer in the living population.";
+      return;
+    }
+    desk.show("world", true);
+    select(uid);
+    clearPreset();
+  },
+  visit(x, y) {
+    desk.show("world", true);
+    select(null);
+    cameraControls.visit(x, y);
+    clearPreset();
+    viewRevision++;
+  },
+});
 
 // Read-only view of the last actual render, used by the browser smoke test.
 export function observeMeadow(probe) {

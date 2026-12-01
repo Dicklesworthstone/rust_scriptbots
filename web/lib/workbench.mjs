@@ -1,0 +1,376 @@
+import { observatory } from "./observatory.mjs";
+import { validateBrainInspection, validateInspection } from "./inspector.js";
+import { NarrativeController } from "./narrative.js";
+
+const byId = (id) => document.getElementById(id);
+const count = new Intl.NumberFormat();
+const number = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const title = (value) => value.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase());
+const message = (error) => error?.message || String(error);
+
+function signalRows(root, signals) {
+  if (root.children.length !== signals.length) root.replaceChildren();
+  signals.forEach(({ name, value }, index) => {
+    let row = root.children[index];
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "signal";
+      const meter = document.createElement("meter");
+      meter.max = 1;
+      row.append(document.createElement("span"), meter, document.createElement("output"));
+      root.append(row);
+    }
+    const label = title(name);
+    const [text, meter, valueLabel] = row.children;
+    text.textContent = label;
+    meter.setAttribute("aria-label", label + " magnitude");
+    meter.value = Math.min(1, Math.abs(value));
+    valueLabel.textContent = number.format(value);
+  });
+}
+
+function inheritedRows(inherited) {
+  const root = byId("inherited-traits");
+  const modifiers = inherited.traitModifiers;
+  const rows = [
+    ["Parents", inherited.lineage.filter(Boolean).join(", ") || "Founder"],
+    ["Net food balance", number.format(inherited.foodBalanceTotal)],
+    ["Reproductive progress", number.format(inherited.reproductionCounter)],
+    ["Temperature preference", number.format(inherited.temperaturePreference)],
+    ["Clock divisors", inherited.clockScales.map((value) => number.format(value)).join(" / ")],
+    ["Sound output", number.format(inherited.soundOutput)],
+    ["Sharing intent", number.format(inherited.giveIntent)],
+    ["Mutation rates", [inherited.mutationRates.primary, inherited.mutationRates.secondary]
+      .map((value) => value.toPrecision(3)).join(" / ")],
+    ...Object.entries(modifiers).map(([trait, value]) => [title(trait), number.format(value)]),
+  ];
+  if (!root.children.length) {
+    for (const [label] of rows) {
+      const row = document.createElement("div");
+      const term = document.createElement("dt");
+      term.textContent = label;
+      row.append(term, document.createElement("dd"));
+      root.append(row);
+    }
+  }
+  rows.forEach(([, value], index) => { root.children[index].lastChild.textContent = value; });
+}
+
+function showBrain(data) {
+  const root = byId("brain-activity");
+  root.replaceChildren();
+  const description = document.createElement("p");
+  root.append(description);
+  if (data.status !== "ready") {
+    description.textContent = title(data.reason) + ".";
+    return;
+  }
+  description.textContent = "Tick " + count.format(BigInt(data.source.tick)) + " · " + title(data.activitySource);
+  for (const layer of data.activations.layers) {
+    if (!layer.values.length) continue;
+    const label = document.createElement("h5");
+    const band = document.createElement("div");
+    const values = layer.values;
+    const visible = Math.min(36, values.length);
+    label.textContent = layer.name + " · " + (visible < values.length ? visible + " sampled of " : "")
+      + values.length + " values";
+    band.className = "activations";
+    band.setAttribute("role", "img");
+    band.setAttribute("aria-label", label.textContent);
+    for (let index = 0; index < visible; index++) {
+      const value = values[Math.floor(index * values.length / visible)];
+      const cell = document.createElement("span");
+      cell.style.setProperty("--signal", value < 0 ? "#f09b90" : "#7ce4a0");
+      cell.style.setProperty("--level", Math.min(100, Math.abs(value) * 100) + "%");
+      cell.title = number.format(value);
+      band.append(cell);
+    }
+    root.append(label, band);
+  }
+}
+
+function download(bytes, name) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function workbench({ request, changeView, follow, visit }) {
+  const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
+  const windows = [...document.querySelectorAll("button[data-window]")];
+  const details = byId("sensor-details");
+  const start = byId("start-scenario");
+  const save = byId("save-checkpoint");
+  const load = byId("load-checkpoint");
+  const file = byId("checkpoint-file");
+  const scenario = byId("scenario");
+  const format = byId("checkpoint-format");
+  const receipt = byId("lab-receipt");
+  const brainButton = byId("read-brain");
+  const timelineList = byId("timeline");
+  const timelineRefresh = byId("timeline-refresh");
+  const dashboard = observatory({ follow, visit });
+  let active = "world";
+  let enabled = false;
+  let busy = false;
+  let latest;
+  let selected = null;
+  let inspected;
+  let windowSize = 120;
+  let pending = false;
+  let sampled = "";
+  let nextRead = 0;
+  let timelineDisplay = "";
+
+  const timeline = new NarrativeController({
+    read: async (after, session) => (await request("timeline", { after, session })).value,
+    onChange: renderTimeline,
+  });
+
+  function renderTimeline(controller) {
+    const page = controller.pageIdentity;
+    const note = controller.error ? "History unavailable. " + controller.error
+      : page ? "Observed at tick " + count.format(BigInt(page.tick)) + " · "
+        + (controller.rows.length ? controller.rows.length + " recent events" : "No events observed yet")
+        + (controller.hasMore ? " · More retained events available" : "")
+        + (controller.missingEvents > 0n ? " · " + count.format(controller.missingEvents) + " missing from retention" : "")
+      : "Reading retained events…";
+    byId("timeline-source").textContent = note;
+    timelineRefresh.disabled = !enabled || !controller.frameIdentity || Boolean(controller.pending);
+    const key = [controller.token, controller.rows.at(-1)?.sequence].join("/");
+    if (key === timelineDisplay) return;
+    timelineDisplay = key;
+    timelineList.replaceChildren();
+    for (const event of controller.rows.toReversed()) {
+      const item = document.createElement("li");
+      const when = document.createElement("time");
+      when.textContent = count.format(BigInt(event.record.tick));
+      when.title = "Tick " + when.textContent;
+      const text = document.createElement("span");
+      text.textContent = event.record.humanText;
+      item.append(when, text);
+      timelineList.append(item);
+    }
+  }
+
+  function clearInspection() {
+    inspected = null;
+    delete byId("specimen-sample").dataset.tick;
+    byId("specimen-sample").textContent = "Reading…";
+    byId("brain-model").textContent = "";
+    for (const id of ["actuators", "sensors", "inherited-traits", "brain-activity"]) byId(id).replaceChildren();
+  }
+
+  function inspectionRequest(frame, uid) {
+    return { uid, sessionId: frame.identity.sessionId, epoch: frame.snapshot.epoch, identity: frame.identity };
+  }
+
+  function showInspection(detail) {
+    inspected = detail;
+    if (!detail) {
+      byId("specimen-sample").textContent = "Creature unavailable";
+      return;
+    }
+    const sample = byId("specimen-sample");
+    sample.textContent = "Tick " + count.format(BigInt(detail.source.tick));
+    sample.dataset.tick = detail.source.tick;
+    byId("brain-model").textContent = detail.brain;
+    signalRows(byId("actuators"), detail.outputs);
+    if (details.open) showSensors();
+  }
+
+  function showSensors() {
+    if (!inspected) return;
+    signalRows(byId("sensors"), inspected.sensors);
+    inheritedRows(inspected);
+  }
+
+  function observation() {
+    if (!enabled || !latest || document.hidden) return null;
+    if (active === "observatory") return { action: "observatory", params: { window: windowSize }, scope: active + "/" + latest.world.id + "/" + windowSize };
+    if (active === "world" && selected) return { action: "inspect", params: { uid: selected }, scope: active + "/" + latest.world.id + "/" + selected };
+    return null;
+  }
+
+  async function refresh(force = false) {
+    const read = observation();
+    if (!read || pending) return;
+    const frame = latest;
+    const key = read.scope + "/" + frame.identity.publicationRevision;
+    if (sampled === key || (!force && performance.now() < nextRead)) return;
+    sampled = key;
+    nextRead = performance.now() + (read.action === "observatory" ? 450 : 250);
+    pending = true;
+    try {
+      const { value, worldId } = await request(read.action, read.params);
+      if (worldId !== frame.world.id || observation()?.scope !== read.scope) return;
+      if (read.action === "observatory") {
+        dashboard.render(value);
+        byId("observatory-source").dataset.tick = String(value.tick);
+        byId("observatory-source").dataset.window = String(read.params.window);
+      } else {
+        showInspection(validateInspection(value, inspectionRequest(frame, read.params.uid)));
+      }
+    } catch (error) {
+      if (observation()?.scope !== read.scope) return;
+      byId(read.action === "observatory" ? "observatory-source" : "specimen-sample").textContent = "Read failed. " + message(error);
+    } finally {
+      pending = false;
+      if (observation()?.scope !== read.scope) void refresh(true);
+    }
+  }
+
+  function indicate(text, tone = "success") {
+    receipt.textContent = text;
+    receipt.dataset.tone = tone;
+    receipt.hidden = !text;
+  }
+
+  function updateLab() {
+    start.disabled = load.disabled = busy || !enabled;
+    save.disabled = busy || !enabled || !latest?.playback.paused;
+    scenario.disabled = format.disabled = busy;
+    byId("checkpoint-hint").textContent = latest?.playback.paused
+      ? "Files are stored on your device." : "Pause the world to save its current tick.";
+  }
+
+  async function labAction(action) {
+    if (busy || !enabled) return;
+    busy = true;
+    updateLab();
+    indicate("");
+    try { await action(); }
+    catch (error) { indicate(message(error), "error"); }
+    finally {
+      busy = false;
+      updateLab();
+    }
+  }
+
+  function show(view, focusTab = false) {
+    if (!enabled || view === active) return;
+    active = view;
+    for (const tab of tabs) {
+      const current = tab.dataset.view === active;
+      tab.setAttribute("aria-selected", String(current));
+      tab.tabIndex = current ? 0 : -1;
+      byId(tab.getAttribute("aria-controls")).hidden = !current;
+      if (current && focusTab) tab.focus({ preventScroll: true });
+    }
+    changeView(view);
+    if (view === "lab" && latest) {
+      timeline.setEnabled(!document.hidden);
+      timeline.observe(latest, latest.world.id);
+    } else timeline.setEnabled(false);
+    void refresh(true);
+  }
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => show(tab.dataset.view));
+    tab.addEventListener("keydown", (event) => {
+      const current = tabs.indexOf(tab);
+      const next = { ArrowLeft: (current + tabs.length - 1) % tabs.length, ArrowRight: (current + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      show(tabs[next].dataset.view, true);
+    });
+  }
+  byId("field").addEventListener("keydown", (event) => {
+    if (!enabled || event.repeat || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey
+      || event.target.closest("input, select, textarea, button, a, summary")) return;
+    switch (event.key.toLowerCase()) {
+      case " ": byId("run").click(); break;
+      case "o": show(active === "observatory" ? "world" : "observatory", true); break;
+      case "l": show(active === "lab" ? "world" : "lab", true); break;
+      case "f": if (selected && active === "world") byId("follow").click(); break;
+      default: return;
+    }
+    event.preventDefault();
+  });
+  for (const button of windows) button.addEventListener("click", () => {
+    windowSize = Number(button.dataset.window);
+    windows.forEach((item) => item.setAttribute("aria-pressed", String(button === item)));
+    void refresh(true);
+  });
+  document.addEventListener("visibilitychange", () => {
+    timeline.setEnabled(enabled && active === "lab" && !document.hidden);
+    if (active === "lab" && latest && !document.hidden) timeline.observe(latest, latest.world.id);
+    void refresh(true);
+  });
+  details.addEventListener("toggle", () => { if (details.open) showSensors(); });
+  brainButton.addEventListener("click", async () => {
+    if (!selected || !latest) return;
+    const uid = selected;
+    const frame = latest;
+    brainButton.disabled = true;
+    try {
+      const { value, worldId } = await request("brain", { uid });
+      if (worldId === latest.world.id && uid === selected) showBrain(validateBrainInspection(value, inspectionRequest(frame, uid)));
+    } catch (error) {
+      if (frame.world.id === latest.world.id && uid === selected) byId("brain-activity").textContent = message(error);
+    } finally { brainButton.disabled = false; }
+  });
+  scenario.addEventListener("change", () => {
+    byId("scenario-description").textContent = scenario.value === "meadow"
+      ? "An open world with replenishing food and a growing population."
+      : "A closed world. Creatures earn reproductive progress through food and pay for each offspring.";
+  });
+  start.addEventListener("click", () => void labAction(async () => {
+    const label = scenario.selectedOptions[0].textContent;
+    await request("scenario", { scenario: scenario.value });
+    indicate(label + " opened at tick zero. Press Run when you are ready.");
+  }));
+  save.addEventListener("click", () => void labAction(async () => {
+    const scientific = format.value === "science";
+    const { value } = await request("save", { scientific });
+    download(value.bytes, (scientific ? "scriptbots-scientific-tick-" : "scriptbots-tick-")
+      + value.tick + (scientific ? ".sbworld" : ".sbcheckpoint"));
+    indicate("Checkpoint saved at tick " + count.format(BigInt(value.tick)) + ".");
+  }));
+  load.addEventListener("click", () => file.click());
+  file.addEventListener("change", () => {
+    const choice = file.files[0];
+    file.value = "";
+    if (!choice) return;
+    void labAction(async () => {
+      const scientific = format.value === "science";
+      const worldId = latest.world.id;
+      const { value: limit } = await request("checkpointLimit", { scientific });
+      if (!choice.size || choice.size > limit) throw new Error("Choose a checkpoint between 1 and " + count.format(limit) + " bytes.");
+      const bytes = await choice.arrayBuffer();
+      const { value } = await request("restore", { scientific, bytes }, [bytes], worldId);
+      indicate("Checkpoint opened at tick " + count.format(BigInt(value.tick)) + ".");
+    });
+  });
+  timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
+
+  return {
+    enable(value) {
+      enabled = value;
+      for (const tab of tabs) tab.disabled = !value;
+      if (!value) timeline.setEnabled(false);
+      updateLab();
+    },
+    show,
+    frame(frame) {
+      if (latest && latest.world.id !== frame.world.id) {
+        sampled = "";
+        dashboard.clear();
+        timeline.reset();
+      }
+      latest = frame;
+      if (active === "lab") timeline.observe(frame, frame.world.id);
+      updateLab();
+      void refresh();
+    },
+    select(uid) {
+      if (uid === selected) return;
+      selected = uid;
+      clearInspection();
+      void refresh(true);
+    },
+  };
+}
