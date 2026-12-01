@@ -40,15 +40,16 @@ export * from "./three/package/build/three.webgpu.js";
 export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer.mjs";
 ENGINE
 
-mkdir -p "$output/assets/wasm" "$output/lib" "$output/licenses"
-cp web/index.html web/404.html web/style.css web/app.mjs web/simulation.worker.mjs web/_headers "$output/"
-cp web/lib/*.mjs "$output/lib/"
-cp web/licenses/index.html "$output/licenses/"
+release="$output/releases/$site_revision"
+mkdir -p "$release/assets/wasm" "$release/lib" "$output/licenses"
+cp web/style.css web/app.mjs web/simulation.worker.mjs "$release/"
+cp web/lib/*.mjs "$release/lib/"
+cp web/_headers "$output/"
 cp LICENSE "$output/licenses/scriptbots.txt"
 cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
-cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$output/assets/wasm/"
-bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$output/assets/engine.mjs"
+cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
+bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
 python3 - "$output" "$site_revision" "$wasm_revision" "$franken_revision" "$three_revision" <<'PY'
 import hashlib
 import json
@@ -58,9 +59,25 @@ import sys
 import tomllib
 
 out = pathlib.Path(sys.argv[1])
+prefix = f"/releases/{sys.argv[2]}/"
+release = out / prefix.strip("/")
+# Keep every dependency in the same release namespace. During a rollout a
+# cached document must never resolve to another build's Wasm or worker.
+for page, links in {
+    "index.html": {"./style.css": "style.css", "./app.mjs": "app.mjs"},
+    "404.html": {"/style.css": "style.css"},
+    "licenses/index.html": {"../style.css": "style.css"},
+}.items():
+    html = (pathlib.Path("web") / page).read_text()
+    for old, new in links.items():
+        source = f'"{old}"'
+        if html.count(source) != 1:
+            raise ValueError(f"{page} must reference {old} exactly once")
+        html = html.replace(source, f'"{prefix}{new}"')
+    (out / page).write_text(html)
 scenario = tomllib.loads(pathlib.Path("scenarios/meadow.scenario.toml").read_text())
 meadow = {"seed": scenario["seeds"][0], "config": scenario["config"]}
-(out / "assets/meadow.mjs").write_text("export const meadow = " + json.dumps(meadow, separators=(",", ":")) + ";\n")
+(release / "assets/meadow.mjs").write_text("export const meadow = " + json.dumps(meadow, separators=(",", ":")) + ";\n")
 paths = sorted(path for path in out.rglob("*") if path.is_file())
 manifest = dict(zip(("site", "wasm", "frankenThreeD", "three"), sys.argv[2:], strict=True))
 manifest["sourceTreeClean"] = not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]).strip()

@@ -51,6 +51,7 @@ const requests = new Set();
 const screenshots = [];
 let browser;
 let page;
+let entry;
 
 async function waitRead(predicate, argument) {
   const handle = await page.waitForFunction(predicate, argument, { timeout: 15_000 });
@@ -58,16 +59,16 @@ async function waitRead(predicate, argument) {
 }
 
 function observe(probe) {
-  return page.evaluate(async (input) => (await import("/app.mjs")).observeMeadow(input), probe);
+  return page.evaluate(async ({ entry, probe }) => (await import(entry)).observeMeadow(probe), { entry, probe });
 }
 
 async function showView(name) {
   const before = (await observe()).submittedViewRevision;
   await page.getByRole("button", { name, exact: true }).click();
-  await waitRead(async (revision) => {
-    const { observeMeadow } = await import("/app.mjs");
+  await waitRead(async ({ entry, revision }) => {
+    const { observeMeadow } = await import(entry);
     return observeMeadow()?.submittedViewRevision > revision;
-  }, before);
+  }, { entry, revision: before });
   return observe();
 }
 
@@ -75,7 +76,7 @@ async function tick() { return BigInt(await page.locator("#field").getAttribute(
 
 async function save(name) {
   if (name !== "failure.png") {
-    await page.evaluate(async () => (await import("/app.mjs")).waitForMeadowPaint());
+    await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
   }
   await page.screenshot({ path: resolve(output, name) });
   screenshots.push(name);
@@ -117,6 +118,8 @@ try {
   context.on("request", (request) => requests.add(request.url()));
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
+  entry = await page.locator("script[type=module][src]").getAttribute("src");
+  assert.match(entry, /^\/releases\/[a-f0-9]{40}\/app\.mjs$/);
   await waitRead(() => {
     const field = document.getElementById("field");
     const status = document.getElementById("status");
@@ -226,11 +229,11 @@ try {
   assert.equal(await page.locator("#specimen").isVisible(), false);
   const wideMap = await showView("Overhead");
   await page.setViewportSize({ width: 390, height: 844 });
-  await waitRead(async (range) => {
-    const { observeMeadow } = await import("/app.mjs");
+  await waitRead(async ({ entry, range }) => {
+    const { observeMeadow } = await import(entry);
     const state = observeMeadow();
     return state?.range > range * 1.2 && state.visible.length === Number(document.getElementById("population").textContent);
-  }, wideMap.range);
+  }, { entry, range: wideMap.range });
   const touch = await context.newCDPSession(page);
   await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
   await showView("Perspective");
@@ -258,9 +261,13 @@ try {
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
+  const prefix = entry.slice(0, entry.lastIndexOf("/") + 1);
+  const runtimePaths = [...requests].map((request) => new URL(request).pathname).filter((path) => /\.(css|m?js|wasm)$/.test(path));
+  assert(runtimePaths.includes(prefix + "assets/wasm/scriptbots_web_bg.wasm"), "Chromium did not fetch the namespaced Wasm");
+  assert(runtimePaths.every((path) => path.startsWith(prefix)), "Chromium loaded runtime assets from different release paths");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
-  const result = { browser: browser.version(), url, offline: true, renderer: initial.route,
+  const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, screenshots, requests: [...requests] };
   console.log(JSON.stringify(result, null, 2));
