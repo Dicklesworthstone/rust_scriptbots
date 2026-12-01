@@ -11,7 +11,10 @@ fn entry_path(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
-    Ok(parent.unwrap_or(Path::new(".")).canonicalize()?.join(name))
+    Ok(parent
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?
+        .join(name))
 }
 
 fn database_entries(path: &Path, protected: &mut Vec<PathBuf>) {
@@ -106,7 +109,7 @@ fn regular_entry_exists(path: &Path) -> io::Result<bool> {
 
 /// Stage every report before replacing any output. A failing verification still
 /// publishes its complete verdict; a refused destination leaves prior bytes intact.
-pub(super) fn publish(
+pub fn publish(
     outputs: &[(&Path, &[u8])],
     databases: &[PathBuf],
     spec: Option<&Path>,

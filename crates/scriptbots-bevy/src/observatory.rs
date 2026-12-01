@@ -421,164 +421,6 @@ fn reserve_dock_space(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_observatory_and_follow_as_distinct_shortcuts() {
-        assert_eq!(
-            route_o_shortcut(ModifiersState::empty()),
-            OShortcut::Observatory
-        );
-        assert_eq!(
-            route_o_shortcut(ModifiersState::CONTROL),
-            OShortcut::FollowOldest
-        );
-        assert_eq!(route_o_shortcut(ModifiersState::SUPER), OShortcut::Ignore);
-
-        let mut keys = ButtonInput::default();
-        keys.press(KeyCode::KeyO);
-        let input = OShortcutInput {
-            modifiers: ModifiersState::empty(),
-            pressed: Some(OShortcut::FollowOldest),
-        };
-        // The physical key state may have no held modifier by the time Update runs.
-        assert_eq!(
-            o_shortcut(&keys, Some(&input)),
-            Some(OShortcut::FollowOldest)
-        );
-        assert_eq!(o_shortcut(&keys, None), Some(OShortcut::Observatory));
-    }
-
-    #[test]
-    fn equal_chart_projection_keeps_layout_clean_and_changed_sample_updates_it() {
-        use scriptbots_core::{ScriptBotsConfig, WorldState};
-        use scriptbots_runtime::{HostCore, HostCoreOptions, HostSessionId};
-        use std::sync::mpsc::sync_channel;
-
-        let world = WorldState::new(ScriptBotsConfig {
-            rng_seed: Some(3),
-            ..default()
-        })
-        .unwrap();
-        let host =
-            HostCore::new(HostSessionId::new(81), world, HostCoreOptions::default()).unwrap();
-        let hub = host.snapshot_hub();
-        let (submit, _jobs) = sync_channel(1);
-        let (result, results) = sync_channel(1);
-        let mut app = App::new();
-        app.insert_resource(Time::<Real>::default())
-            .insert_non_send_resource(ProjectionWorker {
-                submit,
-                results,
-                busy: false,
-                disconnected: false,
-            })
-            .insert_resource(PanelState {
-                hub: hub.clone(),
-                cohorts: cohorts::Dashboard::default(),
-                condition: condition::Dashboard::default(),
-                ecology: ecology::Dashboard::default(),
-                watch: None,
-                watch_notice: "",
-                signal: WatchSignal::Health,
-                open: true,
-                closed_this_frame: false,
-                window: 60,
-                sampled: None,
-                refresh_after: 1.0,
-                requested_open: None,
-                mode: PanelMode::History,
-            })
-            .add_systems(Update, refresh);
-        let diet = app
-            .world_mut()
-            .spawn((
-                Bar {
-                    series: Series::Diet,
-                    index: 0,
-                },
-                Node::default(),
-            ))
-            .id();
-        let cell = app
-            .world_mut()
-            .spawn((DensityCell(0), BackgroundColor(Color::BLACK)))
-            .id();
-        let spatial_range = app
-            .world_mut()
-            .spawn((
-                Bar {
-                    series: Series::SpatialRange,
-                    index: 0,
-                },
-                Node::default(),
-            ))
-            .id();
-        let deliver = |count| {
-            let mut data = telemetry::Observatory::read(&hub.latest(), 60);
-            data.population = 2;
-            data.diets = [count, 2 - count, 0];
-            data.density.fill(0);
-            data.density[0] = count;
-            data.analysis.spatial_diet = None;
-            result
-                .send(Projection {
-                    window: 60,
-                    lineages: false,
-                    data,
-                })
-                .unwrap();
-        };
-        let stamps = |world: &World| {
-            (
-                world.entity(diet).get_ref::<Node>().unwrap().last_changed(),
-                world
-                    .entity(cell)
-                    .get_ref::<BackgroundColor>()
-                    .unwrap()
-                    .last_changed(),
-                world
-                    .entity(spatial_range)
-                    .get_ref::<Node>()
-                    .unwrap()
-                    .last_changed(),
-            )
-        };
-
-        deliver(1);
-        app.update();
-        let drawn = stamps(app.world());
-        assert_eq!(
-            app.world().get::<Node>(diet).unwrap().width,
-            Val::Percent(50.0)
-        );
-        assert_eq!(
-            app.world().get::<Node>(spatial_range).unwrap().display,
-            Display::None
-        );
-        deliver(1);
-        app.update();
-        assert_eq!(stamps(app.world()), drawn);
-
-        deliver(0);
-        app.update();
-        let changed = stamps(app.world());
-        assert_ne!(changed.0, drawn.0);
-        assert_ne!(changed.1, drawn.1);
-        assert_eq!(changed.2, drawn.2);
-        assert_eq!(
-            app.world().get::<Node>(diet).unwrap().width,
-            Val::Percent(0.0)
-        );
-        assert_eq!(
-            *app.world().get::<BackgroundColor>(cell).unwrap(),
-            BackgroundColor(Color::srgb(0.094, 0.148, 0.170))
-        );
-    }
-}
-
 pub(super) fn world_input_allowed(state: Option<Res<PanelState>>) -> bool {
     state.is_none_or(|state| !state.open && !state.closed_this_frame)
 }
@@ -1059,10 +901,14 @@ type AnalysisPages<'w, 's> = Query<
         &'static ComputedNode,
     ),
 >;
+type AnalysisViewport<'w, 's> = (
+    Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    Option<Res<'w, UiScale>>,
+);
 
 fn layout_pages(
     state: Res<PanelState>,
-    (windows, scale): (Query<&Window, With<PrimaryWindow>>, Option<Res<UiScale>>),
+    (windows, scale): AnalysisViewport<'_, '_>,
     mut columns: Query<(&Children, &mut Node), (With<AnalysisColumns>, Without<Page>)>,
     mut cards: Query<&mut Node, (Without<AnalysisColumns>, Without<Page>)>,
     mut pages: AnalysisPages<'_, '_>,
@@ -1885,5 +1731,163 @@ fn readout_text(
             })
             .collect::<Vec<_>>()
             .join("\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_observatory_and_follow_as_distinct_shortcuts() {
+        assert_eq!(
+            route_o_shortcut(ModifiersState::empty()),
+            OShortcut::Observatory
+        );
+        assert_eq!(
+            route_o_shortcut(ModifiersState::CONTROL),
+            OShortcut::FollowOldest
+        );
+        assert_eq!(route_o_shortcut(ModifiersState::SUPER), OShortcut::Ignore);
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyO);
+        let input = OShortcutInput {
+            modifiers: ModifiersState::empty(),
+            pressed: Some(OShortcut::FollowOldest),
+        };
+        // The physical key state may have no held modifier by the time Update runs.
+        assert_eq!(
+            o_shortcut(&keys, Some(&input)),
+            Some(OShortcut::FollowOldest)
+        );
+        assert_eq!(o_shortcut(&keys, None), Some(OShortcut::Observatory));
+    }
+
+    #[test]
+    fn equal_chart_projection_keeps_layout_clean_and_changed_sample_updates_it() {
+        use scriptbots_core::{ScriptBotsConfig, WorldState};
+        use scriptbots_runtime::{HostCore, HostCoreOptions, HostSessionId};
+        use std::sync::mpsc::sync_channel;
+
+        let world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(3),
+            ..default()
+        })
+        .unwrap();
+        let host =
+            HostCore::new(HostSessionId::new(81), world, HostCoreOptions::default()).unwrap();
+        let hub = host.snapshot_hub();
+        let (submit, _jobs) = sync_channel(1);
+        let (result, results) = sync_channel(1);
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_non_send_resource(ProjectionWorker {
+                submit,
+                results,
+                busy: false,
+                disconnected: false,
+            })
+            .insert_resource(PanelState {
+                hub: hub.clone(),
+                cohorts: cohorts::Dashboard::default(),
+                condition: condition::Dashboard::default(),
+                ecology: ecology::Dashboard::default(),
+                watch: None,
+                watch_notice: "",
+                signal: WatchSignal::Health,
+                open: true,
+                closed_this_frame: false,
+                window: 60,
+                sampled: None,
+                refresh_after: 1.0,
+                requested_open: None,
+                mode: PanelMode::History,
+            })
+            .add_systems(Update, refresh);
+        let diet = app
+            .world_mut()
+            .spawn((
+                Bar {
+                    series: Series::Diet,
+                    index: 0,
+                },
+                Node::default(),
+            ))
+            .id();
+        let cell = app
+            .world_mut()
+            .spawn((DensityCell(0), BackgroundColor(Color::BLACK)))
+            .id();
+        let spatial_range = app
+            .world_mut()
+            .spawn((
+                Bar {
+                    series: Series::SpatialRange,
+                    index: 0,
+                },
+                Node::default(),
+            ))
+            .id();
+        let deliver = |count| {
+            let mut data = telemetry::Observatory::read(&hub.latest(), 60);
+            data.population = 2;
+            data.diets = [count, 2 - count, 0];
+            data.density.fill(0);
+            data.density[0] = count;
+            data.analysis.spatial_diet = None;
+            result
+                .send(Projection {
+                    window: 60,
+                    lineages: false,
+                    data,
+                })
+                .unwrap();
+        };
+        let stamps = |world: &World| {
+            (
+                world.entity(diet).get_ref::<Node>().unwrap().last_changed(),
+                world
+                    .entity(cell)
+                    .get_ref::<BackgroundColor>()
+                    .unwrap()
+                    .last_changed(),
+                world
+                    .entity(spatial_range)
+                    .get_ref::<Node>()
+                    .unwrap()
+                    .last_changed(),
+            )
+        };
+
+        deliver(1);
+        app.update();
+        let drawn = stamps(app.world());
+        assert_eq!(
+            app.world().get::<Node>(diet).unwrap().width,
+            Val::Percent(50.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(spatial_range).unwrap().display,
+            Display::None
+        );
+        deliver(1);
+        app.update();
+        assert_eq!(stamps(app.world()), drawn);
+
+        deliver(0);
+        app.update();
+        let changed = stamps(app.world());
+        assert_ne!(changed.0, drawn.0);
+        assert_ne!(changed.1, drawn.1);
+        assert_eq!(changed.2, drawn.2);
+        assert_eq!(
+            app.world().get::<Node>(diet).unwrap().width,
+            Val::Percent(0.0)
+        );
+        assert_eq!(
+            *app.world().get::<BackgroundColor>(cell).unwrap(),
+            BackgroundColor(Color::srgb(0.094, 0.148, 0.170))
+        );
     }
 }

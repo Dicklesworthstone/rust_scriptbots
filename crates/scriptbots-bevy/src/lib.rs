@@ -24410,6 +24410,11 @@ type CameraWorld<'w, 's> = (
     Query<'w, 's, &'static AgentDisplayPose>,
     Option<Res<'w, terrain_cover::Cover>>,
 );
+type CameraPanels<'w> = (
+    Option<Res<'w, lab_workflows::LabPresentation>>,
+    Option<Res<'w, observatory::PanelState>>,
+    Option<Res<'w, observatory::OShortcutInput>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn control_camera(
@@ -24420,11 +24425,7 @@ fn control_camera(
     mut pointer_drag: Local<Option<CameraDrag>>,
     motion: Option<Res<AgentMotionSettings>>,
     feedback: Option<Res<NativeCommandFeedback>>,
-    (lab, observatory, o_shortcut): (
-        Option<Res<lab_workflows::LabPresentation>>,
-        Option<Res<observatory::PanelState>>,
-        Option<Res<observatory::OShortcutInput>>,
-    ),
+    (lab, observatory, o_shortcut): CameraPanels<'_>,
     (buttons, ordered_pointer): (
         Res<ButtonInput<MouseButton>>,
         Option<Res<Messages<WindowEvent>>>,
@@ -28035,7 +28036,12 @@ mod terrain_tests {
             let points = food_positions(&mesh);
             assert_eq!(points.len(), 25 * FOOD_PATCH_VERTICES);
             assert!(points.iter().any(|point| point[1] > 10.0));
-            for (index, patch) in points.chunks_exact(FOOD_PATCH_VERTICES).enumerate() {
+            for (index, patch) in points
+                .as_chunks::<FOOD_PATCH_VERTICES>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let root = Vec3::from_array(patch[0]);
                 let base = sample_height_world(&snapshot.terrain_height, field(root), height_scale);
                 assert!((root.y - base - 0.03).abs() < 0.001);
@@ -28361,7 +28367,12 @@ mod terrain_tests {
             .unwrap();
         let points = food_positions(mesh);
         assert_eq!(points.len(), 8 * 4 * FOOD_PATCH_VERTICES);
-        for (index, patch) in points.chunks_exact(FOOD_PATCH_VERTICES).enumerate() {
+        for (index, patch) in points
+            .as_chunks::<FOOD_PATCH_VERTICES>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let min_x = (index % 8) as f32 * 8.0 - 32.0;
             let max_z = 16.0 - (index / 8) as f32 * 8.0;
             for &[x, _, z] in patch {

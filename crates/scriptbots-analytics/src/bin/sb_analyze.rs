@@ -90,7 +90,7 @@ enum Command {
     /// Replay complete detector inputs and check a quiet-world or curated-event budget.
     VerifyNarrativeBudget {
         /// Versioned JSON expectations. For example a 10,000-tick quiet world:
-        /// {"schema_version":1,"expected_ticks":10000,"rule":{"type":"quiet"}}.
+        /// `{"schema_version":1,"expected_ticks":10000,"rule":{"type":"quiet"}}`.
         #[arg(long)]
         spec: PathBuf,
         /// Save the full JSON evidence and verdict (also printed to stdout).
@@ -248,6 +248,10 @@ fn emit_narrative_verdict(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the exhaustive CLI dispatch and the evidence destinations of each subcommand together."
+)]
 fn run(cli: &Cli) -> Result<(), AnalyticsError> {
     let registry = Registry::builtin();
     let db = cli.db.display().to_string();
@@ -368,7 +372,7 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
                 });
             }
             let cohort = read_narrative_spec(spec)?;
-            let directory = spec.parent().unwrap_or(Path::new("."));
+            let directory = spec.parent().unwrap_or_else(|| Path::new("."));
             let report = scriptbots_analytics::narrative_budget::cohort::verify_cohort(
                 &cohort, &cli.db, directory,
             )?;

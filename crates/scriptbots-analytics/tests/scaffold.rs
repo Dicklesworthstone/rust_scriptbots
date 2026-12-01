@@ -207,6 +207,10 @@ fn synth_narrative_input_db(dir: &tempfile::TempDir, interval: u32) -> String {
 /// Two actual worlds emit distinct narratives into real fused island persistence batches.
 /// The null session sinks acknowledge only after the explicit shared storage admission;
 /// they are test orchestration, not a replacement detector or durable owner-journal proof.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Both real island simulations and their shared persistence admission are one test fixture."
+)]
 fn real_island_narrative_db(
     dir: &tempfile::TempDir,
 ) -> (String, std::collections::BTreeMap<u32, Vec<EventRecord>>) {
@@ -1642,7 +1646,7 @@ fn curated_extinction_budget_replays_durable_history_and_retains_failed_verdicts
             .output()
             .unwrap();
         assert!(!refused.status.success());
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, [] as [u8; 0]);
         assert!(String::from_utf8_lossy(&refused.stderr).contains("conflicts with input evidence"));
     }
     assert_eq!(std::fs::read(&spec_path).unwrap(), saved_spec);
@@ -1966,6 +1970,10 @@ fn narrative_verification_cli_writes_both_reports_before_failing_on_divergence()
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Both runs, positive verification and the negative selection control share the same database."
+)]
 fn narrative_verification_isolates_explicitly_selected_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = synth_narrative_input_db(&dir, 1);

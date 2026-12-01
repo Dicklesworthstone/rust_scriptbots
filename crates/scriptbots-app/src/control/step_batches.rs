@@ -263,6 +263,335 @@ impl BatchProgress {
     }
 }
 
+struct AdvanceLease<'a>(&'a AtomicBool);
+
+impl Drop for AdvanceLease<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl ReservedBatch {
+    fn progress(&self) -> Result<MutexGuard<'_, BatchProgress>, ControlError> {
+        self.progress.lock().map_err(|_| {
+            ControlError::Conflict(
+                "step batch progress is unavailable after a poisoned lock".into(),
+            )
+        })
+    }
+
+    fn try_advance(&self) -> Option<AdvanceLease<'_>> {
+        self.advancing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| AdvanceLease(&self.advancing))
+    }
+
+    fn page(&self, offset: u64, limit: usize) -> Result<StepBatchDto, ControlError> {
+        let progress = self.progress()?;
+        self.page_from_progress(&progress, offset, limit)
+    }
+
+    fn page_from_progress(
+        &self,
+        progress: &BatchProgress,
+        offset: u64,
+        limit: usize,
+    ) -> Result<StepBatchDto, ControlError> {
+        if !(1..=MAX_STEP_BATCH_PAGE_SIZE).contains(&limit) {
+            return Err(ControlError::InvalidPatch(format!(
+                "step batch page limit must be 1..={MAX_STEP_BATCH_PAGE_SIZE}"
+            )));
+        }
+        let attempted = progress.entries.len() as u64;
+        if offset > attempted {
+            return Err(ControlError::InvalidPatch(format!(
+                "step batch offset {offset} exceeds {attempted} attempted entries"
+            )));
+        }
+        let phase = progress.phase(self.count);
+        let mut page = StepBatchDto {
+            batch_id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            requested_count: self.count,
+            attempted_count: attempted,
+            admitted_count: progress.admitted,
+            applied_count: progress.applied,
+            settled_count: progress.settled,
+            phase,
+            advancing: self.advancing.load(Ordering::Acquire),
+            blocking_index: matches!(
+                phase,
+                StepBatchPhase::Waiting | StepBatchPhase::Indeterminate | StepBatchPhase::Stopped
+            )
+            .then(|| attempted - 1),
+            offset,
+            next_offset: None,
+            entries: Vec::new(),
+        };
+        let start = usize::try_from(offset).map_err(|_| {
+            ControlError::InvalidPatch("step batch offset does not fit this target".into())
+        })?;
+        for entry in progress.entries.iter().skip(start).take(limit) {
+            page.entries.push(entry.dto.clone());
+            let next = offset + page.entries.len() as u64;
+            page.next_offset = (next < attempted).then_some(next);
+            if serde_json::to_vec(&page)
+                .map_err(ControlError::serialization)?
+                .len()
+                > MAX_STEP_BATCH_PAGE_BYTES
+            {
+                page.entries.pop();
+                if page.entries.is_empty() {
+                    return Err(ControlError::PayloadTooLarge(
+                        "a retained step receipt exceeds the batch page byte budget".into(),
+                    ));
+                }
+                page.next_offset = Some(offset + page.entries.len() as u64);
+                break;
+            }
+        }
+        Ok(page)
+    }
+
+    fn last_page(&self) -> Result<StepBatchDto, ControlError> {
+        let progress = self.progress()?;
+        let offset = progress.entries.len().saturating_sub(1) as u64;
+        self.page_from_progress(&progress, offset, 1)
+    }
+}
+
+impl ControlHandle {
+    /// Reserve bounded metadata without submitting a scientific command.
+    ///
+    /// A key binds the count only for this retained registry lifetime. Once the
+    /// identity is returned, execution retries must use that exact batch ID.
+    pub fn create_step_batch(
+        &self,
+        count: u64,
+        idempotency_key: Option<&str>,
+    ) -> Result<StepBatchDto, ControlError> {
+        if !(1..=MAX_STEP_BATCH).contains(&count) {
+            return Err(ControlError::InvalidPatch(format!(
+                "step batch count must be 1..={MAX_STEP_BATCH}"
+            )));
+        }
+        if let Some(key) = idempotency_key
+            && (key.is_empty() || key.len() > 1024)
+        {
+            return Err(ControlError::InvalidPatch(
+                "idempotency key must contain 1..=1024 bytes".into(),
+            ));
+        }
+        let mut registry = self.step_batches.state.lock().map_err(|_| {
+            ControlError::Conflict(
+                "step batch registry is unavailable after a poisoned lock".into(),
+            )
+        })?;
+        // A retained retry still works when all new-reservation capacity is used.
+        if let Some(id) = idempotency_key.and_then(|key| registry.keys.get(key)) {
+            let batch = Arc::clone(registry.batches.get(id).ok_or_else(|| {
+                ControlError::Conflict("step batch key has no retained reservation".into())
+            })?);
+            if batch.count != count {
+                return Err(ControlError::Conflict(format!(
+                    "step batch '{}' already binds this key to count {}",
+                    batch.id, batch.count,
+                )));
+            }
+            drop(registry);
+            return batch.last_page();
+        }
+        if registry.batches.len() >= MAX_RETAINED_STEP_BATCHES
+            || count > MAX_RESERVED_STEP_SLOTS.saturating_sub(registry.reserved_steps)
+        {
+            return Err(ControlError::StepBatchCapacity(format!(
+                "this control-service lifetime retains at most {MAX_RETAINED_STEP_BATCHES} batches and {MAX_RESERVED_STEP_SLOTS} reserved steps; existing batches remain readable and resumable"
+            )));
+        }
+        let sequence = registry.sequence.checked_add(1).ok_or_else(|| {
+            ControlError::StepBatchCapacity("batch identity sequence exhausted".into())
+        })?;
+        let id = format!("sb1-{:016x}-{sequence:016x}", self.step_batches.scope);
+        let batch = Arc::new(ReservedBatch {
+            id: id.clone(),
+            session_id: self.host.session_id().get().to_string(),
+            count,
+            advancing: AtomicBool::new(false),
+            progress: Mutex::new(BatchProgress::default()),
+        });
+        registry.sequence = sequence;
+        registry.reserved_steps += count;
+        registry.batches.insert(id.clone(), Arc::clone(&batch));
+        if let Some(key) = idempotency_key {
+            registry.keys.insert(key.to_owned(), id);
+        }
+        drop(registry);
+        batch.page(0, 1)
+    }
+
+    fn retained_step_batch(&self, batch_id: &str) -> Result<Arc<ReservedBatch>, ControlError> {
+        if batch_id.is_empty() || batch_id.len() > MAX_STEP_BATCH_ID_BYTES {
+            return Err(ControlError::InvalidPatch(format!(
+                "batch_id must contain 1..={MAX_STEP_BATCH_ID_BYTES} bytes"
+            )));
+        }
+        self.step_batches
+            .state
+            .lock()
+            .map_err(|_| {
+                ControlError::Conflict("step batch registry is unavailable after a poisoned lock".into())
+            })?
+            .batches
+            .get(batch_id)
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::NotFound(format!(
+                    "step batch '{batch_id}' is not retained by this control service; do not recreate it as an execution retry"
+                ))
+            })
+    }
+
+    /// Look up the current unresolved constituent, without ever resubmitting it.
+    fn observe_step_batch_tail(
+        &self,
+        batch: &ReservedBatch,
+        deadline: Instant,
+    ) -> Result<bool, ControlError> {
+        let pending = {
+            let progress = batch.progress()?;
+            progress.entries.last().and_then(|entry| {
+                (entry.dto.submission_state != StepBatchSubmissionState::NotAdmitted
+                    && !entry.observed.is_some_and(|observed| observed.settled))
+                .then_some((progress.entries.len() - 1, entry.envelope.command_id))
+            })
+        };
+        let Some((index, command_id)) = pending else {
+            return Ok(true);
+        };
+        match self.host.command_status_before(command_id, deadline) {
+            Ok(Some(status)) => {
+                let observed = ObservedProgress::from_status(
+                    &status,
+                    self.host.command_status_is_settled(&status)?,
+                );
+                let receipt = self.status_dto(status);
+                batch.progress()?.observe(index, observed, receipt);
+                Ok(true)
+            }
+            Ok(None) => {
+                let mut progress = batch.progress()?;
+                let entry = &mut progress.entries[index];
+                entry.history_missing = true;
+                entry.dto.observation_error = Some(CommandFailureDto::from_diagnostic(
+                    "step_receipt_unavailable",
+                    "the owner does not retain this attempted identity; absence does not prove non-admission and this child will not be resubmitted",
+                ));
+                Ok(false)
+            }
+            Err(error) => {
+                let mut progress = batch.progress()?;
+                progress.entries[index].dto.observation_error =
+                    Some(CommandFailureDto::from_diagnostic(
+                        "step_receipt_lookup_failed",
+                        &error.to_string(),
+                    ));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Admit a bounded prefix of the remaining plan, preserving every attempt.
+    ///
+    /// One absolute deadline bounds all host calls in this turn. A child must
+    /// finish application and journal settlement before the next is submitted.
+    /// Other commands may interleave; already completed science is never undone.
+    pub fn advance_step_batch(&self, batch_id: &str) -> Result<StepBatchDto, ControlError> {
+        let batch = self.retained_step_batch(batch_id)?;
+        let Some(lease) = batch.try_advance() else {
+            return batch.last_page();
+        };
+        let deadline = Instant::now() + ADVANCE_BUDGET;
+        let mut admitted_this_turn = 0;
+        while Instant::now() < deadline {
+            if !self.observe_step_batch_tail(&batch, deadline)? {
+                break;
+            }
+            let phase = batch.progress()?.phase(batch.count);
+            match phase {
+                StepBatchPhase::Stopped | StepBatchPhase::Complete => break,
+                StepBatchPhase::Indeterminate => break,
+                StepBatchPhase::Waiting => {
+                    std::thread::park_timeout(
+                        OBSERVATION_PARK.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
+                }
+                StepBatchPhase::Reserved | StepBatchPhase::Ready => {}
+            }
+            if admitted_this_turn >= MAX_ADVANCE_ADMISSIONS || Instant::now() >= deadline {
+                break;
+            }
+            let retained_retry = {
+                let mut progress = batch.progress()?;
+                let index = progress.entries.len().saturating_sub(1);
+                progress.entries.last_mut().and_then(|entry| {
+                    (entry.dto.submission_state == StepBatchSubmissionState::NotAdmitted).then(
+                        || {
+                            entry.dto.submission_state = StepBatchSubmissionState::InFlight;
+                            entry.dto.observation_error = None;
+                            (index, entry.envelope.clone())
+                        },
+                    )
+                })
+            };
+            let (index, envelope) = if let Some(retained) = retained_retry {
+                retained
+            } else {
+                let envelope = self.prepare_control_command(ControlCommand::Step, None)?;
+                let index = batch.progress()?.begin_attempt(envelope.clone());
+                (index, envelope)
+            };
+            // The identity is now visible to readers even if admission's reply
+            // is lost, this caller disconnects, or unwinding releases the lease.
+            admitted_this_turn += 1;
+            match self.host.submit_before(envelope, deadline) {
+                Ok(status) => {
+                    let observed = ObservedProgress::from_status(
+                        &status,
+                        self.host.command_status_is_settled(&status)?,
+                    );
+                    let receipt = self.status_dto(status);
+                    batch.progress()?.observe(index, observed, receipt);
+                }
+                Err(error) => {
+                    batch.progress()?.submission_failed(index, error);
+                    break;
+                }
+            }
+        }
+        drop(lease);
+        batch.last_page()
+    }
+
+    /// Read a bounded page; refresh only the unsettled tail and never admit work.
+    pub fn step_batch_status(
+        &self,
+        batch_id: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<StepBatchDto, ControlError> {
+        let batch = self.retained_step_batch(batch_id)?;
+        // Validate the requested page before doing an owner round-trip.
+        batch.page(offset, limit)?;
+        if let Some(lease) = batch.try_advance() {
+            self.observe_step_batch_tail(&batch, Instant::now() + ADVANCE_BUDGET)?;
+            drop(lease);
+        }
+        batch.page(offset, limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,334 +1467,5 @@ mod tests {
         assert!(batch.page(0, 0).is_err());
         assert!(batch.page(0, MAX_STEP_BATCH_PAGE_SIZE + 1).is_err());
         assert!(batch.page(4, 1).is_err());
-    }
-}
-
-struct AdvanceLease<'a>(&'a AtomicBool);
-
-impl Drop for AdvanceLease<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-impl ReservedBatch {
-    fn progress(&self) -> Result<MutexGuard<'_, BatchProgress>, ControlError> {
-        self.progress.lock().map_err(|_| {
-            ControlError::Conflict(
-                "step batch progress is unavailable after a poisoned lock".into(),
-            )
-        })
-    }
-
-    fn try_advance(&self) -> Option<AdvanceLease<'_>> {
-        self.advancing
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| AdvanceLease(&self.advancing))
-    }
-
-    fn page(&self, offset: u64, limit: usize) -> Result<StepBatchDto, ControlError> {
-        let progress = self.progress()?;
-        self.page_from_progress(&progress, offset, limit)
-    }
-
-    fn page_from_progress(
-        &self,
-        progress: &BatchProgress,
-        offset: u64,
-        limit: usize,
-    ) -> Result<StepBatchDto, ControlError> {
-        if !(1..=MAX_STEP_BATCH_PAGE_SIZE).contains(&limit) {
-            return Err(ControlError::InvalidPatch(format!(
-                "step batch page limit must be 1..={MAX_STEP_BATCH_PAGE_SIZE}"
-            )));
-        }
-        let attempted = progress.entries.len() as u64;
-        if offset > attempted {
-            return Err(ControlError::InvalidPatch(format!(
-                "step batch offset {offset} exceeds {attempted} attempted entries"
-            )));
-        }
-        let phase = progress.phase(self.count);
-        let mut page = StepBatchDto {
-            batch_id: self.id.clone(),
-            session_id: self.session_id.clone(),
-            requested_count: self.count,
-            attempted_count: attempted,
-            admitted_count: progress.admitted,
-            applied_count: progress.applied,
-            settled_count: progress.settled,
-            phase,
-            advancing: self.advancing.load(Ordering::Acquire),
-            blocking_index: matches!(
-                phase,
-                StepBatchPhase::Waiting | StepBatchPhase::Indeterminate | StepBatchPhase::Stopped
-            )
-            .then(|| attempted - 1),
-            offset,
-            next_offset: None,
-            entries: Vec::new(),
-        };
-        let start = usize::try_from(offset).map_err(|_| {
-            ControlError::InvalidPatch("step batch offset does not fit this target".into())
-        })?;
-        for entry in progress.entries.iter().skip(start).take(limit) {
-            page.entries.push(entry.dto.clone());
-            let next = offset + page.entries.len() as u64;
-            page.next_offset = (next < attempted).then_some(next);
-            if serde_json::to_vec(&page)
-                .map_err(ControlError::serialization)?
-                .len()
-                > MAX_STEP_BATCH_PAGE_BYTES
-            {
-                page.entries.pop();
-                if page.entries.is_empty() {
-                    return Err(ControlError::PayloadTooLarge(
-                        "a retained step receipt exceeds the batch page byte budget".into(),
-                    ));
-                }
-                page.next_offset = Some(offset + page.entries.len() as u64);
-                break;
-            }
-        }
-        Ok(page)
-    }
-
-    fn last_page(&self) -> Result<StepBatchDto, ControlError> {
-        let progress = self.progress()?;
-        let offset = progress.entries.len().saturating_sub(1) as u64;
-        self.page_from_progress(&progress, offset, 1)
-    }
-}
-
-impl ControlHandle {
-    /// Reserve bounded metadata without submitting a scientific command.
-    ///
-    /// A key binds the count only for this retained registry lifetime. Once the
-    /// identity is returned, execution retries must use that exact batch ID.
-    pub fn create_step_batch(
-        &self,
-        count: u64,
-        idempotency_key: Option<&str>,
-    ) -> Result<StepBatchDto, ControlError> {
-        if !(1..=MAX_STEP_BATCH).contains(&count) {
-            return Err(ControlError::InvalidPatch(format!(
-                "step batch count must be 1..={MAX_STEP_BATCH}"
-            )));
-        }
-        if let Some(key) = idempotency_key
-            && (key.is_empty() || key.len() > 1024)
-        {
-            return Err(ControlError::InvalidPatch(
-                "idempotency key must contain 1..=1024 bytes".into(),
-            ));
-        }
-        let mut registry = self.step_batches.state.lock().map_err(|_| {
-            ControlError::Conflict(
-                "step batch registry is unavailable after a poisoned lock".into(),
-            )
-        })?;
-        // A retained retry still works when all new-reservation capacity is used.
-        if let Some(id) = idempotency_key.and_then(|key| registry.keys.get(key)) {
-            let batch = Arc::clone(registry.batches.get(id).ok_or_else(|| {
-                ControlError::Conflict("step batch key has no retained reservation".into())
-            })?);
-            if batch.count != count {
-                return Err(ControlError::Conflict(format!(
-                    "step batch '{}' already binds this key to count {}",
-                    batch.id, batch.count,
-                )));
-            }
-            drop(registry);
-            return batch.last_page();
-        }
-        if registry.batches.len() >= MAX_RETAINED_STEP_BATCHES
-            || count > MAX_RESERVED_STEP_SLOTS.saturating_sub(registry.reserved_steps)
-        {
-            return Err(ControlError::StepBatchCapacity(format!(
-                "this control-service lifetime retains at most {MAX_RETAINED_STEP_BATCHES} batches and {MAX_RESERVED_STEP_SLOTS} reserved steps; existing batches remain readable and resumable"
-            )));
-        }
-        let sequence = registry.sequence.checked_add(1).ok_or_else(|| {
-            ControlError::StepBatchCapacity("batch identity sequence exhausted".into())
-        })?;
-        let id = format!("sb1-{:016x}-{sequence:016x}", self.step_batches.scope);
-        let batch = Arc::new(ReservedBatch {
-            id: id.clone(),
-            session_id: self.host.session_id().get().to_string(),
-            count,
-            advancing: AtomicBool::new(false),
-            progress: Mutex::new(BatchProgress::default()),
-        });
-        registry.sequence = sequence;
-        registry.reserved_steps += count;
-        registry.batches.insert(id.clone(), Arc::clone(&batch));
-        if let Some(key) = idempotency_key {
-            registry.keys.insert(key.to_owned(), id);
-        }
-        drop(registry);
-        batch.page(0, 1)
-    }
-
-    fn retained_step_batch(&self, batch_id: &str) -> Result<Arc<ReservedBatch>, ControlError> {
-        if batch_id.is_empty() || batch_id.len() > MAX_STEP_BATCH_ID_BYTES {
-            return Err(ControlError::InvalidPatch(format!(
-                "batch_id must contain 1..={MAX_STEP_BATCH_ID_BYTES} bytes"
-            )));
-        }
-        self.step_batches
-            .state
-            .lock()
-            .map_err(|_| {
-                ControlError::Conflict("step batch registry is unavailable after a poisoned lock".into())
-            })?
-            .batches
-            .get(batch_id)
-            .cloned()
-            .ok_or_else(|| {
-                ControlError::NotFound(format!(
-                    "step batch '{batch_id}' is not retained by this control service; do not recreate it as an execution retry"
-                ))
-            })
-    }
-
-    /// Look up the current unresolved constituent, without ever resubmitting it.
-    fn observe_step_batch_tail(
-        &self,
-        batch: &ReservedBatch,
-        deadline: Instant,
-    ) -> Result<bool, ControlError> {
-        let pending = {
-            let progress = batch.progress()?;
-            progress.entries.last().and_then(|entry| {
-                (entry.dto.submission_state != StepBatchSubmissionState::NotAdmitted
-                    && !entry.observed.is_some_and(|observed| observed.settled))
-                .then_some((progress.entries.len() - 1, entry.envelope.command_id))
-            })
-        };
-        let Some((index, command_id)) = pending else {
-            return Ok(true);
-        };
-        match self.host.command_status_before(command_id, deadline) {
-            Ok(Some(status)) => {
-                let observed = ObservedProgress::from_status(
-                    &status,
-                    self.host.command_status_is_settled(&status)?,
-                );
-                let receipt = self.status_dto(status);
-                batch.progress()?.observe(index, observed, receipt);
-                Ok(true)
-            }
-            Ok(None) => {
-                let mut progress = batch.progress()?;
-                let entry = &mut progress.entries[index];
-                entry.history_missing = true;
-                entry.dto.observation_error = Some(CommandFailureDto::from_diagnostic(
-                    "step_receipt_unavailable",
-                    "the owner does not retain this attempted identity; absence does not prove non-admission and this child will not be resubmitted",
-                ));
-                Ok(false)
-            }
-            Err(error) => {
-                let mut progress = batch.progress()?;
-                progress.entries[index].dto.observation_error =
-                    Some(CommandFailureDto::from_diagnostic(
-                        "step_receipt_lookup_failed",
-                        &error.to_string(),
-                    ));
-                Ok(false)
-            }
-        }
-    }
-
-    /// Admit a bounded prefix of the remaining plan, preserving every attempt.
-    ///
-    /// One absolute deadline bounds all host calls in this turn. A child must
-    /// finish application and journal settlement before the next is submitted.
-    /// Other commands may interleave; already completed science is never undone.
-    pub fn advance_step_batch(&self, batch_id: &str) -> Result<StepBatchDto, ControlError> {
-        let batch = self.retained_step_batch(batch_id)?;
-        let Some(lease) = batch.try_advance() else {
-            return batch.last_page();
-        };
-        let deadline = Instant::now() + ADVANCE_BUDGET;
-        let mut admitted_this_turn = 0;
-        while Instant::now() < deadline {
-            if !self.observe_step_batch_tail(&batch, deadline)? {
-                break;
-            }
-            let phase = batch.progress()?.phase(batch.count);
-            match phase {
-                StepBatchPhase::Stopped | StepBatchPhase::Complete => break,
-                StepBatchPhase::Indeterminate => break,
-                StepBatchPhase::Waiting => {
-                    std::thread::park_timeout(
-                        OBSERVATION_PARK.min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                StepBatchPhase::Reserved | StepBatchPhase::Ready => {}
-            }
-            if admitted_this_turn >= MAX_ADVANCE_ADMISSIONS || Instant::now() >= deadline {
-                break;
-            }
-            let retained_retry = {
-                let mut progress = batch.progress()?;
-                let index = progress.entries.len().saturating_sub(1);
-                progress.entries.last_mut().and_then(|entry| {
-                    (entry.dto.submission_state == StepBatchSubmissionState::NotAdmitted).then(
-                        || {
-                            entry.dto.submission_state = StepBatchSubmissionState::InFlight;
-                            entry.dto.observation_error = None;
-                            (index, entry.envelope.clone())
-                        },
-                    )
-                })
-            };
-            let (index, envelope) = if let Some(retained) = retained_retry {
-                retained
-            } else {
-                let envelope = self.prepare_control_command(ControlCommand::Step, None)?;
-                let index = batch.progress()?.begin_attempt(envelope.clone());
-                (index, envelope)
-            };
-            // The identity is now visible to readers even if admission's reply
-            // is lost, this caller disconnects, or unwinding releases the lease.
-            admitted_this_turn += 1;
-            match self.host.submit_before(envelope, deadline) {
-                Ok(status) => {
-                    let observed = ObservedProgress::from_status(
-                        &status,
-                        self.host.command_status_is_settled(&status)?,
-                    );
-                    let receipt = self.status_dto(status);
-                    batch.progress()?.observe(index, observed, receipt);
-                }
-                Err(error) => {
-                    batch.progress()?.submission_failed(index, error);
-                    break;
-                }
-            }
-        }
-        drop(lease);
-        batch.last_page()
-    }
-
-    /// Read a bounded page; refresh only the unsettled tail and never admit work.
-    pub fn step_batch_status(
-        &self,
-        batch_id: &str,
-        offset: u64,
-        limit: usize,
-    ) -> Result<StepBatchDto, ControlError> {
-        let batch = self.retained_step_batch(batch_id)?;
-        // Validate the requested page before doing an owner round-trip.
-        batch.page(offset, limit)?;
-        if let Some(lease) = batch.try_advance() {
-            self.observe_step_batch_tail(&batch, Instant::now() + ADVANCE_BUDGET)?;
-            drop(lease);
-        }
-        batch.page(offset, limit)
     }
 }

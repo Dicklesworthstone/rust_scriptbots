@@ -14307,14 +14307,15 @@ mod tests {
 
         let mut unkeyed = HeaderMap::new();
         unkeyed.insert("Content-Type", "application/json".parse().unwrap());
-        let refused = post_step(
+        let Err(refused) = post_step(
             State(state),
             unkeyed,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .err()
-        .expect("untracked multi-step submissions must be refused");
+        else {
+            panic!("untracked multi-step submissions must be refused");
+        };
         assert_eq!(refused.status, StatusCode::BAD_REQUEST);
         assert!(refused.message.contains("/api/control/step-batches"));
         assert_eq!(handle.status().unwrap().tick, 1);
@@ -14362,14 +14363,15 @@ mod tests {
         .await
         .unwrap_or_else(|error| panic!("empty-body step refused: {}", error.message));
         host.wait_applied(&single);
-        let refused = post_step(
+        let Err(refused) = post_step(
             State(state),
             headers,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .err()
-        .expect("a multi-step request must retain a batch identity before execution");
+        else {
+            panic!("a multi-step request must retain a batch identity before execution");
+        };
         assert_eq!(refused.status, StatusCode::BAD_REQUEST);
         assert!(refused.message.contains("/api/control/step-batches"));
         assert_eq!(handle.status().unwrap().tick, before.world.tick + 1);

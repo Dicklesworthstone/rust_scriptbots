@@ -504,10 +504,6 @@ fn assert_materialized_rolling_summary(
 
 /// The former JSONL + whole-table strategy is a deliberately independent,
 /// small-fixture oracle for paging, group order, and floating-point operations.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the independent whole-table summary oracle asserts paging, group order, rolling               metrics, lineage, and markdown rendering in one place so it stays a single coherent               cross-check of the production summary"
-)]
 fn assert_summary_matches_materialized(
     reader: &StorageReader,
     epoch_size: u64,

@@ -1063,10 +1063,10 @@ mod tests {
             panic!("expected grass on the surrounding slopes");
         };
         // The first two vertices straddle the root of each seven-vertex leaf.
-        for leaf in leaves.chunks_exact(7) {
+        for leaf in leaves.as_chunks::<7>().0 {
             let root = (Vec3::from_array(leaf[0]) + Vec3::from_array(leaf[1])) * 0.5;
             let distance = (Vec2::new(root.x, root.z).abs() - half).max_element();
-            assert!(distance >= -0.001 && distance < 970.0);
+            assert!((-0.001..970.0).contains(&distance));
         }
     }
 
@@ -1082,7 +1082,7 @@ mod tests {
         let Some(Indices::U32(indices)) = mesh.indices() else {
             panic!("missing landscape triangles");
         };
-        for triangle in indices.chunks_exact(3) {
+        for triangle in indices.as_chunks::<3>().0 {
             let [a, b, c] =
                 std::array::from_fn(|i| Vec3::from_array(positions[triangle[i] as usize]));
             let point = a * 0.19 + b * 0.32 + c * 0.49;
@@ -1376,7 +1376,7 @@ mod tests {
         };
         let half = input.size * 0.5;
         let mut slope = false;
-        for leaf in positions.chunks_exact(7) {
+        for leaf in positions.as_chunks::<7>().0 {
             for &[x, y, z] in &leaf[..2] {
                 let world = Vec2::new(x + half.x, half.y - z);
                 let ground = sample_height_world(&input.terrain, world, TERRAIN_HEIGHT_SCALE);
@@ -1428,7 +1428,8 @@ mod tests {
             for row in snapshot
                 .terrain_height
                 .water_depth
-                .chunks_exact_mut((2 * CHUNK_SIDE) as usize)
+                .as_chunks_mut::<{ (2 * CHUNK_SIDE) as usize }>()
+                .0
             {
                 row[..(CHUNK_SIDE / 2) as usize].fill(1.0);
             }
