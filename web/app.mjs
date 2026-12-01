@@ -37,6 +37,8 @@ let compiling = false;
 let cssWidth = 0;
 let cssHeight = 0;
 let pixelRatio = 0;
+let viewRevision = 0;
+let submittedViewRevision = 0;
 
 function setStatus(text, tone) {
   const label = status.lastChild;
@@ -180,6 +182,7 @@ async function animateScene(now = performance.now()) {
       const camera = cameraControls.camera;
       scene.fog.density = camera.isOrthographicCamera ? .0012 : .0038;
       renderer.render(scene, camera);
+      submittedViewRevision = viewRevision;
     }
   } catch (error) {
     fail(error);
@@ -246,6 +249,7 @@ function bindControls() {
       clearPreset();
       if (view !== "frame") byId(view).setAttribute("aria-pressed", "true");
       cameraControls.preset(view);
+      viewRevision++;
       dirty = true;
     });
   }
@@ -293,7 +297,7 @@ export function observeMeadow(probe) {
     }
   }
   return {
-    route, presentedRenders, nativeDrawCalls, tick: latest.identity.tick, visible,
+    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, visible,
     projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
     terrain: [terrain.sizeX, terrain.sizeZ], selection, following,
     position: camera.position.toArray(), rotation: camera.quaternion.toArray(), focus: cameraControls.focus.toArray(),
@@ -301,6 +305,14 @@ export function observeMeadow(probe) {
     groundPoint: probe?.pointer && cameraControls.groundPoint(...probe.pointer)?.toArray(),
     projectedPoint: probe?.world && screenPoint(projected.fromArray(probe.world).project(camera)),
   };
+}
+
+// The browser replay samples the composited frame after deferred preparation
+// and GPU work complete. Keep the interactive rendering path asynchronous.
+export async function waitForMeadowPaint() {
+  await renderer.waitForGPU();
+  await renderer.backend.device.queue.onSubmittedWorkDone();
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 }
 
 boot().catch(fail);

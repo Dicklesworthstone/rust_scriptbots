@@ -62,11 +62,11 @@ function observe(probe) {
 }
 
 async function showView(name) {
-  const before = (await observe()).presentedRenders;
+  const before = (await observe()).submittedViewRevision;
   await page.getByRole("button", { name, exact: true }).click();
-  await waitRead(async (count) => {
+  await waitRead(async (revision) => {
     const { observeMeadow } = await import("/app.mjs");
-    return observeMeadow()?.presentedRenders > count;
+    return observeMeadow()?.submittedViewRevision > revision;
   }, before);
   return observe();
 }
@@ -74,6 +74,9 @@ async function showView(name) {
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
 
 async function save(name) {
+  if (name !== "failure.png") {
+    await page.evaluate(async () => (await import("/app.mjs")).waitForMeadowPaint());
+  }
   await page.screenshot({ path: resolve(output, name) });
   screenshots.push(name);
 }
