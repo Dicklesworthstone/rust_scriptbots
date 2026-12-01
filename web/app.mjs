@@ -13,9 +13,8 @@ const status = byId("status");
 const run = byId("run");
 const speed = byId("speed");
 const specimen = byId("specimen");
-const viewButtons = ["iso", "overhead", "frame"];
+const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), ...viewButtons.map(byId)];
-const camera = new THREE.PerspectiveCamera(43, 1, .12, 380);
 const scene = new THREE.Scene();
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
@@ -80,7 +79,7 @@ function configureScene() {
 function resized() {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  if (!width || !height || !renderer) return;
+  if (!width || !height || !cameraControls) return;
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
@@ -88,8 +87,7 @@ function resized() {
   cssHeight = height;
   pixelRatio = ratio;
   renderer.setDrawingBufferSize(width, height, ratio);
-  camera.aspect = width / height;
-  camera.updateProjectionMatrix();
+  cameraControls.resize(width / height);
   dirty = true;
 }
 
@@ -132,8 +130,7 @@ function select(uid) {
 }
 
 function clearPreset() {
-  byId("iso").setAttribute("aria-pressed", "false");
-  byId("overhead").setAttribute("aria-pressed", "false");
+  for (const id of ["perspective", "iso", "overhead"]) byId(id).setAttribute("aria-pressed", "false");
 }
 
 function stopFollowing() {
@@ -174,12 +171,12 @@ async function animateScene(now = performance.now()) {
     }
     if (rebuild) {
       compiling = true;
-      try { await renderer.compileAsync(scene, camera); }
+      try { await renderer.compileAsync(scene, cameraControls.camera); }
       finally { compiling = false; }
     }
     if (dirty) {
       dirty = false;
-      renderer.render(scene, camera);
+      renderer.render(scene, cameraControls.camera);
     }
   } catch (error) {
     fail(error);
@@ -190,8 +187,8 @@ async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   terrain = buildTerrain(scene, frame.terrain, frame.snapshot.world);
   creatures = creatureLayer(scene, terrain);
-  cameraControls = meadowCamera(canvas, camera, terrain, {
-    pick(ray, pointer, width, height) {
+  cameraControls = meadowCamera(canvas, terrain, {
+    pick(ray, pointer, width, height, camera) {
       select(creatures.pick(ray, pointer, width, height, camera));
       if (selection) clearPreset();
     },
@@ -203,12 +200,12 @@ async function start(frame) {
     },
   });
   resized();
-  cameraControls.preset("iso");
+  cameraControls.preset("perspective");
   accept(frame, performance.now());
   creatures.layout(performance.now(), null);
   layout = false;
-  await renderer.compileAsync(scene, camera);
-  renderer.render(scene, camera);
+  await renderer.compileAsync(scene, cameraControls.camera);
+  renderer.render(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   new ResizeObserver(resized).observe(viewport);
@@ -258,21 +255,23 @@ async function boot() {
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
   configureScene();
-  await renderer.init();
-  bindControls();
+  const rendererReady = renderer.init();
   worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
+  bindControls();
   worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
   worker.addEventListener("message", ({ data }) => {
     if (data.type === "error") fail(new Error(data.message));
     if (data.type !== "frame" || failed) return;
-    if (!latest) start(data).catch(fail);
+    if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
     else pending = data;
   });
+  await rendererReady;
 }
 
 // Read-only view of the last actual render, used by the browser smoke test.
 export function observeMeadow(probe) {
   if (!ready || failed) return null;
+  const camera = cameraControls.camera;
   const { route, presentedRenders, nativeDrawCalls } = renderer.info.f3d;
   const rect = canvas.getBoundingClientRect();
   const visible = [];
@@ -292,8 +291,9 @@ export function observeMeadow(probe) {
   }
   return {
     route, presentedRenders, nativeDrawCalls, tick: latest.identity.tick, visible,
+    projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
     terrain: [terrain.sizeX, terrain.sizeZ], selection, following,
-    position: camera.position.toArray(), rotation: camera.quaternion.toArray(),
+    position: camera.position.toArray(), rotation: camera.quaternion.toArray(), focus: cameraControls.focus.toArray(),
     range: camera.position.distanceTo(cameraControls.focus),
     groundPoint: probe?.pointer && cameraControls.groundPoint(...probe.pointer)?.toArray(),
     projectedPoint: probe?.world && screenPoint(projected.fromArray(probe.world).project(camera)),

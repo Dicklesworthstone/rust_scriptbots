@@ -4,6 +4,12 @@ const TURN = 2 * Math.PI;
 const closestDelta = (from, to, period) => (((to - from + period / 2) % period + period) % period) - period / 2;
 const wrap = (value, period) => ((value + period / 2) % period + period) % period - period / 2;
 const UP = new THREE.Vector3(0, 1, 0);
+const WHEEL_RADIUS = .235;
+const WHEEL_DEPTH = .18;
+const WHEEL_HUBS = [[-.48, -.41], [-.48, .42], [.48, -.41], [.48, .42]];
+const TIRE_CONTACTS = [-1, 1].flatMap((edge) =>
+  [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
+    new THREE.Vector3(edge * WHEEL_DEPTH / 2, -WHEEL_RADIUS * Math.cos(angle), WHEEL_RADIUS * Math.sin(angle))));
 
 export function creatureLayer(scene, terrain) {
   const parts = [
@@ -28,6 +34,8 @@ export function creatureLayer(scene, terrain) {
 
   const object = new THREE.Object3D();
   const center = new THREE.Vector3();
+  const contact = new THREE.Vector3();
+  const hub = new THREE.Vector3();
   const normal = new THREE.Vector3();
   const slope = new THREE.Quaternion();
   const color = new THREE.Color();
@@ -73,11 +81,30 @@ export function creatureLayer(scene, terrain) {
     return resized;
   }
 
-  function place(part, index, side, altitude, forward, sx, sy, sz) {
+  function place(part, index, side, altitude, forward, sx, sy, sz, lift = 0) {
     object.position.set(side, altitude, forward).applyQuaternion(object.quaternion).add(center);
+    object.position.y += lift;
     object.scale.set(sx, sy, sz);
     object.updateMatrix();
     part.mesh.setMatrixAt(index, object.matrix);
+  }
+
+  function placeWheels(wheel, index) {
+    let chassisLift = 0;
+    for (const [tire, [side, forward]] of WHEEL_HUBS.entries()) {
+      hub.set(side, WHEEL_RADIUS, forward).applyQuaternion(object.quaternion).add(center);
+      let lift = -Infinity;
+      for (const point of TIRE_CONTACTS) {
+        contact.copy(point).applyQuaternion(object.quaternion).add(hub);
+        lift = Math.max(lift, terrain.surface(contact.x, contact.z) - contact.y);
+      }
+      // Travel on each hub follows local undulations while the chassis keeps
+      // its contour-aligned orientation across the four contacts.
+      lift = Math.max(-.12, lift) + .007;
+      place(wheel, index * 4 + tire, side, WHEEL_RADIUS, forward, WHEEL_DEPTH, WHEEL_RADIUS, WHEEL_RADIUS, lift);
+      chassisLift = Math.max(chassisLift, lift - .045);
+    }
+    return chassisLift;
   }
 
   function markSelection(pose) {
@@ -114,20 +141,18 @@ export function creatureLayer(scene, terrain) {
       slope.setFromUnitVectors(UP, normal);
       object.quaternion.setFromAxisAngle(UP, Math.PI / 2 - heading).premultiply(slope);
       center.set(x, ground, z);
+      const lift = placeWheels(wheel, index);
+      center.y += lift;
       place(shell, index, 0, .58, -.09, .53, .33, .71);
       const intensity = agent.boost ? .35 : .15;
       color.setRGB(...agent.color).multiplyScalar(.66).lerp(agent.herbivoreTendency >= .5 ? cool : warm, intensity);
       shell.mesh.setColorAt(index, color);
       place(chassis, index, 0, .35, .08, .46, .19, .78);
-      let tire = index * 4;
-      for (const side of [-.48, .48]) {
-        for (const forward of [-.41, .42]) place(wheel, tire++, side, .235, forward, .18, .235, .235);
-      }
       place(eye, index * 2, -.19, .57, .59, .094, .094, .118);
       place(eye, index * 2 + 1, .19, .57, .59, .094, .094, .118);
       const length = Math.min(1, Math.max(0, agent.spikeLength)) * .75;
       if (length > .1) place(spike, spikes++, 0, .385, .60 + length / 2, .09, .09, length);
-      poses.set(agent.uid, { x, y: ground + .54, z, heading, agent });
+      poses.set(agent.uid, { x, y: center.y + .54, z, heading, agent });
     }
 
     shell.mesh.count = chassis.mesh.count = entries.length;
@@ -144,10 +169,10 @@ export function creatureLayer(scene, terrain) {
 
   function pick(ray, ndc, width, height, camera) {
     if (!parts[0].mesh?.count) return null;
-    const nearestGround = ray.intersectObject(terrain.mesh, false)[0]?.distance ?? Infinity;
+    const nearestSurface = ray.intersectObjects(terrain.occluders, false)[0]?.distance ?? Infinity;
     parts[0].mesh.computeBoundingSphere();
     const body = ray.intersectObject(parts[0].mesh, false)[0];
-    if (body && body.distance < nearestGround) return entries[body.instanceId].agent.uid;
+    if (body && body.distance < nearestSurface) return entries[body.instanceId].agent.uid;
     // A small screen-space target makes distant creatures selectable. Reject
     // centers hidden by terrain so clicks cannot follow underground silhouettes.
     let best = 13;
@@ -157,7 +182,7 @@ export function creatureLayer(scene, terrain) {
       if (center.z < 0 || center.z > 1) continue;
       const distance = Math.hypot((ndc.x - center.x) * width / 2, (ndc.y - center.y) * height / 2);
       if (distance >= best) continue;
-      if (camera.position.distanceTo(object.position.set(pose.x, pose.y, pose.z)) > nearestGround + 1.1) continue;
+      if (ray.ray.origin.distanceTo(object.position.set(pose.x, pose.y, pose.z)) > nearestSurface + .9) continue;
       best = distance;
       uid = pose.agent.uid;
     }

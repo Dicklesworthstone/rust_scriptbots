@@ -4121,16 +4121,21 @@ impl ArchipelagoNarrativeVerificationV1 {
         };
         if self.schema_version != 1
             || self.islands.len() > scriptbots_runtime::MAX_ISLANDS
-            || self.islands.windows(2).any(|pair| {
-                pair[0].input_binding.island_id >= pair[1].input_binding.island_id
-            })
+            || self
+                .islands
+                .windows(2)
+                .any(|pair| pair[0].input_binding.island_id >= pair[1].input_binding.island_id)
             || self.islands.iter().any(|result| {
                 let stream = &result.input_binding.stream;
                 stream.run_id != self.run_id
                     || stream.manifest_digest != first.input_binding.stream.manifest_digest
                     || stream.config_digest != first.input_binding.stream.config_digest
             })
-            || self.equivalent != self.islands.iter().all(|result| result.verification.equivalent)
+            || self.equivalent
+                != self
+                    .islands
+                    .iter()
+                    .all(|result| result.verification.equivalent)
         {
             return Err(NarrativeVerificationError::IncoherentResult);
         }
@@ -4145,7 +4150,13 @@ impl ArchipelagoNarrativeVerificationV1 {
     pub fn markdown(&self) -> String {
         let mut result = format!(
             "# Archipelago narrative verification\n\nRun `{}` compared {} configured islands. Overall result: **{}**.\n",
-            self.run_id, self.islands.len(), if self.equivalent { "equivalent" } else { "diverged" }
+            self.run_id,
+            self.islands.len(),
+            if self.equivalent {
+                "equivalent"
+            } else {
+                "diverged"
+            }
         );
         for island in &self.islands {
             let _ = write!(result, "\n{}", island.markdown());
@@ -4166,11 +4177,12 @@ pub fn verify_archipelago_narrative(
     let ids = reader.finished_narrative_island_ids()?;
     let mut islands = Vec::with_capacity(ids.len());
     for id in ids {
-        let comparison = compare_island_narrative(reader, NarrativeComparisonScope::ArchipelagoMember(id))
-            .map_err(|source| AnalyticsError::IslandEvidence {
-                island: id.0,
-                source: Box::new(source),
-            })?;
+        let comparison =
+            compare_island_narrative(reader, NarrativeComparisonScope::ArchipelagoMember(id))
+                .map_err(|source| AnalyticsError::IslandEvidence {
+                    island: id.0,
+                    source: Box::new(source),
+                })?;
         islands.push(comparison);
     }
     Ok(ArchipelagoNarrativeVerificationV1 {
@@ -4189,7 +4201,13 @@ fn verify_narrative_inputs(
     reader: &StorageReader,
     scope: NarrativeComparisonScope,
     mut budget: Option<&mut narrative_budget::BudgetTally<'_>>,
-) -> Result<(NarrativeVerificationV1, Option<IslandNarrativeInputBindingV1>), AnalyticsError> {
+) -> Result<
+    (
+        NarrativeVerificationV1,
+        Option<IslandNarrativeInputBindingV1>,
+    ),
+    AnalyticsError,
+> {
     let island = scope.island();
     let mut inputs = NarrativeInputPages::new(reader, island)?;
     let mut page = inputs.next()?;

@@ -6108,17 +6108,32 @@ impl SimulationView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child("Map sandbox"),
             )
-            .child(div().text_sm().text_color(chrome::text_secondary()).child(generator_label))
-            .child(div().text_xs().text_color(chrome::text_muted()).child(format!(
-                "Seed {} · {} × {} cells · cell size {} · draft revision {}",
-                draft.state.seed,
-                draft.state.width,
-                draft.state.height,
-                draft.state.cell_size,
-                draft.revision,
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(chrome::text_secondary())
+                    .child(generator_label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_muted())
+                    .child(format!(
+                        "Seed {} · {} × {} cells · cell size {} · draft revision {}",
+                        draft.state.seed,
+                        draft.state.width,
+                        draft.state.height,
+                        draft.state.cell_size,
+                        draft.revision,
+                    )),
+            )
             .child(palette_controls)
-            .child(div().text_xs().text_color(chrome::text_muted()).child("DRAFT & FILES"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_muted())
+                    .child("DRAFT & FILES"),
+            )
             .child(
                 div()
                     .flex()
@@ -6167,7 +6182,12 @@ impl SimulationView {
                         cx,
                     )),
             )
-            .child(div().text_xs().text_color(chrome::text_muted()).child("GENERATE A PREVIEW"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_muted())
+                    .child("GENERATE A PREVIEW"),
+            )
             .child(
                 div()
                     .flex()
@@ -6249,23 +6269,56 @@ impl SimulationView {
                         !draft.state.constraints.is_empty(),
                         cx,
                     ))
-                    .when(matches!(draft.state.generator_config, DraftGeneratorConfig::SampleBased { .. }), |row| {
-                        row.child(self.render_map_button(
-                            "map-edit-sample", "Edit sample".to_owned(),
-                            MapAction::EditSample, true, cx,
-                        ))
-                    })
-                    .when(matches!(draft.state.generator_config, DraftGeneratorConfig::RuleBased { .. }), |row| {
-                        row.child(self.render_map_button(
-                            "map-edit-rules", "Edit rules".to_owned(),
-                            MapAction::EditRules, true, cx,
-                        ))
-                    }),
+                    .when(
+                        matches!(
+                            draft.state.generator_config,
+                            DraftGeneratorConfig::SampleBased { .. }
+                        ),
+                        |row| {
+                            row.child(self.render_map_button(
+                                "map-edit-sample",
+                                "Edit sample".to_owned(),
+                                MapAction::EditSample,
+                                true,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(
+                        matches!(
+                            draft.state.generator_config,
+                            DraftGeneratorConfig::RuleBased { .. }
+                        ),
+                        |row| {
+                            row.child(self.render_map_button(
+                                "map-edit-rules",
+                                "Edit rules".to_owned(),
+                                MapAction::EditRules,
+                                true,
+                                cx,
+                            ))
+                        },
+                    ),
             )
-            .child(div().text_xs().text_color(chrome::text_muted()).child("PAINT THE DRAFT"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_muted())
+                    .child("PAINT THE DRAFT"),
+            )
             .child(paint_controls)
-            .child(div().text_xs().text_color(chrome::text_secondary()).child(paint_help))
-            .child(div().text_xs().text_color(chrome::accent()).child(sandbox.notice.clone()));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::text_secondary())
+                    .child(paint_help),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(chrome::accent())
+                    .child(sandbox.notice.clone()),
+            );
         let policy = match sandbox.policy {
             ExistingAgentPolicy::Retain => "retain existing agents",
             ExistingAgentPolicy::RepositionToSafeTile => "reposition to safe tiles",

@@ -44,20 +44,11 @@
           <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
         </div>
         <div class="view-tools" aria-label="Camera controls">
-          <button id="iso" type="button" aria-pressed="true" disabled>Isometric</button>
+          <button id="perspective" type="button" aria-pressed="true" disabled>Perspective</button>
+          <button id="iso" type="button" aria-pressed="false" disabled>Isometric</button>
           <button id="overhead" type="button" aria-pressed="false" disabled>Overhead</button>
           <button id="frame" type="button" disabled>Frame world</button>
         </div>
-        <aside class="specimen" id="specimen" aria-labelledby="creature-title" hidden>
-          <div class="specimen-header">
-            <div><span id="diet"></span><h3 id="creature-title">Creature</h3></div>
-            <button id="clear" type="button" aria-label="Clear creature selection">×</button>
-          </div>
-          <div class="measure"><span>Health</span><meter id="health" min="0" max="2" value="0"></meter><output id="health-value">—</output></div>
-          <div class="measure"><span>Reserve</span><meter id="energy" min="0" max="2" value="0"></meter><output id="energy-value">—</output></div>
-          <dl><div><dt>Generation</dt><dd id="generation">—</dd></div><div><dt>Age cycles</dt><dd id="age">—</dd></div><div><dt>Speed / tick</dt><dd id="velocity">—</dd></div></dl>
-          <button id="follow" type="button" aria-pressed="true">Following</button>
-        </aside>
       </div>
       <div class="dock">
         <div class="playback" aria-label="Simulation controls">
@@ -73,6 +64,16 @@
           <div><dt>Deaths / tick</dt><dd id="deaths">—</dd></div>
         </dl>
       </div>
+      <aside class="specimen" id="specimen" aria-labelledby="creature-title" hidden>
+        <div class="specimen-header">
+          <div><span id="diet"></span><h3 id="creature-title">Creature</h3></div>
+          <button id="clear" type="button" aria-label="Clear creature selection">×</button>
+        </div>
+        <div class="measure"><label for="health">Health</label><meter id="health" min="0" max="2" value="0"></meter><output id="health-value" aria-live="off">—</output></div>
+        <div class="measure"><label for="energy">Reserve</label><meter id="energy" min="0" max="2" value="0"></meter><output id="energy-value" aria-live="off">—</output></div>
+        <dl><div><dt>Generation</dt><dd id="generation">—</dd></div><div><dt>Age cycles</dt><dd id="age">—</dd></div><div><dt>Speed / tick</dt><dd id="velocity">—</dd></div></dl>
+        <button id="follow" type="button" aria-pressed="true">Following</button>
+      </aside>
       <div class="field-footer">
         <p class="desktop-help">Drag to orbit · Right-drag to pan · Scroll to zoom · Click to follow · Ctrl for precision · Alt-drag to dolly</p>
         <p class="touch-help">Drag to orbit · Two fingers to pan and zoom · Tap a creature to follow</p>

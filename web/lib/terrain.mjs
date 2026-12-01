@@ -238,7 +238,7 @@ export function buildTerrain(scene, environment, world) {
     surface(x, z) { return Math.max(ground(x, z), WATER_LEVEL + 0.012); },
     point([x, z]) { return [x * SCALE - sizeX / 2, z * SCALE - sizeZ / 2]; },
   };
-  plantMeadow(scene, terrain);
+  terrain.occluders = [mesh, ...plantMeadow(scene, terrain)];
   return terrain;
 }
 
@@ -278,7 +278,7 @@ function plantMeadow(scene, terrain) {
   }));
   grass.receiveShadow = true;
   scene.add(grass);
-  addScenery(scene, terrain, next);
+  return addScenery(scene, terrain, next);
 }
 
 function addScenery(scene, terrain, next) {
@@ -330,8 +330,10 @@ function addScenery(scene, terrain, next) {
       }
     }
   }
-  for (const mesh of [rock, trunk, crown]) {
+  const scenery = [rock, trunk, crown].filter((mesh) => mesh.count > 0);
+  for (const mesh of scenery) {
     mesh.castShadow = mesh.receiveShadow = true;
-    if (mesh.count) scene.add(mesh);
+    scene.add(mesh);
   }
+  return scenery;
 }

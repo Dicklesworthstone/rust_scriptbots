@@ -6,7 +6,11 @@ const RIGHT = new THREE.Vector3(1, 0, 0);
 const MIN_TILT = 6 * Math.PI / 180;
 const MAX_TILT = 87 * Math.PI / 180;
 
-export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
+export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
+  const perspective = new THREE.PerspectiveCamera(43, 1, .12, 520);
+  const orthographic = new THREE.OrthographicCamera(-1, 1, 1, -1, .12, 520);
+  let camera = perspective;
+  const tangent = Math.tan(perspective.fov * Math.PI / 360);
   const focus = new THREE.Vector3();
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
@@ -18,6 +22,26 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
   const touches = new Map();
   let drag = null;
   let followPosition = null;
+  let gesture = null;
+  let touchUpdate = 0;
+
+  terrain.mesh.geometry.computeBoundingBox();
+  const bounds = terrain.mesh.geometry.boundingBox;
+
+  function viewHeight() {
+    return 2 * camera.position.distanceTo(focus) * tangent;
+  }
+
+  function updateProjection() {
+    if (camera.isOrthographicCamera) {
+      const half = viewHeight() / 2;
+      camera.top = half;
+      camera.bottom = -half;
+      camera.left = -half * perspective.aspect;
+      camera.right = half * perspective.aspect;
+    }
+    camera.updateProjectionMatrix();
+  }
 
   function ray(x, y) {
     const rect = canvas.getBoundingClientRect();
@@ -62,8 +86,7 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
     right.y = 0;
     right.normalize();
     forward.crossVectors(UP, right).normalize();
-    const units = 2 * camera.position.distanceTo(focus) * Math.tan(camera.fov * Math.PI / 360)
-      / Math.max(1, canvas.clientHeight);
+    const units = viewHeight() / Math.max(1, canvas.clientHeight);
     offset.copy(right).multiplyScalar(-dx).addScaledVector(forward, dy).multiplyScalar(units * scale);
     const limitX = terrain.sizeX * .57;
     const limitZ = terrain.sizeZ * .57;
@@ -72,36 +95,58 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
     focus.add(offset);
     camera.position.add(offset);
     camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + 1.15);
+    updateProjection();
     moved(true);
   }
 
   function zoom(delta, pivot) {
     const range = camera.position.distanceTo(focus);
-    const target = THREE.MathUtils.clamp(range * Math.exp(delta), 3.3, terrain.sizeX * 1.65);
+    const target = THREE.MathUtils.clamp(range * Math.exp(delta), 3.3, terrain.sizeX * 2.2);
     const factor = target / range;
     offset.copy(camera.position).sub(pivot).multiplyScalar(factor).add(pivot);
     if (aboveGround(offset)) {
       camera.position.copy(offset);
       focus.sub(pivot).multiplyScalar(factor).add(pivot);
+      updateProjection();
     }
     moved(false);
   }
 
-  function preset(view) {
-    const fitted = terrain.sizeX * Math.max(.84, .8 / camera.aspect);
-    if (view === "overhead") {
-      focus.set(0, 0, 0);
-      camera.position.set(0, fitted, fitted * .03);
-    } else if (view === "frame") {
-      focus.set(0, 1, 0);
-      camera.position.set(fitted * -.22, fitted * .67, fitted * .55);
-    } else {
-      focus.set(-6, 1.7, -1.8);
-      const portrait = camera.aspect < .9 ? .89 : 1;
-      camera.position.copy(focus).addScaledVector(offset.set(-33, 38, 49), portrait);
-    }
-    camera.up.copy(UP);
+  function frameBounds(direction) {
+    bounds.getCenter(focus);
+    camera.position.copy(focus).add(direction);
     camera.lookAt(focus);
+    const vertical = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    right.copy(RIGHT).applyQuaternion(camera.quaternion);
+    let distance = 0;
+    for (const x of [bounds.min.x, bounds.max.x]) {
+      for (const y of [bounds.min.y, bounds.max.y]) {
+        for (const z of [bounds.min.z, bounds.max.z]) {
+          offset.set(x, y, z).sub(focus);
+          const fit = Math.max(Math.abs(offset.dot(vertical)), Math.abs(offset.dot(right)) / perspective.aspect) / tangent;
+          const depth = camera.isPerspectiveCamera ? offset.dot(direction) : 0;
+          distance = Math.max(distance, fit * 1.14 + depth);
+        }
+      }
+    }
+    camera.position.copy(focus).addScaledVector(direction, distance);
+  }
+
+  function preset(view) {
+    camera = view === "iso" || view === "overhead" ? orthographic : perspective;
+    camera.up.copy(view === "overhead" ? DOWN : UP);
+    if (view === "perspective") {
+      focus.set(-6, 1.7, -1.8);
+      const portrait = perspective.aspect < .9 ? .89 : 1;
+      camera.position.copy(focus).addScaledVector(offset.set(-33, 38, 49), portrait);
+      camera.lookAt(focus);
+    } else {
+      const direction = view === "overhead" ? UP : view === "iso"
+        ? new THREE.Vector3(-1, 1, 1).normalize()
+        : new THREE.Vector3(-.22, .67, .55).normalize();
+      frameBounds(direction);
+    }
+    updateProjection();
     followPosition = null;
   }
 
@@ -121,6 +166,7 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
       camera.position.y = terrain.surface(camera.position.x, camera.position.z) + 1.15;
       camera.lookAt(focus);
     }
+    updateProjection();
   }
 
   function stopFollowing() { followPosition = null; }
@@ -130,13 +176,37 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
     return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, span: Math.hypot(a.x - b.x, a.y - b.y) };
   }
 
+  function moveFingers() {
+    touchUpdate = 0;
+    if (!gesture || touches.size !== 2) return;
+    const next = fingers();
+    const dx = next.x - gesture.panX;
+    const dy = next.y - gesture.panY;
+    // Defer until both pointer updates have arrived. A centered pinch should
+    // zoom through the follow camera rather than be mistaken for a pan.
+    const panned = Math.hypot(dx, dy) >= 2;
+    if (panned) pan(dx, dy);
+    if (gesture.span > 6 && next.span > 6) zoom(Math.log(gesture.span / next.span), pivotAt(next.x, next.y));
+    gesture = { ...next, panX: panned ? next.x : gesture.panX, panY: panned ? next.y : gesture.panY };
+  }
+
+  function startGesture() {
+    if (touches.size !== 2) return null;
+    const point = fingers();
+    return { ...point, panX: point.x, panY: point.y };
+  }
+
   canvas.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 && event.button !== 2 && event.button !== 1) return;
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
     if (event.pointerType === "touch") {
       touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
-      if (touches.size > 1) { drag = null; return; }
+      if (touches.size > 1) {
+        gesture = startGesture();
+        drag = null;
+        return;
+      }
     } else if (drag) return;
     drag = {
       id: event.pointerId, x: event.clientX, y: event.clientY,
@@ -148,12 +218,9 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
   canvas.addEventListener("pointermove", (event) => {
     const { clientX: x, clientY: y } = event;
     if (touches.has(event.pointerId)) {
-      const before = touches.size === 2 ? fingers() : null;
       touches.set(event.pointerId, { x, y });
-      if (before) {
-        const after = fingers();
-        pan(after.x - before.x, after.y - before.y);
-        if (before.span > 6 && after.span > 6) zoom(Math.log(before.span / after.span), pivotAt(after.x, after.y));
+      if (gesture) {
+        if (!touchUpdate) touchUpdate = requestAnimationFrame(moveFingers);
         return;
       }
     }
@@ -171,10 +238,15 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
   });
 
   function release(event) {
+    if (gesture && touchUpdate) {
+      cancelAnimationFrame(touchUpdate);
+      moveFingers();
+    }
     touches.delete(event.pointerId);
+    gesture = startGesture();
     if (drag?.id !== event.pointerId) return;
     if (event.type === "pointerup" && drag.button === 0 && !drag.moved) {
-      pick(ray(event.clientX, event.clientY), pointer, canvas.clientWidth, canvas.clientHeight);
+      pick(ray(event.clientX, event.clientY), pointer, canvas.clientWidth, canvas.clientHeight, camera);
     }
     drag = null;
   }
@@ -200,5 +272,10 @@ export function meadowCamera(canvas, camera, terrain, { pick, clear, moved }) {
     event.preventDefault();
   });
 
-  return { preset, follow, stopFollowing, focus, groundPoint: (x, y) => hit(x, y)?.point };
+  return {
+    preset, follow, stopFollowing, focus,
+    get camera() { return camera; },
+    resize(aspect) { perspective.aspect = aspect; updateProjection(); },
+    groundPoint: (x, y) => hit(x, y)?.point,
+  };
 }

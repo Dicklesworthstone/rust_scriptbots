@@ -77,6 +77,18 @@ async function drag(x, y, dx, dy, button, modifiers = []) {
   for (const modifier of modifiers) await page.keyboard.up(modifier);
 }
 
+async function followVisibleCreature(rect) {
+  const candidates = (await observe()).visible
+    .filter((point) => point.y > rect.y + 88 && point.y < rect.y + rect.height - 30)
+    .sort((a, b) => a.depth - b.depth);
+  for (const point of candidates.slice(0, 8)) {
+    await page.mouse.click(point.x, point.y);
+    const state = await observe();
+    if (state.following) return state;
+  }
+  throw Error("An actual pixel click did not follow a visible creature");
+}
+
 try {
   browser = await chromium.launch({
     executablePath: process.env.SCRIPTBOTS_CHROMIUM,
@@ -100,6 +112,7 @@ try {
   });
   const initial = await observe();
   assert.equal(initial.route, "general-webgpu");
+  assert.equal(initial.projection, "perspective");
   assert(initial.presentedRenders > 0 && initial.nativeDrawCalls > 0);
   assert(initial.terrain.every((size) => size > 60));
   assert(Number(await page.locator("#population").innerText()) >= 10);
@@ -143,21 +156,19 @@ try {
   await page.getByRole("button", { name: "Overhead", exact: true }).click();
   assert.equal(await page.locator("#overhead").getAttribute("aria-pressed"), "true");
   const overhead = await observe();
+  assert.equal(overhead.projection, "orthographic");
   await save("meadow-overhead.png");
   await page.getByRole("button", { name: "Frame world", exact: true }).click();
   assert(distance(overhead.rotation, (await observe()).rotation) > .15, "Frame world did not change the view");
   await page.getByRole("button", { name: "Isometric", exact: true }).click();
+  const iso = await observe();
+  assert.equal(iso.projection, "orthographic");
+  const spans = iso.position.map((coordinate, axis) => Math.abs(coordinate - iso.focus[axis]));
+  assert(Math.max(...spans) - Math.min(...spans) < .0001, "Isometric view lacks equal axis angles");
+  await page.getByRole("button", { name: "Perspective", exact: true }).click();
   console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
 
-  const candidates = (await observe()).visible
-    .filter((point) => point.y > rect.y + 88 && point.y < rect.y + rect.height - 30)
-    .sort((a, b) => a.depth - b.depth);
-  for (const point of candidates.slice(0, 8)) {
-    await page.mouse.click(point.x, point.y);
-    if ((await observe()).following) break;
-  }
-  const selected = await observe();
-  assert(selected.following && selected.selection, "An actual pixel click did not follow a creature");
+  const selected = await followVisibleCreature(rect);
   await page.getByRole("heading", { name: `Creature ${selected.selection}`, exact: true }).waitFor();
   assert.equal(await page.locator("#follow").getAttribute("aria-pressed"), "true");
   await context.setOffline(true);
@@ -202,10 +213,13 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   const touch = await context.newCDPSession(page);
   await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
-  await page.getByRole("button", { name: "Isometric", exact: true }).click();
+  await page.getByRole("button", { name: "Perspective", exact: true }).click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
   await save("meadow-narrow.png");
   const narrowRect = await page.locator("canvas").boundingBox();
+  await followVisibleCreature(narrowRect);
+  const narrowPanel = await page.locator("#specimen").boundingBox();
+  assert(narrowPanel && narrowPanel.y >= narrowRect.y + narrowRect.height, "The mobile inspector covers the playing field");
   const midX = narrowRect.x + narrowRect.width / 2;
   const midY = narrowRect.y + narrowRect.height * .57;
   const touchPoints = (radius) => [
@@ -218,7 +232,10 @@ try {
   }
   await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   assert((await observe()).range < beforePinch * .8, "Two-finger pinch did not zoom");
-  console.log("Narrow layout and two-finger pinch passed");
+  assert.equal((await observe()).following, true, "A centered pinch stopped creature follow");
+  await page.locator("#field").scrollIntoViewIfNeeded();
+  await save("meadow-mobile-follow.png");
+  console.log("Narrow layout and two-finger pinch while following passed");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));

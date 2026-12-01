@@ -214,7 +214,10 @@ fn recorded_montage_anchors(
     last_frame: u64,
     maximum_anchors: usize,
 ) -> anyhow::Result<(u64, DigestAnchors)> {
-    anyhow::ensure!(maximum_anchors > 0, "montage digest-anchor budget must be nonzero");
+    anyhow::ensure!(
+        maximum_anchors > 0,
+        "montage digest-anchor budget must be nonzero"
+    );
     let mut anchor_tick = None;
     let mut expected = DigestAnchors::new();
     storage.visit_finished_replay_event_range(
@@ -1592,9 +1595,8 @@ mod tests {
     fn seed_montage_narrative_candidates(path: &Path, count: u32) -> anyhow::Result<()> {
         // These are explicit selection fixtures, not a claim that the detector emitted them.
         // World ticks, full checkpoint, journal inputs, digest anchors and encoding are real.
-        let connection = scriptbots_storage::Connection::open_existing(
-            path.to_string_lossy().as_ref(),
-        )?;
+        let connection =
+            scriptbots_storage::Connection::open_existing(path.to_string_lossy().as_ref())?;
         for index in 0..count {
             let inserted = connection.execute_with_params(
                 "INSERT INTO run_events (
@@ -1635,7 +1637,10 @@ mod tests {
         let reader = scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap())?;
         let retained = recent_montage_events(&reader, 3, 2)?;
         assert_eq!(
-            retained.iter().map(|event| event.human_text.as_str()).collect::<Vec<_>>(),
+            retained
+                .iter()
+                .map(|event| event.human_text.as_str())
+                .collect::<Vec<_>>(),
             [
                 "PopulationBoom selection fixture 2 at tick 2",
                 "PopulationBoom selection fixture 3 at tick 2",
@@ -1675,10 +1680,17 @@ mod tests {
         }
         let (covering, anchors) = recorded_montage_anchors(&reader, 1, 4, 3)?;
         assert_eq!(covering, 4);
-        assert_eq!(anchors.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(
+            anchors.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
         let (covering, anchors) = recorded_montage_anchors(&reader, 1, 2, 1)?;
         assert_eq!(covering, 2);
-        assert_eq!(anchors.len(), 1, "later anchors are inspected without retention");
+        assert_eq!(
+            anchors.len(),
+            1,
+            "later anchors are inspected without retention"
+        );
         let error = recorded_montage_anchors(&reader, 1, 4, 2)
             .expect_err("an over-budget proof interval must refuse rather than truncate");
         assert!(error.to_string().contains("digest-anchor budget"));
@@ -1724,9 +1736,8 @@ mod tests {
                 height: 8,
                 ..MontageOptions::default()
             };
-            let reader = scriptbots_storage::StorageReader::open_finished(
-                database.to_str().unwrap(),
-            )?;
+            let reader =
+                scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap())?;
             let error = encode_montage_from_storage(&reader, &options)
                 .expect_err("the actual encoder entry point must refuse incomplete evidence");
             let message = error.to_string();
@@ -1739,7 +1750,10 @@ mod tests {
                 },
                 "{fault}: {message}"
             );
-            assert!(!options.output_path.exists(), "{fault} published a partial reel");
+            assert!(
+                !options.output_path.exists(),
+                "{fault} published a partial reel"
+            );
             reader.close()?;
         }
         Ok(())

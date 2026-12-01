@@ -831,7 +831,7 @@ pub enum WorldCheckpointError {
     DigestContract(#[from] WorldDigestV1ContractError),
 }
 
-fn ensure_standalone_checkpoint_features(
+const fn ensure_standalone_checkpoint_features(
     config: &ScriptBotsConfig,
     has_map_state: bool,
     has_quality_diversity_history: bool,

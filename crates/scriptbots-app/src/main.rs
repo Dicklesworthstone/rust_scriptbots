@@ -592,7 +592,9 @@ fn main() -> Result<()> {
     // Resolve the effective bootstrap policy once: an explicit CLI/env value outranks
     // the scenario document's policy; the document outranks the built-in zero default.
     // The manifest, REST scenario view, and TUI header all read this same value.
-    let effective_bootstrap_ticks = cli.bootstrap_ticks.unwrap_or(launch_scenario.bootstrap_ticks);
+    let effective_bootstrap_ticks = cli
+        .bootstrap_ticks
+        .unwrap_or(launch_scenario.bootstrap_ticks);
     launch_scenario.bootstrap_ticks = effective_bootstrap_ticks;
     let launch_scenario_shared = Arc::new(launch_scenario.clone());
 

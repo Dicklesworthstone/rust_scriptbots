@@ -36,7 +36,7 @@ h1, h2, h3, p { margin-block: 0; }
 h1, .desktop h2 { font-family: Georgia, "Times New Roman", serif; font-weight: 500; letter-spacing: -.055em; line-height: .99; }
 h1 { font-size: clamp(3rem, 6.3vw, 6.55rem); }
 .summary, .desktop p:not(.eyebrow) { color: var(--muted); font-size: clamp(.95rem, 1.3vw, 1.09rem); line-height: 1.65; max-width: 39ch; padding-bottom: 3px; }
-.field { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; overflow: clip; scroll-margin-top: 16px; box-shadow: 0 18px 65px #06100b55; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); background: var(--panel); border: 1px solid var(--line); border-radius: 16px; overflow: clip; scroll-margin-top: 16px; box-shadow: 0 18px 65px #06100b55; }
 .field-header { min-height: 52px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; }
 .field-name { display: flex; align-items: baseline; gap: 14px; }
 .field-name h2 { font-size: 1.13rem; letter-spacing: -.025em; }
@@ -45,7 +45,7 @@ h1 { font-size: clamp(3rem, 6.3vw, 6.55rem); }
 .state i { background: #c1a46c; width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .state[data-tone="live"] i { background: #bce180; }
 .state[data-tone="error"] i { background: #f49b83; }
-.viewport { position: relative; isolation: isolate; height: clamp(400px, 57vh, 680px); background: radial-gradient(ellipse at 65% 20%, #425347, #20342d 57%, #152920); }
+.viewport { grid-area: 2 / 1; position: relative; isolation: isolate; height: clamp(400px, 57vh, 680px); background: radial-gradient(ellipse at 65% 20%, #425347, #20342d 57%, #152920); }
 canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 canvas:active { cursor: grabbing; }
 .scene-message { position: absolute; left: 50%; top: 47%; translate: -50% -50%; width: min(85%, 420px); padding: 24px; text-align: center; background: #122019e8; border: 1px solid #5a6e61; border-radius: 12px; pointer-events: none; }
@@ -58,7 +58,7 @@ button:disabled, select:disabled { opacity: .68; cursor: default; }
 button[aria-pressed="true"] { color: #e9fada; background: #405638; border-color: #8aa86c; }
 .view-tools button { min-height: 32px; padding: 0 8px; border-color: transparent; background: transparent; }
 .view-tools button[aria-pressed="true"] { background: #44593d; }
-.specimen { position: absolute; width: min(285px, 85%); bottom: 14px; right: 14px; padding: 14px; background: #13241ef0; border: 1px solid #718877; border-radius: 11px; box-shadow: 0 12px 42px #07110bc0; }
+.specimen { grid-area: 2 / 1; position: relative; z-index: 1; place-self: end; width: min(285px, 85%); margin: 14px; padding: 14px; background: #13241ef0; border: 1px solid #718877; border-radius: 11px; box-shadow: 0 12px 42px #07110bc0; }
 .specimen-header { display: flex; justify-content: space-between; align-items: center; gap: 13px; margin-bottom: 12px; }
 .specimen-header h3 { font-size: 1.1rem; }
 #diet { color: var(--green); font: .65rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .07em; }
@@ -107,8 +107,9 @@ footer { border-top: 1px solid var(--line); padding: 24px 0 40px; display: flex;
   .field-name { gap: 8px; }
   .state { font-size: .63rem; }
   .viewport { height: clamp(310px, 46svh, 540px); }
-  .view-tools { top: 8px; left: 8px; }
-  .specimen { bottom: 8px; right: 8px; width: min(252px, 80%); }
+  .view-tools { top: 8px; left: 8px; right: auto; max-width: calc(100% - 16px); flex-wrap: wrap; }
+  .view-tools button { padding-inline: 5px; font-size: .72rem; }
+  .specimen { grid-area: auto; place-self: stretch; width: auto; margin: 9px 10px; box-shadow: none; }
   .desktop { grid-template-columns: 1fr; gap: 24px; }
   .telemetry { width: 100%; text-align: left; margin: 4px 0; }
   .telemetry div { flex: 1; }

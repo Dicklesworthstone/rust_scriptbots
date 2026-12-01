@@ -1557,6 +1557,14 @@ impl SimHandle {
         Ok(frame)
     }
 
+    /// Read the same live publication without projecting or refreshing environment cells.
+    /// A client that already has its terrain can use this for each animation update.
+    #[wasm_bindgen(js_name = canvasFrame)]
+    pub fn canvas_frame_js(&self) -> Result<JsValue, JsValue> {
+        let publication = self.inner.borrow().core.latest_snapshot();
+        to_value(&BrowserFrame::new(&publication)).map_err(js_error)
+    }
+
     /// Inspect one stable creature UID without advancing science or changing selection state.
     /// The result includes its actual owner/session/epoch/revisions; a missing UID yields null.
     #[wasm_bindgen(js_name = inspectAgent)]

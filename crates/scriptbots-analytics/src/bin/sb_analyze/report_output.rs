@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 fn entry_path(path: &Path) -> io::Result<PathBuf> {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
@@ -45,7 +47,11 @@ fn same_entry(left: &Path, right: &Path, left_exists: bool) -> io::Result<bool> 
     }
     // An absent SQLite sidecar has no identity to compare. Reserve alternate
     // case spellings in the same directory, including case-folding mounts.
-    let folded = |p: &Path| p.file_name().and_then(|s| s.to_str()).map(str::to_lowercase);
+    let folded = |p: &Path| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_lowercase)
+    };
     match (folded(left), folded(right)) {
         (Some(a), Some(b)) if a == b => same_file::is_same_file(
             left.parent().expect("absolute file entry"),
@@ -64,7 +70,10 @@ fn include_link_targets(protected: &mut Vec<PathBuf>) -> io::Result<()> {
         index += 1;
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let target = path.parent().expect("absolute entry").join(fs::read_link(path)?);
+                let target = path
+                    .parent()
+                    .expect("absolute entry")
+                    .join(fs::read_link(path)?);
                 match entry_path(&target) {
                     Ok(entry) if !protected.contains(&entry) => protected.push(entry),
                     Ok(_) => {}
@@ -85,7 +94,10 @@ fn regular_entry_exists(path: &Path) -> io::Result<bool> {
         Ok(meta) if meta.file_type().is_file() => Ok(true),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("report destination {} must be a regular file or a new path", path.display()),
+            format!(
+                "report destination {} must be a regular file or a new path",
+                path.display()
+            ),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -156,7 +168,8 @@ pub(super) fn publish(
         if exists {
             file.persist(&output).map_err(|error| error.error)?;
         } else {
-            file.persist_noclobber(&output).map_err(|error| error.error)?;
+            file.persist_noclobber(&output)
+                .map_err(|error| error.error)?;
         }
         #[cfg(unix)]
         fs::File::open(output.parent().expect("absolute file entry has a parent"))?.sync_all()?;

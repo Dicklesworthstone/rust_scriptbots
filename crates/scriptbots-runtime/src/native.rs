@@ -1432,8 +1432,7 @@ mod asupersync_runner {
                     .map_err(NativeScheduleError::from)?;
                 self.fault_journal_retry_at = None;
             }
-            if self.host.core().journal_full_retry_needed()
-                && self.fault_journal_retry_at.is_none()
+            if self.host.core().journal_full_retry_needed() && self.fault_journal_retry_at.is_none()
             {
                 self.fault_journal_retry_at = Some(advance_absolute_deadline(
                     None,
@@ -2020,11 +2019,7 @@ mod tests {
                     "fault retry driver failed to make progress"
                 );
                 assert!(matches!(result, Err(NativeRunError::HostFault { .. })));
-                assert_eq!(
-                    runner.metrics().journal_wakes,
-                    0,
-                    "no manual retry rescue"
-                );
+                assert_eq!(runner.metrics().journal_wakes, 0, "no manual retry rescue");
                 fault_retry_fixture::assert_finished(
                     runner.host().core(),
                     &state.borrow(),

@@ -21,10 +21,11 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use scriptbots_core::{
-    ACTIVATION_CAPTURE_BUDGET, AgentDebugInfo, AgentDebugQuery, AgentUid, AppliedInterventionRecord,
-    BrainInspectionClientId, BrainInspectionError, BrainInspectionRequest, BrainInspectionRevision,
-    CharacterizationError, CompletedStepFault, ConfigAuditEntry, ControlCommand, ControlDisposition,
-    DynamicAgentSnapshot, DynamicAgentVisuals, DynamicWorldSnapshot, MigratingAgent, NullPersistence,
+    ACTIVATION_CAPTURE_BUDGET, AgentDebugInfo, AgentDebugQuery, AgentUid,
+    AppliedInterventionRecord, BrainInspectionClientId, BrainInspectionError,
+    BrainInspectionRequest, BrainInspectionRevision, CharacterizationError, CompletedStepFault,
+    ConfigAuditEntry, ControlCommand, ControlDisposition, DynamicAgentSnapshot,
+    DynamicAgentVisuals, DynamicWorldSnapshot, MigratingAgent, NullPersistence,
     PersistenceAdmissionSession, PersistenceBatch, PersistenceCommitAuthority,
     PersistenceSessionError, ScientificStateError, ScriptBotsConfig, SelectionState, Tick,
     TickSummary, WorldDigestV1, WorldState, WorldStepTrace, WorldStepTracer, apply_control_command,
@@ -4178,7 +4179,8 @@ impl HostCore {
     }
 
     fn ensure_complete_inspection_boundary(&self) -> Result<(), HostAccessError> {
-        if let Some(error @ ScientificStateError::SenseProvider { .. }) = self.world.scientific_fault()
+        if let Some(error @ ScientificStateError::SenseProvider { .. }) =
+            self.world.scientific_fault()
         {
             return Err(error.clone().into());
         }
@@ -10391,10 +10393,11 @@ mod tests {
                         closed: true,
                     })
                     .unwrap();
-                core.world.set_sense_provider(Box::new(FailingSenseProvider {
-                    malformed,
-                    calls: Arc::clone(&calls),
-                }));
+                core.world
+                    .set_sense_provider(Box::new(FailingSenseProvider {
+                        malformed,
+                        calls: Arc::clone(&calls),
+                    }));
                 if explicit_step {
                     submit(&mut port, 2, HostCommand::Step);
                 }
@@ -10433,16 +10436,34 @@ mod tests {
                 assert!(snapshot.playback.paused);
                 assert!(Arc::ptr_eq(&snapshot.config, &previous.config));
                 assert!(Arc::ptr_eq(&snapshot.layers.food, &previous.layers.food));
-                assert!(Arc::ptr_eq(&snapshot.layers.terrain, &previous.layers.terrain));
-                assert!(Arc::ptr_eq(&snapshot.agent_visuals, &previous.agent_visuals));
-                assert!(Arc::ptr_eq(&snapshot.agent_selection, &previous.agent_selection));
-                assert!(Arc::ptr_eq(&snapshot.summary_history, &previous.summary_history));
+                assert!(Arc::ptr_eq(
+                    &snapshot.layers.terrain,
+                    &previous.layers.terrain
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_visuals,
+                    &previous.agent_visuals
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_selection,
+                    &previous.agent_selection
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.summary_history,
+                    &previous.summary_history
+                ));
                 assert!(Arc::ptr_eq(
                     &snapshot.applied_interventions,
                     &previous.applied_interventions
                 ));
-                assert!(Arc::ptr_eq(&snapshot.narrative_events, &previous.narrative_events));
-                assert!(Arc::ptr_eq(&snapshot.visual_events, &previous.visual_events));
+                assert!(Arc::ptr_eq(
+                    &snapshot.narrative_events,
+                    &previous.narrative_events
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.visual_events,
+                    &previous.visual_events
+                ));
                 assert_eq!(
                     snapshot.build.newly_allocated_capacity_bytes,
                     snapshot.world.agents.capacity() * size_of::<DynamicAgentSnapshot>()
@@ -10529,17 +10550,21 @@ mod tests {
             assert!(core.inspect_brains(&request).is_ok());
             assert!(core.inspect_brain_activity(uid).is_ok());
             assert!(core.inspect_genome_page(uid, 0, 0).is_ok());
-            assert_eq!(core.debug_agents(AgentDebugQuery::default()).unwrap().len(), 1);
+            assert_eq!(
+                core.debug_agents(AgentDebugQuery::default()).unwrap().len(),
+                1
+            );
 
             core.world
                 .enqueue_intervention(scriptbots_core::Intervention::SetClosedWorld {
                     closed: true,
                 })
                 .unwrap();
-            core.world.set_sense_provider(Box::new(FailingSenseProvider {
-                malformed,
-                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }));
+            core.world
+                .set_sense_provider(Box::new(FailingSenseProvider {
+                    malformed,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }));
             submit(&mut port, 2, HostCommand::Step);
             core.drive(ManualInstant::from_nanos(20)).unwrap();
             let fault = core.world.scientific_fault().cloned().unwrap();

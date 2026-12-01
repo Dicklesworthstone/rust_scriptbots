@@ -7,8 +7,9 @@ let sim;
 let started;
 let speed = 0;
 let timer;
+let nextDrive = 0;
 let revision;
-let terrainKey;
+let terrainPublished = false;
 let awaitingAck = false;
 let dirty = true;
 let lastFrame = -Infinity;
@@ -19,34 +20,43 @@ function elapsed() {
 
 function publish(now) {
   if (!dirty || awaitingAck || now - lastFrame < FRAME_INTERVAL) return;
-  const { snapshot, identity, playback, environment } = sim.frame();
+  const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
+  const { snapshot, identity, playback, environment } = frame;
   dirty = false;
   if (revision === identity.publicationRevision) return;
-  const key = environment.terrainRevision;
-  // Deliver the static terrain once. Food revisions never require a new mesh.
-  const terrain = terrainKey === key ? null : {
+  const terrain = terrainPublished ? null : {
     width: environment.width,
     height: environment.height,
     elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
   };
   postMessage({ type: "frame", snapshot, identity, playback, terrain }, terrain ? [terrain.elevations.buffer] : []);
-  terrainKey = key;
+  terrainPublished = true;
   revision = identity.publicationRevision;
   awaitingAck = true;
   lastFrame = now;
 }
 
 function fail(error) {
-  clearInterval(timer);
+  clearTimeout(timer);
   postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) });
 }
 
-function drive() {
-  if (speed > 0) {
-    const result = sim.drive(elapsed());
-    dirty ||= result.snapshots_published > 0;
+function pump() {
+  clearTimeout(timer);
+  const now = performance.now();
+  try {
+    if (speed > 0 && now >= nextDrive) {
+      const result = sim.drive(now - started);
+      nextDrive = now + DRIVE_INTERVAL;
+      dirty ||= result.snapshots_published > 0;
+    }
+    publish(now);
+    let wake = speed > 0 ? nextDrive : Infinity;
+    if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + FRAME_INTERVAL);
+    if (Number.isFinite(wake)) timer = setTimeout(pump, Math.max(0, wake - performance.now()));
+  } catch (error) {
+    fail(error);
   }
-  publish(performance.now());
 }
 
 function changeSpeed(value) {
@@ -54,13 +64,14 @@ function changeSpeed(value) {
   sim.drive(elapsed());
   sim.setSpeed(value);
   speed = value;
+  nextDrive = performance.now() + DRIVE_INTERVAL;
 }
 
 onmessage = ({ data }) => {
   try {
     if (data.type === "ack") {
       awaitingAck = false;
-      publish(performance.now());
+      pump();
       return;
     }
     if (data.type === "speed") changeSpeed(data.value);
@@ -74,9 +85,10 @@ onmessage = ({ data }) => {
       revision = undefined;
       // Reset preserves the scenario, including its deterministic terrain seed.
       sim.setSpeed(speed);
+      nextDrive = started + DRIVE_INTERVAL;
     }
     dirty = true;
-    publish(performance.now());
+    pump();
   } catch (error) {
     fail(error);
   }
@@ -93,10 +105,7 @@ async function boot() {
   });
   sim.setSpeed(0);
   started = performance.now();
-  drive();
-  timer = setInterval(() => {
-    try { drive(); } catch (error) { fail(error); }
-  }, DRIVE_INTERVAL);
+  pump();
 }
 
 boot().catch(fail);

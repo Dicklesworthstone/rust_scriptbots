@@ -216,7 +216,11 @@ fn real_island_narrative_db(
         Archipelago, ArchipelagoConfig, HostCoreOptions, IslandSpec, Topology,
     };
 
-    let path = dir.path().join("island-narrative.sqlite").display().to_string();
+    let path = dir
+        .path()
+        .join("island-narrative.sqlite")
+        .display()
+        .to_string();
     let config = ScriptBotsConfig {
         world_width: 200,
         world_height: 200,
@@ -250,7 +254,9 @@ fn real_island_narrative_db(
     .expect("island construction metadata");
     let metadata: Vec<_> = construction.islands().cloned().collect();
     let mut storage = Storage::create_unattributed_file(&path).expect("island run file");
-    storage.persist_islands(&metadata).expect("persist construction identity");
+    storage
+        .persist_islands(&metadata)
+        .expect("persist construction identity");
     let mut worlds = Vec::new();
     for meta in &metadata {
         let (mut world, session) =
@@ -280,24 +286,39 @@ fn real_island_narrative_db(
                     })
                     .expect("island-specific extinction");
             }
-            let completion = session.step_outcome(world).expect("real scientific transition");
+            let completion = session
+                .step_outcome(world)
+                .expect("real scientific transition");
             assert!(completion.fault.is_none());
             let batch = completion
                 .outcome
                 .persistence
                 .into_batch()
                 .expect("every-tick projection");
-            online.entry(island.0).or_default().extend(batch.narrative_events.clone());
+            online
+                .entry(island.0)
+                .or_default()
+                .extend(batch.narrative_events.clone());
             batches.push((*island, batch));
         }
-        let borrowed: Vec<_> = batches.iter().map(|(island, batch)| (*island, batch.as_ref())).collect();
-        storage.persist_barrier(&borrowed).expect("real shared outbox admission");
+        let borrowed: Vec<_> = batches
+            .iter()
+            .map(|(island, batch)| (*island, batch.as_ref()))
+            .collect();
+        storage
+            .persist_barrier(&borrowed)
+            .expect("real shared outbox admission");
         for (_, world, session) in &mut worlds {
-            session.admit_pending(world).expect("acknowledge admitted exact batch");
+            session
+                .admit_pending(world)
+                .expect("acknowledge admitted exact batch");
         }
     }
     for (_, world, _) in worlds {
-        assert!(world.narrative_dropped_events() > 0, "display rings must wrap");
+        assert!(
+            world.narrative_dropped_events() > 0,
+            "display rings must wrap"
+        );
     }
     storage.close().expect("durable island shutdown");
     (path, online)
@@ -1316,45 +1337,86 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
         ))
     ));
     let registry = Registry::builtin();
-    assert!(registry.run("narrative-reconstruct", &cx, &ReportParams::default()).is_err());
+    assert!(
+        registry
+            .run("narrative-reconstruct", &cx, &ReportParams::default())
+            .is_err()
+    );
     let all = verify_archipelago_narrative(&cx.reader).expect("verify the full archipelago");
-    all.require_equivalent().expect("both independent detectors matched");
+    all.require_equivalent()
+        .expect("both independent detectors matched");
     assert_eq!(
-        all.islands.iter().map(|i| i.input_binding.island_id).collect::<Vec<_>>(),
+        all.islands
+            .iter()
+            .map(|i| i.input_binding.island_id)
+            .collect::<Vec<_>>(),
         [IslandId(0), IslandId(7)]
     );
     let mut input_digests = Vec::new();
     for id in [0, 7] {
         let expected = online.get_mut(&id).expect("online detector records");
         expected.sort_by_key(RunEventIdentity::from_record);
-        assert!(expected.len() > 1, "complete output must exceed the one-event display ring");
-        assert!(expected.iter().any(|event| event.kind == EventKind::Extinction));
+        assert!(
+            expected.len() > 1,
+            "complete output must exceed the one-event display ring"
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|event| event.kind == EventKind::Extinction)
+        );
         let report = verify_island_narrative(&cx.reader, IslandId(id))
             .expect("complete selected-island comparison");
-        let member = all.islands.iter().find(|i| i.input_binding.island_id == IslandId(id)).unwrap();
-        assert_eq!(member.verification.input_digest, report.verification.input_digest);
-        assert_eq!(member.verification.persisted_digest, report.verification.persisted_digest);
-        assert_eq!(member.verification.events_matched, report.verification.events_matched);
-        report.require_equivalent().expect("independent reconstruction matches live output");
+        let member = all
+            .islands
+            .iter()
+            .find(|i| i.input_binding.island_id == IslandId(id))
+            .unwrap();
+        assert_eq!(
+            member.verification.input_digest,
+            report.verification.input_digest
+        );
+        assert_eq!(
+            member.verification.persisted_digest,
+            report.verification.persisted_digest
+        );
+        assert_eq!(
+            member.verification.events_matched,
+            report.verification.events_matched
+        );
+        report
+            .require_equivalent()
+            .expect("independent reconstruction matches live output");
         assert_eq!(report.input_binding.island_id, IslandId(id));
         assert_eq!(report.input_binding.stream.terminal_tick, 320);
         assert_eq!(report.verification.inputs_replayed, 320);
         assert_eq!(report.verification.input_pages, 2);
         assert_eq!(report.verification.events_persisted, expected.len() as u64);
-        assert_eq!(report.verification.events_reconstructed, expected.len() as u64);
+        assert_eq!(
+            report.verification.events_reconstructed,
+            expected.len() as u64
+        );
         input_digests.push(report.verification.input_digest.clone());
         for limit in [4096, 1, 0] {
-            let params = ReportParams::from_pairs([
-                format!("island_id={id}"),
-                format!("limit={limit}"),
-            ])
-            .expect("island reconstruction parameters");
-            let reconstructed = registry.run("narrative-reconstruct", &cx, &params)
+            let params =
+                ReportParams::from_pairs([format!("island_id={id}"), format!("limit={limit}")])
+                    .expect("island reconstruction parameters");
+            let reconstructed = registry
+                .run("narrative-reconstruct", &cx, &params)
                 .expect("selected reconstruction");
-            assert_eq!(reconstructed.machine["island_input_binding"]["island_id"], id);
+            assert_eq!(
+                reconstructed.machine["island_input_binding"]["island_id"],
+                id
+            );
             assert_eq!(reconstructed.machine["inputs_replayed"], 320);
-            assert_eq!(reconstructed.machine["event_counts_scope"], "complete_island");
-            assert_eq!(reconstructed.machine["events_reconstructed"], expected.len());
+            assert_eq!(
+                reconstructed.machine["event_counts_scope"],
+                "complete_island"
+            );
+            assert_eq!(
+                reconstructed.machine["events_reconstructed"],
+                expected.len()
+            );
             let retained = limit.min(expected.len());
             assert_eq!(
                 reconstructed.machine["events"],
@@ -1362,7 +1424,10 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
             );
         }
     }
-    assert_ne!(input_digests[0], input_digests[1], "islands must have distinct histories");
+    assert_ne!(
+        input_digests[0], input_digests[1],
+        "islands must have distinct histories"
+    );
     for invalid in ["island_id=4294967296", "island_id=-1", "island_id=oops"] {
         let params = ReportParams::from_pairs([invalid.to_owned()]).expect("parameter pair");
         assert!(matches!(
@@ -1388,25 +1453,44 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
         .arg(&md_path)
         .output()
         .expect("selected-island CLI");
-    assert!(command.status.success(), "{}", String::from_utf8_lossy(&command.stderr));
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stderr)
+    );
     let cli_report: IslandNarrativeVerificationV1 =
         serde_json::from_slice(&std::fs::read(&json_path).expect("scoped JSON"))
             .expect("scoped result envelope");
-    cli_report.require_equivalent().expect("CLI exact island comparison");
+    cli_report
+        .require_equivalent()
+        .expect("CLI exact island comparison");
     assert_eq!(cli_report.input_binding.island_id, IslandId(7));
-    assert_eq!(std::fs::read_to_string(&md_path).unwrap(), cli_report.markdown());
+    assert_eq!(
+        std::fs::read_to_string(&md_path).unwrap(),
+        cli_report.markdown()
+    );
 
     let connection = Connection::open_existing(&path).expect("negative output control");
-    assert!(connection
-        .execute("UPDATE run_events SET magnitude = magnitude + 1.0 WHERE island_id = 7")
-        .expect("change only island seven outputs") > 0);
+    assert!(
+        connection
+            .execute("UPDATE run_events SET magnitude = magnitude + 1.0 WHERE island_id = 7")
+            .expect("change only island seven outputs")
+            > 0
+    );
     connection.close().expect("close changed output");
     let cx = ReaderCtx::open(&path).expect("typed changed narrative evidence");
-    verify_island_narrative(&cx.reader, IslandId(0)).expect("unmodified island").require_equivalent()
+    verify_island_narrative(&cx.reader, IslandId(0))
+        .expect("unmodified island")
+        .require_equivalent()
         .expect("another island's changed events cannot contaminate this comparison");
-    let changed = verify_island_narrative(&cx.reader, IslandId(7)).expect("complete changed comparison");
+    let changed =
+        verify_island_narrative(&cx.reader, IslandId(7)).expect("complete changed comparison");
     assert!(!changed.verification.equivalent);
-    let difference = changed.verification.first_difference.as_ref().expect("typed first difference");
+    let difference = changed
+        .verification
+        .first_difference
+        .as_ref()
+        .expect("typed first difference");
     assert_eq!(difference.identity.island(), IslandId(7));
     assert_eq!(difference.kind, NarrativeDifferenceKind::ChangedRecord);
     assert_eq!(difference.field.as_deref(), Some("magnitude"));
@@ -1418,9 +1502,10 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
         .output()
         .expect("divergent selected-island CLI");
     assert_eq!(command.status.code(), Some(1));
-    let retained: IslandNarrativeVerificationV1 =
-        serde_json::from_slice(&std::fs::read(changed_path).expect("report retained before failure"))
-            .expect("retained scoped divergence");
+    let retained: IslandNarrativeVerificationV1 = serde_json::from_slice(
+        &std::fs::read(changed_path).expect("report retained before failure"),
+    )
+    .expect("retained scoped divergence");
     assert_eq!(retained, changed);
 
     let all_path = dir.path().join("archipelago-diverged.json");
@@ -1433,8 +1518,13 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
     let all: ArchipelagoNarrativeVerificationV1 =
         serde_json::from_slice(&std::fs::read(all_path).unwrap()).unwrap();
     assert!(!all.equivalent);
-    all.islands[0].require_equivalent().expect("island zero still matches");
-    assert_eq!(all.islands[1].verification.first_difference, changed.verification.first_difference);
+    all.islands[0]
+        .require_equivalent()
+        .expect("island zero still matches");
+    assert_eq!(
+        all.islands[1].verification.first_difference,
+        changed.verification.first_difference
+    );
     assert!(matches!(
         all.require_equivalent(),
         Err(NarrativeVerificationError::Diverged { identity, .. }) if identity.island() == IslandId(7)
@@ -1446,7 +1536,9 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
         .expect("remove one selected input"), 1);
     connection.close().expect("close missing input");
     let cx = ReaderCtx::open(&path).expect("finished structurally valid source");
-    verify_island_narrative(&cx.reader, IslandId(0)).expect("healthy independent stream").require_equivalent()
+    verify_island_narrative(&cx.reader, IslandId(0))
+        .expect("healthy independent stream")
+        .require_equivalent()
         .expect("unmodified island remains complete");
     assert!(matches!(
         verify_archipelago_narrative(&cx.reader),
@@ -1458,7 +1550,11 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
     assert!(matches!(
         verify_island_narrative(&cx.reader, IslandId(7)),
         Err(AnalyticsError::Storage(StorageError::NarrativeInputStream(
-            NarrativeInputStreamError::TickGap { expected: 3, actual: 4, .. }
+            NarrativeInputStreamError::TickGap {
+                expected: 3,
+                actual: 4,
+                ..
+            }
         )))
     ));
     drop(cx);
@@ -1466,9 +1562,12 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
     // Selection must not conceal malformed persisted records encountered while
     // traversing the complete saved-event stream.
     let connection = Connection::open_existing(&path).expect("corrupt other-island output");
-    assert!(connection
-        .execute("UPDATE run_events SET schema_version = 999 WHERE island_id = 7")
-        .expect("invalidate other-island event schema") > 0);
+    assert!(
+        connection
+            .execute("UPDATE run_events SET schema_version = 999 WHERE island_id = 7")
+            .expect("invalidate other-island event schema")
+            > 0
+    );
     connection.close().expect("close corrupt event control");
     let cx = ReaderCtx::open(&path).expect("finished typed-event source");
     assert!(matches!(
@@ -1479,13 +1578,21 @@ fn island_narrative_reconstruction_and_verification_follow_independent_real_worl
     ));
     drop(cx);
     let connection = Connection::open_existing(&path).expect("orphan an island");
-    assert_eq!(connection.execute("DELETE FROM islands WHERE island_id = 7").unwrap(), 1);
+    assert_eq!(
+        connection
+            .execute("DELETE FROM islands WHERE island_id = 7")
+            .unwrap(),
+        1
+    );
     connection.close().unwrap();
     let cx = ReaderCtx::open(&path).unwrap();
     assert!(matches!(
         verify_archipelago_narrative(&cx.reader),
         Err(AnalyticsError::Storage(StorageError::NarrativeInputStream(
-            NarrativeInputStreamError::IslandUnavailable { island: IslandId(7), .. }
+            NarrativeInputStreamError::IslandUnavailable {
+                island: IslandId(7),
+                ..
+            }
         )))
     ));
 }
@@ -1505,11 +1612,16 @@ fn curated_extinction_budget_replays_durable_history_and_retains_failed_verdicts
     let evaluate = |spec: &serde_json::Value| {
         std::fs::write(&spec_path, serde_json::to_vec(spec).unwrap()).unwrap();
         let command = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
-            .args([&path, "verify-narrative-budget", "--spec"]).arg(&spec_path)
-            .arg("--json").arg(&verdict_path).output().unwrap();
+            .args([&path, "verify-narrative-budget", "--spec"])
+            .arg(&spec_path)
+            .arg("--json")
+            .arg(&verdict_path)
+            .output()
+            .unwrap();
         let from_stdout: serde_json::Value = serde_json::from_slice(&command.stdout)
             .unwrap_or_else(|_| panic!("no verdict: {}", String::from_utf8_lossy(&command.stderr)));
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&verdict_path).unwrap()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&verdict_path).unwrap()).unwrap();
         assert_eq!(from_stdout, saved);
         (command.status.success(), saved)
     };
@@ -1542,7 +1654,12 @@ fn curated_extinction_budget_replays_durable_history_and_retains_failed_verdicts
     let (success, report) = evaluate(&spec);
     assert!(!success);
     assert_eq!(report["measurements"]["counts"], serde_json::json!([0]));
-    assert!(report["violations"].as_array().unwrap().contains(&"expected_event_count_out_of_range".into()));
+    assert!(
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .contains(&"expected_event_count_out_of_range".into())
+    );
 
     spec["root_seed"] = 1234.into();
     spec["expected_ticks"] = 321.into();
@@ -1925,8 +2042,10 @@ fn narrative_verification_isolates_explicitly_selected_runs() {
     let third_id = scriptbots_runtime::RunId::new(0x16_020_98A);
     let other = dir.path().join("second-file.sqlite");
     let mut storage = Storage::create_new_file_for_run(
-        other.to_str().unwrap(), RunManifestRecord::unattributed(third_id),
-    ).unwrap();
+        other.to_str().unwrap(),
+        RunManifestRecord::unattributed(third_id),
+    )
+    .unwrap();
     storage.persist(&second_batch).unwrap();
     storage.close().unwrap();
     let spec = dir.path().join("cohort.json");
@@ -1937,18 +2056,37 @@ fn narrative_verification_isolates_explicitly_selected_runs() {
                    {"run_id":third_id,"root_seed":3,"database":"second-file.sqlite"}]
     })).unwrap()).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
-        .args([&path,"verify-narrative-cohort","--spec"]).arg(spec).output().unwrap();
+        .args([&path, "verify-narrative-cohort", "--spec"])
+        .arg(spec)
+        .output()
+        .unwrap();
     assert_eq!(run.status.code(), Some(1));
-    let payload: serde_json::Value = serde_json::from_slice(&run.stdout)
-        .unwrap_or_else(|_| panic!("no cohort verdict: {}", String::from_utf8_lossy(&run.stderr)));
+    let payload: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap_or_else(|_| {
+        panic!(
+            "no cohort verdict: {}",
+            String::from_utf8_lossy(&run.stderr)
+        )
+    });
     assert_eq!(payload["passed"], false);
     assert_eq!(payload["distinct_observed_seeds"], 0);
     let members = payload["members"].as_array().unwrap();
     assert_eq!(members.len(), 3);
-    for ((member, id), ticks) in members.iter().zip([first_id,second_id,third_id]).zip([4,1,1]) {
-        assert_eq!(member["result"]["verification"]["input_binding"]["run_id"], id.to_string());
+    for ((member, id), ticks) in members
+        .iter()
+        .zip([first_id, second_id, third_id])
+        .zip([4, 1, 1])
+    {
+        assert_eq!(
+            member["result"]["verification"]["input_binding"]["run_id"],
+            id.to_string()
+        );
         assert_eq!(member["result"]["verification"]["inputs_replayed"], ticks);
-        assert!(member["violations"].as_array().unwrap().contains(&"unverified_launch_design".into()));
+        assert!(
+            member["violations"]
+                .as_array()
+                .unwrap()
+                .contains(&"unverified_launch_design".into())
+        );
     }
 }
 

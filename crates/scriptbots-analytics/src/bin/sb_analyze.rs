@@ -217,7 +217,9 @@ fn read_narrative_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T,
     // Check the bytes actually read even when the file grows after opening.
     const SPEC_LIMIT: usize = 65_536;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?
+        .take(65_537)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > SPEC_LIMIT {
         return Err(AnalyticsError::BadParam {
             name: "spec".to_owned(),
@@ -239,7 +241,11 @@ fn emit_narrative_verdict(
         report_output::publish(&[(path, payload.as_bytes())], databases, Some(spec))?;
     }
     println!("{payload}");
-    if passed { Ok(()) } else { Err(AnalyticsError::NarrativeBudgetFailed) }
+    if passed {
+        Ok(())
+    } else {
+        Err(AnalyticsError::NarrativeBudgetFailed)
+    }
 }
 
 fn run(cli: &Cli) -> Result<(), AnalyticsError> {
@@ -287,7 +293,12 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             println!("{}", output.human_md);
             Ok(())
         }
-        Command::VerifyNarrative { island_id, all_islands, json, md } => {
+        Command::VerifyNarrative {
+            island_id,
+            all_islands,
+            json,
+            md,
+        } => {
             let reader = open_reader()?;
             let (payload, markdown, verdict) = if *all_islands {
                 let result = verify_archipelago_narrative(&reader)?;
@@ -338,7 +349,8 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
         Command::VerifyNarrativeBudget { spec, json } => {
             let budget = read_narrative_spec(spec)?;
             let report = scriptbots_analytics::narrative_budget::verify_narrative_budget(
-                &open_reader()?, &budget,
+                &open_reader()?,
+                &budget,
             )?;
             emit_narrative_verdict(
                 &report,
