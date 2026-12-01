@@ -21,6 +21,13 @@ pub struct ConditionExample {
     pub energy: f32,
 }
 
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde's field serializer receives a borrowed AgentUid."
+    )
+)]
 fn serialize_uid<S: serde::Serializer>(
     uid: &scriptbots_core::AgentUid,
     serializer: S,

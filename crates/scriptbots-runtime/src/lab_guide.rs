@@ -262,6 +262,13 @@ struct PendingSave {
     before: LabGuideSource,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GuideProgress {
+    NotStarted,
+    Active,
+    Finished,
+}
+
 /// Bounded, renderer-neutral observation state for the first-run Lab guide.
 ///
 /// At most one command, one save request, one saved receipt, and one compact
@@ -270,13 +277,12 @@ struct PendingSave {
 pub struct LabGuide {
     /// Whether an adapter currently presents the guide. Hiding preserves progress.
     pub visible: bool,
-    started: bool,
+    progress: GuideProgress,
     generation: u64,
     step: LabGuideStep,
     source: Option<LabGuideSource>,
     available: bool,
     evidence_ready: bool,
-    finished: bool,
     pending: Option<PendingCommand>,
     save_request: Option<PendingSave>,
     checkpoint: Option<LabCheckpoint>,
@@ -289,13 +295,12 @@ impl Default for LabGuide {
     fn default() -> Self {
         Self {
             visible: false,
-            started: false,
+            progress: GuideProgress::NotStarted,
             generation: 0,
             step: LabGuideStep::Identify,
             source: None,
             available: false,
             evidence_ready: false,
-            finished: false,
             pending: None,
             save_request: None,
             checkpoint: None,
@@ -313,9 +318,11 @@ impl LabGuide {
         if self.generation == u64::MAX {
             return;
         }
-        self.started = true;
+        if matches!(self.progress, GuideProgress::NotStarted) {
+            self.progress = GuideProgress::Active;
+        }
         if !self.evidence_ready && self.pending.is_none() && self.save_request.is_none() {
-            self.status = self.step.instruction().to_owned();
+            self.step.instruction().clone_into(&mut self.status);
         }
     }
 
@@ -327,25 +334,29 @@ impl LabGuide {
     /// Restart at Identify; the current live source is retained, but no evidence is.
     pub fn restart(&mut self) {
         self.clear_progress();
-        self.started = self.generation != u64::MAX;
+        if self.generation != u64::MAX {
+            self.progress = GuideProgress::Active;
+        }
     }
 
     fn clear_progress(&mut self) {
         self.generation = self.generation.saturating_add(1);
         self.step = LabGuideStep::Identify;
         self.evidence_ready = false;
-        self.finished = false;
+        if matches!(self.progress, GuideProgress::Finished) {
+            self.progress = GuideProgress::Active;
+        }
         self.pending = None;
         self.save_request = None;
         self.checkpoint = None;
         self.outcome = None;
         self.evidence.clear();
-        self.status = self.step.instruction().to_owned();
+        self.step.instruction().clone_into(&mut self.status);
         if self.generation == u64::MAX {
-            self.started = false;
+            self.progress = GuideProgress::NotStarted;
             self.available = false;
-            self.status =
-                "Guide presentation identity exhausted; open a new application session.".to_owned();
+            "Guide presentation identity exhausted; open a new application session."
+                .clone_into(&mut self.status);
         }
     }
 
@@ -386,16 +397,15 @@ impl LabGuide {
     /// Whether the user explicitly advanced through the final Outcome step.
     #[must_use]
     pub const fn finished(&self) -> bool {
-        self.finished
+        matches!(self.progress, GuideProgress::Finished)
     }
 
     /// Whether actual evidence and an available owner permit advancing now.
     #[must_use]
     pub const fn ready(&self) -> bool {
-        self.started
+        matches!(self.progress, GuideProgress::Active)
             && self.available
             && self.evidence_ready
-            && !self.finished
             && self.generation != u64::MAX
     }
 
@@ -414,7 +424,7 @@ impl LabGuide {
     /// Mark a disconnected or otherwise unavailable live owner without erasing progress.
     pub fn observe_unavailable(&mut self) {
         self.available = false;
-        self.status = "Live owner unavailable. Reconnect to continue.".to_owned();
+        "Live owner unavailable. Reconnect to continue.".clone_into(&mut self.status);
     }
 
     /// Continue only after evidence for this exact step has been observed.
@@ -423,9 +433,9 @@ impl LabGuide {
             return false;
         }
         if self.step == LabGuideStep::Outcome {
-            self.finished = true;
-            self.status =
-                "Guide complete. The comparison describes one seed and one saved cut.".to_owned();
+            self.progress = GuideProgress::Finished;
+            "Guide complete. The comparison describes one seed and one saved cut."
+                .clone_into(&mut self.status);
             return true;
         }
         self.step = LabGuideStep::ALL[self.step.index() + 1];
@@ -433,7 +443,7 @@ impl LabGuide {
         self.pending = None;
         self.save_request = None;
         self.evidence.clear();
-        self.status = self.step.instruction().to_owned();
+        self.step.instruction().clone_into(&mut self.status);
         if self.step == LabGuideStep::Outcome
             && let Some(outcome) = &self.outcome
         {
@@ -477,11 +487,11 @@ impl LabGuide {
         self.available = snapshot.lifecycle == HostLifecycle::Running
             && matches!(&snapshot.health, HostHealth::Healthy);
         if !self.available {
-            self.status =
-                "Live owner is blocked, faulted, or stopped. Resolve it to continue.".to_owned();
+            "Live owner is blocked, faulted, or stopped. Resolve it to continue."
+                .clone_into(&mut self.status);
             return true;
         }
-        if !self.started || self.finished {
+        if !matches!(self.progress, GuideProgress::Active) {
             return true;
         }
         if !was_available {
@@ -507,8 +517,8 @@ impl LabGuide {
                     source.population,
                 ));
                 self.evidence_ready = true;
-                self.status = "Live source identified. Continue when you have read its provenance."
-                    .to_owned();
+                "Live source identified. Continue when you have read its provenance."
+                    .clone_into(&mut self.status);
             }
             LabGuideStep::Inspect => {
                 let selected = selected_uid
@@ -520,10 +530,10 @@ impl LabGuide {
                         source.session_id.get(),
                         source.tick,
                     );
-                    self.status = "Stable organism identity observed.".to_owned();
+                    "Stable organism identity observed.".clone_into(&mut self.status);
                 } else {
                     self.evidence.clear();
-                    self.status = "Select a living organism in the inspector.".to_owned();
+                    "Select a living organism in the inspector.".clone_into(&mut self.status);
                 }
             }
             _ => {}
@@ -536,7 +546,7 @@ impl LabGuide {
     /// Call after an actual submission attempt, with the publication used to
     /// compose it. An ambiguous transport failure may retain the same identity;
     /// only exact applied and committed receipts can unlock Next. Hidden guides
-    /// keep working after open(), while ordinary controls before opt-in never count.
+    /// keep working after `open()`, while ordinary controls before opt-in never count.
     pub fn record_command(
         &mut self,
         command: &ControlCommand,
@@ -592,8 +602,7 @@ impl LabGuide {
         observed: Option<LabGuideSource>,
     ) -> bool {
         let source = LabGuideSource::from_snapshot(before);
-        if !self.started
-            || self.finished
+        if !matches!(self.progress, GuideProgress::Active)
             || !self.available
             || self.evidence_ready
             || self.pending.is_some()
@@ -648,9 +657,8 @@ impl LabGuide {
         pending.observed = observed.filter(|source| pending.matches_source(*source));
         self.pending = Some(pending);
         self.evidence.clear();
-        self.status =
-            "Submission attempted. Waiting for application, journal commitment, and publication."
-                .to_owned();
+        "Submission attempted. Waiting for application, journal commitment, and publication."
+            .clone_into(&mut self.status);
         true
     }
 
@@ -675,7 +683,7 @@ impl LabGuide {
                     self.pending = Some(pending);
                     return false;
                 }
-                self.status = "Admitted; waiting for the command to apply.".to_owned();
+                "Admitted; waiting for the command to apply.".clone_into(&mut self.status);
             }
             ApplicationState::Rejected(_) | ApplicationState::Failed(_) => {
                 if pending.applied.is_some() {
@@ -684,9 +692,8 @@ impl LabGuide {
                 }
                 self.evidence_ready = false;
                 self.evidence.clear();
-                self.status =
-                    "Command rejected or failed. Refresh the live source and retry this step."
-                        .to_owned();
+                "Command rejected or failed. Refresh the live source and retry this step."
+                    .clone_into(&mut self.status);
                 return true;
             }
             ApplicationState::Applied(applied) => {
@@ -694,8 +701,7 @@ impl LabGuide {
                     || pending.applied.is_some_and(|previous| previous != *applied)
                 {
                     self.pending = Some(pending);
-                    self.status = "Receipt boundary does not match this step. Restart the guide after refreshing the source."
-                        .to_owned();
+                    "Receipt boundary does not match this step. Restart the guide after refreshing the source.".clone_into(&mut self.status);
                     return false;
                 }
                 pending.applied = Some(*applied);
@@ -704,24 +710,23 @@ impl LabGuide {
                         if !matches!(pending.commitment, Some(Commitment::Durable)) {
                             pending.commitment = Some(Commitment::Volatile);
                         }
-                        self.status = "CommittedVolatile (memory only); waiting for the matching paused publication."
-                            .to_owned();
+                        "CommittedVolatile (memory only); waiting for the matching paused publication.".clone_into(&mut self.status);
                     }
                     JournalState::Durable => {
                         pending.commitment = Some(Commitment::Durable);
-                        self.status =
-                            "Durable; waiting for the matching paused publication.".to_owned();
+                        "Durable; waiting for the matching paused publication."
+                            .clone_into(&mut self.status);
                     }
                     JournalState::Pending if pending.commitment.is_none() => {
-                        self.status = "Applied; journal commitment is still pending.".to_owned();
+                        "Applied; journal commitment is still pending."
+                            .clone_into(&mut self.status);
                     }
                     JournalState::NotRequired if pending.commitment.is_none() => {
-                        self.status = "Applied without a committed journal receipt; this step is not complete."
-                            .to_owned();
+                        "Applied without a committed journal receipt; this step is not complete."
+                            .clone_into(&mut self.status);
                     }
                     JournalState::Failed(_) if pending.commitment.is_none() => {
-                        self.status = "Applied but journal commitment failed. Resolve persistence before continuing."
-                            .to_owned();
+                        "Applied but journal commitment failed. Resolve persistence before continuing.".clone_into(&mut self.status);
                     }
                     _ => {}
                 }
@@ -764,8 +769,7 @@ impl LabGuide {
         let Some(source) = self.source else {
             return false;
         };
-        if !self.started
-            || self.finished
+        if !matches!(self.progress, GuideProgress::Active)
             || self.step != LabGuideStep::Checkpoint
             || self.evidence_ready
             || !self.available
@@ -784,9 +788,8 @@ impl LabGuide {
                     request_id: save.request_id.clone(),
                     before: source,
                 });
-                self.status =
-                    "Checkpoint requested; waiting for this save identity to complete.".to_owned();
-                true
+                "Checkpoint requested; waiting for this save identity to complete."
+                    .clone_into(&mut self.status);
             }
             LabCheckpointSaveState::Retryable { .. } => {
                 if self
@@ -800,9 +803,8 @@ impl LabGuide {
                 // Require another actual Pending observation before any Saved
                 // result can count, including a late result for this failed try.
                 self.save_request = None;
-                self.status = "Checkpoint has not saved. Retry saving after resolving its refusal."
-                    .to_owned();
-                true
+                "Checkpoint has not saved. Retry saving after resolving its refusal."
+                    .clone_into(&mut self.status);
             }
             LabCheckpointSaveState::Saved(checkpoint) => {
                 let Some(pending) = &self.save_request else {
@@ -828,10 +830,10 @@ impl LabGuide {
                 self.checkpoint = Some(checkpoint.clone());
                 self.save_request = None;
                 self.evidence_ready = true;
-                self.status = "The new saved cut is ready for a branch comparison.".to_owned();
-                true
+                "The new saved cut is ready for a branch comparison.".clone_into(&mut self.status);
             }
         }
+        true
     }
 
     /// Observe a completed report returned by the existing checksum-verifying loader.
@@ -852,8 +854,7 @@ impl LabGuide {
         ) else {
             return false;
         };
-        if !self.started
-            || self.finished
+        if !matches!(self.progress, GuideProgress::Active)
             || self.step != LabGuideStep::Branch
             || self.evidence_ready
             || !self.available
@@ -887,7 +888,8 @@ impl LabGuide {
             branch.branch_id, report.artifact_id, report.source_world_digest, report.target_tick,
         ));
         self.evidence_ready = true;
-        self.status = "Completed control and intervention report matches the saved cut.".to_owned();
+        "Completed control and intervention report matches the saved cut."
+            .clone_into(&mut self.status);
         true
     }
 }

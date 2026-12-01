@@ -933,7 +933,7 @@ pub enum LabArtifactExportState {
     /// The worker is still occupied and the file operation may complete.
     Pending,
     /// The service returned a fully matching verified output receipt.
-    Exported(LabArtifactExportReceipt),
+    Exported(Box<LabArtifactExportReceipt>),
     /// A worker did not start, or the service returned a failure.
     Failed {
         /// Bounded error; partial files may remain when the service failed.
@@ -981,7 +981,7 @@ pub enum LabReplayVerification {
     CapturedInterval {
         /// Actual captured current endpoint; the requested target may precede it.
         verified_through_tick: u64,
-        /// WorldDigestV1 overall FNV-1a64 digest, encoded as sixteen lowercase hex digits.
+        /// `WorldDigestV1` overall FNV-1a64 digest, encoded as sixteen lowercase hex digits.
         captured_current_digest: String,
     },
 }
@@ -1623,6 +1623,10 @@ struct LabJob {
 /// Changing session, selection or tab invalidates a result without releasing its
 /// worker slot. A slow cancelled request therefore cannot spawn parallel reads.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Native frontends read the separate view flags, while replay request admission tracks a separate lifecycle."
+)]
 pub struct LabWorkflows {
     /// Optional application data-service adapter.
     pub submit: Option<LabWorkflowSubmit>,
@@ -1672,7 +1676,7 @@ pub struct LabWorkflows {
     pub selected_checkpoint: Option<String>,
     /// One bounded save record; an old-source record is informational only.
     pub latest_checkpoint_save: Option<LabCheckpointSave>,
-    /// Whether arbitrary-tick review replaces the SavedCuts checkpoint view.
+    /// Whether arbitrary-tick review replaces the `SavedCuts` checkpoint view.
     pub viewing_replay: bool,
     /// Exact saved metadata frozen when the replay editor was opened.
     pub replay_checkpoint: Option<LabCheckpoint>,
@@ -1754,15 +1758,14 @@ pub fn artifact_export_request_identity_is_valid(request_id: &str) -> bool {
 }
 
 fn artifact_cursor_offset(cursor: Option<&str>) -> Option<usize> {
-    match cursor {
-        None => Some(0),
-        Some(value) => value.parse::<usize>().ok().filter(|offset| {
+    cursor.map_or(Some(0), |value| {
+        value.parse::<usize>().ok().filter(|offset| {
             value.len() <= 20
                 && *offset > 0
                 && offset.is_multiple_of(LAB_PAGE_SIZE)
                 && offset.to_string() == value
-        }),
-    }
+        })
+    })
 }
 
 fn artifact_export_receipt_matches(
@@ -3177,7 +3180,7 @@ impl LabWorkflows {
                     session_id.get(),
                     receipt.output_path,
                 );
-                (LabArtifactExportState::Exported(receipt), notice)
+                (LabArtifactExportState::Exported(Box::new(receipt)), notice)
             }
             Ok(_) => {
                 let reason = "Export response did not match the exact request, source, catalog descriptor or destination paths.".to_owned();
@@ -3559,55 +3562,41 @@ impl LabWorkflows {
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::RetryFailedExperiment { .. }
-                ) {
-                    self.clear_failed_retry_observation(&job.request);
-                    self.set_notice(format!(
-                        "Failed-run retry outcome is unconfirmed: {}. Refresh status before another explicit retry.",
-                        bounded_message(&error),
-                    ));
-                    return None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ExperimentCapabilities) {
-                    self.experiment_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::BranchCapabilities) {
-                    self.branch_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ReplayCapabilities) {
-                    self.replay_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ReviewReplay { .. }) {
-                    self.replay_review = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ListArtifacts { .. }) {
-                    self.artifacts = None;
-                    self.selected_artifact = None;
-                }
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::GetCheckpointBranch { .. }
-                        | LabWorkflowRequest::CancelCheckpointBranch { .. }
-                        | LabWorkflowRequest::GetCheckpointBranchReport { .. }
-                ) {
-                    self.branch_report = None;
-                }
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::GetExperiment { .. }
-                        | LabWorkflowRequest::CancelExperiment { .. }
-                        | LabWorkflowRequest::ResumeExperiment { .. }
-                        | LabWorkflowRequest::Compare { .. }
-                ) {
-                    self.comparison = None;
-                }
-                self.notice = Some(format!("Lab request failed: {}", bounded_message(&error)));
+                self.request_failed(&job.request, &error);
                 return None;
             }
         };
         self.accept_response(&job.request, response)
+    }
+
+    fn request_failed(&mut self, request: &LabWorkflowRequest, error: &str) {
+        match request {
+            LabWorkflowRequest::RetryFailedExperiment { .. } => {
+                self.clear_failed_retry_observation(request);
+                self.set_notice(format!(
+                    "Failed-run retry outcome is unconfirmed: {}. Refresh status before another explicit retry.",
+                    bounded_message(error),
+                ));
+                return;
+            }
+            LabWorkflowRequest::ExperimentCapabilities => self.experiment_capabilities = None,
+            LabWorkflowRequest::BranchCapabilities => self.branch_capabilities = None,
+            LabWorkflowRequest::ReplayCapabilities => self.replay_capabilities = None,
+            LabWorkflowRequest::ReviewReplay { .. } => self.replay_review = None,
+            LabWorkflowRequest::ListArtifacts { .. } => {
+                self.artifacts = None;
+                self.selected_artifact = None;
+            }
+            LabWorkflowRequest::GetCheckpointBranch { .. }
+            | LabWorkflowRequest::CancelCheckpointBranch { .. }
+            | LabWorkflowRequest::GetCheckpointBranchReport { .. } => self.branch_report = None,
+            LabWorkflowRequest::GetExperiment { .. }
+            | LabWorkflowRequest::CancelExperiment { .. }
+            | LabWorkflowRequest::ResumeExperiment { .. }
+            | LabWorkflowRequest::Compare { .. } => self.comparison = None,
+            _ => {}
+        }
+        self.notice = Some(format!("Lab request failed: {}", bounded_message(error)));
     }
 
     fn accept_response(
@@ -3643,29 +3632,7 @@ impl LabWorkflows {
                     expected_generation,
                 },
                 LabWorkflowResponse::Experiment(batch),
-            ) if self.session == Some(*session_id)
-                && self.selected_experiment.as_ref() == Some(experiment_id)
-                && batch.summary.experiment_id == *experiment_id
-                && batch.generation > *expected_generation
-                && batch_is_bounded(&batch)
-                && self.batch.as_ref().is_some_and(|previous| {
-                    previous.generation == *expected_generation
-                        && previous.plan_digest == batch.plan_digest
-                        && previous.summary.total_runs == batch.summary.total_runs
-                        && previous.variants.len() == batch.variants.len()
-                        && previous.variants.iter().all(|before| {
-                            batch.variants.iter().any(|after| {
-                                before.variant_id == after.variant_id
-                                    && before.brain_family == after.brain_family
-                                    && before.total_runs == after.total_runs
-                                    && before.completed_runs <= after.completed_runs
-                            })
-                        })
-                }) =>
-            {
-                self.accept_batch(batch);
-                true
-            }
+            ) => self.accept_retry_result(*session_id, experiment_id, *expected_generation, batch),
             (
                 request @ LabWorkflowRequest::Compare { .. },
                 LabWorkflowResponse::Comparison(comparison),
@@ -3715,24 +3682,11 @@ impl LabWorkflows {
             (
                 LabWorkflowRequest::ReviewEvent { event },
                 LabWorkflowResponse::EventFrame(review),
-            ) if self.panel == LabPanel::Narrative
-                && self.session == Some(event.session_id)
-                && self.selected_event.as_ref().is_some_and(|selected| {
-                    selected.identity == *event && selected.record == review.record
-                })
-                && review.event == *event
-                && review.record.tick.0 == event.tick
-                && review.snapshot.session_id == event.session_id
-                && review.snapshot.world.tick == event.tick
-                && review.base_tick <= event.tick
-                && identity_is_bounded(&review.checkpoint_id) =>
-            {
-                self.notice = Some(format!(
-                    "Reconstructed event #{} at tick {} from checkpoint {} at tick {}.",
-                    event.ordinal, event.tick, review.checkpoint_id, review.base_tick,
-                ));
-                self.event_review = Some(review);
-                return None;
+            ) => {
+                if self.accept_event_review(event, review) {
+                    return None;
+                }
+                false
             }
             (
                 request @ (LabWorkflowRequest::BranchCapabilities
@@ -3746,6 +3700,62 @@ impl LabWorkflows {
         };
         self.finish_response(request, accepted);
         None
+    }
+
+    fn accept_retry_result(
+        &mut self,
+        session_id: HostSessionId,
+        experiment_id: &str,
+        expected_generation: u64,
+        batch: LabExperiment,
+    ) -> bool {
+        if self.session != Some(session_id)
+            || self.selected_experiment.as_deref() != Some(experiment_id)
+            || batch.summary.experiment_id != experiment_id
+            || batch.generation <= expected_generation
+            || !batch_is_bounded(&batch)
+            || self.batch.as_ref().is_none_or(|previous| {
+                previous.generation != expected_generation
+                    || previous.plan_digest != batch.plan_digest
+                    || previous.summary.total_runs != batch.summary.total_runs
+                    || previous.variants.len() != batch.variants.len()
+                    || !previous.variants.iter().all(|before| {
+                        batch.variants.iter().any(|after| {
+                            before.variant_id == after.variant_id
+                                && before.brain_family == after.brain_family
+                                && before.total_runs == after.total_runs
+                                && before.completed_runs <= after.completed_runs
+                        })
+                    })
+            })
+        {
+            return false;
+        }
+        self.accept_batch(batch);
+        true
+    }
+
+    fn accept_event_review(&mut self, event: &LabEventIdentity, review: LabEventReview) -> bool {
+        if self.panel != LabPanel::Narrative
+            || self.session != Some(event.session_id)
+            || self.selected_event.as_ref().is_none_or(|selected| {
+                selected.identity != *event || selected.record != review.record
+            })
+            || review.event != *event
+            || review.record.tick.0 != event.tick
+            || review.snapshot.session_id != event.session_id
+            || review.snapshot.world.tick != event.tick
+            || review.base_tick > event.tick
+            || !identity_is_bounded(&review.checkpoint_id)
+        {
+            return false;
+        }
+        self.notice = Some(format!(
+            "Reconstructed event #{} at tick {} from checkpoint {} at tick {}.",
+            event.ordinal, event.tick, review.checkpoint_id, review.base_tick,
+        ));
+        self.event_review = Some(review);
+        true
     }
 
     fn accept_comparison(
@@ -4444,11 +4454,10 @@ impl LabWorkflows {
         }
     }
 
-    /// Apply one native UI intent, preserving request identity and bounded state.
-    pub fn dispatch(&mut self, action: LabAction) {
+    fn allows_view_action(&mut self, action: &LabAction) -> bool {
         if self.viewing_replay
             && !matches!(
-                &action,
+                action,
                 LabAction::OpenReplay
                     | LabAction::BackFromReplay
                     | LabAction::ReplayTickText(_)
@@ -4466,11 +4475,11 @@ impl LabWorkflows {
             self.set_notice(
                 "Return from replay before submitting an action from another Lab view.",
             );
-            return;
+            return false;
         }
         if self.viewing_artifacts
             && !matches!(
-                &action,
+                action,
                 LabAction::ArtifactsPage(_)
                     | LabAction::BackFromArtifacts
                     | LabAction::SelectArtifact(_)
@@ -4483,6 +4492,14 @@ impl LabWorkflows {
             self.set_notice(
                 "Return from artifacts before submitting an action from another Lab view.",
             );
+            return false;
+        }
+        true
+    }
+
+    /// Apply one native UI intent, preserving request identity and bounded state.
+    pub fn dispatch(&mut self, action: LabAction) {
+        if !self.allows_view_action(&action) {
             return;
         }
         match action {
@@ -4519,16 +4536,7 @@ impl LabWorkflows {
             LabAction::CreateExperiment => self.create_experiment(),
             LabAction::AbandonExperimentRequest => self.abandon_experiment_request(),
             LabAction::ReturnLive => self.invalidate(),
-            LabAction::CancelRequest => {
-                self.invalidate();
-                if self.job.as_ref().is_some_and(|job| {
-                    matches!(&job.request, LabWorkflowRequest::ExportArtifact { .. })
-                }) {
-                    self.set_notice("Viewing context discarded. The file export is still running and may complete; its observed receipt will be retained. The worker slot remains occupied.");
-                } else {
-                    self.set_notice("Result cancelled. The worker remains occupied until it finishes; submitted actions may still complete. Unconfirmed saves and admissions retain their retry identity.");
-                }
-            }
+            LabAction::CancelRequest => self.cancel_result(),
             LabAction::SelectExperiment(id) => self.select_experiment(id),
             LabAction::AllExperiments | LabAction::BackToExperiments => self.back_to_experiments(),
             LabAction::ExperimentsPage(cursor) => {
@@ -4571,23 +4579,7 @@ impl LabWorkflows {
                 }
             }
             action @ LabAction::RetryFailedExperiment { .. } => {
-                if self.failed_experiment_retry_action().as_ref() != Some(&action) {
-                    self.set_notice("Refresh the selected failed experiment before retrying; its source or observed generation changed, or a request is still pending.");
-                    return;
-                }
-                if let LabAction::RetryFailedExperiment {
-                    experiment_id,
-                    session_id,
-                    expected_generation,
-                } = action
-                {
-                    self.comparison = None;
-                    self.start(LabWorkflowRequest::RetryFailedExperiment {
-                        experiment_id,
-                        session_id,
-                        expected_generation,
-                    });
-                }
+                self.retry_failed_experiment(action)
             }
             LabAction::ReviewCheckpoint => {
                 if let Some(row) = self.selected_checkpoint_metadata() {
@@ -4603,6 +4595,39 @@ impl LabWorkflows {
                     self.start(request);
                 }
             }
+        }
+    }
+
+    fn cancel_result(&mut self) {
+        self.invalidate();
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(&job.request, LabWorkflowRequest::ExportArtifact { .. }))
+        {
+            self.set_notice("Viewing context discarded. The file export is still running and may complete; its observed receipt will be retained. The worker slot remains occupied.");
+        } else {
+            self.set_notice("Result cancelled. The worker remains occupied until it finishes; submitted actions may still complete. Unconfirmed saves and admissions retain their retry identity.");
+        }
+    }
+
+    fn retry_failed_experiment(&mut self, action: LabAction) {
+        if self.failed_experiment_retry_action().as_ref() != Some(&action) {
+            self.set_notice("Refresh the selected failed experiment before retrying; its source or observed generation changed, or a request is still pending.");
+            return;
+        }
+        if let LabAction::RetryFailedExperiment {
+            experiment_id,
+            session_id,
+            expected_generation,
+        } = action
+        {
+            self.comparison = None;
+            self.start(LabWorkflowRequest::RetryFailedExperiment {
+                experiment_id,
+                session_id,
+                expected_generation,
+            });
         }
     }
 
@@ -4899,35 +4924,7 @@ pub fn branch_report_lines(report: &LabBranchReport) -> Vec<String> {
         ("Treatment", report.treatment.as_ref()),
     ] {
         let Some(outcome) = outcome else { continue };
-        lines.push(format!(
-            "{label}: {} living agents; food {:.3} food energy units; live-agent energy {:.3} energy units.",
-            outcome.population, outcome.total_food, outcome.total_energy,
-        ));
-        lines.push(outcome.average_health.map_or_else(
-            || format!("{label} mean health: unavailable (no living agents)."),
-            |health| format!("{label} mean live-agent health: {health:.3} health units."),
-        ));
-        lines.push(format!(
-            "{label} population baseline at tick {}: {}; minimum since baseline {}; first zero population tick since baseline {}.",
-            outcome.baseline_tick,
-            outcome.baseline_population,
-            outcome.minimum_population,
-            outcome
-                .extinction_tick
-                .map_or_else(|| "not observed".into(), |tick| tick.to_string()),
-        ));
-        lines.push(outcome.recovery_ratio.map_or_else(
-            || {
-                format!(
-                    "{label} final/baseline population ratio: unavailable (empty baseline population)."
-                )
-            },
-            |ratio| format!("{label} final/baseline population ratio: {ratio:.3}."),
-        ));
-        lines.push(format!(
-            "{label} terminal scientific digest: {}.",
-            outcome.final_digest
-        ));
+        append_branch_outcome_metrics(&mut lines, label, outcome);
     }
     if let Some(treatment) = &report.treatment {
         let control = &report.control;
@@ -4990,6 +4987,38 @@ pub fn branch_report_lines(report: &LabBranchReport) -> Vec<String> {
         report.source_byte_size, report.source_checksum_blake3
     ));
     lines
+}
+
+fn append_branch_outcome_metrics(lines: &mut Vec<String>, label: &str, outcome: &LabBranchOutcome) {
+    lines.push(format!(
+        "{label}: {} living agents; food {:.3} food energy units; live-agent energy {:.3} energy units.",
+        outcome.population, outcome.total_food, outcome.total_energy,
+    ));
+    lines.push(outcome.average_health.map_or_else(
+        || format!("{label} mean health: unavailable (no living agents)."),
+        |health| format!("{label} mean live-agent health: {health:.3} health units."),
+    ));
+    lines.push(format!(
+        "{label} population baseline at tick {}: {}; minimum since baseline {}; first zero population tick since baseline {}.",
+        outcome.baseline_tick,
+        outcome.baseline_population,
+        outcome.minimum_population,
+        outcome
+            .extinction_tick
+            .map_or_else(|| "not observed".into(), |tick| tick.to_string()),
+    ));
+    lines.push(outcome.recovery_ratio.map_or_else(
+        || {
+            format!(
+                "{label} final/baseline population ratio: unavailable (empty baseline population)."
+            )
+        },
+        |ratio| format!("{label} final/baseline population ratio: {ratio:.3}."),
+    ));
+    lines.push(format!(
+        "{label} terminal scientific digest: {}.",
+        outcome.final_digest
+    ));
 }
 
 fn comparison_is_bounded(comparison: &LabComparison) -> bool {
@@ -5373,7 +5402,7 @@ mod tests {
             assert_eq!(export.session_id, HostSessionId::new(7));
             assert_eq!(
                 export.state,
-                LabArtifactExportState::Exported(expected.clone())
+                LabArtifactExportState::Exported(Box::new(expected.clone()))
             );
             assert_eq!(state.selected_artifact, selected_after_invalidation);
             let lines = artifact_export_lines(export).join("\n");
