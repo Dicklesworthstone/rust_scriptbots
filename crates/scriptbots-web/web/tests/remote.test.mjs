@@ -7,7 +7,8 @@ import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, Remo
   REMOTE_CONTROL_RECOVERY_LIMITS, parseRemoteControlRecovery, consumeRemoteFrame, validateRemoteOwnerStatus,
   validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault,
   NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
-  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog } from "../remote.js";
+  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
+  NARRATIVE_POPULATION_PAGE_SIZE, MAX_NARRATIVE_POPULATION_PAGE_SIZE, validateNarrativePopulation } from "../remote.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest } from "../experiment-protocol.js";
 import { EnvironmentRaster, environmentDescription } from "../renderers/environment.js";
 
@@ -2273,6 +2274,106 @@ function islandCatalog(islands, changes = {}) {
   return { schema: "scriptbots.narrative-island-catalog.v1", run_id: "a".repeat(32), islands,
     next_after_island_id: null, truncated: false, ...changes };
 }
+
+function populationRow(tick = "9007199254740993", changes = {}) {
+  return { tick, epoch: "18446744073709551615", closed: true, agent_count: "18446744073709551615",
+    births: "2", deaths: "3", total_energy: 150.5, average_energy: 12.25, average_health: 0.75, ...changes };
+}
+
+function recordedPopulation(ticks = [populationRow()], changes = {}) {
+  return { schema: "scriptbots.narrative-population.v1", run_id: "a".repeat(32), island_id: 0,
+    row_limit: NARRATIVE_POPULATION_PAGE_SIZE, truncated: false, ticks, ...changes };
+}
+
+test("recorded population preserves full-width science, observed cadence gaps and immutable provenance", () => {
+  const input = recordedPopulation([populationRow(), populationRow("18446744073709551615")]);
+  const page = validateNarrativePopulation(input, { runId: input.run_id, islandId: "0" });
+  assert.deepEqual(page.ticks.map((row) => row.tick), ["9007199254740993", "18446744073709551615"]);
+  assert.equal(page.ticks[0].agent_count, "18446744073709551615");
+  assert.equal(page.ticks[0].epoch, "18446744073709551615");
+  assert.ok(Object.isFrozen(page) && Object.isFrozen(page.ticks) && page.ticks.every(Object.isFrozen));
+  input.ticks[0].agent_count = "0";
+  assert.equal(page.ticks[0].agent_count, "18446744073709551615");
+  assert.deepEqual(validateNarrativePopulation(recordedPopulation([]),
+    { runId: input.run_id, islandId: "0" }).ticks, []);
+  const lastIsland = recordedPopulation([], { island_id: 0xffffffff });
+  assert.equal(validateNarrativePopulation(lastIsland, { runId: input.run_id, islandId: "4294967295" }).island_id, 0xffffffff);
+});
+
+test("recorded population refuses foreign scope, fabricated omissions, rounded counts and nonfinite observations", () => {
+  const options = { runId: "a".repeat(32), islandId: "0", limit: 2 };
+  const good = recordedPopulation([populationRow(), populationRow("18446744073709551615")], { row_limit: 2, truncated: true });
+  assert.equal(validateNarrativePopulation(good, options).truncated, true);
+  for (const change of [
+    { tick: 9007199254740993 }, { tick: "01" }, { tick: "18446744073709551616" },
+    { epoch: "-1" }, { agent_count: 2 }, { births: "1.5" }, { deaths: "01" },
+    { total_energy: NaN }, { average_energy: Infinity }, { average_health: -Infinity },
+    { closed: "true" }, { unknown: 1 },
+  ]) assert.throws(() => validateNarrativePopulation(recordedPopulation([populationRow(undefined, change)], { row_limit: 2 }), options));
+  for (const change of [
+    { schema: "future" }, { run_id: "b".repeat(32) }, { island_id: 7 }, { island_id: "0" },
+    { row_limit: 3 }, { row_limit: "2" }, { truncated: "false" }, { ticks: [] },
+    { ticks: [populationRow()] }, { ticks: [...good.ticks, populationRow()] },
+    { ticks: [...good.ticks].reverse() }, { ticks: [populationRow(), populationRow()] }, { unknown: true },
+  ]) assert.throws(() => validateNarrativePopulation({ ...good, ...change }, options));
+});
+
+test("population HTTP requires exact run and island before network work and fences replaced owners", async () => {
+  const original = globalThis.fetch, calls = [];
+  const { client, sessionId } = experimentTransport();
+  const runId = "a".repeat(32);
+  globalThis.fetch = async (url, options) => {
+    const parsed = new URL(url);
+    calls.push([parsed, options]);
+    return Response.json(recordedPopulation(undefined, {
+      island_id: Number(parsed.searchParams.get("island_id")), row_limit: Number(parsed.searchParams.get("limit")),
+    }));
+  };
+  try {
+    const page = await client.narrativePopulation({ sessionId, runId, islandId: "0" });
+    assert.equal(page.ticks[0].tick, "9007199254740993");
+    assert.equal(calls[0][0].pathname, "/prefix/api/narrative/population");
+    assert.deepEqual(Object.fromEntries(calls[0][0].searchParams),
+      { run_id: runId, island_id: "0", limit: String(NARRATIVE_POPULATION_PAGE_SIZE) });
+    assert.equal(calls[0][1].headers["X-ScriptBots-Session"], sessionId);
+    assert.equal(calls[0][1].method, "GET");
+    assert.equal(calls[0][1].credentials, "omit");
+    await client.narrativePopulation({ sessionId, runId, islandId: "4294967295", limit: MAX_NARRATIVE_POPULATION_PAGE_SIZE });
+    const count = calls.length;
+    for (const patch of [
+      { runId: undefined }, { runId: "" }, { runId: "0".repeat(32) }, { runId: "A".repeat(32) },
+      { islandId: undefined }, { islandId: "" }, { islandId: 0 }, { islandId: "-1" }, { islandId: "4294967296" },
+      { sessionId: "7" }, { limit: 0 }, { limit: MAX_NARRATIVE_POPULATION_PAGE_SIZE + 1 }, { limit: "64" },
+    ]) await assert.rejects(client.narrativePopulation({ sessionId, runId, islandId: "0", ...patch }));
+    assert.equal(calls.length, count, "invalid population selectors must not touch the network");
+    globalThis.fetch = async () => { client.generation += 1; return Response.json(recordedPopulation()); };
+    await assert.rejects(client.narrativePopulation({ sessionId, runId, islandId: "0" }), /connection changed/);
+  } finally { globalThis.fetch = original; }
+});
+
+test("population HTTP bounds actual and advertised bytes and retains storage refusals", async () => {
+  const original = globalThis.fetch;
+  const { client, sessionId } = experimentTransport();
+  const query = { sessionId, runId: "a".repeat(32), islandId: "0" };
+  let cancelled = 0;
+  try {
+    for (const advertised of [false, true]) {
+      globalThis.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(128 * 1024 + 1)); },
+        cancel() { cancelled += 1; },
+      }), advertised ? { headers: { "content-length": String(128 * 1024 + 1) } } : {});
+      await assert.rejects(client.narrativePopulation(query), /bound/);
+    }
+    assert.equal(cancelled, 2);
+    globalThis.fetch = async () => Response.json({ message: "recorded island is unavailable" }, { status: 409 });
+    await assert.rejects(client.narrativePopulation(query), (error) => {
+      assert.ok(error instanceof RemoteOwnerHttpError);
+      assert.equal(error.status, 409);
+      assert.match(error.message, /recorded island is unavailable/);
+      return true;
+    });
+  } finally { globalThis.fetch = original; }
+});
 
 test("island discovery preserves exact counts, configured empty islands and full unsigned island identities", () => {
   const input = islandCatalog([

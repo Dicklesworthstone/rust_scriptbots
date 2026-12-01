@@ -316,10 +316,10 @@ fn setup_population_fixture() -> NarrativeFixture {
     let mut storage = Storage::create_unattributed_file_with_thresholds(
         db_path.to_str().expect("database path"), 1_000, 1_000, 1_000, 1_000,
     ).expect("population storage");
-    for (tick, count) in [(10, 30), (9_007_199_254_740_993, 20), (u64::MAX, 12)] {
+    for (tick, count) in [(10, 30), (9_007_199_254_740_993, 20), (i64::MAX as u64, 12)] {
         let batches = [0, 7].map(|island| {
             let mut batch = narrative_batch(tick, Vec::new());
-            batch.epoch = u64::MAX;
+            batch.epoch = i64::MAX as u64;
             batch.closed = island == 7;
             batch.summary.agent_count = count + island;
             batch.summary.births = island;
@@ -1660,10 +1660,10 @@ fn recorded_population_preserves_scope_actual_ticks_and_omissions_across_all_sur
     assert_eq!(recent.row_limit, 2);
     assert!(recent.truncated, "a third older summary was actually recorded");
     assert_eq!(recent.ticks.iter().map(|row| row.tick.as_str()).collect::<Vec<_>>(),
-        ["9007199254740993", "18446744073709551615"]);
+        ["9007199254740993", "9223372036854775807"]);
     assert_eq!(recent.ticks.iter().map(|row| row.agent_count.as_str()).collect::<Vec<_>>(),
         ["20", "12"]);
-    assert!(recent.ticks.iter().all(|row| row.epoch == u64::MAX.to_string()
+    assert!(recent.ticks.iter().all(|row| row.epoch == i64::MAX.to_string()
         && row.births == "0" && row.deaths == "2" && row.average_health == 0.5 && !row.closed));
     let other_island = population_across_all_surfaces(&fixture, first, 7, 3);
     assert!(!other_island.truncated, "an exactly full page has no invented older row");

@@ -2,6 +2,39 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Recorded population investigation and island endpoint comparisons (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5`, `bd-2z0.11.9`, `bd-2z0.12.2` and `bd-2z0.12.3`;
+browser regressions passed, native qualification pending]
+
+`compare-runs` accepts explicit control/treatment island selectors and reads
+complete exact metric endpoints under the finished-reader lease. Each source
+retains its own terminal tick and validated construction configuration; whole-run
+provenance is labelled separately. Same-run islands report observed differences
+with zero independent pairs and no confidence interval or p-value. Cohort v1
+keeps its independent-run requirements. Envelope schema 3 / machine v4 and the
+new commands are documented in the README.
+
+Recorded population summaries now reach the shared service, REST
+`/api/narrative/population`, MCP `narrative_population`, local/remote
+`control_cli narrative population` and the browser investigation panel. Explicit
+run/island selection, chronological actual ticks, exact decimal counts and
+observed older-row truncation survive every transport. The browser loads bounded
+64/128/256-row windows and opens narrative context at a selected recorded tick.
+Cancellation, owner changes and scope edits fence stale responses while retaining
+the actual outstanding request slot. No live fallback or history interpolation
+is introduced.
+
+DSR 0.2.3 executed the full narrative and remote Node suites: 31 + 83 = 114 tests
+passed, zero failed/skipped/cancelled; source and configuration digests remained
+unchanged during the run. Receipt:
+`/workspace/scratch/21d12ac47552/validation/quality-logs/scriptbots-browser-population/20261201T134019-9dLyS7oJ/receipt.json`.
+Native storage/comparison/CLI and real REST/MCP parity regressions are authored
+but unexecuted. Workspace check and Clippy stopped before compilation on uncached
+pinned rust-xcb; subsequent host resets removed Cargo, and storage exhaustion
+blocked restoration. Final formatting, UBS, native tests and full pinned DSR
+acceptance remain unverified. Original acceptance beads stay open.
+
 **Recorded-island discovery across product surfaces (2026-11-30):**
 [Source implemented and reviewed — Codex; contributions to `bd-16g.5`,
 `bd-urtp` and `bd-2z0.12.3`; execution qualification pending]

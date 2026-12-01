@@ -185,6 +185,49 @@ const MAX_NARRATIVE_RUN_CATALOG_BYTES = 64 * 1024;
 export const NARRATIVE_ISLAND_PAGE_SIZE = 16;
 const MAX_NARRATIVE_ISLAND_PAGE_SIZE = 64;
 const MAX_NARRATIVE_ISLAND_CATALOG_BYTES = 64 * 1024;
+export const NARRATIVE_POPULATION_PAGE_SIZE = 64;
+export const MAX_NARRATIVE_POPULATION_PAGE_SIZE = 256;
+const MAX_NARRATIVE_POPULATION_BYTES = 128 * 1024;
+
+function narrativePopulationRequest(runId, islandId, limit) {
+  if (typeof runId !== "string" || !/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)) {
+    throw new Error("Choose an exact nonzero stored run ID before reading its population");
+  }
+  decimal(islandId, 32);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_POPULATION_PAGE_SIZE) {
+    throw new Error("Invalid bounded recorded-population page size");
+  }
+}
+
+/** Actual retained ticks and exact counts, without inventing observations in cadence gaps. */
+export function validateNarrativePopulation(value, { runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE } = {}) {
+  narrativePopulationRequest(runId, islandId, limit);
+  const fields = ["schema", "run_id", "island_id", "row_limit", "truncated", "ticks"];
+  if (value?.schema !== "scriptbots.narrative-population.v1" || value.run_id !== runId
+      || value.island_id !== Number(islandId) || value.row_limit !== limit || typeof value.truncated !== "boolean"
+      || !Array.isArray(value.ticks) || value.ticks.length > limit
+      || (value.truncated && value.ticks.length !== limit) || Object.keys(value).some((key) => !fields.includes(key))) {
+    throw new Error("Invalid recorded-population source, row bound or omission evidence");
+  }
+  const rowFields = ["tick", "epoch", "closed", "agent_count", "births", "deaths", "total_energy", "average_energy", "average_health"];
+  let previous = -1n;
+  const ticks = value.ticks.map((row) => {
+    if (!row || typeof row.closed !== "boolean" || Object.keys(row).some((key) => !rowFields.includes(key))
+        || ![row.total_energy, row.average_energy, row.average_health].every(Number.isFinite)) {
+      throw new Error("Invalid finite recorded-population observation");
+    }
+    const tick = decimal(row.tick);
+    if (tick <= previous) throw new Error("Recorded-population ticks must be distinct and chronological");
+    previous = tick;
+    for (const key of ["epoch", "agent_count", "births", "deaths"]) decimal(row[key]);
+    return Object.freeze(Object.fromEntries(rowFields.map((key) => [key, row[key]])));
+  });
+  if (encoder.encode(JSON.stringify(value)).length > MAX_NARRATIVE_POPULATION_BYTES) {
+    throw new Error("Recorded-population response exceeds its byte bound");
+  }
+  return Object.freeze({ schema: value.schema, run_id: runId, island_id: Number(islandId),
+    row_limit: limit, truncated: value.truncated, ticks: Object.freeze(ticks) });
+}
 
 function narrativeIslandCatalogRequest(runId, afterIslandId, limit) {
   if (typeof runId !== "string" || !/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)) {
@@ -1364,6 +1407,15 @@ export class RemoteStreamClient {
         ...(afterIslandId === null ? {} : { after_island_id: String(afterIslandId) }) }, signal,
     });
     return validateNarrativeIslandCatalog(result, { runId, afterIslandId, limit });
+  }
+
+  /** Read one explicitly selected stored population; the connected owner is never advanced. */
+  async narrativePopulation({ sessionId, runId, islandId, limit = NARRATIVE_POPULATION_PAGE_SIZE, signal } = {}) {
+    narrativePopulationRequest(runId, islandId, limit);
+    const result = await this.labJson("/api/narrative/population", sessionId, MAX_NARRATIVE_POPULATION_BYTES, {
+      query: { run_id: runId, island_id: islandId, limit: String(limit) }, signal,
+    });
+    return validateNarrativePopulation(result, { runId, islandId, limit });
   }
 
   /** A bounded search over the negotiated host's saved run or live narrative. */

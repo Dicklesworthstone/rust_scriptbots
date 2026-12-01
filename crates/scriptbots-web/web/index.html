@@ -339,6 +339,13 @@
         #remote-events li, #narrative-investigation li { margin: 0.5rem 0; overflow-wrap: anywhere; }
         #narrative-investigation li button { margin-left: 0.4rem; }
         #narrative-query-controls { min-width: 0; margin-top: 0.5rem; }
+        #narrative-population-results { max-height: 24rem; max-width: 100%; overflow: auto; }
+        #narrative-population-results table { border-collapse: collapse; font-size: 0.75rem; width: 100%; }
+        #narrative-population-results caption { text-align: left; overflow-wrap: anywhere; padding: 0.5rem 0; }
+        #narrative-population-results th, #narrative-population-results td {
+            border-bottom: 1px solid #334155; padding: 0.4rem; text-align: right; white-space: nowrap;
+        }
+        #narrative-population-results th { position: sticky; top: 0; background: #0f172a; }
         #narrative-event-actions { border: 0; padding: 0; margin: 0; min-width: 0; }
         #remote-events button { text-align: left; width: 100%; }
         #narrative-timeline:not([data-mode="remote"]) #narrative-replay-help { display: none; }
@@ -972,7 +979,7 @@
                     <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
                 </fieldset>
                 <details id="narrative-investigation" hidden>
-                    <summary>Search server narratives</summary>
+                    <summary>Investigate recorded populations and events</summary>
                     <fieldset id="narrative-query-controls" class="controls">
                         <legend>Event source</legend>
                         <h3>Find a stored run</h3>
@@ -985,7 +992,7 @@
                             <select id="narrative-runs-select" disabled><option value="">Choose a stored run</option></select>
                         </label>
                         <p id="narrative-runs-detail"></p>
-                        <button id="narrative-runs-use" type="button" disabled>Use selected run for searches</button>
+                        <button id="narrative-runs-use" type="button" disabled>Use selected run</button>
                         <label>Stored run ID (optional)
                             <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits">
                         </label>
@@ -1004,7 +1011,22 @@
                             <select id="narrative-islands-select" disabled><option value="">Choose a recorded island</option></select>
                         </label>
                         <p id="narrative-islands-detail"></p>
-                        <button id="narrative-islands-use" type="button" disabled>Use selected island for searches</button>
+                        <button id="narrative-islands-use" type="button" disabled>Use selected island</button>
+                        <h4>Recorded population</h4>
+                        <p>Choose an exact run and island above, then inspect their newest population, birth, death, energy and health summaries. Rows use actual recorded ticks; gaps between samples remain gaps. Births and deaths belong to each recorded summary, not the interval between rows.</p>
+                        <label>Newest summaries to load
+                            <select id="narrative-population-limit">
+                                <option value="64">64 summaries</option>
+                                <option value="128">128 summaries</option>
+                                <option value="256">256 summaries</option>
+                            </select>
+                        </label>
+                        <button id="narrative-population-load" type="button" disabled>Load recorded population</button>
+                        <button id="narrative-population-cancel" type="button" disabled>Cancel population read</button>
+                        <p id="narrative-population-status" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
+                        <div id="narrative-population-results" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                        <p>This view reads retained evidence and does not confirm a complete history, a finished run or durable storage. Use “Events at tick” to investigate an observed change in the same population.</p>
+                        <h4>Narrative events</h4>
                         <form id="narrative-search-form" class="controls">
                             <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
                             <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>

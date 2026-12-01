@@ -245,7 +245,8 @@ function investigationHarness() {
   const calls = [];
   const request = (kind, args) => new Promise((resolve, reject) => calls.push({ kind, args, resolve, reject }));
   const client = { searchNarrative: (args) => request("search", args), narrativeAround: (args) => request("around", args),
-    narrativeRuns: (args) => request("runs", args), narrativeIslands: (args) => request("islands", args) };
+    narrativeRuns: (args) => request("runs", args), narrativeIslands: (args) => request("islands", args),
+    narrativePopulation: (args) => request("population", args) };
   const timers = new Map();
   let nextTimer = 0;
   const investigation = bindNarrativeInvestigation(view, {
@@ -291,6 +292,149 @@ function storedIslandPage(islands, { run_id = storedRun().run_id, more = false }
   return { schema: "scriptbots.narrative-island-catalog.v1", run_id, islands, truncated: more,
     next_after_island_id: more ? islands.at(-1).island_id : null };
 }
+
+function storedPopulation(ticks = ["10", "9007199254740993"], changes = {}) {
+  return { schema: "scriptbots.narrative-population.v1", run_id: storedRun().run_id, island_id: 0,
+    row_limit: 64, truncated: false, ticks: ticks.map((tick) => ({ tick,
+      epoch: "18446744073709551615", closed: true, agent_count: "9007199254740993", births: "2", deaths: "3",
+      total_energy: 125.5, average_energy: 1.25, average_health: 0.75 })), ...changes };
+}
+
+function choosePopulation(harness) {
+  harness.field("run").value = storedRun().run_id;
+  harness.field("run").fire("input");
+  harness.field("island").value = "0";
+  harness.field("island").fire("input");
+}
+
+test("recorded population reads only explicit scope and connects exact observed ticks to narrative context", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  field("population-load").fire("click");
+  assert.equal(calls.length, 0, "there is no implicit live or stored population selection");
+  field("run").value = storedRun().run_id;
+  field("run").fire("input");
+  field("population-load").fire("click");
+  assert.equal(calls.length, 0, "a run without an explicit island remains ambiguous");
+  choosePopulation(h);
+  assert.equal(field("population-load").disabled, false);
+  field("population-load").fire("click");
+  field("population-load").fire("click");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, "population");
+  assert.deepEqual({ ...calls[0].args, signal: undefined }, {
+    runId: storedRun().run_id, islandId: "0", limit: 64, sessionId: SESSION, signal: undefined,
+  });
+  calls[0].resolve(storedPopulation());
+  await flush();
+  const table = field("population-results").children[0], rows = table.children[2].children;
+  assert.equal(rows.length, 2, "cadence gaps never create invented intermediate samples");
+  assert.match(table.children[0].textContent, new RegExp(`${storedRun().run_id}.*island 0`));
+  assert.equal(rows[1].children[0].textContent, "9007199254740993");
+  assert.equal(rows[1].children[1].textContent, "9007199254740993");
+  assert.equal(rows[1].children[7].textContent, "18446744073709551615");
+  assert.match(field("population-status").textContent, /Actual ticks 10–9007199254740993/);
+  assert.match(field("population-status").textContent, /No older summary was observed/);
+  rows[1].children[9].children[0].fire("click");
+  assert.equal(calls[1].kind, "around");
+  assert.equal(calls[1].args.tick, "9007199254740993");
+  assert.equal(calls[1].args.runId, storedRun().run_id);
+  assert.equal(calls[1].args.islandId, "0");
+  assert.equal(field("center").value, "9007199254740993");
+  calls[1].resolve([]);
+  await flush();
+});
+
+test("population tables expose newest-window omissions, remain bounded and preserve prior evidence on a refused refresh", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  choosePopulation(h);
+  field("population-limit").value = "128";
+  field("population-limit").fire("change");
+  field("population-load").fire("click");
+  assert.equal(calls[0].args.limit, 128);
+  calls[0].resolve(storedPopulation(Array.from({ length: 128 }, (_, i) => String(i * 10)), { row_limit: 128, truncated: true }));
+  await flush();
+  const table = field("population-results").children[0];
+  assert.equal(table.children[2].children.length, 128);
+  assert.match(field("population-status").textContent, /Older summaries were omitted; showing the newest 128/);
+  field("population-load").fire("click");
+  calls[1].resolve(storedPopulation([], { row_limit: 128, run_id: storedRun(1).run_id }));
+  await flush();
+  assert.equal(field("population-results").children[0], table);
+  assert.match(field("population-status").textContent, /unavailable.*Previous observed window retained/);
+  field("population-load").fire("click");
+  calls[2].resolve(storedPopulation([], { row_limit: 128 }));
+  await flush();
+  assert.equal(field("population-results").children.length, 0);
+  assert.match(field("population-status").textContent, /no retained population summaries/);
+  for (const invalid of ["0", "257", "1.5", "", "invalid"]) {
+    field("population-limit").value = invalid;
+    field("population-limit").fire("change");
+    field("population-load").fire("click");
+    assert.equal(field("population-load").disabled, true);
+  }
+  assert.equal(calls.length, 3, "malformed row limits cannot start another read");
+});
+
+test("population scope edits, owner replacement and panel closure cancel without releasing a pending read slot", async () => {
+  for (const change of ["run", "island", "limit", "owner", "panel"]) {
+    const h = investigationHarness(), { field, calls, investigation, client, view } = h;
+    choosePopulation(h);
+    field("population-load").fire("click");
+    if (change === "run") { field("run").value = storedRun(1).run_id; field("run").fire("input"); }
+    if (change === "island") { field("island").value = "7"; field("island").fire("input"); }
+    if (change === "limit") { field("population-limit").value = "256"; field("population-limit").fire("change"); }
+    if (change === "owner") investigation.setSource(client, "42");
+    if (change === "panel") { view.open = false; view.fire("toggle"); view.open = true; view.fire("toggle"); }
+    assert.equal(calls[0].args.signal.aborted, true, change);
+    field("population-load").fire("click");
+    assert.equal(calls.length, 1, `${change} must retain the real in-flight operation`);
+    calls[0].resolve(storedPopulation());
+    await flush();
+    assert.equal(field("population-results").children.length, 0, `${change} rejects the stale population`);
+    field("population-load").fire("click");
+    assert.equal(calls.length, 2);
+    calls[1].resolve(storedPopulation([], { run_id: calls[1].args.runId,
+      island_id: Number(calls[1].args.islandId), row_limit: calls[1].args.limit }));
+    await flush();
+    assert.match(field("population-status").textContent, /no retained population summaries/);
+  }
+});
+
+test("population explicit cancel and timeout keep capacity until settlement and ignore late results", async () => {
+  for (const timeout of [false, true]) {
+    const h = investigationHarness(), { field, calls } = h;
+    choosePopulation(h);
+    field("population-load").fire("click");
+    if (timeout) h.expireReads();
+    else field("population-cancel").fire("click");
+    assert.equal(calls[0].args.signal.aborted, true);
+    assert.equal(field("population-load").disabled, true);
+    assert.equal(field("population-cancel").disabled, true);
+    assert.match(field("population-status").textContent, /Waiting for/);
+    field("population-load").fire("click");
+    assert.equal(calls.length, 1);
+    calls[0].resolve(storedPopulation());
+    await flush();
+    assert.equal(field("population-results").children.length, 0);
+    assert.equal(field("population-load").disabled, false);
+    if (timeout) assert.match(field("population-status").textContent, /timed out/);
+    field("population-load").fire("click");
+    calls[1].resolve(storedPopulation());
+    await flush();
+    assert.equal(field("population-results").children[0].children[2].children.length, 2);
+  }
+});
+
+test("population results also fence programmatic selector changes without an input event", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  choosePopulation(h);
+  field("population-load").fire("click");
+  field("island").value = "7";
+  calls[0].resolve(storedPopulation());
+  await flush();
+  assert.equal(field("population-results").children.length, 0);
+  assert.equal(field("population-load").disabled, false);
+});
 
 test("island discovery requires an explicit run and changes the search only after an explicit island choice", async () => {
   const { field, calls } = investigationHarness();

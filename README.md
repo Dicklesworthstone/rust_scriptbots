@@ -1770,10 +1770,42 @@ not promise a database execution deadline or a complete/durable run.
 
 In the browser's narrative investigation panel, choose or enter an exact stored
 run, then use **Discover islands in this run**. Inspect a page's retained evidence and apply
-an island explicitly with **Use selected island for searches**. Browsing pages
+an island explicitly with **Use selected island**. Browsing pages
 does not change the active search scope. Source changes and cancellation fence
 late replies, while an outstanding read retains its request slot until it
 settles.
+
+### Inspect recorded population history
+
+In the browser, open **Investigate recorded populations and events**, choose a
+stored run and island, then select **Load recorded population**. The table shows
+population, births, deaths, energy, health, epoch and closed-world state at each
+recorded tick. Choose 64, 128 or 256 summaries; **Events at tick** opens narrative
+context for that exact tick in the same run and island.
+
+The CLI reads either a local database or the service at `CONTROL_URL`:
+
+```bash
+control_cli narrative population --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --limit 64 --json
+control_cli --base-url "$CONTROL_URL" narrative population --run-id "$RUN_ID" --island-id 7 --limit 128
+```
+
+Set `RUN_ID` to an identity discovered above and `CONTROL_URL` to the running
+service's base URL. Omit `--json` for a table. Every population request requires
+both a canonical nonzero run ID and an explicit island ID, including island zero.
+REST exposes `GET /api/narrative/population?run_id=<run-id>&island_id=7&limit=64`;
+MCP exposes `narrative_population` with `run_id`, `island_id` and optional `limit`.
+
+The `scriptbots.narrative-population.v1` response identifies the selected run,
+island and `row_limit`, with chronological `ticks` and a `truncated` flag. It
+returns the newest 64 recorded summaries by default, with a limit of 1–256 rows
+and a 128 KiB response cap. `truncated` is true only when an older omitted summary
+was observed. Tick, epoch, population, birth and death values are exact decimal
+strings. Gaps between recorded ticks are preserved; births and deaths belong to
+each summary, not the interval between rows. Known islands without summaries
+return an empty window; unknown islands fail. These reads do not advance the
+live world, interpolate missing observations, or certify complete or durable
+history. Result bounds do not impose a database execution deadline.
 
 ### Search narratives from a selected run and island
 

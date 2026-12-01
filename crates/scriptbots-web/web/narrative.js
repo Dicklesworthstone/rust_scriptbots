@@ -1,5 +1,6 @@
 import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
-  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog } from "./remote.js";
+  NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
+  NARRATIVE_POPULATION_PAGE_SIZE, MAX_NARRATIVE_POPULATION_PAGE_SIZE, validateNarrativePopulation } from "./remote.js";
 
 // Narrative reads consume the same canonical pages as the remote stream. They
 // never submit controls, drive the owner clock, or reconstruct detector prose.
@@ -197,6 +198,7 @@ export function bindNarrativeInvestigation(panel, {
   const field = (id) => panel.querySelector(`#narrative-${id}`);
   const value = (id) => field(id).value.trim();
   const document = panel.ownerDocument;
+  if (!value("population-limit")) field("population-limit").value = String(NARRATIVE_POPULATION_PAGE_SIZE);
   let client = null, sessionId = null;
   const search = { status: field("search-status"), list: field("search-results"), generation: 0,
     submit: field("search-form").querySelector('button[type="submit"]') };
@@ -204,7 +206,121 @@ export function bindNarrativeInvestigation(panel, {
     submit: field("context-form").querySelector('button[type="submit"]') };
   const catalog = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
   const islands = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
+  const population = { page: null, request: null, generation: 0, error: null };
   const ready = () => client && sessionId !== null && panel.open && !panel.hidden;
+  function populationSelection() {
+    const runId = value("run"), islandId = value("island"), limit = Number(value("population-limit"));
+    if (!/^[0-9a-f]{32}$/.test(runId) || runId === "0".repeat(32)
+        || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_NARRATIVE_POPULATION_PAGE_SIZE) return null;
+    try { decimal(islandId, 32); } catch { return null; }
+    return { runId, islandId, limit };
+  }
+  function renderPopulation() {
+    const query = populationSelection(), page = population.page;
+    field("population-load").disabled = !ready() || !query || !!population.request;
+    field("population-cancel").disabled = !population.request
+      || population.request.generation !== population.generation || population.request.timedOut;
+    if (population.renderedPage !== page) {
+      const output = field("population-results");
+      output.replaceChildren();
+      if (page?.ticks.length) {
+        const table = document.createElement("table");
+        const caption = document.createElement("caption");
+        caption.textContent = `Recorded population · run ${page.run_id} · island ${page.island_id}`;
+        table.append(caption);
+        const head = document.createElement("thead"), header = document.createElement("tr");
+        for (const label of ["Tick", "Population", "Births", "Deaths", "Total energy", "Mean energy", "Mean health", "Epoch", "Closed", "Events"]) {
+          const cell = document.createElement("th");
+          cell.scope = "col";
+          cell.textContent = label;
+          header.append(cell);
+        }
+        head.append(header);
+        table.append(head);
+        const body = document.createElement("tbody");
+        for (const row of page.ticks) {
+          const tr = document.createElement("tr");
+          for (const key of ["tick", "agent_count", "births", "deaths", "total_energy", "average_energy", "average_health", "epoch", "closed"]) {
+            const cell = document.createElement("td");
+            cell.textContent = String(row[key]);
+            tr.append(cell);
+          }
+          const action = document.createElement("td");
+          action.append(button("Events at tick", () => {
+            if (!ready() || population.page !== page || context.request) return;
+            field("center").value = row.tick;
+            void run(context, { runId: page.run_id, islandId: String(page.island_id),
+              tick: row.tick, window: value("window") });
+          }));
+          tr.append(action);
+          body.append(tr);
+        }
+        table.append(body);
+        output.append(table);
+      }
+      population.renderedPage = page;
+    }
+    let message = !query ? "Choose an exact stored run and island to read their recorded population."
+      : page ? `Run ${page.run_id} · island ${page.island_id} · ${page.ticks.length} recorded summaries.`
+        + (page.ticks.length ? ` Actual ticks ${page.ticks[0].tick}–${page.ticks.at(-1).tick}.`
+          : " This island has no retained population summaries.")
+        + (page.truncated ? ` Older summaries were omitted; showing the newest ${page.row_limit}.`
+          : " No older summary was observed beyond this window.")
+      : "Load the newest recorded summaries for this exact population.";
+    if (population.request) message = population.request.timedOut
+      ? "Population history took too long; cancellation was requested. Waiting for the outstanding read to finish before retrying."
+      : population.request.generation === population.generation
+        ? `Reading recorded population for run ${population.request.query.runId} · island ${population.request.query.islandId}…`
+        : "Cancelling the previous population read. Waiting for it to finish before another read can start.";
+    else if (population.error) message = `Population history unavailable: ${population.error}.${page ? " Previous observed window retained; load again to retry." : ""}`;
+    field("population-status").textContent = message;
+  }
+  function resetPopulation() {
+    population.generation += 1;
+    population.request?.abort.abort();
+    population.page = null;
+    population.error = null;
+    // Invalidating the view does not free an outstanding transport operation.
+    renderPopulation();
+  }
+  async function loadPopulation() {
+    const query = populationSelection();
+    if (!ready() || !query || population.request) return;
+    const request = { abort: new AbortController(), generation: population.generation,
+      client, sessionId, query, timedOut: false };
+    population.request = request;
+    population.error = null;
+    renderPopulation();
+    const current = () => {
+      const selected = populationSelection();
+      return request.generation === population.generation && request.client === client
+        && request.sessionId === sessionId && ready() && !request.timedOut && selected
+        && selected.runId === query.runId && selected.islandId === query.islandId && selected.limit === query.limit;
+    };
+    const timeout = scheduleTimeout(() => {
+      if (population.request !== request) return;
+      request.timedOut = true;
+      request.abort.abort();
+      renderPopulation();
+    }, INVESTIGATION_TIMEOUT_MS);
+    try {
+      const result = await request.client.narrativePopulation({ ...query,
+        sessionId: request.sessionId, signal: request.abort.signal });
+      if (!current()) return;
+      population.page = validateNarrativePopulation(result, query);
+    } catch (error) {
+      if (current()) population.error = String(error?.message || error).slice(0, 512);
+    } finally {
+      cancelTimeout(timeout);
+      if (population.request === request) {
+        population.request = null;
+        if (request.timedOut && request.generation === population.generation) {
+          population.error = "The previous read timed out; load explicitly to retry";
+        }
+      }
+      renderPopulation();
+    }
+  }
   function renderReadState(view) {
     if (view.submit) view.submit.disabled = !ready() || !!view.request;
     if (!view.request) return;
@@ -492,12 +608,15 @@ export function bindNarrativeInvestigation(panel, {
     void run(context, { ...scope(), tick: value("center"), window: value("window") });
   });
   for (const id of ["query", "from", "to"]) field(id).addEventListener("input", invalidate);
-  field("island").addEventListener("input", () => { invalidate(); islands.chosen = null; renderScope(); });
+  field("island").addEventListener("input", () => {
+    invalidate(); resetPopulation(); islands.chosen = null; renderScope();
+  });
   for (const id of ["center", "window"]) field(id).addEventListener("input", () => clear(context));
   field("run").addEventListener("input", () => {
     invalidate();
     catalog.chosen = null;
     resetIslands();
+    resetPopulation();
   });
   field("runs-select").addEventListener("change", renderCatalog);
   field("runs-refresh").addEventListener("click", () => { void loadRuns(); });
@@ -513,6 +632,7 @@ export function bindNarrativeInvestigation(panel, {
     field("run").value = run.run_id;
     catalog.chosen = run;
     resetIslands();
+    resetPopulation();
   });
   field("islands-select").addEventListener("change", renderIslands);
   field("islands-refresh").addEventListener("click", () => { void loadIslands(); });
@@ -527,11 +647,20 @@ export function bindNarrativeInvestigation(panel, {
     invalidate();
     field("island").value = String(island.island_id);
     islands.chosen = { runId: islands.page.run_id, island };
+    resetPopulation();
     renderScope();
   });
+  field("population-load").addEventListener("click", () => { void loadPopulation(); });
+  field("population-limit").addEventListener("change", resetPopulation);
+  field("population-cancel").addEventListener("click", () => {
+    if (!population.request) return;
+    population.generation += 1;
+    population.request.abort.abort();
+    renderPopulation();
+  });
   panel.addEventListener("toggle", () => {
-    if (!panel.open) { invalidate(); resetCatalog(); resetIslands(); }
-    else { renderCatalog(); renderIslands(); }
+    if (!panel.open) { invalidate(); resetCatalog(); resetIslands(); resetPopulation(); }
+    else { renderCatalog(); renderIslands(); renderPopulation(); }
     renderReadState(search);
     renderReadState(context);
   });
@@ -544,6 +673,7 @@ export function bindNarrativeInvestigation(panel, {
     field("query-controls").disabled = panel.hidden;
     resetCatalog();
     resetIslands();
+    resetPopulation();
     renderReadState(search);
     renderReadState(context);
   } };
