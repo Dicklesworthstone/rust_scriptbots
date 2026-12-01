@@ -192,7 +192,7 @@ impl Detail<'_> {
 }
 
 #[derive(Clone, Copy, Component, Eq, PartialEq)]
-enum Slot {
+pub(super) enum Slot {
     Group(usize),
     Matrix(Trait, usize),
     Bin(usize),
