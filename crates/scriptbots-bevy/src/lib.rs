@@ -760,6 +760,8 @@ fn renderer_plugins(
             primary_window: Some(Window {
                 title: "ScriptBots".to_owned(),
                 present_mode: PresentMode::AutoVsync,
+                #[cfg(not(target_os = "ios"))]
+                resolution: desktop_resolution(),
                 // Windowed mode passes Bevy's requested desktop size to
                 // UIKit. Let iOS create the view at the screen's own bounds.
                 #[cfg(target_os = "ios")]
@@ -1219,6 +1221,23 @@ fn diagnostics_enabled() -> bool {
         .ok()
         .and_then(|value| parse_env_flag(&value))
         .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn desktop_resolution() -> bevy::window::WindowResolution {
+    let dimensions = diagnostics_enabled()
+        .then(|| env::var("SB_DIAGNOSTICS_WINDOW_SIZE").ok())
+        .flatten();
+    dimensions
+        .as_deref()
+        .and_then(|size| {
+            let (width, height) = size.split_once('x')?;
+            let width = width.parse::<u32>().ok()?;
+            let height = height.parse::<u32>().ok()?;
+            ((320..=4096).contains(&width) && (320..=4096).contains(&height))
+                .then(|| bevy::window::WindowResolution::new(width, height))
+        })
+        .unwrap_or_default()
 }
 
 fn snapshot_auto_pause_reason(snapshot: &RenderSnapshot) -> Option<String> {

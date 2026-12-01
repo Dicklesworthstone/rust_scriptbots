@@ -8,11 +8,13 @@ use serde::Serialize;
 use crate::{ProjectionSourceKey, RenderSnapshot, projection_source_key};
 
 mod condition;
+mod ecology;
 mod lineages;
 pub use condition::{
     CONDITION_BINS, ConditionCell, ConditionCohort, ConditionExample, ConditionTotals, LOW_HEALTH,
     PopulationCondition,
 };
+pub use ecology::{ATLAS_COLUMNS, ATLAS_ROWS, AtlasRegion, EcosystemAtlas};
 pub use lineages::{
     CreatureEvidence, Driver, Founder, GenerationCut, Parent, PopulationWatch, Signal,
 };
@@ -189,7 +191,7 @@ pub struct EcosystemAnalysis {
 }
 
 /// Aggregated completed samples. Births and deaths include every sampled tick in the bucket.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TrendBucket {
     /// First included tick.
     pub first_tick: u64,
@@ -205,6 +207,11 @@ pub struct TrendBucket {
     pub births: usize,
     /// Deaths recorded in the bucket.
     pub deaths: usize,
+    /// Spike collisions with a registered hit during the sampled ticks.
+    pub spike_hits: u64,
+    /// Population change after accounting for reproductive births and deaths.
+    /// Only available when the bucket and its preceding population boundary are contiguous.
+    pub other_population_change: Option<i64>,
     /// Mean health at the end of the bucket. Missing for an empty population.
     pub mean_health: Option<f32>,
     /// Mean energy at the end of the bucket. Missing for an empty population.
@@ -265,6 +272,8 @@ pub struct Observatory {
     pub pulses: Vec<Pulse>,
     /// Distribution comparisons and spatial evidence from this same publication.
     pub analysis: EcosystemAnalysis,
+    /// Regional population, resources and condition at the current publication.
+    pub atlas: EcosystemAtlas,
     /// Retained lifecycle and empirical anomaly evidence.
     pub watch: PopulationWatch,
 }
@@ -301,6 +310,7 @@ impl Observatory {
         let mut density = vec![0; MAP_COLUMNS * MAP_ROWS];
         let mut unplaced = 0;
         let mut analysis = AnalysisAccumulator::default();
+        let mut atlas = ecology::AtlasBuilder::default();
         for agent in &world.agents {
             let diet = agent.herbivore_tendency;
             let diet_bin = diet_index(diet);
@@ -319,15 +329,22 @@ impl Observatory {
                 .zip(map_index(y, height, DISTRICT_ROWS))
                 .map(|(column, row)| row * DISTRICT_COLUMNS + column);
             analysis.observe(agent, diet_bin, generation_bin, district);
+            atlas.observe(agent, [width, height], diet_bin);
         }
         let history_count = snapshot.summary_history.len().min(window.min(MAX_WINDOW));
-        let history = &snapshot.summary_history[snapshot.summary_history.len() - history_count..];
+        let history_offset = snapshot.summary_history.len() - history_count;
+        let history = &snapshot.summary_history[history_offset..];
         let bucket_count = history.len().min(CHART_BUCKETS);
         let trend = (0..bucket_count)
             .map(|bucket| {
-                let entries = &history[bucket * history.len() / bucket_count
-                    ..(bucket + 1) * history.len() / bucket_count];
+                let start = bucket * history.len() / bucket_count;
+                let entries = &history[start..(bucket + 1) * history.len() / bucket_count];
                 let last = &entries[entries.len() - 1];
+                let births = entries.iter().map(|entry| entry.births).sum();
+                let deaths = entries.iter().map(|entry| entry.deaths).sum();
+                let preceding = (history_offset + start)
+                    .checked_sub(1)
+                    .and_then(|index| snapshot.summary_history.get(index));
                 TrendBucket {
                     first_tick: entries[0].tick.0,
                     last_tick: last.tick.0,
@@ -338,8 +355,15 @@ impl Observatory {
                         .map(|entry| entry.agent_count)
                         .max()
                         .unwrap_or(0),
-                    births: entries.iter().map(|entry| entry.births).sum(),
-                    deaths: entries.iter().map(|entry| entry.deaths).sum(),
+                    births,
+                    deaths,
+                    spike_hits: entries
+                        .iter()
+                        .map(|entry| u64::from(entry.spike_hits))
+                        .sum(),
+                    other_population_change: ecology::other_population_change(
+                        preceding, entries, births, deaths,
+                    ),
                     mean_health: (last.agent_count > 0).then_some(last.average_health),
                     mean_energy: (last.agent_count > 0).then_some(last.average_energy),
                 }
@@ -375,6 +399,10 @@ impl Observatory {
             pulse_samples,
             pulses,
             analysis: analysis.finish(history, world.tick),
+            atlas: atlas.finish(
+                [snapshot.layers.food.width, snapshot.layers.food.height],
+                &snapshot.layers.food.cells,
+            ),
             watch: PopulationWatch::read(snapshot, events, history, generations),
         }
     }

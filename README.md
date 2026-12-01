@@ -2897,8 +2897,13 @@ digest evidence within its window.
   and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
   finer movement or Alt while right-dragging to dolly.
 - Open **Observatory** from the native World toolbar or press `O`. **Analysis**
-  opens on a joint health and energy census, population turnover, and the share
-  of each diet and generation with both low health and low reserves. Choose a
+  opens on six synchronized history tracks and a live habitat atlas. Click a
+  time column to pin its readings, use either arrow to step across buckets,
+  and select **Latest** to return to the live edge. The atlas has crowding,
+  forage, stress, and movement layers. Select a region to compare its diet,
+  health, reserves, food and speed, then use **Visit region** to move the camera.
+  Scroll down to the joint health and energy census and the share of each diet
+  and generation with both low health and low reserves. Choose a
   diet, pick a bin, and follow the lowest-health creature in that bin. Scroll
   down for recent shifts, energy distributions by diet, or districts with
   unusually low reserves. Click a district to visit it. **Lineages** stacks
@@ -2932,6 +2937,13 @@ digest evidence within its window.
     number measured, cohort histograms, estimated nearest-rank quantiles, and
     Wasserstein-1 distances. With 16 equal bins, rounding changes a quantile by
     at most 0.0625 energy units and a distance by at most 0.125.
+    The `atlas` aggregates the current snapshot into 50 equal-area regions.
+    Food means use cell centers and a bounded grid of at most 7,200 samples.
+    Effective regions is the reciprocal of the sum of squared population
+    shares. A timeline bucket's other population change is the change in
+    population minus births plus deaths, available with a preceding boundary
+    and contiguous ticks. It can include additions, removals, and other
+    changes outside the reproductive birth and death counts.
     The district map pools each local share toward the positioned world's rate
     with four creature-equivalents of weight. Empty districts are left blank.
     Spatial diet association compares district mutual information to 127 shuffled

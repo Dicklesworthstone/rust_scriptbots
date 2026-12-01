@@ -13,6 +13,7 @@ use winit::{
 };
 
 mod condition;
+mod ecology;
 mod lineages;
 pub use lineages::WatchSignal;
 
@@ -38,6 +39,7 @@ struct ObservatoryText;
 pub(super) struct PanelState {
     hub: SnapshotHub,
     condition: condition::Dashboard,
+    ecology: ecology::Dashboard,
     watch: Option<telemetry::PopulationWatch>,
     watch_notice: &'static str,
     signal: WatchSignal,
@@ -100,6 +102,10 @@ pub(super) enum PanelAction {
     Signal(WatchSignal),
     ConditionCohort(usize),
     FollowCondition,
+    AtlasLayer(ecology::Layer),
+    VisitAtlas,
+    LatestTimeline,
+    TimelineStep(i32),
 }
 
 /// Available views in the Observatory.
@@ -333,6 +339,7 @@ pub(super) fn install(
         .insert_resource(PanelState {
             hub,
             condition: condition::Dashboard::default(),
+            ecology: ecology::Dashboard::default(),
             watch: None,
             watch_notice: "",
             signal: WatchSignal::Health,
@@ -359,6 +366,7 @@ pub(super) fn install(
                     .before(super::close_on_esc),
                 refresh.after(interact),
                 condition::update.after(refresh),
+                ecology::update.after(refresh),
                 lineages::refresh.after(refresh),
                 layout_pages.after(interact),
                 condition::layout.after(layout_pages),
@@ -450,6 +458,7 @@ mod tests {
             .insert_resource(PanelState {
                 hub: hub.clone(),
                 condition: condition::Dashboard::default(),
+                ecology: ecology::Dashboard::default(),
                 watch: None,
                 watch_notice: "",
                 signal: WatchSignal::Health,
@@ -729,6 +738,8 @@ fn analysis_page(panel: &mut ChildSpawnerCommands) {
                 ..column()
             })
             .with_children(|sections| {
+                ecology::section(sections);
+                sections.spawn(label("Health and reserve distributions", 15.0, MUTED));
                 condition::section(sections);
                 sections.spawn(label("Spatial analysis and recent shifts", 15.0, MUTED));
                 analysis_comparisons(sections);
@@ -1170,7 +1181,7 @@ pub(super) fn interact(
     keys: Res<ButtonInput<KeyCode>>,
     shortcut: Option<Res<OShortcutInput>>,
     opens: Query<&Interaction, (Changed<Interaction>, With<OpenButton>)>,
-    mut actions: Query<(&Interaction, &PanelAction, &mut BackgroundColor)>,
+    mut actions: Query<(Ref<Interaction>, &PanelAction, &mut BackgroundColor)>,
     mut panel: Single<&mut Node, With<Panel>>,
     lab: Option<Res<super::lab_workflows::LabPresentation>>,
     mut state: ResMut<PanelState>,
@@ -1187,6 +1198,7 @@ pub(super) fn interact(
     state.closed_this_frame = false;
     let mut open = state.open;
     let mut follow_condition = false;
+    let mut visit_atlas = false;
     let requested_open = state.requested_open.take();
     if !super::lab_workflows::world_controls_allowed(lab) {
         open = false;
@@ -1199,8 +1211,8 @@ pub(super) fn interact(
     {
         open = !open;
     }
-    for (&interaction, &action, mut background) in &mut actions {
-        if open && interaction == Interaction::Pressed {
+    for (interaction, &action, mut background) in &mut actions {
+        if open && *interaction == Interaction::Pressed {
             match action {
                 PanelAction::Back => open = false,
                 PanelAction::Window(window) if window != state.window => {
@@ -1215,13 +1227,21 @@ pub(super) fn interact(
                 PanelAction::Signal(_) => {}
                 PanelAction::ConditionCohort(cohort) => state.condition.select_cohort(cohort),
                 PanelAction::FollowCondition => follow_condition = true,
+                PanelAction::AtlasLayer(layer) => state.ecology.select_layer(layer),
+                PanelAction::VisitAtlas => visit_atlas = true,
+                PanelAction::LatestTimeline => state.ecology.follow_latest(),
+                PanelAction::TimelineStep(delta) if interaction.is_changed() => {
+                    state.ecology.step(delta);
+                }
+                PanelAction::TimelineStep(_) => {}
             }
         }
         let selected = matches!(action, PanelAction::Window(window) if window == state.window)
             || matches!(action, PanelAction::Mode(mode) if mode == state.mode)
             || matches!(action, PanelAction::Signal(signal) if signal == state.signal)
-            || matches!(action, PanelAction::ConditionCohort(cohort) if cohort == state.condition.cohort());
-        let color = if selected || interaction != Interaction::None {
+            || matches!(action, PanelAction::ConditionCohort(cohort) if cohort == state.condition.cohort())
+            || matches!(action, PanelAction::AtlasLayer(layer) if layer == state.ecology.layer());
+        let color = if selected || *interaction != Interaction::None {
             Color::srgb(0.17, 0.31, 0.33)
         } else {
             TRACK
@@ -1231,6 +1251,10 @@ pub(super) fn interact(
         }
     }
     let target = match state.mode {
+        PanelMode::Analysis if visit_atlas && state.sampled.is_some() => state
+            .ecology
+            .visit(state.hub.latest().session_id)
+            .map(|index| (index, telemetry::ATLAS_COLUMNS, telemetry::ATLAS_ROWS)),
         PanelMode::Analysis => districts
             .iter()
             .find(|(_, interaction)| **interaction == Interaction::Pressed)
@@ -1560,6 +1584,8 @@ fn refresh(
         );
     }
     if state.mode == PanelMode::Analysis {
+        let window = state.window;
+        state.ecology.publish(&view, window);
         state.condition.replace(view);
     }
 }

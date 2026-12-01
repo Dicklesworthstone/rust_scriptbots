@@ -29,8 +29,6 @@ pub(crate) struct CellButton(Bin);
 pub(super) struct Dashboard {
     report: Option<telemetry::PopulationCondition>,
     session: Option<HostSessionId>,
-    turnover: Vec<telemetry::TrendBucket>,
-    missing: u64,
     cohort: usize,
     active_bin: Option<Bin>,
     notice: bool,
@@ -45,8 +43,6 @@ impl Dashboard {
         }
         self.session = Some(report.source.session_id);
         self.report = Some(report.analysis.condition);
-        self.turnover = report.trend;
-        self.missing = report.missing_ticks;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -98,8 +94,6 @@ enum Readout {
     Census,
     Overlap,
     Bin,
-    Turnover,
-    TurnoverRange,
     Cohort(usize),
     Generation(usize),
 }
@@ -114,7 +108,6 @@ pub(super) struct FollowButton;
 enum Fill {
     Stress(usize),
     Generation(usize),
-    Turnover { index: usize, birth: bool },
 }
 
 pub(super) fn section(parent: &mut ChildSpawnerCommands) {
@@ -221,17 +214,6 @@ fn distribution(card: &mut ChildSpawnerCommands) {
 }
 
 fn population(card: &mut ChildSpawnerCommands) {
-    card.spawn(label("Population turnover", 19.0, TEXT));
-    card.spawn((
-        label("Waiting for completed ticks", 13.0, MUTED),
-        Readout::Turnover,
-    ));
-    turnover_plot(card);
-    card.spawn((label("", 11.0, MUTED), Readout::TurnoverRange));
-    card.spawn(Node {
-        min_height: Val::Px(8.0),
-        ..default()
-    });
     card.spawn(label("Low health and low reserves", 16.0, TEXT));
     card.spawn(label(
         "Health ≤ 0.50 · Energy ≤ 0.25 · Same creatures",
@@ -297,52 +279,6 @@ fn meter(parent: &mut ChildSpawnerCommands, fill: Fill, tint: Color) {
             BorderRadius::MAX,
             fill,
         ));
-}
-
-fn turnover_plot(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn(Node {
-            row_gap: Val::Px(1.0),
-            ..column()
-        })
-        .with_children(|graph| {
-            for (birth, tint) in [(true, MINT), (false, AMBER)] {
-                graph
-                    .spawn(Node {
-                        height: Val::Px(34.0),
-                        column_gap: Val::Px(1.0),
-                        ..default()
-                    })
-                    .with_children(|track| {
-                        for index in 0..telemetry::CHART_BUCKETS {
-                            track
-                                .spawn((
-                                    Node {
-                                        min_width: Val::Px(0.0),
-                                        flex_basis: Val::Px(0.0),
-                                        flex_grow: 1.0,
-                                        flex_direction: FlexDirection::Column,
-                                        justify_content: if birth {
-                                            JustifyContent::End
-                                        } else {
-                                            JustifyContent::Start
-                                        },
-                                        ..default()
-                                    },
-                                    BackgroundColor(TRACK),
-                                ))
-                                .with_child((
-                                    Node {
-                                        height: Val::Percent(0.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(tint),
-                                    Fill::Turnover { index, birth },
-                                ));
-                        }
-                    });
-            }
-        });
 }
 
 fn cell_base(bin: Bin) -> Color {
@@ -468,17 +404,6 @@ pub(super) fn update(state: Res<PanelState>, mut ui: DashboardUi, mut shown: Loc
             Visibility::Hidden
         });
     }
-    let turnover: (usize, usize) = dashboard
-        .turnover
-        .iter()
-        .fold((0, 0), |(births, deaths), entry| {
-            (births + entry.births, deaths + entry.deaths)
-        });
-    let scale = dashboard
-        .turnover
-        .iter()
-        .map(|entry| entry.births.max(entry.deaths) as f64 / entry.samples as f64)
-        .fold(0.0_f64, f64::max);
     for (&readout, mut text) in &mut ui.readouts {
         let value = match readout {
             Readout::Census => cohort.map_or_else(
@@ -529,26 +454,6 @@ pub(super) fn update(state: Res<PanelState>, mut ui: DashboardUi, mut shown: Loc
                     value
                 },
             ),
-            Readout::Turnover if dashboard.turnover.is_empty() => {
-                "Waiting for completed ticks".into()
-            }
-            Readout::Turnover => {
-                let (births, deaths) = turnover;
-                let net = if births >= deaths {
-                    format!("+{}", births - deaths)
-                } else {
-                    format!("−{}", deaths - births)
-                };
-                format!("{births} births ↑   {deaths} deaths ↓   {net} birth–death balance")
-            }
-            Readout::TurnoverRange => match (dashboard.turnover.first(), dashboard.turnover.last())
-            {
-                (Some(first), Some(last)) => format!(
-                    "Ticks {}–{} · {:.2}/tick at chart edge · {} missing",
-                    first.first_tick, last.last_tick, scale, dashboard.missing
-                ),
-                _ => "Shared scale · rates per recorded tick".into(),
-            },
             Readout::Cohort(index) => report.map_or_else(
                 || format!("{}  —", COHORTS[index]),
                 |data| {
@@ -576,18 +481,6 @@ pub(super) fn update(state: Res<PanelState>, mut ui: DashboardUi, mut shown: Loc
             ),
             Fill::Generation(index) => {
                 set_share(&mut node, report.map(|data| &data.by_generation[index]))
-            }
-            Fill::Turnover { index, birth } => {
-                let bucket = index
-                    .checked_sub(telemetry::CHART_BUCKETS - dashboard.turnover.len())
-                    .and_then(|index| dashboard.turnover.get(index));
-                let rate = bucket.map_or(0.0, |entry| {
-                    let count = if birth { entry.births } else { entry.deaths };
-                    count as f64 / entry.samples as f64
-                });
-                let height = Val::Percent((100.0 * rate / scale.max(f64::EPSILON)) as f32);
-                node.map_unchanged(|style| &mut style.height)
-                    .set_if_neq(height);
             }
         }
     }
