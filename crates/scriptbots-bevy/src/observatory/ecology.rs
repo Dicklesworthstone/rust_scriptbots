@@ -78,10 +78,10 @@ impl Layer {
 
     fn tint(self) -> (f32, f32, f32) {
         match self {
-            Self::Crowding => (0.21, 0.53, 0.71),
-            Self::Forage => (0.24, 0.63, 0.42),
-            Self::Stress => (0.74, 0.38, 0.15),
-            Self::Movement => (0.53, 0.39, 0.74),
+            Self::Crowding => (0.17, 0.40, 0.54),
+            Self::Forage => (0.14, 0.43, 0.29),
+            Self::Stress => (0.57, 0.30, 0.11),
+            Self::Movement => (0.42, 0.30, 0.64),
         }
     }
 
@@ -341,7 +341,7 @@ fn timeline(parent: &mut ChildSpawnerCommands) {
 }
 
 fn atlas(parent: &mut ChildSpawnerCommands) {
-    parent.spawn(label("Habitat atlas", 19.0, TEXT));
+    parent.spawn(label("Live habitat atlas", 19.0, TEXT));
     parent
         .spawn(Node {
             flex_wrap: FlexWrap::Wrap,
@@ -406,15 +406,13 @@ fn atlas(parent: &mut ChildSpawnerCommands) {
         })
         .with_children(|axis| {
             for x in 0..COLUMNS {
-                axis.spawn((
-                    Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    },
-                    label(&(x + 1).to_string(), 10.0, MUTED),
-                ));
+                axis.spawn(Node {
+                    flex_grow: 1.0,
+                    flex_basis: Val::Px(0.0),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                })
+                .with_child(label(&(x + 1).to_string(), 10.0, MUTED));
             }
         });
     parent
@@ -626,7 +624,7 @@ pub(super) fn update(
                     || "Waiting for completed ticks".into(),
                     |(a, b)| {
                         format!(
-                            "{}–{} · {} missing · Event heights show rates per tick",
+                            "{}–{} · {} missing · Each track uses its own scale",
                             a.first_tick, b.last_tick, model.missing
                         )
                     },
@@ -654,7 +652,7 @@ pub(super) fn update(
                 let balance = bucket
                     .and_then(|sample| sample.other_population_change)
                     .map_or_else(|| "—".into(), |net| format!("{net:+}"));
-                format!("Other net population change {balance} · Click a column to pin")
+                format!("Other net change {balance} · Event rates per tick · Click chart to pin")
             }
             Readout::AtlasLegend => model.atlas.as_ref().map_or_else(
                 || "Waiting for habitat data".into(),

@@ -76,6 +76,7 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
             ScrollPosition::default(),
             Node {
                 display: Display::None,
+                flex_direction: FlexDirection::Column,
                 flex_grow: 1.0,
                 min_height: Val::Px(0.0),
                 overflow: Overflow::scroll_y(),
@@ -88,6 +89,7 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                 Node {
                     width: Val::Percent(100.0),
                     min_height: Val::Percent(100.0),
+                    flex_shrink: 0.0,
                     column_gap: Val::Px(10.0),
                     row_gap: Val::Px(10.0),
                     ..default()
@@ -98,8 +100,12 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                     left.spawn(label("Generations through time", 17.0, TEXT));
                     left.spawn((label("", 11.5, MUTED), WatchText::Coverage));
                     left.spawn(Node {
+                        min_height: Val::Px(88.0),
                         height: Val::Px(88.0),
-                        ..row(2.0)
+                        flex_shrink: 0.0,
+                        align_items: AlignItems::Stretch,
+                        column_gap: Val::Px(2.0),
+                        ..default()
                     })
                     .with_children(|chart| {
                         for point in 0..POINTS {
@@ -108,7 +114,6 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                                     flex_grow: 1.0,
                                     flex_basis: Val::Px(0.0),
                                     flex_direction: FlexDirection::ColumnReverse,
-                                    height: Val::Percent(100.0),
                                     ..default()
                                 })
                                 .with_children(|stack| {
@@ -116,6 +121,7 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                                         stack.spawn((
                                             Node {
                                                 width: Val::Percent(100.0),
+                                                flex_shrink: 0.0,
                                                 ..default()
                                             },
                                             BackgroundColor(tint),
@@ -157,6 +163,7 @@ pub(super) fn page(panel: &mut ChildSpawnerCommands) {
                     right
                         .spawn(Node {
                             height: Val::Px(78.0),
+                            flex_shrink: 0.0,
                             align_items: AlignItems::End,
                             ..row(3.0)
                         })

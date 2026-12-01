@@ -6,8 +6,8 @@ use scriptbots_core::AgentUid;
 use scriptbots_runtime::{HostSessionId, observatory as telemetry};
 
 use super::{
-    AMBER, AnalysisColumns, MINT, MUTED, PanelAction, PanelMode, PanelState, TEXT, TRACK, button,
-    card, column, label, row,
+    AMBER, AnalysisColumns, MUTED, PanelAction, PanelMode, PanelState, TEXT, TRACK, button, card,
+    column, label, row,
 };
 
 const BINS: usize = telemetry::CONDITION_BINS;

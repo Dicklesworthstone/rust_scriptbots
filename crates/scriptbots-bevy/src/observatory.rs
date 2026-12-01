@@ -619,18 +619,27 @@ fn setup(mut commands: Commands) {
                     }
                     button(header, "Back to field", PanelAction::Back);
                 });
-            panel.spawn(row(12.0)).with_children(|cards| {
-                for (label_text, readout, color) in [
-                    ("Living creatures", Readout::Population, MINT),
-                    ("Low energy reserves", Readout::LowReserve, AMBER),
-                    ("Spatial diet separation", Readout::SpatialHeadline, BLUE),
-                ] {
-                    cards.spawn(card()).with_children(|card| {
-                        card.spawn(label(label_text, 12.0, MUTED));
-                        card.spawn((label("—", 23.0, color), readout));
-                    });
-                }
-            });
+            panel
+                .spawn(Node {
+                    align_items: AlignItems::Stretch,
+                    ..row(12.0)
+                })
+                .with_children(|cards| {
+                    for (label_text, readout, color) in [
+                        ("Living creatures", Readout::Population, MINT),
+                        ("Low energy reserves", Readout::LowReserve, AMBER),
+                        (
+                            "Diet separation vs. shuffle",
+                            Readout::SpatialHeadline,
+                            BLUE,
+                        ),
+                    ] {
+                        cards.spawn(card()).with_children(|card| {
+                            card.spawn(label(label_text, 12.0, MUTED));
+                            card.spawn((label("—", 23.0, color), readout));
+                        });
+                    }
+                });
             analysis_page(panel);
             lineages::page(panel);
             evidence_page(panel);
@@ -1005,20 +1014,31 @@ fn layout_pages(
     state: Res<PanelState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     scale: Option<Res<UiScale>>,
-    mut columns: Query<&mut Node, (With<AnalysisColumns>, Without<Page>)>,
+    mut columns: Query<(&Children, &mut Node), (With<AnalysisColumns>, Without<Page>)>,
+    mut cards: Query<&mut Node, (Without<AnalysisColumns>, Without<Page>)>,
     mut pages: Query<(&Page, &mut Node, Option<&mut ScrollPosition>, &ComputedNode)>,
     mut events: MessageReader<MouseWheel>,
 ) {
     let window = windows.single().ok();
     let scale = scale.map_or(1.0, |scale| scale.0).max(0.1);
-    let direction = if window.is_some_and(|window| window.width() / scale < 920.0) {
+    let narrow = window.is_some_and(|window| window.width() / scale < 920.0);
+    let direction = if narrow {
         FlexDirection::Column
     } else {
         FlexDirection::Row
     };
-    for mut node in &mut columns {
+    for (children, mut node) in &mut columns {
         if node.flex_direction != direction {
             node.flex_direction = direction;
+            // A zero basis equalizes card widths in a row. In the vertical
+            // stack, each card needs its full content height for scrolling.
+            for &child in children {
+                if let Ok(mut card) = cards.get_mut(child) {
+                    card.flex_basis = if narrow { Val::Auto } else { Val::Px(0.0) };
+                    card.flex_grow = if narrow { 0.0 } else { 1.0 };
+                    card.flex_shrink = if narrow { 0.0 } else { 1.0 };
+                }
+            }
         }
     }
     let scroll_delta: f32 = events
@@ -1656,11 +1676,8 @@ fn readout_text(
             || "—".into(),
             |space| {
                 let difference = space.observed_bits - space.shuffled_median_bits;
-                if difference.abs() < 0.005 {
-                    "Near shuffled median".into()
-                } else {
-                    format!("{difference:+.2} bits vs median")
-                }
+                let rounded = if difference.abs() < 0.005 { 0.0 } else { difference };
+                format!("{rounded:+.2} bits")
             },
         ),
         Readout::ShiftWindow => view.analysis.shift.as_ref().map_or_else(
