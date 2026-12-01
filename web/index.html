@@ -137,7 +137,7 @@
           <div class="observatory-grid">
             <section class="instrument" aria-labelledby="history-title">
               <div class="instrument-heading"><h4 id="history-title">Population history</h4><button id="trend-latest" type="button">Latest</button></div>
-              <div class="trend-legend"><span class="legend-life">Living</span><span class="legend-birth">Births</span><span class="legend-death">Deaths</span></div>
+              <div class="chart-legend"><span class="legend-life">Living</span><span class="legend-birth">Births</span><span class="legend-death">Deaths</span></div>
               <div class="trend-plot"><canvas id="trend" aria-label="Population line and births and deaths per completed tick interval"></canvas></div>
               <label class="sr-only" for="trend-cursor">Inspect historical interval</label><input type="range" id="trend-cursor" min="0" max="0" value="0" disabled>
               <p id="trend-reading" class="subtle">Run the world to collect history.</p>
@@ -161,7 +161,8 @@
             </section>
             <section class="instrument" aria-labelledby="lineage-title">
               <div class="instrument-heading"><h4 id="lineage-title">Living lineages</h4></div>
-              <div id="generations" class="generation-mix" aria-label="Living creatures by generation"></div>
+              <div id="generations" class="generation-mix" aria-hidden="true" hidden></div>
+              <div id="generation-legend" class="chart-legend generation-legend" role="group" aria-label="Living creatures by generation" hidden></div>
               <ul id="lineages" class="observations"></ul>
               <h4 class="signal-heading">Anomaly signals</h4>
               <ul id="anomaly-signals" class="observations"></ul>

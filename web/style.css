@@ -170,8 +170,8 @@ meter#energy::-webkit-meter-optimum-value { background: var(--warm); }
 .instrument-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 28px; margin-bottom: 9px; }
 .instrument-heading h4, .signal-heading { font-size: 1rem; letter-spacing: -.022em; }
 .instrument-heading button { min-height: 29px; padding: 0 9px; }
-.trend-legend { display: flex; flex-wrap: wrap; gap: 11px; color: var(--muted); font: .69rem var(--mono); }
-.trend-legend span::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--key); }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 6px 11px; color: var(--muted); font: .69rem var(--mono); }
+.chart-legend span::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--key); }
 .legend-life { --key: var(--green); }
 .legend-birth { --key: var(--cold); }
 .legend-death { --key: var(--hot); }
@@ -188,8 +188,9 @@ meter#energy::-webkit-meter-optimum-value { background: var(--warm); }
 .atlas-cells button:enabled:hover, .condition-cells button:enabled:hover { border-color: var(--ink); }
 .atlas-detail { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .atlas-detail p { flex: 1 1 14rem; }
-.generation-mix { display: flex; min-height: 25px; gap: 2px; margin-bottom: 10px; align-items: stretch; overflow: hidden; border-radius: 5px; }
-.generation-mix span { min-width: 0; background: var(--gen-color); color: #0b1810; font: 700 .68rem var(--mono); display: grid; place-items: center; overflow: hidden; }
+.generation-mix { display: flex; min-height: 9px; gap: 2px; align-items: stretch; overflow: hidden; border-radius: 5px; }
+.generation-mix span { background: var(--key); }
+.generation-legend { margin: 8px 0 10px; }
 .observations { padding: 0; margin: 0; list-style: none; }
 .observations > li { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px; border-top: 1px solid var(--line); padding: 8px 0; font-size: .82rem; line-height: 1.43; }
 .observations > li > button { flex-shrink: 0; min-height: 29px; }

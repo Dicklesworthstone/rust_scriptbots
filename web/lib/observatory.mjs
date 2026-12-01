@@ -43,6 +43,8 @@ export function observatory({ follow, visit }) {
   const cursor = byId("trend-cursor");
   const atlas = byId("atlas-cells");
   const condition = byId("condition-cells");
+  const generationBar = byId("generations");
+  const generationLegend = byId("generation-legend");
   const founders = byId("lineages");
   const signals = byId("anomaly-signals");
   let report;
@@ -222,25 +224,28 @@ export function observatory({ follow, visit }) {
   }
 
   function showLineages() {
-    const mix = byId("generations");
-    if (!mix.children.length) {
-      generations.forEach((label, index) => {
+    generationBar.hidden = generationLegend.hidden = Number(report.population) === 0;
+    if (!generationBar.children.length) {
+      for (const color of colors) {
         const segment = document.createElement("span");
-        segment.style.setProperty("--gen-color", colors[index]);
-        segment.textContent = label;
-        mix.append(segment);
-      });
+        const label = document.createElement("span");
+        segment.style.setProperty("--key", color);
+        label.style.setProperty("--key", color);
+        generationBar.append(segment);
+        generationLegend.append(label);
+      }
     }
     report.generations.forEach((living, index) => {
-      const segment = mix.children[index];
-      segment.hidden = Number(living) === 0;
+      const segment = generationBar.children[index];
+      const label = generationLegend.children[index];
+      segment.hidden = label.hidden = Number(living) === 0;
       segment.style.flexGrow = String(living);
-      segment.title = "Generation " + generations[index] + " · " + count.format(living) + " living";
+      label.textContent = "Gen " + generations[index] + " · " + count.format(living);
     });
-    mix.setAttribute("aria-label", generations.map((label, index) =>
-      "Generation " + label + ": " + count.format(report.generations[index])).join(", "));
     const rows = report.watch.founders.filter((founder) => founder.descendants > 0).map((founder) => [
-      "Founder " + founder.uid + " · " + count.format(founder.descendants) + " living descendants", founder.example.uid,
+      "Founder " + founder.uid + " · " + count.format(founder.descendants)
+      + (Number(founder.descendants) === 1 ? " living descendant" : " living descendants"),
+      founder.example.uid,
     ]);
     showRows(founders, rows.length ? rows : [["No descendant lineages observed in retained history.", null]]);
     const alerts = report.watch.signals.map((signal) => [
@@ -314,7 +319,7 @@ export function observatory({ follow, visit }) {
       condition.replaceChildren();
       founders.replaceChildren();
       signals.replaceChildren();
-      byId("generations").replaceChildren();
+      generationBar.hidden = generationLegend.hidden = true;
       atlasTiles = conditionTiles = [];
       byId("visit-region").disabled = byId("trend-latest").disabled = cursor.disabled = true;
       plot.parentElement.hidden = cursor.hidden = true;

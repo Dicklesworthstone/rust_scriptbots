@@ -251,6 +251,10 @@ try {
   const atlasTotal = await page.locator("#atlas-cells button").evaluateAll((cells) =>
     cells.reduce((sum, cell) => sum + Number(cell.textContent || 0), 0));
   assert.equal(String(atlasTotal), await page.locator("#population").textContent(), "Atlas counts should account for the living census");
+  const generationLabels = await page.locator("#generation-legend span:visible").allTextContents();
+  assert(generationLabels.every((label) => /^Gen .+ · \d+$/.test(label)), "Generation legend needs readable counts");
+  assert.equal(generationLabels.reduce((sum, label) => sum + Number(label.split(" · ")[1]), 0), atlasTotal,
+    "Generation legend should account for the living census");
   await page.getByRole("button", { name: "480 ticks" }).click();
   await waitRead(() => document.getElementById("observatory-source").dataset.window === "480");
   await page.locator("#trend-cursor").focus();
