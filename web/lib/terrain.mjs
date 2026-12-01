@@ -176,12 +176,29 @@ export function buildTerrain(scene, environment, world) {
   for (let j = 0; j <= rows; j++) {
     const v = (j - fringe) / segmentsZ;
     const z = v * sizeZ - sizeZ / 2;
+    const outsideZ = Math.max(0, Math.abs(z) - sizeZ / 2);
     for (let i = 0; i <= columns; i++) {
       const u = (i - fringe) / segmentsX;
       const x = u * sizeX - sizeX / 2;
-      const elevation = samplePlane(field, width, height, u, v);
+      const outsideX = Math.max(0, Math.abs(x) - sizeX / 2);
+      const distance = Math.hypot(outsideX, outsideZ);
+      let elevation;
+      if (distance > 0) {
+        // Continue the edge into a shelf that widens and drifts along the
+        // shore. Straight extrusion repeats each boundary cell out to sea.
+        const spreadU = outsideZ * .86 / sizeX;
+        const spreadV = outsideX * .86 / sizeZ;
+        const drift = noise(x * .137 + 27, z * .119) * 2 - 1;
+        const coastalU = u + spreadU * drift;
+        const coastalV = v + spreadV * drift;
+        const center = samplePlane(field, width, height, coastalU, coastalV);
+        const leading = samplePlane(field, width, height, coastalU + spreadU, coastalV + spreadV);
+        const trailing = samplePlane(field, width, height, coastalU - spreadU, coastalV - spreadV);
+        elevation = center * .5 + (leading + trailing) * .25;
+      } else {
+        elevation = samplePlane(field, width, height, u, v);
+      }
       const relief = noise(x * .62, z * .58) - .5;
-      const distance = Math.hypot(Math.max(0, Math.abs(x) - sizeX / 2), Math.max(0, Math.abs(z) - sizeZ / 2));
       const shelf = THREE.MathUtils.smoothstep(distance / (9.9 + noise(x * .095, z * .11) * 5.3), 0, 1);
       const rise = THREE.MathUtils.lerp((elevation - .32) * 22 + relief * .23, -3.9, shelf);
       const broad = noise(x * .082 + 21, z * .091);
