@@ -54,6 +54,11 @@ The deployment is a Cloudflare Workers Static Assets project. Use the tested
 directory as the explicit Wrangler assets input. Run the dry run, deployment and
 public smoke test through DSR.
 
+The `scriptbots.org` zone redirects HTTP to HTTPS so WebGPU has a secure
+context. The hostname's [Cloudflare configuration rule](https://developers.cloudflare.com/rules/configuration-rules/settings/#disable-real-user-monitoring-rum)
+sets `disable_rum` to `true` to keep default analytics injection out of the
+browser runtime.
+
 ```sh
 wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site
 wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site

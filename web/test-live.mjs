@@ -142,7 +142,10 @@ try {
   assert(distance(dolly.rotation, precise.rotation) > .01 && distance(dolly.rotation, precise.rotation) < .053);
   await page.getByRole("button", { name: "Overhead", exact: true }).click();
   assert.equal(await page.locator("#overhead").getAttribute("aria-pressed"), "true");
+  const overhead = await observe();
   await save("meadow-overhead.png");
+  await page.getByRole("button", { name: "Frame world", exact: true }).click();
+  assert(distance(overhead.rotation, (await observe()).rotation) > .15, "Frame world did not change the view");
   await page.getByRole("button", { name: "Isometric", exact: true }).click();
   console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
 
@@ -188,6 +191,11 @@ try {
   assert.equal((await observe()).following, true);
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  const offlinePaused = await tick();
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(offlinePaused));
+  const offlineStep = await tick();
+  assert.equal(offlineStep, offlinePaused + 1n, "Step must advance exactly one tick offline");
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0");
   assert.equal(await page.locator("#specimen").isVisible(), false);
@@ -216,7 +224,8 @@ try {
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, offline: true, renderer: initial.route,
-    startTick: String(tickBefore), offlineTick: offlineEnd.tick, draws: offlineEnd.nativeDrawCalls, screenshots, requests: [...requests] };
+    startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
+    draws: offlineEnd.nativeDrawCalls, screenshots, requests: [...requests] };
   console.log(JSON.stringify(result, null, 2));
   await writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
 } catch (error) {
