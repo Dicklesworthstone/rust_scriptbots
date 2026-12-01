@@ -22,6 +22,7 @@ export function labExperiments(request) {
   let frame;
   let pending;
   let result;
+  let lateRead;
   let nextId = 0;
   let workerReady = false;
   // Open the separate owner while assets are available. It reuses its module
@@ -62,6 +63,27 @@ export function labExperiments(request) {
         + " · " + count.format(BigInt(last.cellsAffected)) + " cells, " + count.format(BigInt(last.agentsAffected))
         + " creatures" + (controller.historyPage.hasMore ? " · More retained effects" : "")
       : "");
+    schedulePausedRead();
+  }
+
+  function schedulePausedRead() {
+    if (!enabled || !frame?.playback.paused || lateRead) return;
+    const revision = frame.identity.publicationRevision;
+    const canRead = controller.lastHistoryPublication !== revision && !controller.historyPending;
+    const canSettle = controller.receipt?.journalState === "pending"
+      && controller.lastStatusPublication !== revision && !controller.commandPending;
+    if (!canRead && !canSettle) return;
+    // A Step can arrive inside the sampling cooldown. With a paused owner there
+    // is no later frame to trigger that read, so schedule one trailing observation.
+    lateRead = setTimeout(() => {
+      lateRead = undefined;
+      if (!enabled || !frame?.playback.paused) return;
+      const current = frame.identity.publicationRevision;
+      if (controller.lastHistoryPublication !== current) void controller.refreshHistory(true);
+      if (controller.receipt?.journalState === "pending" && controller.lastStatusPublication !== current) {
+        void controller.refreshReceipt();
+      }
+    }, 260);
   }
 
   function showSample() {
@@ -183,6 +205,10 @@ export function labExperiments(request) {
   return {
     enable(value) {
       enabled = value;
+      if (!value) {
+        clearTimeout(lateRead);
+        lateRead = undefined;
+      }
       if (value && frame) controller.observe(frame, frame.world.id);
       controller.setEnabled(value);
       render();

@@ -125,7 +125,9 @@ export function workbench({ request, changeView, follow, visit }) {
   let pending = false;
   let sampled = "";
   let nextRead = 0;
+  let sampleTimer;
   let timelineDisplay = "";
+  let timelineTimer;
 
   const timeline = new NarrativeController({
     read: async (after, session) => (await request("timeline", { after, session })).value,
@@ -156,6 +158,15 @@ export function workbench({ request, changeView, follow, visit }) {
       item.append(when, text);
       timelineList.append(item);
     }
+  }
+
+  function observeTimeline(frame) {
+    timeline.observe(frame, frame.world.id);
+    if (!frame.playback.paused || timelineTimer || timeline.lastReadRevision === frame.identity.publicationRevision) return;
+    timelineTimer = setTimeout(() => {
+      timelineTimer = undefined;
+      if (active === "lab" && !document.hidden) void timeline.refresh();
+    }, 260);
   }
 
   function clearInspection() {
@@ -204,7 +215,17 @@ export function workbench({ request, changeView, follow, visit }) {
     if (!read || pending) return;
     const frame = latest;
     const key = read.scope + "/" + frame.identity.publicationRevision;
-    if (sampled === key || (!force && performance.now() < nextRead)) return;
+    if (sampled === key) return;
+    const delay = nextRead - performance.now();
+    if (!force && delay > 0) {
+      if (!sampleTimer) sampleTimer = setTimeout(() => {
+        sampleTimer = undefined;
+        void refresh();
+      }, Math.ceil(delay));
+      return;
+    }
+    clearTimeout(sampleTimer);
+    sampleTimer = undefined;
     sampled = key;
     nextRead = performance.now() + (read.action === "observatory" ? 450 : 250);
     pending = true;
@@ -223,7 +244,7 @@ export function workbench({ request, changeView, follow, visit }) {
       byId(read.action === "observatory" ? "observatory-source" : "specimen-sample").textContent = "Read failed. " + message(error);
     } finally {
       pending = false;
-      if (observation()?.scope !== read.scope) void refresh(true);
+      void refresh(observation()?.scope !== read.scope);
     }
   }
 
@@ -267,7 +288,7 @@ export function workbench({ request, changeView, follow, visit }) {
     changeView(view);
     if (view === "lab" && latest) {
       timeline.setEnabled(!document.hidden);
-      timeline.observe(latest, latest.world.id);
+      observeTimeline(latest);
     } else timeline.setEnabled(false);
     experiments.enable(view === "lab" && !document.hidden);
     void refresh(true);
@@ -302,7 +323,7 @@ export function workbench({ request, changeView, follow, visit }) {
   });
   document.addEventListener("visibilitychange", () => {
     timeline.setEnabled(enabled && active === "lab" && !document.hidden);
-    if (active === "lab" && latest && !document.hidden) timeline.observe(latest, latest.world.id);
+    if (active === "lab" && latest && !document.hidden) observeTimeline(latest);
     experiments.enable(enabled && active === "lab" && !document.hidden);
     void refresh(true);
   });
@@ -370,7 +391,7 @@ export function workbench({ request, changeView, follow, visit }) {
       }
       latest = frame;
       experiments.frame(frame);
-      if (active === "lab") timeline.observe(frame, frame.world.id);
+      if (active === "lab") observeTimeline(frame);
       updateLab();
       void refresh();
     },

@@ -406,6 +406,7 @@ const desk = workbench({
     desk.show("world", true);
     select(uid);
     clearPreset();
+    viewport.scrollIntoView({ block: "nearest" });
   },
   visit(x, y) {
     desk.show("world", true);
@@ -413,6 +414,7 @@ const desk = workbench({
     cameraControls.visit(x, y);
     clearPreset();
     viewRevision++;
+    viewport.scrollIntoView({ block: "nearest" });
   },
 });
 

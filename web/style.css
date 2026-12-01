@@ -283,6 +283,10 @@ footer { border-top: 1px solid var(--line); padding: 24px 0 40px; display: flex;
   .atlas-cells button, .condition-cells button { min-height: 29px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+@media (forced-colors: active) {
+  h1 span { background: none; color: CanvasText; -webkit-text-fill-color: CanvasText; }
+  .tabs [aria-selected="true"] { border-bottom-color: Highlight; }
+}
 .legal { min-height: 50vh; padding-block: 50px 72px; }
 .legal h1 { font-size: clamp(2.5rem, 7vw, 5.5rem); margin-bottom: 24px; }
 .legal p, .legal ul { max-width: 70ch; color: var(--muted); line-height: 1.65; }
