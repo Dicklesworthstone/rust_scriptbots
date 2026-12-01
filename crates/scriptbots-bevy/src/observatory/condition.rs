@@ -23,7 +23,7 @@ pub(super) struct Bin {
 }
 
 #[derive(Component)]
-pub(super) struct CellButton(Bin);
+pub(crate) struct CellButton(Bin);
 
 #[derive(Default)]
 pub(super) struct Dashboard {
@@ -108,7 +108,7 @@ enum Readout {
 struct GridCount(Bin);
 
 #[derive(Component)]
-struct FollowButton;
+pub(super) struct FollowButton;
 
 #[derive(Component)]
 enum Fill {
@@ -609,7 +609,7 @@ pub(super) fn layout(
         return;
     }
     *last_narrow = Some(narrow);
-    for (mut target, is_follow) in &mut targets {
+    for (target, is_follow) in &mut targets {
         let minimum = Val::Px(if narrow {
             44.0
         } else if is_follow {
