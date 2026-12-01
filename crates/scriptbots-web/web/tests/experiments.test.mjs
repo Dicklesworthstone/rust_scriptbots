@@ -317,6 +317,11 @@ test("an unreadable saved original blocks replacement after reload while its kno
   h.calls.create[1].reject(new Error("still unconfirmed"));
   await retry;
   assert.deepEqual([...tab.data], saved, "read failure never overwrites the hidden original");
+  readable = true;
+  assert.equal(reloaded.controller.refreshRecovery(), true);
+  assert.equal(reloaded.controller.canRetry, true);
+  assert.equal(reloaded.controller.creation.prepared.body, original.request.body);
+  assert.equal(reloaded.calls.create.length, 0, "refresh restores a reference without submitting it");
 });
 
 test("saved owner references enforce the sixteen-owner bound across page reloads", async () => {
@@ -413,6 +418,160 @@ test("failed forget comparisons never authorize a later click against unreviewed
       "a stale observation cannot discard the known original");
     assert.deepEqual([...tab.data], changed, "a second click is not a fresh review of the changed reference");
     assert.match(h.controller.recoveryWarning, /changed|refresh/i);
+  }
+});
+
+test("old-session recovery exposes immutable originals and releases capacity without sending them to a replacement owner", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 16; owner += 1) {
+    const original = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = original.controller.launch(request());
+    original.calls.create[0].reject(new Error("response lost"));
+    await pending;
+  }
+  const h = await harness(catalog(), { ...tab, sessionId: "17" });
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(h.controller.recoveryReferences.length, 16);
+  const reference = h.controller.recoveryReferences.find((row) => row.sessionId === "1");
+  assert.ok(Object.isFrozen(reference.request.variants));
+  assert.deepEqual(reference.request.seeds, request().seeds);
+  assert.equal(h.controller.selectRecovery(reference.referenceId), true);
+  assert.equal(h.controller.creation, null);
+  assert.equal(h.controller.source.sessionId, "17");
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 15);
+  assert.equal(h.controller.recoverySelection, null);
+  assert.equal(h.controller.canLaunch, true);
+  for (const kind of ["create", "cancel", "resume", "status"]) assert.equal(h.calls[kind].length, 0);
+});
+
+test("saved and private memory-only owners share one admission bound and remain individually removable", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 8; owner += 1) {
+    const original = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = original.controller.launch(request());
+    original.calls.create[0].reject(new Error("response lost"));
+    await pending;
+  }
+  const h = await harness(catalog(), { ...tab, sessionId: "100", source: SOURCE + "?private" });
+  for (let owner = 100; owner < 108; owner += 1) {
+    h.controller.observe({ identity: { sessionId: String(owner) } }, SOURCE + "?private");
+    await flush();
+    const pending = h.controller.launch(request());
+    h.calls.create.at(-1).reject(new Error("response lost"));
+    await pending;
+  }
+  assert.equal(tab.data.size, 8, "private endpoint references are never written to tab storage");
+  h.controller.observe({ identity: { sessionId: "200" } }, SOURCE);
+  await flush();
+  assert.equal(h.controller.recoveryReferences.length, 16);
+  assert.equal(h.controller.canLaunch, false);
+  const memory = h.controller.recoveryReferences.find((row) => row.sessionId === "100");
+  assert.equal(memory.possiblySaved, false);
+  h.controller.selectRecovery(memory.referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(h.controller.canLaunch, true);
+  assert.equal(tab.data.size, 8);
+  assert.equal(h.calls.create.length, 8, "forgetting performs no POST");
+});
+
+test("selected-reference removal preserves a different memory original and refuses stale bytes until explicit refresh", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("response lost"));
+  await pending;
+  const [slot, raw] = [...tab.data][0];
+  const conflict = JSON.parse(raw);
+  conflict[1].idempotency_key = "stored-conflict";
+  tab.data.set(slot, JSON.stringify(conflict));
+  h.controller.refreshRecovery();
+  const stored = h.controller.recoveryReferences[0];
+  assert.equal(stored.request.idempotency_key, "stored-conflict");
+  h.controller.selectRecovery(stored.referenceId);
+  conflict[1].idempotency_key = "changed-after-selection";
+  tab.data.set(slot, JSON.stringify(conflict));
+  assert.equal(h.controller.forgetRecovery(), false);
+  assert.equal(h.controller.forgetRecovery(), false, "failure cannot approve the replacement for another click");
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  h.controller.refreshRecovery();
+  assert.equal(h.controller.recoverySelection, null);
+  assert.equal(h.controller.forgetRecovery(), false, "a new observation still requires selection");
+  h.controller.selectRecovery(h.controller.recoveryReferences[0].referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.recoveryReferences[0].request.idempotency_key, original.request.request.idempotency_key);
+  assert.equal(h.calls.create.length, 1);
+});
+
+test("observed admission and definite refusal remain distinct from failed reference cleanup", async () => {
+  for (const refused of [false, true]) {
+    const tab = tabFixture();
+    let removable = false;
+    const tabStorage = () => ({ ...tab.tabStorage(), removeItem: (key) => {
+      if (!removable) throw new Error("cleanup denied");
+      tab.data.delete(key);
+    } });
+    const h = await harness(catalog(), { tabStorage });
+    const pending = h.controller.launch(request());
+    if (refused) h.calls.create[0].reject(new RemoteOwnerHttpError(400, "not admitted"));
+    else h.calls.create[0].resolve(status());
+    await pending;
+    assert.equal(h.controller.creation.state, refused ? "refused" : "observed");
+    assert.equal(h.controller.canRetry, false, "failed cleanup cannot reinterpret a known response as unknown admission");
+    assert.equal(h.controller.canLaunch, false, "unremoved saved references cannot be silently replaced");
+    assert.equal(h.controller.canForget, true);
+    assert.match(h.controller.recoveryWarning, /could not confirm clearing/);
+    h.controller.refreshRecovery();
+    assert.equal(h.controller.creation.state, refused ? "refused" : "observed");
+    assert.equal(tab.data.size, 1);
+    removable = true;
+    h.controller.refreshRecovery();
+    assert.equal(tab.data.size, 0);
+    assert.equal(h.controller.canLaunch, true);
+    assert.equal(h.calls.create.length, 1);
+  }
+});
+
+test("invalid saved slots remain explicitly removable without exposing request authority", async () => {
+  const tab = tabFixture();
+  const prefix = "scriptbots.experiment-admission.v1:";
+  tab.data.set(prefix + JSON.stringify([SOURCE, SESSION]), "{");
+  tab.data.set(prefix + "x".repeat(5000), "x".repeat(70000));
+  const h = await harness(catalog(), tab);
+  assert.equal(h.controller.recoveryReferences.length, 2);
+  assert.equal(h.controller.canLaunch, false);
+  for (const row of h.controller.recoveryReferences) {
+    assert.equal(row.valid, false);
+    assert.equal(row.request, null);
+    assert.ok(row.referenceId.length < 64);
+    assert.ok(row.endpoint.length <= 2048);
+  }
+  h.controller.selectRecovery(h.controller.recoveryReferences.find((row) => row.sessionId === "unknown").referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 1);
+  h.controller.selectRecovery(h.controller.recoveryReferences[0].referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(h.controller.canLaunch, true);
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.calls.create.length, 0);
+});
+
+test("inconsistent or oversized storage inventories fail closed before a new POST", async () => {
+  const tab = tabFixture();
+  for (const inventory of [
+    { length: 513, key: () => "unrelated" },
+    { length: 1, key: () => null },
+    { length: 2, key: () => "duplicated-unrelated-key" },
+  ]) {
+    const h = await harness(catalog(), { tabStorage: () => ({ ...tab.tabStorage(), ...inventory }) });
+    assert.equal(h.controller.canLaunch, false);
+    assert.equal(await h.controller.launch(request()), null);
+    assert.equal(h.calls.create.length, 0);
+    assert.match(h.controller.recoveryWarning, /inventory|inventoried|changed/);
   }
 });
 

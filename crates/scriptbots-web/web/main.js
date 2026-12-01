@@ -14,7 +14,7 @@ import { validateContinuationBrains, validateLaunchInfo, launchInfoText, renderB
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment } from "./checkpoint-lab.js";
 import { ExperimentController } from "./experiments.js";
 import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initializeExperimentPlanEditor,
-  readExperimentForm, renderExperimentLab, experimentFamilyMetrics,
+  initializeExperimentRecoveryControls, readExperimentForm, renderExperimentLab, experimentFamilyMetrics,
   experimentObservationExport } from "./experiment-view.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
@@ -234,6 +234,7 @@ const experiments = new ExperimentController({
   download: (request, signal) => remoteClient.downloadArtifact(request.artifactId, { ...request, signal }),
   onChange: (controller) => renderExperimentLab(experimentPanel, controller),
 });
+initializeExperimentRecoveryControls(experimentPanel, experiments);
 
 function updateExperimentVisibility() {
   const observed = remoteFrame && lastPaintedFrame?.sessionId === remoteFrame.identity.sessionId

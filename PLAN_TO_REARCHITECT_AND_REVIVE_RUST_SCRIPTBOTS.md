@@ -2,6 +2,33 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Recoverable experiment admissions across owner sessions (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,
+native and packaged-browser qualification remain open]
+
+Experiment creation preserves the exact original request when a receipt is lost.
+An unreadable saved slot cannot authorize a replacement key. Sixteen unresolved
+owners share one bound across saved and memory-only references; canonical source,
+session and UTF-8 envelope validation precedes recovery. Forgetting a stored
+conflict preserves any different in-memory original, and a changed or deleted
+stored value requires explicit refresh and review before removal.
+
+The browser exposes bounded recovery inventory, complete original inputs and
+explicit reference removal for previous owner sessions. Selection never changes
+the connected owner or submits a request. Refresh clears prior removal selection;
+observed admission and definite refusal remain distinct from failed storage
+cleanup. Invalid saved references stay inspectable without becoming retry authority.
+
+Five new regressions fail against unchanged production and pass with repair
+`3825c72e` (35/35 focused tests). The integrated recovery interface passes all
+594 browser module tests, production JavaScript syntax and diff checks through
+genuine DSR, with unchanged source/config fingerprints and six exact file hashes
+at receipt `20261201T153655-ZN4Vn3Xp`. Native workspace checking stops before
+compilation at uncached pinned rust-xcb in the locked offline lane. UBS reports
+`ast-grep-missing` and produces no scan coverage. Real packaged-browser,
+native, durability and original parent-bead acceptance remain open.
+
 **Historical population seek and event investigation (2026-12-01):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-16g.5`, `bd-2z0.12.2` and `bd-2z0.12.3`; browser regressions passed,

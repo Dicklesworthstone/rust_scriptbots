@@ -41,6 +41,7 @@ class ExperimentAdmissions {
     this.warning = "";
     this.blocked = false;
     this.storageFull = false;
+    this.inventoryWarning = "";
   }
 
   select({ token, sessionId }) {
@@ -78,10 +79,14 @@ class ExperimentAdmissions {
     if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STORAGE_KEYS || typeof storage.key !== "function") {
       throw new Error("Tab recovery storage cannot be inventoried within its " + MAX_STORAGE_KEYS + "-key bound");
     }
-    const keys = [];
+    const keys = [], seen = new Set();
     for (let index = 0; index < length; index += 1) {
       const key = storage.key(index);
-      if (typeof key === "string" && key.startsWith(RECOVERY_PREFIX)) keys.push(key);
+      if (typeof key !== "string" || seen.has(key)) {
+        throw new Error("Tab recovery storage changed while its keys were being read; refresh before creating another experiment");
+      }
+      seen.add(key);
+      if (key.startsWith(RECOVERY_PREFIX)) keys.push(key);
     }
     return keys;
   }
@@ -198,6 +203,67 @@ class ExperimentAdmissions {
     this.storageFull = false;
     this.warning = "";
     this.observedRaw = null;
+    return true;
+  }
+
+  references() {
+    const rows = new Map();
+    this.inventoryWarning = "";
+    for (const [identity, entry] of this.pending) {
+      const [endpoint, sessionId] = JSON.parse(identity);
+      rows.set(identity, { identity, endpoint, sessionId, prepared: entry.prepared,
+        raw: undefined, valid: true, possiblySaved: entry.possiblySaved });
+    }
+    if (this.tabStorage) {
+      try {
+        const storage = this.tabStorage();
+        for (const [identity, row] of rows) {
+          if (row.possiblySaved) row.raw = storage.getItem(RECOVERY_PREFIX + identity);
+        }
+        // At most one page of saved owners is decoded. Invalid slots remain
+        // inspectable/removable, and count toward admission just like originals.
+        for (const key of this.storageKeys(storage).slice(0, MAX_PENDING_EXPERIMENT_OWNERS)) {
+          const identity = key.slice(RECOVERY_PREFIX.length), raw = storage.getItem(key);
+          if (raw === null) continue;
+          let endpoint = "Invalid saved endpoint", sessionId = "unknown", prepared = null;
+          try {
+            if (identity.length > 4096) throw new Error("Oversized identity");
+            const source = JSON.parse(identity);
+            if (!Array.isArray(source) || source.length !== 2 || !admissionEndpoint(source[0])
+                || JSON.stringify(source) !== identity) throw new Error("Invalid source");
+            sessionId = exactIdentity(source[1], 128);
+            endpoint = source[0];
+            prepared = this.decode(raw, identity);
+          } catch { /* Saved bytes are inspectable references, never authority. */ }
+          rows.set(identity, { identity, endpoint, sessionId, prepared, raw,
+            valid: prepared !== null, possiblySaved: true });
+        }
+      } catch (error) {
+        this.inventoryWarning = "Recovery inventory could not be read completely. " + errorText(error);
+      }
+    }
+    return [...rows.values()];
+  }
+
+  forgetReference(row) {
+    const memory = this.pending.get(row.identity);
+    const retained = memory && memory.prepared.body !== row.prepared?.body;
+    if (row.possiblySaved) {
+      try {
+        const storage = this.tabStorage();
+        const key = RECOVERY_PREFIX + row.identity;
+        if (row.raw === undefined || storage.getItem(key) !== row.raw) {
+          this.warning = "The selected reference changed or could not be read. Refresh recovery storage and review it again.";
+          return false;
+        }
+        if (row.raw !== null) storage.removeItem(key);
+      } catch {
+        this.warning = "The selected reference could not be cleared. It remains retained; refresh recovery storage when available.";
+        return false;
+      }
+    }
+    if (retained) memory.possiblySaved = false;
+    else this.pending.delete(row.identity);
     return true;
   }
 }
@@ -335,6 +401,9 @@ export class ExperimentController {
     this.runPageIndex = 0;
     this.lastCatalogRead = -Infinity;
     this.lastStatusRead = -Infinity;
+    this.recoveryReferences = Object.freeze([]);
+    this.recoverySelection = null;
+    this.recoveryEntries = new Map();
     this.notice = "Connect to a remote host to run independent matched-seed experiments.";
   }
 
@@ -345,9 +414,11 @@ export class ExperimentController {
   get canRetry() { return this.canOperate && this.creation?.state === "unconfirmed"
     && !this.admissions.blocked && !this.admissions.capacityReached && this.creation.sessionId === this.source.sessionId; }
   get canForget() { return this.canOperate && (this.admissions.blocked || this.admissions.current !== null || this.creation?.state === "unconfirmed"); }
+  get canRefreshRecovery() { return this.canOperate; }
+  get canForgetRecovery() { return this.canRefreshRecovery && this.recoverySelection !== null; }
   get recoveryWarning() {
     if (!this.source) return "";
-    return [this.admissions.warning, this.admissions.capacityReached
+    return [this.admissions.warning, this.admissions.inventoryWarning, this.admissions.capacityReached
       ? "Recovery holds " + MAX_PENDING_EXPERIMENT_OWNERS + " unresolved experiment requests or cannot verify its capacity. Resolve or explicitly forget an older reference before creating another."
       : ""].filter(Boolean).join(" ");
   }
@@ -404,14 +475,63 @@ export class ExperimentController {
       this.clear();
       this.source = { sessionId, token: sourceToken };
       if (replaced) this.notice = "The remote source changed. Prior experiments may still run on the previous host; its observations were cleared.";
-      const prepared = this.admissions.select(this.source);
-      if (prepared) {
-        this.creation = { prepared, sessionId, state: "unconfirmed" };
-        this.notice = "An experiment request for this owner is unconfirmed. Retry the original request to observe its admission.";
-      }
+      this.restoreRecovery();
       this.emit();
     }
     this.poll();
+  }
+
+  refreshRecoveryInventory() {
+    const rows = this.admissions.references();
+    this.recoveryEntries = new Map(rows.map((row, index) => ["experiment-reference-" + index, row]));
+    this.recoveryReferences = copy([...this.recoveryEntries].map(([referenceId, row]) => ({
+      referenceId, endpoint: typeof row.endpoint === "string" && row.endpoint.length <= 2048
+        ? row.endpoint : "Memory-only endpoint (long address)",
+      sessionId: row.sessionId, request: row.prepared?.request ?? null,
+      valid: row.valid, possiblySaved: row.possiblySaved,
+    })));
+    // A refresh is a new observation, not approval to remove whichever row
+    // happens to occupy a previously selected position.
+    this.recoverySelection = null;
+  }
+
+  restoreRecovery() {
+    const prepared = this.admissions.select(this.source);
+    const settled = ["observed", "refused"].includes(this.creation?.state);
+    if (prepared && (!settled || this.creation.prepared.body !== prepared.body)) {
+      this.creation = { prepared, sessionId: this.source.sessionId, state: "unconfirmed" };
+      this.notice = "An experiment request for this owner is unconfirmed. Retry the original request to observe its admission.";
+    } else if (!prepared && this.creation?.state === "unconfirmed") {
+      this.creation = null;
+    }
+    this.refreshRecoveryInventory();
+  }
+
+  refreshRecovery() {
+    if (!this.canRefreshRecovery) return false;
+    if (["observed", "refused"].includes(this.creation?.state)) {
+      this.admissions.release(this.creation.prepared);
+    }
+    this.restoreRecovery();
+    this.emit();
+    return true;
+  }
+
+  selectRecovery(referenceId) {
+    if (!this.canRefreshRecovery) return false;
+    this.recoverySelection = this.recoveryReferences.find((row) => row.referenceId === referenceId) ?? null;
+    this.emit();
+    return this.recoverySelection !== null;
+  }
+
+  forgetRecovery() {
+    if (!this.canForgetRecovery) return false;
+    const row = this.recoveryEntries.get(this.recoverySelection.referenceId);
+    if (!row || !this.admissions.forgetReference(row)) { this.emit(); return false; }
+    this.restoreRecovery();
+    this.notice = "The selected retry reference was forgotten. This does not cancel or establish the outcome of any server work; inspect the original host's catalog.";
+    this.emit();
+    return true;
   }
 
   setEnabled(value) {
@@ -517,6 +637,7 @@ export class ExperimentController {
       this.notice = original
         ? "The stored conflict was forgotten. A different original experiment request remains retained; resolve it before starting another."
         : "Experiment request forgotten in this tab. This does not cancel server work; check the host catalog for any batch it admitted.";
+      this.refreshRecoveryInventory();
     }
     this.emit();
   }
@@ -534,6 +655,7 @@ export class ExperimentController {
     const priorUncertainty = creation.state === "unconfirmed";
     const request = copy({ sessionId: creation.sessionId, request: creation.prepared.request, body: creation.prepared.body });
     creation.state = "pending";
+    this.refreshRecoveryInventory();
     this.notice = "Submitting fresh matched-seed worlds; awaiting an experiment receipt.";
     return this.run("Experiment admission unconfirmed; retry the unchanged request",
       (signal) => this.services.create(request, signal), (value) => {
@@ -542,12 +664,14 @@ export class ExperimentController {
         creation.state = "observed";
         creation.experimentId = checked.experiment_id;
         this.admissions.release(creation.prepared);
+        this.refreshRecoveryInventory();
         this.page = null;
         this.cursor = null;
         this.runPageIndex = 0;
       }, (error) => {
         creation.state = !priorUncertainty && error?.admission === "not_admitted" ? "refused" : "unconfirmed";
         if (creation.state === "refused") this.admissions.release(creation.prepared);
+        this.refreshRecoveryInventory();
         return creation.state === "refused" ? "Experiment refused; correct the inputs before submitting again"
           : "Experiment admission unconfirmed; retry the unchanged request";
       });

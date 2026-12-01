@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readExperimentForm, renderExperimentLab, experimentObservationExport, initializeExperimentArmEditor,
-  initializeExperimentSweepEditor, initializeExperimentPlanEditor, replaceExperimentForm, experimentFamilyMetrics } from "../experiment-view.js";
+  initializeExperimentSweepEditor, initializeExperimentPlanEditor, initializeExperimentRecoveryControls,
+  replaceExperimentForm, experimentFamilyMetrics } from "../experiment-view.js";
 import { EXPERIMENT_LIMITS, EXPERIMENT_SWEEP_PARAMETERS, prepareExperimentRequest,
   createExperimentSweep, serializeExperimentPlan, parseExperimentPlan } from "../experiment-protocol.js";
+import { ExperimentController } from "../experiments.js";
 
 class Element {
   constructor(ownerDocument, tag = "div") {
@@ -622,9 +624,167 @@ function model(changes = {}) {
     completedRuns: selected.runs.filter((run) => run.state === "completed"), artifactRunId: null,
     runArtifacts: null, selectedArtifact: null,
     canReadArtifacts: false, canDownloadBundle: false, canDownloadArtifact: false,
+    recoveryReferences: [], recoverySelection: null, canRefreshRecovery: true, canForgetRecovery: false,
     ...changes,
   };
 }
+
+function recoveryReference(request, changes = {}) {
+  return Object.freeze({ referenceId: "original-reference", endpoint: "wss://lab.example/prefix/ws",
+    sessionId: "340282366920938463463374607431768211455", request, valid: true, possiblySaved: true,
+    ...changes });
+}
+
+test("recovery inspection keeps the complete original matrix and exact identities as inert text", () => {
+  const root = panel();
+  const draft = portablePlanFixture("<img src=x onerror=alert(1)> original study");
+  draft.experiment_id = null;
+  draft.seeds = Array.from({ length: EXPERIMENT_LIMITS.maxSeeds - 1 }, (_, index) => String(index));
+  draft.seeds.push("18446744073709551615");
+  draft.variants = Array.from({ length: EXPERIMENT_LIMITS.maxVariants }, (_, index) => ({
+    variant_id: "arm_" + index, brain_family: "mlp",
+    config_overrides: { food_growth_rate: 0.001 * (index + 1), retained_fixture: "x".repeat(4096) },
+    interventions: [
+      { tick: 25, set: { food_growth_rate: 0.003 + index * 0.001 } },
+      { tick: 25, set: { food_growth_rate: 0.002 + index * 0.001 } },
+    ],
+  }));
+  const request = prepareExperimentRequest({ ...draft, idempotency_key: "original-key-exact" }).request;
+  const reference = recoveryReference(request);
+  const ready = model({ recoveryReferences: [reference] });
+  renderExperimentLab(root, ready);
+  assert.equal(root.at("recovery-select").value, "", "the first retained original is not selected implicitly");
+  assert.equal(root.at("recovery-request").hidden, true);
+  assert.equal(root.at("recovery-forget").disabled, true);
+  renderExperimentLab(root, { ...ready, recoverySelection: reference, canForgetRecovery: true });
+  assert.equal(root.at("recovery-select").value, reference.referenceId);
+  const text = root.at("recovery-request").textContent;
+  assert.equal(root.at("recovery-request").hidden, false);
+  assert.match(text, /Request key: original-key-exact/);
+  assert.match(text, /Experiment ID: Assigned by the host if admitted/);
+  assert.ok(text.includes(JSON.stringify(draft.description)), "markup remains literal source text");
+  assert.ok(text.includes("Exact seeds: " + request.seeds.join(", ")));
+  assert.match(text, /Horizon: 500 ticks per run/);
+  assert.match(text, /Maximum simultaneous runs: 2/);
+  for (const [index, arm] of request.variants.entries()) {
+    assert.ok(text.includes("Arm " + (index + 1) + ": " + arm.variant_id + " · " + arm.brain_family));
+    assert.ok(text.includes(JSON.stringify(arm.config_overrides)), "every original override remains inspectable");
+    assert.ok(text.includes(JSON.stringify(arm.interventions)), "ordered same-tick changes remain complete");
+  }
+  assert.ok(new TextEncoder().encode(text).length < EXPERIMENT_LIMITS.maxRequestBytes + 4096);
+  assert.match(root.at("recovery-detail").textContent, /340282366920938463463374607431768211455/);
+  assert.match(root.at("recovery-detail").textContent, /different endpoint or owner session/);
+  assert.match(root.at("recovery-detail").textContent, /does not establish whether the host admitted it/);
+  renderExperimentLab(root, { ...ready, recoverySelection: reference, canRefreshRecovery: false });
+  for (const id of ["recovery-refresh", "recovery-select", "recovery-forget"]) assert.equal(root.at(id).disabled, true);
+  assert.equal(root.at("recovery-request").textContent, text, "inspection remains visible while operations are unavailable");
+});
+
+test("invalid recovery records clear prior inputs and cannot present unvalidated request details", () => {
+  const root = panel();
+  const request = prepareExperimentRequest({ ...portablePlanFixture(), idempotency_key: "original-key" }).request;
+  const reference = recoveryReference(request);
+  const ready = model({ source: { token: reference.endpoint, sessionId: reference.sessionId },
+    recoveryReferences: [reference], recoverySelection: reference, canForgetRecovery: true });
+  renderExperimentLab(root, ready);
+  assert.match(root.at("recovery-detail").textContent, /belongs to the connected owner/);
+  assert.equal(root.at("recovery-request").hidden, false);
+  for (const damaged of [
+    recoveryReference(request, { valid: false }),
+    recoveryReference({ ...request, description: "x".repeat(EXPERIMENT_LIMITS.maxRequestBytes) }),
+    recoveryReference({ ...request, extra: "untrusted authority" }),
+  ]) {
+    renderExperimentLab(root, { ...ready, recoveryReferences: [damaged], recoverySelection: damaged });
+    assert.match(root.at("recovery-detail").textContent, /invalid and cannot be retried/);
+    assert.equal(root.at("recovery-request").hidden, true);
+    assert.equal(root.at("recovery-request").textContent, "");
+    assert.equal(root.at("recovery-forget").disabled, false, "explicit removal is available without treating data as a request");
+  }
+  renderExperimentLab(root, model());
+  assert.equal(root.at("recovery-select").value, "");
+  assert.equal(root.at("recovery-select").disabled, true);
+  assert.match(root.at("recovery-detail").textContent, /0 retained reference/);
+});
+
+test("selected recovery inputs cannot masquerade as a different current-owner retry", () => {
+  const root = panel();
+  const original = prepareExperimentRequest({ ...portablePlanFixture(), idempotency_key: "memory-original" });
+  const conflicting = prepareExperimentRequest({ ...portablePlanFixture("Different stored study"), idempotency_key: "stored-original" });
+  const reference = recoveryReference(conflicting.request);
+  const ready = model({ source: { token: reference.endpoint, sessionId: reference.sessionId },
+    creation: { state: "unconfirmed", prepared: original },
+    recoveryReferences: [reference], recoverySelection: reference, canForgetRecovery: true });
+  renderExperimentLab(root, ready);
+  assert.match(root.at("recovery-request").textContent, /Request key: stored-original/);
+  assert.match(root.at("recovery-detail").textContent, /not the original currently offered for retry/);
+  assert.doesNotMatch(root.at("recovery-detail").textContent, /Use Retry exact request above/);
+  const matching = recoveryReference(original.request);
+  renderExperimentLab(root, { ...ready, recoveryReferences: [matching], recoverySelection: matching });
+  assert.match(root.at("recovery-detail").textContent, /Use Retry exact request above/);
+  assert.match(root.at("recovery-request").textContent, /Request key: memory-original/);
+});
+
+test("production recovery controls inspect and forget an old owner's original without repeating host work", async () => {
+  const root = panel();
+  const data = new Map();
+  const storage = {
+    get length() { return data.size; }, key: (index) => [...data.keys()][index] ?? null,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value), removeItem: (key) => data.delete(key),
+  };
+  const calls = { create: [], cancel: 0, resume: 0, status: 0 };
+  const controller = new ExperimentController({
+    tabStorage: () => storage, now: () => 0, id: () => "original-ui-request",
+    list: async () => ({ items: [], total: 0, limit: 12, offset: 0, next_cursor: null, has_more: false,
+      execution_capacity: { max_run_slots: 64, reserved_run_slots: 0,
+        max_grid_cells: 1048576, reserved_grid_cells: 0, reserved_batches: 0 } }),
+    create: async (request) => { calls.create.push(request); throw new Error("admission response lost"); },
+    cancel: async () => { calls.cancel += 1; }, resume: async () => { calls.resume += 1; },
+    status: async () => { calls.status += 1; },
+    onChange: (value) => renderExperimentLab(root, value),
+  });
+  const events = initializeExperimentRecoveryControls(root, controller);
+  assert.equal(initializeExperimentRecoveryControls(root, controller), events);
+  for (const [name, event] of [["refresh", "click"], ["select", "change"], ["forget", "click"]]) {
+    assert.equal(root.at("recovery-" + name).listeners.get(event).length, 1);
+  }
+  const endpoint = "wss://lab.example/prefix/ws";
+  const sessionId = "340282366920938463463374607431768211455";
+  const settle = async () => { for (let index = 0; index < 8; index += 1) await Promise.resolve(); };
+  controller.observe({ identity: { sessionId } }, endpoint);
+  controller.setEnabled(true);
+  await settle();
+  await controller.launch(portablePlanFixture());
+  assert.equal(calls.create.length, 1);
+  assert.equal(data.size, 1);
+  controller.observe({ identity: { sessionId: "42" } }, endpoint);
+  await settle();
+  assert.equal(controller.creation, null, "the replacement owner does not inherit an unresolved mutation");
+  root.at("recovery-refresh").click();
+  const reference = controller.recoveryReferences.find((row) => row.sessionId === sessionId);
+  assert.ok(reference);
+  root.at("recovery-select").value = reference.referenceId;
+  root.at("recovery-select").fire("change");
+  assert.equal(controller.recoverySelection?.referenceId, reference.referenceId);
+  assert.equal(controller.source.sessionId, "42");
+  assert.match(root.at("recovery-request").textContent, /Request key: original-ui-request/);
+  assert.match(root.at("recovery-request").textContent, /9007199254740993, 18446744073709551615/);
+  assert.match(root.at("recovery-detail").textContent, /replacement owner cannot receive/);
+  assert.equal(root.at("retry").disabled, true);
+  root.at("recovery-refresh").click();
+  assert.equal(controller.recoverySelection, null, "refresh requires a new deliberate selection before forgetting");
+  assert.equal(root.at("recovery-forget").disabled, true);
+  assert.equal(data.size, 1);
+  root.at("recovery-select").value = reference.referenceId;
+  root.at("recovery-select").fire("change");
+  root.at("recovery-forget").click();
+  assert.equal(data.size, 0);
+  assert.equal(controller.recoverySelection, null);
+  assert.equal(controller.source.sessionId, "42");
+  assert.equal(controller.creation, null);
+  assert.deepEqual({ create: calls.create.length, cancel: calls.cancel, resume: calls.resume, status: calls.status },
+    { create: 1, cancel: 0, resume: 0, status: 0 });
+});
 
 function comparison(changes = {}) {
   return {

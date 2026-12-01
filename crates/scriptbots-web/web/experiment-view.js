@@ -7,6 +7,7 @@ const EDITOR_VALIDATION_KEY = "browser-experiment-draft-validation";
 const armEditors = new WeakMap();
 const sweepEditors = new WeakMap();
 const planEditors = new WeakMap();
+const recoveryControls = new WeakMap();
 const ARM_FAMILIES = Object.freeze([
   ["mlp", "MLP baseline"], ["dwraon", "DWRAON baseline"],
   ["neuroflow", "NeuroFlow (requires host support)"], ["assembly", "Assembly (experimental)"],
@@ -675,6 +676,89 @@ function choices(select, entries, preferred) {
   select.value = entries.some(([value]) => value === previous) ? previous : (entries[0]?.[0] || "");
 }
 
+/** Bind local recovery actions once; selecting a reference never changes the connected owner. */
+export function initializeExperimentRecoveryControls(panel, controller) {
+  if (!panel) return null;
+  if (recoveryControls.has(panel)) return recoveryControls.get(panel);
+  const perform = (action) => {
+    try {
+      setText(panel, "form-error", "");
+      return action();
+    } catch (error) {
+      setText(panel, "form-error", "Request recovery unavailable: " + String(error.message || error).slice(0, 512));
+      return false;
+    }
+  };
+  const actions = Object.freeze({
+    refresh: () => controller.canRefreshRecovery && perform(() => controller.refreshRecovery()),
+    select: (referenceId) => controller.canRefreshRecovery && perform(() => controller.selectRecovery(referenceId)),
+    forget: () => controller.canForgetRecovery && perform(() => controller.forgetRecovery()),
+  });
+  panel.querySelector("#experiment-recovery-refresh")?.addEventListener("click", actions.refresh);
+  panel.querySelector("#experiment-recovery-select")?.addEventListener("change", (event) => actions.select(event.target.value));
+  panel.querySelector("#experiment-recovery-forget")?.addEventListener("click", actions.forget);
+  recoveryControls.set(panel, actions);
+  return actions;
+}
+
+function renderRecovery(panel, controller) {
+  const rows = controller.recoveryReferences ?? [];
+  const selected = controller.recoverySelection;
+  const entries = [["", rows.length ? "Choose a retained request" : "No unresolved references observed"],
+    ...rows.map((row) => [row.referenceId,
+      (row.valid ? "Request" : "Invalid reference") + " · session " + row.sessionId + " · " + row.endpoint])];
+  choices(panel.querySelector("#experiment-recovery-select"), entries, selected?.referenceId ?? "");
+  disable(panel, "recovery-refresh", !controller.canRefreshRecovery);
+  disable(panel, "recovery-select", !controller.canRefreshRecovery || rows.length === 0);
+  disable(panel, "recovery-forget", !controller.canForgetRecovery);
+  let detail = rows.length + " retained reference(s) are visible in this tab. Choose one to inspect its original inputs. Selection does not submit work or change the connected host.";
+  let prepared = null;
+  if (selected) {
+    if (selected.valid && selected.request) {
+      // Reuse the actual request bounds before formatting the entire original.
+      // No new retry key or scientific state is created by this read.
+      try { prepared = prepareExperimentRequest(selected.request); }
+      catch { /* An invalid reference is inspectable, never an admitted request. */ }
+    }
+    detail = "Endpoint: " + selected.endpoint + ". Owner session: " + selected.sessionId + ". ";
+    if (prepared) {
+      const current = controller.source?.token === selected.endpoint && controller.source?.sessionId === selected.sessionId;
+      const retryOriginal = controller.creation?.state === "unconfirmed" && controller.creation.prepared?.body === prepared.body;
+      detail += current
+        ? retryOriginal
+          ? "This reference belongs to the connected owner. Use Retry exact request above to resolve its original admission. "
+          : "This reference belongs to the connected owner, but it is not the original currently offered for retry. Review the current admission and any conflicting references before forgetting one. "
+        : "This reference belongs to a different endpoint or owner session. Reconnect to that exact owner to retry; a replacement owner cannot receive this original request. ";
+      detail += "The retained request does not establish whether the host admitted it. "
+        + (selected.possiblySaved ? "A copy may also be retained in tab storage." : "This original is held in page memory.");
+    } else {
+      detail += "This reference is invalid and cannot be retried. Inspect the host's experiment catalog before explicitly forgetting it.";
+    }
+  }
+  setText(panel, "recovery-detail", detail);
+  const target = panel.querySelector("#experiment-recovery-request");
+  if (target) {
+    const request = prepared?.request;
+    // Compact per-arm JSON preserves every override and ordered intervention
+    // without multiplying the bounded request size with indentation.
+    const text = request ? [
+      "Request key: " + request.idempotency_key,
+      "Experiment ID: " + (request.experiment_id ?? "Assigned by the host if admitted"),
+      "Description: " + JSON.stringify(request.description),
+      "Exact seeds: " + request.seeds.join(", "),
+      "Horizon: " + request.ticks_per_run + " ticks per run",
+      "Maximum simultaneous runs: " + request.max_concurrency,
+      ...request.variants.flatMap((arm, index) => [
+        "Arm " + (index + 1) + ": " + arm.variant_id + " · " + arm.brain_family,
+        "  Initial overrides: " + JSON.stringify(arm.config_overrides),
+        "  Ordered changes: " + JSON.stringify(arm.interventions),
+      ]),
+    ].join("\n") : "";
+    if (target.textContent !== text) target.textContent = text;
+    target.hidden = !request;
+  }
+}
+
 function number(value) {
   if (value === null || value === undefined || !Number.isFinite(value)) return "unavailable";
   return String(Number(value.toPrecision(6)));
@@ -888,6 +972,7 @@ export function renderExperimentLab(panel, controller) {
   };
   const admission = creation ? (admissionText[creation.state] || "Admission state unavailable.") : "No current request for this owner.";
   setText(panel, "admission", [admission, controller.recoveryWarning].filter(Boolean).join(" "));
+  renderRecovery(panel, controller);
   setText(panel, "status", selected
     ? selected.experiment_id + " · " + selected.status + " · " + selected.completed_runs + "/" + selected.total_runs + " complete · " + selected.failed_runs + " failed · generation " + selected.generation + "."
     : "Choose or create an experiment to observe its runs.");

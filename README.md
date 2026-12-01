@@ -3157,6 +3157,28 @@ History is bounded to 16 retry generations; reaching that limit refuses another
 retry and preserves the evidence. Interrupted publication can recover only when
 the retained failure record, successor status and executable continuations agree.
 
+#### Recover an unconfirmed browser experiment request
+
+In **Matched-seed experiments**, open **Recover unresolved experiment requests**,
+choose **Refresh recovery storage**, then select a retained original. The panel
+shows its endpoint, owner session, request key, complete seed list, settings and
+ordered changes for every arm. A retained reference records the question that
+was sent; it does not establish whether the server admitted it.
+
+Reconnect to the exact original endpoint and owner session before using
+**Retry exact request**. After a host restart, inspect its retained experiment
+catalog to find any admitted work. Selecting an old-session reference leaves the
+current connection unchanged. **Forget selected reference** removes the reviewed
+local reference without cancelling server work. A changed stored value requires
+a fresh refresh and selection; any different original held in memory is retained.
+
+The tab retains at most sixteen unresolved owner references across page memory
+and saved slots. If storage cannot be read, a fresh request is blocked because
+an earlier original may still exist. A known original remains available for an
+exact retry. If saving fails, keep the page open to preserve its in-memory copy.
+A confirmed response with failed local cleanup keeps creation blocked until the
+reference can be cleared; refreshing recovery storage retries that cleanup.
+
 #### Download a completed experiment run
 
 A completed run can be downloaded while other runs in the same experiment are
