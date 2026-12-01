@@ -12,12 +12,20 @@ pub const LOW_HEALTH: f32 = 0.5;
 /// One observed creature that can be inspected in a distribution cell.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ConditionExample {
-    /// Stable scientific identity of the creature.
+    /// Stable scientific identity, serialized as a lossless decimal string.
+    #[serde(serialize_with = "serialize_uid")]
     pub uid: scriptbots_core::AgentUid,
     /// Health in the reported publication.
     pub health: f32,
     /// Energy reserves in the reported publication.
     pub energy: f32,
+}
+
+fn serialize_uid<S: serde::Serializer>(
+    uid: &scriptbots_core::AgentUid,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(uid)
 }
 
 /// An observed count in one health/energy bin.
@@ -246,5 +254,16 @@ mod tests {
             moments.observe(1.0, energy);
         }
         assert_eq!(moments.correlation(), None);
+    }
+
+    #[test]
+    fn example_identity_can_round_trip_through_json_clients() {
+        let example = ConditionExample {
+            uid: AgentUid(u64::MAX),
+            health: 0.25,
+            energy: 0.50,
+        };
+        let value = serde_json::to_value(example).unwrap();
+        assert_eq!(value["uid"].as_str(), Some("18446744073709551615"));
     }
 }
