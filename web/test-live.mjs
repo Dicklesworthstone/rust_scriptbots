@@ -221,10 +221,16 @@ try {
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0");
   assert.equal(await page.locator("#specimen").isVisible(), false);
+  const wideMap = await showView("Overhead");
   await page.setViewportSize({ width: 390, height: 844 });
+  await waitRead(async (range) => {
+    const { observeMeadow } = await import("/app.mjs");
+    const state = observeMeadow();
+    return state?.range > range * 1.2 && state.visible.length === Number(document.getElementById("population").textContent);
+  }, wideMap.range);
   const touch = await context.newCDPSession(page);
   await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
-  await page.getByRole("button", { name: "Perspective", exact: true }).click();
+  await showView("Perspective");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
   await save("meadow-narrow.png");
   const narrowRect = await page.locator("canvas").boundingBox();
@@ -246,7 +252,7 @@ try {
   assert.equal((await observe()).following, true, "A centered pinch stopped creature follow");
   await page.locator("#field").scrollIntoViewIfNeeded();
   await save("meadow-mobile-follow.png");
-  console.log("Narrow layout and two-finger pinch while following passed");
+  console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));

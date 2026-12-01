@@ -1334,9 +1334,9 @@ impl InitOptions {
         // Omitting both choices starts an evolvable, checkpointable world.
         // Explicit legacy `wander` and unbound `none` strategies retain their
         // existing meaning for callers and the named native/WASM parity cases.
-        let default_brain = self
-            .default_brain
-            .or((!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp));
+        let default_brain = self.default_brain.or_else(|| {
+            (!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp)
+        });
 
         let mut spec = SimSpec::new(
             config,
@@ -1646,17 +1646,13 @@ impl SimHandle {
                 });
                 spec.seed_strategy = SeedStrategy::None;
             }
-            "mixed" => {
+            "mixed" | "none" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::None;
             }
             "wander" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::Wander;
-            }
-            "none" => {
-                spec.default_brain = None;
-                spec.seed_strategy = SeedStrategy::None;
             }
             other => return Err(js_error(format!("unknown brain preset: {other}"))),
         }

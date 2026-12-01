@@ -142,9 +142,10 @@ function stopFollowing() {
 }
 
 function accept(frame, now) {
-  if (latest && latest.identity.sessionId !== frame.identity.sessionId) select(null);
+  const sameSession = latest?.identity.sessionId === frame.identity.sessionId;
+  if (latest && !sameSession) select(null);
   latest = frame;
-  const rebuild = creatures.setAgents(frame.snapshot.agents, now, ready && !frame.playback.paused);
+  const rebuild = creatures.setAgents(frame.snapshot.agents, now, sameSession && ready && !frame.playback.paused);
   const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
   if (selection !== null && !selected) select(null);
   showCreature(selected);
@@ -176,7 +177,9 @@ async function animateScene(now = performance.now()) {
     }
     if (dirty) {
       dirty = false;
-      renderer.render(scene, cameraControls.camera);
+      const camera = cameraControls.camera;
+      scene.fog.density = camera.isOrthographicCamera ? .0012 : .0038;
+      renderer.render(scene, camera);
     }
   } catch (error) {
     fail(error);

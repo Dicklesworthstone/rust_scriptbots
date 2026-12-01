@@ -23,11 +23,13 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const touches = new Map();
   let drag = null;
   let followPosition = null;
+  let framingDirection = null;
   let gesture = null;
   let touchUpdate = 0;
 
   terrain.mesh.geometry.computeBoundingBox();
-  const bounds = terrain.mesh.geometry.boundingBox;
+  const peak = terrain.mesh.geometry.boundingBox.max.y;
+  const vertices = terrain.mesh.geometry.getAttribute("position");
 
   function viewHeight() {
     return 2 * camera.position.distanceTo(focus) * tangent;
@@ -80,6 +82,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     pitch.setFromAxisAngle(right, -change).multiply(yaw);
     offset.copy(camera.position).sub(pivot).applyQuaternion(pitch).add(pivot);
     if (aboveGround(offset)) {
+      framingDirection = null;
       camera.position.copy(offset);
       camera.quaternion.premultiply(pitch);
       // The picked surface stays under the original drag point. Move the
@@ -90,6 +93,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function pan(dx, dy, scale = 1) {
+    framingDirection = null;
     right.copy(RIGHT).applyQuaternion(camera.quaternion);
     right.y = 0;
     right.normalize();
@@ -113,6 +117,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     const factor = target / range;
     offset.copy(camera.position).sub(pivot).multiplyScalar(factor).add(pivot);
     if (aboveGround(offset)) {
+      framingDirection = null;
       camera.position.copy(offset);
       focus.sub(pivot).multiplyScalar(factor).add(pivot);
       updateProjection();
@@ -121,21 +126,28 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function frameBounds(direction) {
-    bounds.getCenter(focus);
+    focus.set(0, (peak + terrain.waterLevel) / 2, 0);
     camera.position.copy(focus).add(direction);
     camera.lookAt(focus);
     const vertical = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
     right.copy(RIGHT).applyQuaternion(camera.quaternion);
     let distance = 0;
-    for (const x of [bounds.min.x, bounds.max.x]) {
-      for (const y of [bounds.min.y, bounds.max.y]) {
-        for (const z of [bounds.min.z, bounds.max.z]) {
-          offset.set(x, y, z).sub(focus);
-          const fit = Math.max(Math.abs(offset.dot(vertical)), Math.abs(offset.dot(right)) / perspective.aspect) / tangent;
-          const depth = camera.isPerspectiveCamera ? offset.dot(direction) : 0;
-          distance = Math.max(distance, fit * 1.14 + depth);
-        }
+    function include(x, y, z) {
+      offset.set(x, y, z).sub(focus);
+      const fit = Math.max(Math.abs(offset.dot(vertical)), Math.abs(offset.dot(right)) / perspective.aspect) / tangent;
+      const depth = camera.isPerspectiveCamera ? offset.dot(direction) : 0;
+      distance = Math.max(distance, fit * 1.14 + depth);
+    }
+    // Keep the entire simulation domain visible, including creatures on
+    // water. Extend the fit to actual land beyond its boundaries.
+    for (const x of [-terrain.sizeX / 2, terrain.sizeX / 2]) {
+      for (const z of [-terrain.sizeZ / 2, terrain.sizeZ / 2]) {
+        include(x, terrain.surface(x, z), z);
       }
+    }
+    for (let i = 0; i < vertices.count; i++) {
+      const y = vertices.getY(i);
+      if (y >= terrain.waterLevel) include(vertices.getX(i), y, vertices.getZ(i));
     }
     camera.position.copy(focus).addScaledVector(direction, distance);
   }
@@ -143,16 +155,17 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   function preset(view) {
     camera = view === "iso" || view === "overhead" ? orthographic : perspective;
     camera.up.copy(view === "overhead" ? DOWN : UP);
+    framingDirection = null;
     if (view === "perspective") {
       focus.set(-6, 1.7, -1.8);
       const portrait = perspective.aspect < .9 ? .89 : 1;
       camera.position.copy(focus).addScaledVector(offset.set(-33, 38, 49), portrait);
       camera.lookAt(focus);
     } else {
-      const direction = view === "overhead" ? UP : view === "iso"
+      framingDirection = view === "overhead" ? UP : view === "iso"
         ? new THREE.Vector3(-1, 1, 1).normalize()
         : new THREE.Vector3(-.22, .67, .55).normalize();
-      frameBounds(direction);
+      frameBounds(framingDirection);
     }
     updateProjection();
     followPosition = null;
@@ -160,6 +173,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
 
   function follow(x, y, z) {
     if (!followPosition) {
+      framingDirection = null;
       followPosition = new THREE.Vector3(x, y, z);
       focus.copy(followPosition);
       offset.copy(DOWN).applyQuaternion(camera.quaternion).multiplyScalar(19);
@@ -283,7 +297,11 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   return {
     preset, follow, stopFollowing, focus,
     get camera() { return camera; },
-    resize(aspect) { perspective.aspect = aspect; updateProjection(); },
+    resize(aspect) {
+      perspective.aspect = aspect;
+      if (framingDirection) frameBounds(framingDirection);
+      updateProjection();
+    },
     groundPoint: (x, y) => hit(x, y)?.point,
   };
 }
