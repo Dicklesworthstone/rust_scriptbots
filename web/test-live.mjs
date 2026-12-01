@@ -74,11 +74,12 @@ async function showView(name) {
 
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
 
-async function save(name) {
+async function save(name, selector) {
   if (name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
   }
-  await page.screenshot({ path: resolve(output, name) });
+  const surface = selector ? page.locator(selector) : page;
+  await surface.screenshot({ path: resolve(output, name) });
   screenshots.push(name);
 }
 
@@ -285,6 +286,7 @@ try {
   await page.locator("#study-cursor").focus();
   await page.keyboard.press("Home");
   assert((await page.locator("#study-source").textContent()).endsWith("viewing tick " + String(offlineStep)));
+  await page.keyboard.press("End");
   await page.locator("#intervention-title").scrollIntoViewIfNeeded();
   await save("workbench-comparison.png");
   await page.getByRole("button", { name: "Stage action" }).click();
@@ -313,6 +315,15 @@ try {
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
   assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
+  await page.getByLabel("File format").selectOption("science");
+  const [science] = await Promise.all([
+    page.waitForEvent("download", { timeout: 12000 }),
+    page.getByRole("button", { name: "Save checkpoint" }).click(),
+  ]);
+  assert.equal(science.suggestedFilename(), `scriptbots-scientific-tick-${savedTick}.sbworld`);
+  await page.locator("#checkpoint-file").setInputFiles(await science.path());
+  await waitRead((tick) => document.getElementById("field-title").textContent === "Imported world"
+    && document.getElementById("field").dataset.tick === tick, String(savedTick));
   await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"
@@ -361,15 +372,19 @@ try {
   await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   assert((await observe()).range < beforePinch * .8, "Two-finger pinch did not zoom");
   assert.equal((await observe()).following, true, "A centered pinch stopped creature follow");
-  await page.locator("#field").scrollIntoViewIfNeeded();
-  await save("meadow-mobile-follow.png");
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await waitRead(() => Number(document.getElementById("field").dataset.tick) >= 18);
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  const mobileTick = await tick();
+  await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(mobileTick));
+  await save("meadow-mobile-follow.png", "#field");
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
   await page.setViewportSize({ width: 320, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "Narrow Observatory horizontally overflows");
-  await page.locator("#observatory-panel").scrollIntoViewIfNeeded();
-  await save("workbench-mobile-observatory.png");
+  await save("workbench-mobile-observatory.png", "#field");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
   const prefix = entry.slice(0, entry.lastIndexOf("/") + 1);
@@ -380,7 +395,8 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
-    draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), atlasTotal, studyEndpoint, screenshots, requests: [...requests] };
+    draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),
+    atlasTotal, studyEndpoint, screenshots, requests: [...requests] };
   console.log(JSON.stringify(result, null, 2));
   await writeFile(resolve(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
 } catch (error) {

@@ -60,6 +60,7 @@ export function observatory({ follow, visit }) {
     if (selected === -1) pinnedTick = null;
     const at = selected === -1 ? points.length - 1 : selected;
     const sample = points[at];
+    plot.parentElement.hidden = cursor.hidden = !sample;
     cursor.disabled = points.length < 2;
     cursor.max = Math.max(0, points.length - 1);
     cursor.value = Math.max(0, at);
@@ -74,6 +75,7 @@ export function observatory({ follow, visit }) {
     byId("trend-reading").textContent = reading;
     cursor.setAttribute("aria-valuetext", reading);
 
+    if (!sample) return;
     const width = plot.clientWidth;
     const height = plot.clientHeight;
     if (!width || !height) return;
@@ -106,8 +108,6 @@ export function observatory({ follow, visit }) {
     context.fillText(compact.format(peak), 0, top);
     context.fillText("0", 0, bottom);
     context.fillText(compact.format(maxTurnover), 0, bottom + 12);
-    if (!sample) return;
-
     const shadow = context.createLinearGradient(0, top, 0, bottom);
     shadow.addColorStop(0, "#72e5a149");
     shadow.addColorStop(1, "#72e5a103");
@@ -317,6 +317,7 @@ export function observatory({ follow, visit }) {
       byId("generations").replaceChildren();
       atlasTiles = conditionTiles = [];
       byId("visit-region").disabled = byId("trend-latest").disabled = cursor.disabled = true;
+      plot.parentElement.hidden = cursor.hidden = true;
       plot.getContext("2d").clearRect(0, 0, plot.width, plot.height);
       const source = byId("observatory-source");
       source.textContent = "Reading the live population…";

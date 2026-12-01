@@ -216,6 +216,7 @@ export function labExperiments(request) {
     frame(next) {
       if (frame && frame.world.id !== next.world.id) {
         if (pending) pending.superseded = true;
+        else studyStatus.textContent = "";
         controller.reset();
         result = undefined;
         byId("study-result").hidden = true;
