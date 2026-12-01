@@ -632,23 +632,6 @@ fn setup(mut commands: Commands) {
                     ] {
                         button(header, name, PanelAction::Mode(mode));
                     }
-                    header
-                        .spawn((
-                            HistoryRanges,
-                            Node {
-                                display: Display::None,
-                                ..row(5.0)
-                            },
-                        ))
-                        .with_children(|ranges| {
-                            for (name, window) in [
-                                ("120 ticks", 120),
-                                ("480 ticks", 480),
-                                ("Full window", telemetry::MAX_WINDOW),
-                            ] {
-                                button(ranges, name, PanelAction::Window(window));
-                            }
-                        });
                     button(header, "Back to field", PanelAction::Back);
                 });
             panel
@@ -673,6 +656,27 @@ fn setup(mut commands: Commands) {
                             card.spawn((label("—", 15.0, color), readout));
                         });
                     }
+                    cards.spawn(Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    });
+                    cards
+                        .spawn((
+                            HistoryRanges,
+                            Node {
+                                display: Display::None,
+                                ..row(5.0)
+                            },
+                        ))
+                        .with_children(|ranges| {
+                            for (name, window) in [
+                                ("120 ticks", 120),
+                                ("480 ticks", 480),
+                                ("Full window", telemetry::MAX_WINDOW),
+                            ] {
+                                button(ranges, name, PanelAction::Window(window));
+                            }
+                        });
                 });
             cohorts::page(panel);
             analysis_page(panel);

@@ -196,6 +196,7 @@ pub(super) enum Slot {
     Group(usize),
     Matrix(Trait, usize),
     Bin(usize),
+    Axis { flags: bool },
     Follow,
 }
 
@@ -213,6 +214,7 @@ enum Reading {
     AxisEnd,
     Rank,
     Overlap,
+    ComparisonNote,
     BinDetail,
     Follow,
 }
@@ -283,10 +285,16 @@ fn matrix(parent: &mut ChildSpawnerCommands) {
         });
     parent.spawn(row(4.0)).with_children(|header| {
         header.spawn((matrix_label(), label("Trait means", 11.0, MUTED)));
-        header.spawn((matrix_cell(), label("World", 11.0, MUTED)));
+        header
+            .spawn(matrix_cell())
+            .with_child(label("World", 11.0, MUTED));
         for index in 0..GROUPS {
             header
-                .spawn((matrix_cell(), Slot::Group(index)))
+                .spawn((
+                    matrix_cell(),
+                    Slot::Group(index),
+                    BorderRadius::all(Val::Px(4.0)),
+                ))
                 .with_child((
                     label("", 11.0, TEXT),
                     TextLayout::new_with_justify(Justify::Center),
@@ -305,8 +313,6 @@ fn matrix(parent: &mut ChildSpawnerCommands) {
                     Slot::Matrix(trait_key, index),
                     Node {
                         min_height: Val::Px(32.0),
-                        padding: UiRect::axes(Val::Px(4.0), Val::Px(4.0)),
-                        border: UiRect::all(Val::Px(1.0)),
                         justify_content: JustifyContent::SpaceBetween,
                         ..matrix_cell()
                     },
@@ -347,7 +353,7 @@ fn matrix(parent: &mut ChildSpawnerCommands) {
         });
     }
     parent.spawn(label(
-        "Click a cell to compare · Small bars show rank against the rest",
+        "Choose a cell · Violet ranks lower, mint ranks higher",
         11.0,
         MUTED,
     ));
@@ -367,6 +373,8 @@ fn matrix_cell() -> Node {
         flex_basis: Val::Px(0.0),
         flex_grow: 1.0,
         align_items: AlignItems::Center,
+        padding: UiRect::all(Val::Px(4.0)),
+        border: UiRect::all(Val::Px(1.0)),
         ..column()
     }
 }
@@ -426,13 +434,35 @@ fn distribution(parent: &mut ChildSpawnerCommands) {
             }
         });
     parent
-        .spawn(Node {
-            justify_content: JustifyContent::SpaceBetween,
-            ..row(8.0)
-        })
+        .spawn((
+            Slot::Axis { flags: false },
+            Node {
+                justify_content: JustifyContent::SpaceBetween,
+                ..row(8.0)
+            },
+        ))
         .with_children(|axis| {
             axis.spawn((label("", 11.0, MUTED), Reading::AxisStart));
             axis.spawn((label("", 11.0, MUTED), Reading::AxisEnd));
+        });
+    parent
+        .spawn((
+            Slot::Axis { flags: true },
+            Node {
+                display: Display::None,
+                ..row(3.0)
+            },
+        ))
+        .with_children(|axis| {
+            for name in ["No", "Yes"] {
+                axis.spawn(Node {
+                    flex_basis: Val::Px(0.0),
+                    flex_grow: 1.0,
+                    justify_content: JustifyContent::Center,
+                    ..row(0.0)
+                })
+                .with_child(label(name, 11.0, MUTED));
+            }
         });
     parent.spawn((label("", 12.0, TEXT), Reading::BinDetail));
     parent
@@ -493,11 +523,7 @@ fn distribution(parent: &mut ChildSpawnerCommands) {
                 ));
             });
     }
-    parent.spawn(label(
-        "Rank counts same-bin pairs as half. Overlap is the share of both distributions in common.",
-        10.5,
-        MUTED,
-    ));
+    parent.spawn((label("", 10.5, MUTED), Reading::ComparisonNote));
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -602,6 +628,13 @@ pub(super) fn update(
                     .is_some_and(|value| (value.group, value.trait_key) == (group, trait_key)),
             ),
             Slot::Bin(bin) => (bin < bin_count, pinned == Some(bin)),
+            Slot::Axis { flags } => (
+                flags
+                    == view.is_some_and(|view| {
+                        matches!(view.selection.trait_key.scale(), TraitScale::Flag)
+                    }),
+                false,
+            ),
             Slot::Follow => (target.is_some(), false),
         };
         node.map_unchanged(|style| &mut style.display)
@@ -620,7 +653,7 @@ pub(super) fn update(
             }));
         }
         if let Some(mut tint) = tint
-            && !matches!(slot, Slot::Follow)
+            && matches!(slot, Slot::Group(_) | Slot::Matrix(..) | Slot::Bin(_))
         {
             tint.set_if_neq(BackgroundColor(if active { ACTIVE } else { TRACK }));
         }
@@ -708,7 +741,13 @@ fn detail_text(
     };
     let selection = view.selection;
     let key = selection.trait_key;
-    let name = group_name(selection.partition, selection.group);
+    let group = group_name(selection.partition, selection.group);
+    let flags = matches!(key.scale(), TraitScale::Flag);
+    let name = match selection.partition {
+        Partition::Diet => group.to_owned(),
+        Partition::Generation => format!("Generation {group}"),
+        Partition::Age => format!("Age {group}"),
+    };
     let Some(compare) = view.group.contrast else {
         return String::new();
     };
@@ -722,24 +761,31 @@ fn detail_text(
         ),
         Reading::FocusMean => format!("{name} {}", value_text(key, view.group.mean)),
         Reading::RestMean => format!("Rest {}", value_text(key, compare.outside_mean)),
-        Reading::Peak => format!("{:.0}% of measured creatures", percent(peak)),
-        Reading::AxisStart => {
-            if matches!(key.scale(), TraitScale::Flag) {
-                "No".into()
-            } else {
-                "0".into()
-            }
-        }
+        Reading::Peak => format!("Bin share (0–{:.0}%)", percent(peak)),
+        Reading::AxisStart => "0".into(),
         Reading::AxisEnd => match key.scale() {
             TraitScale::Bounded { max } => max.to_string(),
             TraitScale::OpenTail { .. } | TraitScale::AgeCycles => "11+".into(),
-            TraitScale::Flag => "Yes".into(),
+            TraitScale::Flag => String::new(),
         },
+        Reading::Rank if flags => view.group.mean.zip(compare.outside_mean).map_or_else(
+            || "Yes share difference —".into(),
+            |(group, rest)| {
+                let difference = (group - rest) * 100.0;
+                format!("Yes share {difference:+.1} percentage points vs. rest")
+            },
+        ),
         Reading::Rank => format!(
             "Higher-bin score {} · 50% is neutral",
             share_text(compare.binned_superiority)
         ),
         Reading::Overlap => format!("Distribution overlap {}", share_text(compare.overlap)),
+        Reading::ComparisonNote if flags => {
+            "Overlap is the share of both distributions in common.".into()
+        }
+        Reading::ComparisonNote => {
+            "Rank counts same-bin pairs as half. Overlap is the share of both distributions in common.".into()
+        }
         Reading::BinDetail if notice => {
             "Creature is no longer available. Pick a current bin.".into()
         }
