@@ -1068,12 +1068,10 @@ impl HostCheckpointV1 {
             .commands
             .iter()
             .filter_map(|authority| {
-                authority.status.admission_sequence().and_then(|sequence| {
-                    authority
-                        .envelope
-                        .as_ref()
-                        .map(|envelope| (sequence, envelope))
-                })
+                authority
+                    .status
+                    .admission_sequence()
+                    .zip(authority.envelope.as_ref())
             })
             .collect();
         let owner_command_ordinal = state.revisions.scientific.get() - self.tick().0;
@@ -5701,7 +5699,7 @@ impl HostCore {
         }
     }
 
-    fn has_incomplete_scientific_step(&self) -> bool {
+    const fn has_incomplete_scientific_step(&self) -> bool {
         matches!(
             self.world.scientific_fault(),
             Some(ScientificStateError::SenseProvider { .. })
@@ -6202,14 +6200,15 @@ impl HostCore {
                 &envelope.command,
                 HostCommand::Step
                     | HostCommand::Resume
-                    | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
-                        paused: Some(false),
-                        ..
-                    })
-                    | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
-                        step_once: true,
-                        ..
-                    })
+                    | HostCommand::UpdateSimulation(
+                        scriptbots_core::SimulationCommand {
+                            paused: Some(false),
+                            ..
+                        } | scriptbots_core::SimulationCommand {
+                            step_once: true,
+                            ..
+                        }
+                    )
                     | HostCommand::UpdateConfig(_)
                     | HostCommand::AdjustAgentMutationRates { .. }
                     | HostCommand::SpawnAgent { .. }

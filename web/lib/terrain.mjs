@@ -234,7 +234,7 @@ export function buildTerrain(scene, environment, world) {
       : d * (dx + dz - 1) + b * (1 - dz) + c * (1 - dx);
   }
   const terrain = {
-    mesh, sizeX, sizeZ, ground,
+    mesh, sizeX, sizeZ, ground, waterLevel: WATER_LEVEL + .012,
     surface(x, z) { return Math.max(ground(x, z), WATER_LEVEL + 0.012); },
     point([x, z]) { return [x * SCALE - sizeX / 2, z * SCALE - sizeZ / 2]; },
   };

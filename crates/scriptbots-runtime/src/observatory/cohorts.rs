@@ -3,7 +3,7 @@
 use scriptbots_core::{AgentUid, DynamicAgentSnapshot};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{LOW_HEALTH, LOW_RESERVE, generation_band};
+use super::{LOW_HEALTH, LOW_RESERVE, bin_index, count_f64, generation_band};
 
 /// Slots in every histogram. Flags use the first two.
 pub const TRAIT_BINS: usize = 12;
@@ -89,11 +89,11 @@ impl TraitScale {
 
     fn index(self, value: f64) -> usize {
         let ordinal = match self {
-            Self::Bounded { max } => value / max * TRAIT_BINS as f64,
+            Self::Bounded { max } => value / max * count_f64(TRAIT_BINS),
             Self::OpenTail { width } => value / width,
             Self::AgeCycles | Self::Flag => value,
         };
-        (ordinal as usize).min(self.bins() - 1)
+        bin_index(ordinal, self.bins())
     }
 }
 
@@ -148,6 +148,10 @@ pub struct TraitBin {
     pub representative_uid: Option<AgentUid>,
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "Serde passes a reference to the entire optional field"
+)]
 fn serialize_uid<S: Serializer>(uid: &Option<AgentUid>, serializer: S) -> Result<S::Ok, S::Error> {
     match uid {
         Some(uid) => serializer.serialize_some(&uid.to_string()),
@@ -209,7 +213,7 @@ pub struct CohortExplorer {
 impl CohortExplorer {
     /// Groups in the selected partition.
     #[must_use]
-    pub fn groups(&self, partition: CohortPartition) -> &[TraitCohort] {
+    pub const fn groups(&self, partition: CohortPartition) -> &[TraitCohort] {
         match partition {
             CohortPartition::Diet => &self.diets,
             CohortPartition::Generation => &self.generations,
@@ -236,9 +240,11 @@ impl TraitTally {
 
     fn contrast(&self, whole: &Self) -> TraitContrast {
         let outside = whole.measured - self.measured;
+        let local_total = count_f64(self.measured);
+        let outside_total = count_f64(outside);
         let mut result = TraitContrast {
             outside_measured: outside,
-            outside_mean: (outside > 0).then(|| (whole.sum - self.sum) / outside as f64),
+            outside_mean: (outside > 0).then(|| (whole.sum - self.sum) / outside_total),
             ..TraitContrast::default()
         };
         if self.measured == 0 || outside == 0 {
@@ -247,12 +253,14 @@ impl TraitTally {
         let (mut preceding, mut favored, mut overlap) = (0, 0.0, 0.0);
         for (local, all) in self.bins.iter().zip(&whole.bins) {
             let other = all.count - local.count;
-            favored += local.count as f64 * (preceding as f64 + 0.5 * other as f64);
-            overlap +=
-                (local.count as f64 / self.measured as f64).min(other as f64 / outside as f64);
+            let local_count = count_f64(local.count);
+            let outside_count = count_f64(other);
+            let wins = 0.5_f64.mul_add(outside_count, count_f64(preceding));
+            favored = local_count.mul_add(wins, favored);
+            overlap += (local_count / local_total).min(outside_count / outside_total);
             preceding += other;
         }
-        result.binned_superiority = Some(favored / (self.measured as f64 * outside as f64));
+        result.binned_superiority = Some(favored / (local_total * outside_total));
         result.overlap = Some(overlap.clamp(0.0, 1.0));
         result
     }
@@ -281,7 +289,7 @@ impl GroupTally {
                 let tally = &self.traits[index];
                 TraitProfile {
                     measured: tally.measured,
-                    mean: (tally.measured > 0).then(|| tally.sum / tally.measured as f64),
+                    mean: (tally.measured > 0).then(|| tally.sum / count_f64(tally.measured)),
                     bins: tally.bins,
                     contrast: whole.map(|world| tally.contrast(&world.traits[index])),
                 }

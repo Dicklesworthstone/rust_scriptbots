@@ -13,6 +13,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const tangent = Math.tan(perspective.fov * Math.PI / 360);
   const focus = new THREE.Vector3();
   const raycaster = new THREE.Raycaster();
+  const waterPlane = new THREE.Plane(UP, -terrain.waterLevel);
   const pointer = new THREE.Vector2();
   const forward = new THREE.Vector3();
   const right = new THREE.Vector3();
@@ -52,7 +53,14 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function hit(x, y) {
-    return ray(x, y).intersectObject(terrain.mesh, false)[0];
+    const cursor = ray(x, y);
+    const ground = cursor.intersectObject(terrain.mesh, false)[0];
+    const water = cursor.ray.intersectPlane(waterPlane, new THREE.Vector3());
+    if (water && terrain.ground(water.x, water.z) < terrain.waterLevel) {
+      const distance = cursor.ray.origin.distanceTo(water);
+      if (!ground || distance < ground.distance) return { point: water };
+    }
+    return ground;
   }
 
   function pivotAt(x, y) {

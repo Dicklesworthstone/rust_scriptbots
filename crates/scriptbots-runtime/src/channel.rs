@@ -946,17 +946,17 @@ impl ChannelHostPort {
             },
             started,
         )?;
-        let received = receiver.recv_timeout(self.remaining_budget(started));
-        Self::finalize_host_checkpoint_reply(receiver, received, handoff, &delivery_fence)
+        let outcome = receiver.recv_timeout(self.remaining_budget(started));
+        Self::finalize_host_checkpoint_reply(receiver, outcome, handoff, &delivery_fence)
     }
 
     fn finalize_host_checkpoint_reply(
         receiver: Receiver<HostCaptureResult>,
-        received: Result<HostCaptureResult, RecvTimeoutError>,
+        outcome: Result<HostCaptureResult, RecvTimeoutError>,
         handoff: bool,
         delivery_fence: &Mutex<()>,
     ) -> HostCaptureResult {
-        let error = match received {
+        let error = match outcome {
             Ok(result) => return result,
             Err(error) => error,
         };

@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use scriptbots_core::{AgentUid, BirthOrigin, BirthRecord, DynamicAgentSnapshot, TickSummary};
 use serde::Serialize;
 
-use super::{generation_band, uid_priority};
+use super::{count_f64, generation_band, uid_priority};
 use crate::{
     EventCatchUp, EventCatchUpLocator, EventHub, EventSequence, EventSequenceRange, GenesisOrigins,
     RenderSnapshot, ScientificEvent,
@@ -260,6 +260,15 @@ impl PopulationWatch {
             })
             .collect();
 
+        self.read_founders(events, &retained, &census);
+    }
+
+    fn read_founders(
+        &mut self,
+        events: &EventHub,
+        retained: &[Arc<ScientificEvent>],
+        census: &BTreeMap<AgentUid, &DynamicAgentSnapshot>,
+    ) {
         let genesis = events.genesis_origins();
         let mut roots = BTreeMap::new();
         // Missing intervals can leave a root unknown, but do not invalidate
@@ -272,13 +281,13 @@ impl PopulationWatch {
             }
             GenesisOrigins::Unavailable { .. } => {}
         }
-        for event in &retained {
+        for event in retained {
             for record in event.boundary.births() {
                 register_root(&mut roots, record);
             }
         }
         let mut families = BTreeMap::<AgentUid, (usize, &DynamicAgentSnapshot)>::new();
-        for (&uid, &agent) in &census {
+        for (&uid, &agent) in census {
             let Some(&root) = roots.get(&uid) else {
                 continue;
             };
@@ -354,7 +363,7 @@ fn retained_events(events: &EventHub, tick: u64, window: usize) -> Vec<Arc<Scien
         if length > super::MAX_WINDOW as u64 {
             return None;
         }
-        let length = length as usize;
+        let length = usize::try_from(length).ok()?;
         let locator = EventCatchUpLocator {
             session_id: events.session_id,
             range,
@@ -436,19 +445,21 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
             }
             let blocks = &history[history.len() - available * BLOCK_TICKS..];
             let mut reference: Vec<f64> = blocks
-                .chunks_exact(BLOCK_TICKS)
+                .as_chunks::<BLOCK_TICKS>()
+                .0
+                .iter()
                 .map(|block| {
                     block
                         .iter()
                         .map(|entry| f64::from(summary_value(entry)))
                         .sum::<f64>()
-                        / BLOCK_TICKS as f64
+                        / count_f64(BLOCK_TICKS)
                 })
                 .collect();
             let recent = reference.pop()?;
             let mut sorted = reference.clone();
             sorted.sort_unstable_by(f64::total_cmp);
-            let median = (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) * 0.5;
+            let median = sorted[(sorted.len() - 1) / 2].midpoint(sorted[sorted.len() / 2]);
             let status = if recent < sorted[0] && median - recent >= PRACTICAL_GAP {
                 "below"
             } else if recent > *sorted.last()? && recent - median >= PRACTICAL_GAP {
@@ -463,7 +474,7 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
             let (total, measured) = values
                 .clone()
                 .fold((0.0, 0), |(sum, n), (_, value)| (sum + value, n + 1));
-            let current_mean = (measured > 0).then(|| total / measured as f64);
+            let current_mean = (measured > 0).then(|| total / count_f64(measured));
             let direction = match current_mean.map(|mean| mean.total_cmp(&median)) {
                 Some(std::cmp::Ordering::Greater) => 1.0,
                 Some(std::cmp::Ordering::Less) => -1.0,
@@ -488,7 +499,7 @@ fn signals(history: &[TickSummary], tick: u64, agents: &[DynamicAgentSnapshot]) 
                 .take(LEADERS)
                 .map(|(delta, agent)| Driver {
                     creature: CreatureEvidence::from(agent),
-                    mean_contribution: delta / measured as f64,
+                    mean_contribution: delta / count_f64(measured),
                 })
                 .collect();
             Some(Signal {

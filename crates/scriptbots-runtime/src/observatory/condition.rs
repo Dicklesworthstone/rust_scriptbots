@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::LOW_RESERVE;
+use super::{LOW_RESERVE, bin_index, count_f64};
 
 /// Number of quarter-unit bins along each condition axis from 0 to 2.
 pub const CONDITION_BINS: usize = 8;
@@ -68,8 +68,9 @@ impl ConditionTotals {
     /// Expected joint count under within-cohort independence of the cutoffs.
     #[must_use]
     pub fn independent_count(&self) -> Option<f64> {
-        (self.measured > 0)
-            .then(|| self.low_health as f64 * self.low_reserve as f64 / self.measured as f64)
+        (self.measured > 0).then(|| {
+            count_f64(self.low_health) * count_f64(self.low_reserve) / count_f64(self.measured)
+        })
     }
 }
 
@@ -118,11 +119,11 @@ impl PairMoments {
         let energy = f64::from(energy);
         let dh = health - self.mean_health;
         let de = energy - self.mean_energy;
-        self.mean_health += dh / self.n as f64;
-        self.mean_energy += de / self.n as f64;
-        self.health_sum_squares += dh * (health - self.mean_health);
-        self.energy_sum_squares += de * (energy - self.mean_energy);
-        self.covariance_sum += dh * (energy - self.mean_energy);
+        self.mean_health += dh / count_f64(self.n);
+        self.mean_energy += de / count_f64(self.n);
+        self.health_sum_squares = dh.mul_add(health - self.mean_health, self.health_sum_squares);
+        self.energy_sum_squares = de.mul_add(energy - self.mean_energy, self.energy_sum_squares);
+        self.covariance_sum = dh.mul_add(energy - self.mean_energy, self.covariance_sum);
     }
 
     fn correlation(&self) -> Option<f64> {
@@ -187,7 +188,7 @@ fn bin(value: f32) -> Option<usize> {
     // Upper endpoints are inclusive, including exactly 0.25 and 0.50.
     (0.0..=2.0)
         .contains(&value)
-        .then(|| ((f64::from(value) * 4.0).ceil() as usize).saturating_sub(1))
+        .then(|| bin_index((f64::from(value) * 4.0).ceil() - 1.0, CONDITION_BINS))
 }
 
 #[cfg(test)]

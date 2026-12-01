@@ -2249,7 +2249,7 @@ impl Archipelago {
                 barrier_tick.0.is_multiple_of(policy.interval_ticks)
             }
             MigrationProtocol::RelativeIslandV2 => {
-                let barriers_per_migration = policy.interval_ticks / self.barrier_interval.get();
+                let barriers_per_migration = policy.interval_ticks / self.barrier_interval;
                 epoch.is_multiple_of(barriers_per_migration)
             }
         };

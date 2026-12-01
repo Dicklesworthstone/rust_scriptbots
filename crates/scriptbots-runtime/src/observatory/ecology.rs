@@ -3,12 +3,13 @@
 use scriptbots_core::DynamicAgentSnapshot;
 use serde::Serialize;
 
-use super::{LOW_HEALTH, LOW_RESERVE, map_index};
+use super::{LOW_HEALTH, LOW_RESERVE, count_f64, map_index};
 
 /// Columns in the ecosystem atlas, ordered by increasing world X.
-pub const ATLAS_COLUMNS: usize = 10;
+pub const ATLAS_COLUMNS: usize = ATLAS_GRID[0] as usize;
 /// Rows in the ecosystem atlas, ordered by increasing world Y.
-pub const ATLAS_ROWS: usize = 5;
+pub const ATLAS_ROWS: usize = ATLAS_GRID[1] as usize;
+const ATLAS_GRID: [u32; 2] = [10, 5];
 const FOOD_SAMPLE_WIDTH: u32 = 120;
 const FOOD_SAMPLE_HEIGHT: u32 = 60;
 
@@ -109,10 +110,10 @@ impl AtlasBuilder {
             let ny = height.min(FOOD_SAMPLE_HEIGHT);
             for y in 0..ny {
                 let iy = midpoint(y, ny, height);
-                let row = midpoint(iy, height, ATLAS_ROWS as u32);
+                let row = midpoint(iy, height, ATLAS_GRID[1]);
                 for x in 0..nx {
                     let ix = midpoint(x, nx, width);
-                    let column = midpoint(ix, width, ATLAS_COLUMNS as u32);
+                    let column = midpoint(ix, width, ATLAS_GRID[0]);
                     let amount = food[iy as usize * width as usize + ix as usize];
                     if amount.is_finite() && amount >= 0.0 {
                         let region = &mut self.regions[row as usize][column as usize];
@@ -131,14 +132,14 @@ impl AtlasBuilder {
             .flatten()
             .map(|region| {
                 let mut report = region.report;
-                let mean = |sum: f64, count: usize| (count > 0).then(|| sum / count as f64);
+                let mean = |sum: f64, count: usize| (count > 0).then(|| sum / count_f64(count));
                 report.health = mean(region.health, report.paired);
                 report.energy = mean(region.energy, report.paired);
                 report.speed = mean(region.speed, report.speed_samples);
                 report.food = mean(region.food, report.food_samples);
                 positioned += report.population;
                 occupied += usize::from(report.population > 0);
-                sum_squares += (report.population as f64).powi(2);
+                sum_squares += count_f64(report.population).powi(2);
                 report
             })
             .collect();
@@ -148,14 +149,17 @@ impl AtlasBuilder {
             regions,
             occupied,
             positioned,
-            effective_regions: (positioned > 0).then(|| (positioned as f64).powi(2) / sum_squares),
+            effective_regions: (positioned > 0)
+                .then(|| count_f64(positioned).powi(2) / sum_squares),
             food_cells: food.len(),
         }
     }
 }
 
 fn midpoint(index: u32, samples: u32, extent: u32) -> u32 {
-    ((2 * u64::from(index) + 1) * u64::from(extent) / (2 * u64::from(samples))) as u32
+    let scaled = (2 * u128::from(index) + 1) * u128::from(extent) / (2 * u128::from(samples));
+    // Callers have index < samples, so this stays strictly inside the extent.
+    u32::try_from(scaled).expect("midpoint lies within a u32 extent")
 }
 
 /// Balance term supported only over a contiguous series with an adjacent baseline.
@@ -212,7 +216,7 @@ mod tests {
         let mut food = [0.0; ATLAS_COLUMNS * ATLAS_ROWS];
         food[0] = 0.5;
         food[1] = f32::NAN;
-        let report = atlas.finish([ATLAS_COLUMNS as u32, ATLAS_ROWS as u32], &food);
+        let report = atlas.finish(ATLAS_GRID, &food);
         assert_eq!((report.positioned, report.occupied), (3, 2));
         assert_eq!(report.effective_regions, Some(1.8));
         assert_eq!(report.regions[0].diets, [0, 2, 0]);

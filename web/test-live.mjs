@@ -61,6 +61,16 @@ function observe(probe) {
   return page.evaluate(async (input) => (await import("/app.mjs")).observeMeadow(input), probe);
 }
 
+async function showView(name) {
+  const before = (await observe()).presentedRenders;
+  await page.getByRole("button", { name, exact: true }).click();
+  await waitRead(async (count) => {
+    const { observeMeadow } = await import("/app.mjs");
+    return observeMeadow()?.presentedRenders > count;
+  }, before);
+  return observe();
+}
+
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
 
 async function save(name) {
@@ -153,19 +163,20 @@ try {
   await drag(x, y, 40, 0, "left", ["Control"]);
   const precise = await observe();
   assert(distance(dolly.rotation, precise.rotation) > .01 && distance(dolly.rotation, precise.rotation) < .053);
-  await page.getByRole("button", { name: "Overhead", exact: true }).click();
+  const overhead = await showView("Overhead");
   assert.equal(await page.locator("#overhead").getAttribute("aria-pressed"), "true");
-  const overhead = await observe();
   assert.equal(overhead.projection, "orthographic");
   await save("meadow-overhead.png");
-  await page.getByRole("button", { name: "Frame world", exact: true }).click();
-  assert(distance(overhead.rotation, (await observe()).rotation) > .15, "Frame world did not change the view");
-  await page.getByRole("button", { name: "Isometric", exact: true }).click();
-  const iso = await observe();
+  const framed = await showView("Frame world");
+  assert(distance(overhead.rotation, framed.rotation) > .15, "Frame world did not change the view");
+  const iso = await showView("Isometric");
   assert.equal(iso.projection, "orthographic");
   const spans = iso.position.map((coordinate, axis) => Math.abs(coordinate - iso.focus[axis]));
   assert(Math.max(...spans) - Math.min(...spans) < .0001, "Isometric view lacks equal axis angles");
-  await page.getByRole("button", { name: "Perspective", exact: true }).click();
+  await save("meadow-isometric.png");
+  await showView("Perspective");
+  const ocean = (await observe({ pointer: [rect.x + rect.width * .24, rect.y + rect.height * .22] })).groundPoint;
+  assert(ocean && Math.abs(ocean[1] - .037) < .001, "The ocean is not a usable orbit pivot");
   console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
 
   const selected = await followVisibleCreature(rect);

@@ -35,7 +35,7 @@ pub const MAX_WINDOW: usize = 2048;
 /// Number of bins over the published reserve scale from zero to two.
 pub const ENERGY_BINS: usize = 16;
 /// Distance in energy units between adjacent bin centers.
-pub const ENERGY_BIN_WIDTH: f64 = 2.0 / ENERGY_BINS as f64;
+pub const ENERGY_BIN_WIDTH: f64 = 2.0 / count_f64(ENERGY_BINS);
 /// Inclusive low-reserve threshold in simulation energy units.
 pub const LOW_RESERVE: f32 = 0.25;
 /// Columns in the coarse, equal-area analysis map.
@@ -51,6 +51,25 @@ const PRIOR_WEIGHT: f64 = 4.0;
 /// Minimum number of completed ticks on each side of a temporal comparison.
 pub const MIN_SHIFT_TICKS: usize = 16;
 const MAX_SHIFT_TICKS: usize = 48;
+
+// Statistical summaries use floating-point arithmetic with the observed
+// counts. The underlying census and identities retain their integer values.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "intentional conversion to the representation of descriptive statistics"
+)]
+const fn count_f64(count: usize) -> f64 {
+    count as f64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "nonnegative bin ordinals discard fractions and tails saturate"
+)]
+fn bin_index(ordinal: f64, bins: usize) -> usize {
+    (ordinal as usize).min(bins - 1)
+}
 
 /// One full-census reserve distribution for valid observations.
 #[derive(Debug, Default, Serialize)]
@@ -86,7 +105,7 @@ impl ReserveDistribution {
         let mut cumulative = 0;
         self.bins.iter().enumerate().find_map(|(bin, count)| {
             cumulative += count;
-            (cumulative >= rank).then_some((bin as f64 + 0.5) * ENERGY_BIN_WIDTH)
+            (cumulative >= rank).then_some((count_f64(bin) + 0.5) * ENERGY_BIN_WIDTH)
         })
     }
 }
@@ -343,41 +362,6 @@ impl Observatory {
         let history_count = snapshot.summary_history.len().min(window.min(MAX_WINDOW));
         let history_offset = snapshot.summary_history.len() - history_count;
         let history = &snapshot.summary_history[history_offset..];
-        let bucket_count = history.len().min(CHART_BUCKETS);
-        let trend = (0..bucket_count)
-            .map(|bucket| {
-                let start = bucket * history.len() / bucket_count;
-                let entries = &history[start..(bucket + 1) * history.len() / bucket_count];
-                let last = &entries[entries.len() - 1];
-                let births = entries.iter().map(|entry| entry.births).sum();
-                let deaths = entries.iter().map(|entry| entry.deaths).sum();
-                let preceding = (history_offset + start)
-                    .checked_sub(1)
-                    .and_then(|index| snapshot.summary_history.get(index));
-                TrendBucket {
-                    first_tick: entries[0].tick.0,
-                    last_tick: last.tick.0,
-                    samples: entries.len(),
-                    population: last.agent_count,
-                    peak_population: entries
-                        .iter()
-                        .map(|entry| entry.agent_count)
-                        .max()
-                        .unwrap_or(0),
-                    births,
-                    deaths,
-                    spike_hits: entries
-                        .iter()
-                        .map(|entry| u64::from(entry.spike_hits))
-                        .sum(),
-                    other_population_change: ecology::other_population_change(
-                        preceding, entries, births, deaths,
-                    ),
-                    mean_health: (last.agent_count > 0).then_some(last.average_health),
-                    mean_energy: (last.agent_count > 0).then_some(last.average_energy),
-                }
-            })
-            .collect();
         let missing_ticks = history
             .windows(2)
             .map(|pair| {
@@ -404,7 +388,7 @@ impl Observatory {
             unplaced,
             history_samples: history_count,
             missing_ticks,
-            trend,
+            trend: trend_buckets(&snapshot.summary_history, history_offset),
             pulse_samples,
             pulses,
             analysis: analysis.finish(history, world.tick),
@@ -418,7 +402,46 @@ impl Observatory {
     }
 }
 
-fn generation_band(generation: u32) -> usize {
+fn trend_buckets(history: &[scriptbots_core::TickSummary], offset: usize) -> Vec<TrendBucket> {
+    let visible = &history[offset..];
+    let buckets = visible.len().min(CHART_BUCKETS);
+    (0..buckets)
+        .map(|bucket| {
+            let start = bucket * visible.len() / buckets;
+            let entries = &visible[start..(bucket + 1) * visible.len() / buckets];
+            let last = &entries[entries.len() - 1];
+            let births = entries.iter().map(|entry| entry.births).sum();
+            let deaths = entries.iter().map(|entry| entry.deaths).sum();
+            let preceding = (offset + start)
+                .checked_sub(1)
+                .and_then(|index| history.get(index));
+            TrendBucket {
+                first_tick: entries[0].tick.0,
+                last_tick: last.tick.0,
+                samples: entries.len(),
+                population: last.agent_count,
+                peak_population: entries
+                    .iter()
+                    .map(|entry| entry.agent_count)
+                    .max()
+                    .unwrap_or(0),
+                births,
+                deaths,
+                spike_hits: entries
+                    .iter()
+                    .map(|entry| u64::from(entry.spike_hits))
+                    .sum(),
+                other_population_change: ecology::other_population_change(
+                    preceding, entries, births, deaths,
+                ),
+                mean_health: (last.agent_count > 0).then_some(last.average_health),
+                mean_energy: (last.agent_count > 0).then_some(last.average_energy),
+            }
+        })
+        .collect()
+}
+
+const fn generation_band(generation: u32) -> usize {
     match generation {
         0 => 0,
         1 => 1,
@@ -503,13 +526,13 @@ impl AnalysisAccumulator {
             .collect();
         let total: usize = self.districts.iter().map(|district| district.count).sum();
         let low: usize = self.districts.iter().map(|district| district.low).sum();
-        let positioned_low_share = (total > 0).then(|| low as f64 / total as f64);
+        let positioned_low_share = (total > 0).then(|| count_f64(low) / count_f64(total));
         if let Some(reference) = positioned_low_share {
             for district in &mut self.districts {
                 if district.count > 0 {
                     district.estimated_low_share = Some(
-                        (district.low as f64 + PRIOR_WEIGHT * reference)
-                            / (district.count as f64 + PRIOR_WEIGHT),
+                        PRIOR_WEIGHT.mul_add(reference, count_f64(district.low))
+                            / (count_f64(district.count) + PRIOR_WEIGHT),
                     );
                 }
             }
@@ -533,7 +556,7 @@ impl AnalysisAccumulator {
     }
 }
 
-fn uid_priority(uid: u64) -> u64 {
+const fn uid_priority(uid: u64) -> u64 {
     // SplitMix64's bijective mixer gives each stable UID a repeatable ordering.
     let mut value = uid.wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -553,7 +576,9 @@ fn reserve_distance(left: &ReserveDistribution, right: &ReserveDistribution) -> 
         .map(|(&a, &b)| {
             left_cdf += a;
             right_cdf += b;
-            (left_cdf as f64 / left.count as f64 - right_cdf as f64 / right.count as f64).abs()
+            (count_f64(left_cdf) / count_f64(left.count)
+                - count_f64(right_cdf) / count_f64(right.count))
+            .abs()
         })
         .sum();
     Some(distance * ENERGY_BIN_WIDTH)
@@ -602,7 +627,7 @@ fn spatial_reference(
         shuffled_median_bits: shuffled[SHUFFLES / 2],
         shuffled_p10_bits: shuffled[SHUFFLES.div_ceil(10) - 1],
         shuffled_p90_bits: shuffled[(9 * SHUFFLES).div_ceil(10) - 1],
-        scale_max_bits: (diet_counts.len() as f64).log2(),
+        scale_max_bits: count_f64(diet_counts.len()).log2(),
         as_high_or_higher: shuffled
             .iter()
             .filter(|&&bits| bits + 1e-12 >= observed_bits)
@@ -618,13 +643,13 @@ fn mutual_information(
     total: usize,
 ) -> f64 {
     let mut bits = 0.0;
+    let total = count_f64(total);
     for (place, row) in joint.iter().enumerate() {
         for (diet, &count) in row.iter().enumerate() {
             if count > 0 {
-                let joint_fraction = count as f64 / total as f64;
-                let independent =
-                    places[place] as f64 * diets[diet] as f64 / (total as f64).powi(2);
-                bits += joint_fraction * (joint_fraction / independent).log2();
+                let joint_fraction = count_f64(count) / total;
+                let independent = count_f64(places[place]) * count_f64(diets[diet]) / total.powi(2);
+                bits = joint_fraction.mul_add((joint_fraction / independent).log2(), bits);
             }
         }
     }
@@ -661,11 +686,11 @@ fn compare_windows(history: &[scriptbots_core::TickSummary], tick: u64) -> Optio
                     1 if after.agent_count > 0 => f64::from(after.average_health),
                     2..=4 if before.agent_count > 0 => {
                         let count = match index {
-                            2 => after.births as f64,
-                            3 => after.deaths as f64,
+                            2 => count_f64(after.births),
+                            3 => count_f64(after.deaths),
                             _ => f64::from(after.spike_hits),
                         };
-                        100.0 * count / before.agent_count as f64
+                        100.0 * count / count_f64(before.agent_count)
                     }
                     _ => return None,
                 };
@@ -694,7 +719,7 @@ fn compare_windows(history: &[scriptbots_core::TickSummary], tick: u64) -> Optio
 fn compare_metric(metric: &'static str, earlier: &mut [f64], recent: &mut [f64]) -> ShiftMetric {
     earlier.sort_unstable_by(f64::total_cmp);
     recent.sort_unstable_by(f64::total_cmp);
-    let median = |values: &[f64]| (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0;
+    let median = |values: &[f64]| values[(values.len() - 1) / 2].midpoint(values[values.len() / 2]);
     let wins_twice: usize = recent
         .iter()
         .map(|value| {
@@ -706,15 +731,17 @@ fn compare_metric(metric: &'static str, earlier: &mut [f64], recent: &mut [f64])
         metric,
         earlier_median: median(earlier),
         recent_median: median(recent),
-        recent_superiority: wins_twice as f64 / (2 * earlier.len() * recent.len()) as f64,
+        recent_superiority: count_f64(wins_twice) / count_f64(2 * earlier.len() * recent.len()),
     }
 }
 
 fn map_index(position: f32, extent: u32, bins: usize) -> Option<usize> {
-    if !position.is_finite() || extent == 0 || !(0.0..=extent as f32).contains(&position) {
+    let extent = f64::from(extent);
+    let position = f64::from(position);
+    if extent == 0.0 || !(0.0..=extent).contains(&position) {
         return None;
     }
-    Some(((position * bins as f32 / extent as f32) as usize).min(bins - 1))
+    Some(bin_index(position * count_f64(bins) / extent, bins))
 }
 
 fn measure_pulses(
@@ -736,7 +763,8 @@ fn measure_pulses(
     }
     let mut pulses = Vec::new();
     let population_change = first.agent_count.abs_diff(last.agent_count);
-    if population_change >= 3 && population_change as f64 >= first.agent_count as f64 * 0.25 {
+    if population_change >= 3 && count_f64(population_change) >= count_f64(first.agent_count) * 0.25
+    {
         pulses.push(Pulse {
             kind: if last.agent_count > first.agent_count {
                 "population_growth"
@@ -745,15 +773,15 @@ fn measure_pulses(
             },
             from_tick: first.tick.0,
             through_tick: last.tick.0,
-            baseline: first.agent_count as f64,
-            observed: last.agent_count as f64,
+            baseline: count_f64(first.agent_count),
+            observed: count_f64(last.agent_count),
         });
     }
     let (baseline, recent) = samples.split_at(WINDOW - RECENT);
     let baseline_deaths = baseline.iter().map(|entry| entry.deaths).sum::<usize>();
     let recent_deaths = recent.iter().map(|entry| entry.deaths).sum::<usize>();
-    let baseline_rate = baseline_deaths as f64 / baseline.len() as f64;
-    let recent_rate = recent_deaths as f64 / recent.len() as f64;
+    let baseline_rate = count_f64(baseline_deaths) / count_f64(baseline.len());
+    let recent_rate = count_f64(recent_deaths) / count_f64(recent.len());
     if recent_deaths >= 3 && recent_rate > 2.0 * baseline_rate {
         pulses.push(Pulse {
             kind: "death_rate_increase",
