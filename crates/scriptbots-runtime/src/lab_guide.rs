@@ -1116,7 +1116,7 @@ mod tests {
                 command_applied_tick: cut.tick,
                 details: "Fixture has an observed resource divergence.".to_owned(),
             }),
-            ..control.clone()
+            ..control
         };
         let report = LabBranchReport {
             branch_id: branch.branch_id.clone(),
@@ -1144,8 +1144,8 @@ mod tests {
         for (index, step) in LabGuideStep::ALL.into_iter().enumerate() {
             assert_eq!(step.index(), index);
             assert!(ids.insert(step.id()));
-            assert!(!step.title().is_empty());
-            assert!(!step.instruction().is_empty());
+            assert_ne!(step.title(), "");
+            assert_ne!(step.instruction(), "");
         }
     }
 
@@ -1510,7 +1510,7 @@ mod tests {
         let mut running_guide = guide.clone();
         running_guide.observe_snapshot(&running, None);
         assert!(!running_guide.record_command(&ControlCommand::Step, id, &running));
-        let mut tracked = guide.clone();
+        let mut tracked = guide;
         assert!(tracked.record_command(&ControlCommand::Step, id, &before));
         let mut wrong = AppliedCommand {
             tick: Tick(before.world.tick + 2),

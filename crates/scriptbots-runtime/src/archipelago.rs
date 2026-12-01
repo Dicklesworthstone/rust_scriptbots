@@ -3152,7 +3152,7 @@ mod tests {
                     assert!(report.migration.is_none());
                 } else {
                     let migration = report.migration.expect("scheduled migration");
-                    assert!(!migration.moves.is_empty());
+                    assert_ne!(migration.moves, [] as [AppliedMigration; 0]);
                     assert_eq!(migration.total_before(), migration.total_after());
                 }
                 assert_same_checkpoint_science(&original, &restored);
@@ -4694,7 +4694,7 @@ mod tests {
         assert_pending_migration_stays_private(&mut archipelago);
         let pending = archipelago.pending_migration.as_ref().unwrap();
         assert_eq!(pending.records, plan.records);
-        assert!(pending.moves.is_empty());
+        assert_eq!(pending.moves, [] as [AppliedMigration; 0]);
         let MigrationTransferPhase::Departing(envelope) = &pending.transfer.as_ref().unwrap().phase
         else {
             panic!("departure must remain queued behind the rejected-input audit");
@@ -4775,7 +4775,7 @@ mod tests {
         .expect("two independently stepped owners")
     }
 
-    fn reject_before_island_step(archipelago: &mut Archipelago) {
+    fn reject_before_island_step(archipelago: &Archipelago) {
         let rejected = archipelago.islands[1]
             .core
             .local_port()
@@ -4799,7 +4799,7 @@ mod tests {
             )));
             let mut archipelago = pressured_step_archipelago(interval, Some(Rc::clone(&state)));
             let mut uninterrupted = pressured_step_archipelago(interval, None);
-            reject_before_island_step(&mut archipelago);
+            reject_before_island_step(&archipelago);
             let expected_id = CommandId::from_client_sequence(ARCHIPELAGO_COMMAND_NAMESPACE, 1);
             for _ in 0..2 {
                 assert!(matches!(
@@ -4881,7 +4881,7 @@ mod tests {
         )));
         let mut archipelago = pressured_step_archipelago(1, Some(Rc::clone(&state)));
         let mut uninterrupted = pressured_step_archipelago(1, None);
-        reject_before_island_step(&mut archipelago);
+        reject_before_island_step(&archipelago);
         assert!(archipelago.step_to_barrier().is_err());
         state.borrow_mut().remaining_full = 0;
         let island = &mut archipelago.islands[1];
@@ -4940,7 +4940,7 @@ mod tests {
         pressure.close_on_retry = true;
         let state = Rc::new(RefCell::new(pressure));
         let mut archipelago = pressured_step_archipelago(1, Some(Rc::clone(&state)));
-        reject_before_island_step(&mut archipelago);
+        reject_before_island_step(&archipelago);
         assert!(matches!(
             archipelago.step_to_barrier(),
             Err(ArchipelagoError::JournalBlocked { .. })

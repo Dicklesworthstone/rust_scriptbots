@@ -7407,14 +7407,14 @@ pub(crate) mod fault_retry_fixture {
     use std::sync::Mutex;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Outcome {
+    pub enum Outcome {
         Durable,
         Failed,
         Closed,
     }
 
     #[derive(Default)]
-    pub(crate) struct State {
+    pub struct State {
         attempts: Vec<(u64, Arc<JournalBatch>)>,
         receipts: VecDeque<JournalReceipt>,
         polls: usize,
@@ -7511,7 +7511,7 @@ pub(crate) mod fault_retry_fixture {
         }
     }
 
-    pub(crate) fn host(
+    pub fn host(
         interval: u32,
         outcome: Outcome,
         now: Box<dyn Fn() -> u64>,
@@ -7568,7 +7568,7 @@ pub(crate) mod fault_retry_fixture {
         (core, state)
     }
 
-    pub(crate) fn assert_finished(
+    pub fn assert_finished(
         core: &HostCore,
         state: &State,
         interval: u32,
@@ -8358,12 +8358,9 @@ mod tests {
         let mut configured = options(true);
         configured.archived_command_capacity = 2;
         let mut owner = HostCore::new(HostSessionId::new(0xa6e7), world(0), configured).unwrap();
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         for (id, tendency) in [(1_u128, 0.25), (2, 0.5), (3, 0.75)] {
             settle_continuation_command(
@@ -8468,12 +8465,9 @@ mod tests {
                 .application(),
             ApplicationState::Failed(_)
         ));
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         let before_noop = owner.scientific_digest_v1().unwrap();
         settle_continuation_command(
@@ -9054,7 +9048,7 @@ mod tests {
                 "mutation {mutation} must fail its semantic contract after rehashing"
             );
         }
-        let mut nonfinite = checkpoint.clone();
+        let mut nonfinite = checkpoint;
         nonfinite.state.scientific_commands[0].command = ControlCommand::SpawnAgent {
             herbivore_tendency: f32::NAN,
         };
@@ -9157,10 +9151,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "interdependent checkpoint-continuation test"
-    )]
     fn full_host_checkpoint_continues_nonempty_owner_schedule_counters_and_exact_retries() {
         let declared = [
             scheduled(1, 1, serde_json::json!({"food_max": 0.61})),
@@ -10260,7 +10250,10 @@ mod tests {
             record.tick == Tick(1) && record.cause == scriptbots_core::DeathCause::MapIncompatible
         }));
         assert_eq!(boundary.summary.deaths, 0);
-        assert!(page.events[2].event.boundary.deaths.is_empty());
+        assert_eq!(
+            page.events[2].event.boundary.deaths,
+            [] as [scriptbots_core::DeathRecord; 0]
+        );
         assert_lifecycle_timestamp_refusals(&checkpoint, &page, false);
     }
 
@@ -15437,7 +15430,10 @@ mod tests {
                                     .iter()
                                     .any(|birth| birth.agent_uid == founder_uid)
                             );
-                            assert!(!persistence.replay_events.is_empty());
+                            assert_ne!(
+                                persistence.replay_events,
+                                [] as [scriptbots_core::ReplayEvent; 0]
+                            );
                         }
                         assert_eq!(
                             core.persistence.has_pending_batch(),

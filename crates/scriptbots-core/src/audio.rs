@@ -3275,7 +3275,10 @@ mod tests {
             ..sonifier.config.layer_gains
         });
         assert!(
-            (sonifier.active_voices[0].expect("quieter bell").gain - original.gain * 0.5).abs()
+            original
+                .gain
+                .mul_add(-0.5, sonifier.active_voices[0].expect("quieter bell").gain)
+                .abs()
                 < 1e-6
         );
         sonifier.set_layer_gains(LayerGains {

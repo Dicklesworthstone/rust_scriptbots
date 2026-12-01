@@ -3074,7 +3074,7 @@ mod tests {
         ));
         let before_admission = driver.host().core().admission_cursor();
         let before = driver.host().core().scientific_digest_v1().unwrap();
-        let mut waiting = port.clone();
+        let mut waiting = port;
         waiting.submit_deadline = Duration::from_millis(10);
         for (now, with_provenance) in [(102, false), (103, true)] {
             let result = if with_provenance {
@@ -3104,6 +3104,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One continuous capture and continuation verifies the same journal boundary."
+    )]
     fn full_host_capture_settles_running_journal_before_new_automatic_science() {
         let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
             rng_seed: Some(0x5eed_cafe),
@@ -3554,8 +3558,8 @@ mod tests {
             let (reply, receiver) = std::sync::mpsc::channel();
             // Exercise the exact race window: waiting has timed out, but its
             // receiver still exists while the real owner completes the capture.
-            let received = receiver.recv_timeout(Duration::ZERO);
-            assert!(matches!(received, Err(RecvTimeoutError::Timeout)));
+            let observed_timeout = receiver.recv_timeout(Duration::ZERO);
+            assert!(matches!(observed_timeout, Err(RecvTimeoutError::Timeout)));
             driver.process_ingress(IngressMessage::CaptureHostCheckpoint {
                 request: HostCaptureRequest {
                     reply,
@@ -3568,7 +3572,7 @@ mod tests {
             assert!(!*port.ingress_open.lock().unwrap());
             let checkpoint = ChannelHostPort::finalize_host_checkpoint_reply(
                 receiver,
-                received,
+                observed_timeout,
                 true,
                 &delivery_fence,
             )
@@ -3605,12 +3609,12 @@ mod tests {
                 );
             }
             let (reply, receiver) = std::sync::mpsc::channel();
-            let received = receiver.recv_timeout(Duration::ZERO);
-            assert!(matches!(received, Err(RecvTimeoutError::Timeout)));
+            let observed_timeout = receiver.recv_timeout(Duration::ZERO);
+            assert!(matches!(observed_timeout, Err(RecvTimeoutError::Timeout)));
             assert!(matches!(
                 ChannelHostPort::finalize_host_checkpoint_reply(
                     receiver,
-                    received,
+                    observed_timeout,
                     true,
                     &delivery_fence,
                 ),
@@ -4450,6 +4454,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The same driver and journal must survive the error and complete the pending work."
+    )]
     fn run_error_preserves_driver_and_pending_journal_work() {
         let journal_state = Rc::new(RefCell::new(DeferredJournalState {
             suppress_receipts: true,

@@ -4579,7 +4579,7 @@ impl LabWorkflows {
                 }
             }
             action @ LabAction::RetryFailedExperiment { .. } => {
-                self.retry_failed_experiment(action)
+                self.retry_failed_experiment(action);
             }
             LabAction::ReviewCheckpoint => {
                 if let Some(row) = self.selected_checkpoint_metadata() {
@@ -5291,7 +5291,7 @@ mod tests {
                         .join("exports/../escape")
                         .to_str()
                         .unwrap()
-                        .into()
+                        .into();
                 }
                 _ => unreachable!(),
             }
@@ -5314,7 +5314,10 @@ mod tests {
         assert!(!state.accept_artifact_page(Some("012"), artifact_page(12, 13)));
         state.artifact_cursor = None;
         assert!(state.accept_artifact_page(None, artifact_page(0, 0)));
-        assert!(state.artifacts.as_ref().unwrap().items.is_empty());
+        assert_eq!(
+            state.artifacts.as_ref().unwrap().items,
+            [] as [LabArtifact; 0]
+        );
     }
 
     #[test]
@@ -5667,6 +5670,7 @@ mod tests {
         let calls = requests.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert!(matches!(calls[1], LabWorkflowRequest::GetExperiment { .. }));
+        drop(calls);
     }
 
     #[test]
@@ -6564,7 +6568,7 @@ mod tests {
                         .first_divergence
                         .as_mut()
                         .unwrap()
-                        .command_applied_tick = due - 1
+                        .command_applied_tick = due - 1;
                 }
                 4 => {
                     treatment.minimum_population = 0;
@@ -8328,12 +8332,12 @@ mod tests {
         let (mut state, _, _) = replay_protocol_fixture();
         let exact = state.replay_seek_action().unwrap();
         for mismatch in 0..7 {
-            let mut stale = exact.clone();
+            let mut conflicting_intent = exact.clone();
             let LabAction::SeekReplay {
                 session_id,
                 checkpoint,
                 target_tick,
-            } = &mut stale
+            } = &mut conflicting_intent
             else {
                 unreachable!();
             };
@@ -8347,10 +8351,10 @@ mod tests {
                 6 => checkpoint.world_digest = "c".repeat(16),
                 _ => unreachable!(),
             }
-            state.dispatch(stale);
+            state.dispatch(conflicting_intent);
             assert!(
                 !state.is_busy(),
-                "stale field {mismatch} must not reach the provider"
+                "changed field {mismatch} must not reach the provider"
             );
         }
         let original = state.checkpoints.as_ref().unwrap().items[0].clone();
@@ -8375,6 +8379,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The accepted review and its negative controls share one captured endpoint."
+    )]
     fn replay_responses_require_exact_source_and_captured_endpoint_evidence() {
         let (mut state, request, review) = replay_protocol_fixture();
         let response = || LabReplayReview {
@@ -8594,6 +8602,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One request spans the target edits and completion of the same worker."
+    )]
     fn replay_capabilities_survive_initial_target_edits_without_retrying_or_seeking() {
         let (mut state, _, review) = replay_protocol_fixture();
         let (started, observed_start) = std::sync::mpsc::channel();

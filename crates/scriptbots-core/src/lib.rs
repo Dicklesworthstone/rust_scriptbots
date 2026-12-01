@@ -40319,7 +40319,8 @@ mod tests {
         for slot in 0..2 {
             insert_cohort_archive_entry(&mut world, genome.clone(), slot);
         }
-        world.step_outcome().expect("advance past bootstrap");
+        let completion = world.step_outcome().expect("advance past bootstrap");
+        assert!(completion.fault.is_none());
         world
             .try_inject_agent(AgentData::default())
             .expect("existing arrival and visual event");
@@ -40456,9 +40457,10 @@ mod tests {
                 // This is a preflight refusal, so the same queued request can succeed
                 // after the external factory recovers, without leaked IDs or bodies.
                 remaining.store(usize::MAX, AtomicUsizeOrdering::Relaxed);
-                world.step_outcome().expect("retry after factory recovery");
+                let completion = world.step_outcome().expect("retry after factory recovery");
+                assert!(completion.fault.is_none());
                 assert_eq!(world.agent_count(), existing.len() + 3);
-                assert!(world.pending_interventions.is_empty());
+                assert_eq!(world.pending_interventions, [] as [Intervention; 0]);
                 for id in world
                     .agents
                     .iter_handles()
@@ -40836,8 +40838,10 @@ mod tests {
         let healths = actual.agents.columns().health();
         assert_eq!(healths[1], AgentData::default().health - 0.25);
         assert_eq!(healths[3], AgentData::default().health);
-        actual.step_outcome().expect("prepared continuation");
-        reference.step_outcome().expect("reference continuation");
+        let prepared_step = actual.step_outcome().expect("prepared continuation");
+        let reference_step = reference.step_outcome().expect("reference continuation");
+        assert!(prepared_step.fault.is_none());
+        assert!(reference_step.fault.is_none());
         assert_eq!(
             cohort_intervention_state(&actual),
             cohort_intervention_state(&reference)
@@ -41759,7 +41763,7 @@ mod tests {
                 assert_ne!(world.food.cells(), food_before.as_slice());
                 assert!(world.history.is_empty());
                 assert_eq!(world.replay_events, replay_before);
-                assert!(world.latest_realized_hearing_observations().is_empty());
+                assert_eq!(world.latest_realized_hearing_observations(), []);
                 assert!(!session.has_pending_batch());
                 assert_eq!(session.last_admitted_tick(), None);
                 assert!(logs.lock().unwrap().is_empty());
@@ -42515,7 +42519,7 @@ mod tests {
         assert!(world.remove_agent(founder).is_some());
         assert!(world.remove_agent(arrival).is_some());
         world.step().expect("empty observed tick");
-        assert!(world.latest_realized_hearing_observations().is_empty());
+        assert_eq!(world.latest_realized_hearing_observations(), []);
         assert!(world.work_sound_emitters.iter().any(|value| *value > 0.0));
         assert_eq!(
             world.communication_emitted_history.back().copied(),
@@ -42835,7 +42839,7 @@ mod tests {
             let domains = world.random_streams_checkpoint();
             let tick = world.tick();
             let expected_seed =
-                requested_seed.unwrap_or(world.rng.root_seed() ^ 0x5C8A_3B1E_C044_5EED);
+                requested_seed.unwrap_or_else(|| world.rng.root_seed() ^ 0x5C8A_3B1E_C044_5EED);
             let expected = SmallRngStream::seed_from_u64(expected_seed).checkpoint();
             assert_ne!(
                 before, expected,
@@ -50173,9 +50177,10 @@ mod tests {
             session.acknowledge_committed(&mut world, &batch, &authority),
             Err(PersistenceSessionError::MissingPendingBatch { tick: Tick(1) })
         );
-        session
+        let completion = session
             .step_outcome(&mut world)
             .expect("next science boundary");
+        assert!(completion.fault.is_none());
         assert_eq!(world.tick(), Tick(2));
     }
 

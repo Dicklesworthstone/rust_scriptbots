@@ -4110,7 +4110,10 @@ mod tests {
                 handles: &[AgentId],
             ) -> Result<Vec<crate::sense_fixed::SenseAccum>, crate::SenseProviderError>
             {
-                Ok(handles.iter().map(|_| Default::default()).collect())
+                Ok(handles
+                    .iter()
+                    .map(|_| crate::sense_fixed::SenseAccum::default())
+                    .collect())
             }
         }
 
