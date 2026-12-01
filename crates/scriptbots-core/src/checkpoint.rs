@@ -2846,10 +2846,16 @@ fn validate_agent_checkpoint(state: &WorldCheckpointStateV1) -> Result<(), World
                         "genome provenance cannot originate after the checkpoint tick",
                     );
                 }
-                if genome.provenance().parents != saved.runtime.lineage {
+                // Whole-agent inheritance can include an incompatible body partner.
+                // Only the compatible brain-material contributors are in the envelope.
+                let [brain_primary, brain_secondary] = genome.provenance().parents;
+                let [body_primary, body_secondary] = saved.runtime.lineage;
+                if brain_primary != body_primary
+                    || brain_secondary.is_some_and(|uid| Some(uid) != body_secondary)
+                {
                     return contract_error(
                         format!("{path}.brain.genome.provenance.parents"),
-                        "genome provenance parents must match runtime lineage",
+                        "each brain-material parent must match its runtime lineage slot",
                     );
                 }
                 validate_lineage(

@@ -48445,6 +48445,78 @@ mod tests {
             [Some(primary_hash), None]
         );
         assert_eq!(genome.provenance().derivation, BrainGenomeDerivation::Clone);
+
+        let bytes = world.checkpoint_v1().unwrap().encode().unwrap();
+        let checkpoint = WorldCheckpointV1::decode(&bytes).unwrap();
+        let mut registry = BrainRegistry::new();
+        assert_eq!(
+            registry
+                .register_family(
+                    "body-primary",
+                    Box::new(FixtureBrainFamily::with_policy(
+                        "body-primary",
+                        OffspringStatePolicy::Reset,
+                    )),
+                )
+                .unwrap(),
+            primary_key
+        );
+        assert_eq!(
+            registry
+                .register_family("body-other", Box::new(FixtureBrainFamily::new("body-other")))
+                .unwrap(),
+            other_key
+        );
+        let mut restored = WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
+        assert_eq!(restored.checkpoint_v1().unwrap().encode().unwrap(), bytes);
+        for owner in [&mut world, &mut restored] {
+            assert!(owner.step_outcome().unwrap().fault.is_none());
+        }
+        assert_eq!(
+            restored.checkpoint_v1().unwrap().encode().unwrap(),
+            world.checkpoint_v1().unwrap().encode().unwrap(),
+        );
+
+        let restored_child = agent_id_for_uid(&restored, record.agent_uid);
+        let other_hash = world.agent_brain_genome(other).unwrap().material_hash();
+        let child_provenance = restored
+            .agent_brain_genome(restored_child)
+            .unwrap()
+            .provenance()
+            .clone();
+        for (lineage, provenance) in [
+            (
+                [Some(primary_uid), Some(other_uid)],
+                BrainProvenance {
+                    parents: [Some(other_uid), None],
+                    ..child_provenance.clone()
+                },
+            ),
+            (
+                [Some(primary_uid), None],
+                BrainProvenance {
+                    parents: [Some(primary_uid), Some(other_uid)],
+                    parent_genome_hashes: [Some(primary_hash), Some(other_hash)],
+                    derivation: BrainGenomeDerivation::Crossover,
+                    ..child_provenance
+                },
+            ),
+        ] {
+            let runtime = restored.agent_runtime_mut(restored_child).unwrap();
+            runtime.lineage = lineage;
+            let BrainBinding::Protocol { genome, .. } = &mut runtime.brain else {
+                panic!("the restored child must retain its protocol brain");
+            };
+            genome.provenance = provenance;
+            assert!(
+                matches!(
+                    restored.checkpoint_v1(),
+                    Err(WorldCheckpointError::Contract { path, .. })
+                        if path.ends_with(".brain.genome.provenance.parents")
+                ),
+                "a recorded parent in the wrong runtime lineage slot must fail capture"
+            );
+        }
     }
 
     #[test]
