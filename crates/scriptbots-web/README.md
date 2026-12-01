@@ -45,6 +45,9 @@ The crate exposes the following wasm-bindgen surface:
     and records an entropy seed before creating the world.
   - `world_width` / `world_height`: override the world dimensions (pixels).
   - `config`: optional full `ScriptBotsConfig` override (rarely needed; defaults are usually sufficient).
+  - `preserve_population_config`: keep the supplied scenario's scheduled population
+    replenishment. By default the browser starts with a fixed founder cohort and
+    disables automatic population injection.
   - `snapshot_format`: `"json"` (default) or `"binary"` (Postcard-encoded `Uint8Array`).
   - `default_brain`: `"mlp"`, `"dwraon"`, or `"assembly"` to bind agents to a
     versioned, heritable brain family during seeding. Omitting the brain choices

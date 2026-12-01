@@ -1296,6 +1296,8 @@ struct InitOptions {
     default_brain: Option<BrainPreset>,
     #[serde(default)]
     mixed_brains: bool,
+    /// Opt in to the supplied scenario's scheduled population replenishment.
+    preserve_population_config: bool,
 }
 
 impl Default for InitOptions {
@@ -1310,6 +1312,7 @@ impl Default for InitOptions {
             seed_strategy: None,
             default_brain: None,
             mixed_brains: false,
+            preserve_population_config: false,
         }
     }
 }
@@ -1323,8 +1326,10 @@ impl InitOptions {
         if let Some(height) = self.world_height {
             config.world_height = height;
         }
-        config.population_minimum = 0;
-        config.population_spawn_interval = 0;
+        if !self.preserve_population_config {
+            config.population_minimum = 0;
+            config.population_spawn_interval = 0;
+        }
 
         // Omitting both choices starts an evolvable, checkpointable world.
         // Explicit legacy `wander` and unbound `none` strategies retain their
@@ -1342,6 +1347,7 @@ impl InitOptions {
             default_brain,
         );
         spec.mixed_brains = self.mixed_brains;
+        spec.preserve_population_config = self.preserve_population_config;
         spec
     }
 }
