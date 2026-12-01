@@ -905,12 +905,8 @@ type AnalysisViewport<'w, 's> = (
     Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     Option<Res<'w, UiScale>>,
 );
-type AnalysisColumnsQuery<'w, 's> = Query<
-    'w,
-    's,
-    (&'static Children, &'static mut Node),
-    (With<AnalysisColumns>, Without<Page>),
->;
+type AnalysisColumnsQuery<'w, 's> =
+    Query<'w, 's, (&'static Children, &'static mut Node), (With<AnalysisColumns>, Without<Page>)>;
 
 fn layout_pages(
     state: Res<PanelState>,
