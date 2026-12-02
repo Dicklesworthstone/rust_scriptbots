@@ -12,7 +12,9 @@
 </head>
 <body class="simulator">
   <a class="skip" href="#field">Skip to the simulation</a>
-  <main class="field" id="field" aria-labelledby="field-title" tabindex="-1" data-panel="world">
+  <main class="play-document">
+  <!-- begin live workbench -->
+  <section class="field" id="field" aria-labelledby="field-title" tabindex="-1" data-panel="world">
     <div class="viewport" id="viewport">
       <canvas id="scene" tabindex="0" aria-label="Meadow 3D view. Drag to orbit, right drag to pan, scroll to zoom, or use arrow keys and plus or minus."></canvas>
       <div class="scene-message" id="scene-message">
@@ -41,10 +43,13 @@
                 </div>
         <button id="follow-oldest" type="button" disabled>Follow oldest creature</button>
       </aside>
-      <aside class="specimen floating" id="specimen" aria-labelledby="creature-title" hidden>
+      <aside class="specimen floating" id="specimen" aria-labelledby="creature-title" data-expanded="false" hidden>
         <div class="specimen-header">
           <h3 id="creature-title">Creature</h3>
-          <button id="clear" type="button" aria-label="Clear creature selection">Clear</button>
+          <div class="specimen-buttons">
+            <button id="specimen-expand" type="button" aria-expanded="false" aria-controls="specimen-details">Details</button>
+            <button id="clear" type="button" aria-label="Clear creature selection">Clear</button>
+          </div>
         </div>
         <p class="specimen-place"><span id="diet"></span> · Position <span id="position"></span> · <span id="velocity"></span>/tick</p>
         <div class="vital-grid">
@@ -53,6 +58,7 @@
           <div><span>Age cycles</span><output id="age">—</output></div>
           <div><span>Gen</span><output id="generation">—</output></div>
         </div>
+        <div id="specimen-details">
         <p id="specimen-sample" class="instrument-caption">Reading owner sample…</p>
         <dl class="sample-stats"><div><dt>Food balance</dt><dd id="food-balance">—</dd></div><div><dt>Repro progress</dt><dd id="reproduction">—</dd></div><div><dt>Known parents</dt><dd id="known-parents">—</dd></div></dl>
         <div class="specimen-action">
@@ -76,6 +82,7 @@
           <summary>Inherited traits</summary>
           <dl id="inherited-traits" class="ruled-data"></dl>
         </details>
+        </div>
       </aside>
     </div>
     <div id="observatory-panel" class="work-panel" role="tabpanel" aria-labelledby="observatory-tab" hidden>
@@ -259,8 +266,9 @@
             <button type="button" id="step" disabled>Step</button>
             <label class="speed"><span class="sr-only">Simulation speed</span><select id="speed" disabled><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
             <button id="reset" type="button" title="Restart the current scenario" disabled>Reset</button>
+            <button id="camera-menu" type="button" aria-expanded="false" aria-controls="camera-controls" disabled>Camera</button>
           </div>
-      <div class="view-tools" aria-label="Camera controls">
+      <div class="view-tools" id="camera-controls" aria-label="Camera controls">
                 <button id="overhead" type="button" aria-pressed="false" disabled>Overhead</button>
                 <button id="iso" type="button" aria-pressed="false" disabled>Isometric</button>
                 <button id="perspective" type="button" aria-pressed="true" disabled>Low</button>
@@ -273,9 +281,11 @@
           <button type="button" id="observatory-tab" role="tab" aria-selected="false" aria-controls="observatory-panel" data-view="observatory" tabindex="-1" disabled>Observatory</button>
           <button type="button" id="lab-tab" role="tab" aria-selected="false" aria-controls="lab-panel" data-view="lab" tabindex="-1" disabled>Lab</button>
         </div>
-        <a href="../" class="site-back" aria-label="ScriptBots field guide">Field guide ↗</a>
+        <a href="/#guide" class="site-back" aria-label="ScriptBots field guide">Field guide ↗</a>
       </div>
     </footer>
+  </section>
+  <!-- end live workbench -->
   </main>
   <script type="module" src="../app.mjs"></script>
 </body>

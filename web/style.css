@@ -36,14 +36,17 @@ button[aria-pressed="true"], button[aria-selected="true"] { background: #294e56;
 .skip { position: fixed; inset: 10px auto auto 10px; z-index: 9; padding: 12px; background: var(--panel); transform: translateY(-160%); }
 .skip:focus { transform: none; }
 .simulator { height: 100dvh; overflow: hidden; font-size: 14px; }
+.play-document { height: 100%; }
 .field {
   --gutter: clamp(9px, 1vw, 18px);
   --dock-reserved: 105px;
   --bottom: calc(var(--gutter) + env(safe-area-inset-bottom, 0px));
   position: relative; isolation: isolate; width: 100%; height: 100%; overflow: hidden;
   background: #354a49;
+  font-size: 14px;
 }
 .viewport { position: absolute; inset: 0; background: radial-gradient(ellipse at 62% 20%, #69847c, #324849 68%); }
+.field:not([data-renderer]) .viewport { background: #354a49 url("./media/field.webp") center / cover; }
 #world-panel { position: absolute; inset: 0; pointer-events: none; }
 #world-panel .floating { pointer-events: auto; }
 #scene { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
@@ -77,6 +80,8 @@ button[aria-pressed="true"], button[aria-selected="true"] { background: #294e56;
 .diet-census dl { display: flex; justify-content: space-between; gap: 3px; margin: 5px 0 0; font-size: .68rem; color: var(--muted); }
 .diet-census dd { margin: 2px 0 0; color: var(--ink); }
 .specimen-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.specimen-buttons { display: flex; gap: 5px; align-items: center; }
+#specimen-expand, #camera-menu { display: none; }
 .specimen-header h3 { border-left: 4px solid #519da9; border-radius: 3px; padding-left: 9px; }
 .specimen-place { margin-bottom: 8px; font-size: .83rem; }
 .vital-grid, .sample-stats { display: grid; gap: 5px; }
@@ -259,17 +264,20 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
   .cohort-histogram { height: 160px; }
 }
 @media (max-width: 620px) {
-  .simulator { font-size: 13px; }
+  .simulator, .field { font-size: 13px; }
   .dock { gap: 5px 6px; padding: 8px; }
   .dock-world { column-gap: 6px; row-gap: 3px; }
   .dock-title h1 { font-size: .98rem; }
   .dock-scene { display: none; }
   .telemetry { gap: 7px; }
   .state, .telemetry { font-size: .66rem; }
-  .dock button, .dock select { min-height: 34px; padding-inline: 6px; font-size: .72rem; }
+  .dock button, .dock select { min-height: 41px; padding-inline: 7px; font-size: .77rem; }
   .dock .run { min-width: 58px; }
   .playback, .view-tools, .dock-end { gap: 4px; }
   .view-tools, .dock-end { flex-basis: 100%; }
+  #camera-menu { display: inline-block; margin-left: auto; }
+  .playback { width: 100%; }
+  .field:not([data-camera-open="true"]) .view-tools { display: none; }
   .view-tools {
     display: grid;
     grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, .7fr) minmax(0, .9fr) minmax(0, 1fr);
@@ -278,15 +286,23 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
   .desktop-camera-label { display: none; }
   .dock-end { justify-content: space-between; }
   .site-back { font-size: .69rem; }
-  .specimen-placeholder { width: min(250px, 70vw); }
-  .specimen-placeholder .diet-census { display: none; }
+  .specimen-placeholder { width: auto; display: flex; align-items: center; gap: 9px; padding: 5px 6px 5px 10px; }
+  .specimen-placeholder :is(h3, .touch-help, .population-pulse, .diet-census) { display: none; }
+  .specimen-placeholder p, .specimen-placeholder button { margin: 0; }
+  .specimen-placeholder button { min-height: 34px; font-size: .72rem; padding-inline: 7px; }
   .specimen {
     inset: auto var(--gutter) calc(var(--bottom) + var(--dock-reserved) + var(--gutter));
-    width: auto; max-height: 36dvh; padding: 10px;
+    width: auto; max-height: 54svh; padding: 9px 10px;
   }
+  .specimen-header h3 { font-size: 1.13rem; }
+  .specimen-header button { min-height: 39px; padding-inline: 9px; font-size: .77rem; }
+  .specimen-place { margin-block: 2px 6px; font-size: .76rem; }
+  .vital-grid > div { min-height: 0; padding: 5px 6px; }
+  .vital-grid output { font-size: 1.02rem; }
+  #specimen-expand { display: inline-block; }
+  .specimen[data-expanded="false"] #specimen-details { display: none; }
   #sensors, .signal-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .desktop-help { display: none; }
-  .touch-help { display: block; }
   .work-heading, .observatory-controls { gap: 6px; }
   .work-heading { margin-bottom: 9px; }
   .observatory-controls button { padding-inline: 6px; min-height: 34px; font-size: .7rem; }

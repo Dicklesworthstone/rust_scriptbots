@@ -15,7 +15,7 @@ const run = byId("run");
 const speed = byId("speed");
 const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
-const controls = [run, byId("step"), speed, byId("reset"), ...viewButtons.map(byId)];
+const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
@@ -196,10 +196,19 @@ function fillMeter(id, value) {
   byId(`${id}-value`).textContent = value.toFixed(2);
 }
 
+function expandSpecimen(expanded) {
+  specimen.dataset.expanded = String(expanded);
+  const button = byId("specimen-expand");
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "Less" : "Details";
+}
+
 function select(uid) {
   cameraControls.stopFollowing();
   const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
-  selection = agent?.uid ?? null;
+  const nextSelection = agent?.uid ?? null;
+  if (nextSelection !== selection) expandSpecimen(false);
+  selection = nextSelection;
   following = Boolean(agent);
   showCreature(agent);
   desk.select(selection);
@@ -407,6 +416,13 @@ function bindControls() {
   });
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
+  byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
+  const cameraMenu = byId("camera-menu");
+  function setCameraMenu(open) {
+    field.dataset.cameraOpen = String(open);
+    cameraMenu.setAttribute("aria-expanded", String(open));
+  }
+  cameraMenu.addEventListener("click", () => setCameraMenu(field.dataset.cameraOpen !== "true"));
   byId("follow-oldest").addEventListener("click", () => {
     const oldest = latest.snapshot.agents.reduce((best, agent) =>
       !best || agent.age > best.age ? agent : best, null);
@@ -429,6 +445,10 @@ function bindControls() {
       clearPreset();
       if (view !== "frame") byId(view).setAttribute("aria-pressed", "true");
       cameraControls.preset(view);
+      if (getComputedStyle(cameraMenu).display !== "none") {
+        setCameraMenu(false);
+        cameraMenu.focus({ preventScroll: true });
+      }
       viewRevision++;
       dirty = true;
     });

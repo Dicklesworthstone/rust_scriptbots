@@ -65,6 +65,8 @@ function observe(probe) {
 
 async function showView(name) {
   const before = (await observe()).submittedViewRevision;
+  const cameraMenu = page.locator("#camera-menu");
+  if (await cameraMenu.isVisible() && await cameraMenu.getAttribute("aria-expanded") === "false") await cameraMenu.click();
   await page.getByRole("button", { name, exact: true }).click();
   await waitRead(async ({ entry, revision }) => {
     const { observeMeadow } = await import(entry);
@@ -124,29 +126,7 @@ try {
   context.on("request", (request) => requests.add(request.url()));
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
-  await page.locator("#plate-image").evaluate((image) => image.decode());
-  await save("scriptbots-site-desktop.png");
-  await page.getByRole("button", { name: "Creatures", exact: true }).click();
-  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/creatures.webp"));
-  await page.locator("#plate-image").evaluate((image) => image.decode());
-  assert.equal(await page.getByRole("button", { name: "Creatures", exact: true }).getAttribute("aria-pressed"), "true");
-  await page.getByRole("button", { name: "The field", exact: true }).click();
-  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/field.webp"));
-  await page.locator("#plate-image").evaluate((image) => image.decode());
-  await page.setViewportSize({ width: 390, height: 844 });
-  const layout = await page.evaluate(() => ({
-    width: document.documentElement.scrollWidth,
-    hero: document.querySelector(".plate").getBoundingClientRect().top,
-    title: document.querySelector("h1").getBoundingClientRect().top,
-  }));
-  assert.equal(layout.width, 390, "The homepage overflows on a phone");
-  assert(layout.hero < layout.title, "The specimen needs to be first on a phone");
-  assert(![...requests].some((request) => request.endsWith(".wasm")), "The field guide started the simulation");
-  await save("scriptbots-site-mobile.png");
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.getByRole("link", { name: "Open the live world" }).click();
-  await page.waitForURL(new URL("play/", url).href);
-  entry = await page.locator("script[type=module][src]").getAttribute("src");
+  entry = await page.locator('script[type=module][src$="/app.mjs"]').getAttribute("src");
   assert.match(entry, /^\/releases\/[a-f0-9]{40}\/app\.mjs$/);
   await waitRead(() => {
     const field = document.getElementById("field");
@@ -154,6 +134,27 @@ try {
     if (status.dataset.tone === "error") throw Error(document.getElementById("scene-detail").textContent);
     return field.dataset.renderer && BigInt(field.dataset.tick) >= 12n;
   });
+  assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
+  await save("scriptbots-site-desktop.png");
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  await page.getByRole("button", { name: "Creatures", exact: true }).click();
+  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/creatures.webp"));
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  assert.equal(await page.getByRole("button", { name: "Creatures", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "The field", exact: true }).click();
+  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/field.webp"));
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  await page.setViewportSize({ width: 440, height: 763 });
+  const layout = await page.evaluate(() => ({
+    width: document.documentElement.scrollWidth,
+    hero: document.querySelector(".plate").getBoundingClientRect().top,
+    title: document.querySelector("#hero-title").getBoundingClientRect().top,
+  }));
+  assert.equal(layout.width, 440, "The homepage overflows on a phone");
+  assert(layout.hero < layout.title, "The specimen needs to be first on a phone");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await save("scriptbots-site-mobile.png");
+  await page.setViewportSize({ width: 1440, height: 1000 });
   const initial = await observe();
   assert.equal(initial.route, "general-webgpu");
   assert.equal(initial.projection, "perspective");
@@ -162,7 +163,8 @@ try {
   assert.equal(initial.surface, "desktop", "Meadow did not select the native terrain matching its actual tiles");
   assert.deepEqual(initial.grid, [480, 240], "Meadow height geometry differs from the desktop mesh");
   const canvasArea = await page.locator("#scene").boundingBox();
-  assert.deepEqual([canvasArea.width, canvasArea.height], [1440, 1000], "The field must occupy the browser viewport");
+  assert.equal(canvasArea.width, 1440, "The homepage field must occupy the browser width");
+  assert(canvasArea.height >= 900 && canvasArea.y + canvasArea.height <= 1001, "The homepage field and dock must fit above the guide");
   assert(Number(await page.locator("#population").innerText()) >= 10);
   await save("meadow-live.png");
   console.log(`Live scene: ${browser.version()}, ${initial.route}, tick ${initial.tick}, ${initial.nativeDrawCalls} native draw calls`);
@@ -412,7 +414,8 @@ try {
   await waitRead(() => document.getElementById("field").dataset.tick === "0");
   assert.equal(await page.locator("#specimen").isVisible(), false);
   const wideMap = await showView("Overhead");
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 440, height: 763 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   await waitRead(async ({ entry, range }) => {
     const { observeMeadow } = await import(entry);
     const state = observeMeadow();
@@ -421,12 +424,17 @@ try {
   const touch = await context.newCDPSession(page);
   await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
   await showView("Low");
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 440, "Narrow page horizontally overflows");
   await save("meadow-narrow.png");
   const narrowRect = await page.locator("#scene").boundingBox();
   await followVisibleCreature(narrowRect);
   const narrowPanel = await page.locator("#specimen").boundingBox();
-  assert(narrowPanel && narrowPanel.y > narrowRect.height * .40, "The mobile sheet leaves too little field visible");
+  assert(narrowPanel && narrowPanel.height <= 145, "The compact specimen card obscures too much of the mobile field");
+  assert.equal(await page.locator("#specimen-details").isVisible(), false);
+  await page.locator("#specimen-expand").click();
+  assert.equal(await page.locator("#specimen-details").isVisible(), true);
+  await save("meadow-mobile-inspector.png", "#field");
+  await page.locator("#specimen-expand").click();
   const midX = narrowRect.x + narrowRect.width / 2;
   const midY = narrowRect.y + narrowRect.height * .31;
   const touchPoints = (radius) => [
@@ -452,7 +460,8 @@ try {
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
   await page.setViewportSize({ width: 320, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "Narrow Observatory horizontally overflows");
-  const mobileDock = await page.locator(".dock button, .dock select").evaluateAll((buttons) => {
+  await page.locator("#camera-menu").click();
+  const mobileDock = await page.locator(".dock button:visible, .dock select:visible").evaluateAll((buttons) => {
     const dock = document.querySelector(".dock").getBoundingClientRect();
     return {
       clipped: buttons.filter((button) => {

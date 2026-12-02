@@ -1,7 +1,8 @@
 # ScriptBots on the web
 
-[Open the live world](https://scriptbots.org/play/) in a WebGPU-capable browser.
-The [field guide](https://scriptbots.org/) opens without downloading the simulation.
+[Open ScriptBots](https://scriptbots.org/) in a WebGPU-capable browser. The
+live world opens on the homepage and the field guide is below it.
+The [standalone workbench](https://scriptbots.org/play/) fills the viewport.
 Run, Pause, Step, speed and Reset are available in all three views.
 
 - **World.** Drag to orbit about the grabbed point, right-drag to pan, and

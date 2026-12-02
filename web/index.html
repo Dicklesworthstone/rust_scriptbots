@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#070e0b">
   <meta name="description" content="Run an evolving world in your browser. Follow creatures with heritable brains, trace population changes, and compare ecological experiments.">
   <meta property="og:title" content="ScriptBots · An artificial life field lab">
@@ -10,29 +10,31 @@
   <meta property="og:type" content="website">
   <link rel="canonical" href="https://scriptbots.org/">
   <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./site.css">
   <title>ScriptBots · An artificial life field lab</title>
 </head>
 <body>
-  <a class="skip" href="#world">Skip to the field guide</a>
+  <a class="skip" href="#field">Skip to the live world</a>
   <header class="mast wrap">
     <a class="wordmark" href="./" aria-label="ScriptBots home"><span class="emblem" aria-hidden="true"></span>ScriptBots</a>
     <nav aria-label="Site">
-      <a href="#world">The world</a>
+      <a href="#field">The world</a>
       <a href="#guide">Field guide</a>
       <a href="#desktop">Desktop</a>
       <a class="repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub ↗</a>
     </nav>
   </header>
   <main>
+    <div class="home-live"><!-- live workbench --></div>
     <div class="hero-wrap">
-      <section class="hero wrap" id="world" aria-labelledby="hero-title">
+      <section class="hero wrap" aria-labelledby="hero-title">
         <div class="hero-copy">
           <p class="eyebrow">Artificial life field lab</p>
           <h1 id="hero-title">Run an <strong>evolving world.</strong></h1>
           <p class="lede">Each creature has a brain it can pass on. Watch how it feeds and moves, then see which traits spread when you change the conditions.</p>
           <div class="actions">
-            <a class="action primary" id="launch-world" href="./play/">Open the live world <span aria-hidden="true">↗</span></a>
+            <a class="action primary" href="#field">Back to the live world <span aria-hidden="true">↑</span></a>
             <a class="action" href="#guide">Explore the field guide</a>
           </div>
           <p class="platform-note">Runs on your device in a WebGPU browser. Keep playing offline after the world opens.</p>
@@ -46,7 +48,7 @@
           <div class="plate">
             <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" fetchpriority="high">
             <div class="plate-top"><span class="frame-index">Simulation capture</span><span id="plate-view" class="plate-view">The field</span></div>
-            <div class="plate-bottom"><span class="frame-index">ScriptBots</span><a href="./play/">Enter the world ↗</a></div>
+            <div class="plate-bottom"><span class="frame-index">ScriptBots</span><a href="#field">Back to the world ↑</a></div>
           </div>
           <figcaption id="plate-note" aria-live="polite">The field, with shallow pools and grass over the same terrain the creatures navigate.</figcaption>
         </figure>
@@ -69,7 +71,7 @@
               <li><h3>Compare living cohorts</h3><p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world and follow a creature from a histogram bin.</p></li>
               <li><h3>Change one condition</h3><p>In Lab, try a food bloom or a drought against a copy of the same world. Inspect both trajectories and bring the live world back from a checkpoint.</p></li>
             </ol>
-            <a class="chapter-link" href="./play/">Try it in the live world ↗</a>
+            <a class="chapter-link" href="#field">Try it in the live world ↑</a>
           </div>
         </div>
       </section>
@@ -93,5 +95,6 @@
     <a href="./licenses/">Licenses and credits</a>
   </footer>
   <script type="module" src="./site.mjs"></script>
+  <script type="module" src="./app.mjs"></script>
 </body>
 </html>

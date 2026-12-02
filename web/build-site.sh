@@ -79,7 +79,8 @@ release = out / prefix.strip("/")
 # Keep every dependency in the same release namespace. During a rollout a
 # cached document must never resolve to another build's Wasm or worker.
 for page, links in {
-    "index.html": {"./site.css": "site.css", "./site.mjs": "site.mjs"},
+    "index.html": {"./site.css": "site.css", "./site.mjs": "site.mjs",
+                   "./style.css": "style.css", "./app.mjs": "app.mjs"},
     "play/index.html": {"../style.css": "style.css", "../app.mjs": "app.mjs"},
     "404.html": {"/style.css": "style.css"},
     "licenses/index.html": {"../style.css": "style.css"},
@@ -92,6 +93,9 @@ for page, links in {
         html = html.replace(source, f'"{prefix}{new}"')
     if page == "index.html":
         html = html.replace('"./media/', f'"{prefix}media/')
+        play = pathlib.Path("web/play/index.html").read_text()
+        workbench = play.split("<!-- begin live workbench -->", 1)[1].split("<!-- end live workbench -->", 1)[0]
+        html = html.replace("<!-- live workbench -->", workbench)
     (out / page).write_text(html)
 scenarios = {}
 fields = {}
