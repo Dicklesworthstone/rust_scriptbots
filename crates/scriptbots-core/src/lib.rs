@@ -28438,13 +28438,13 @@ impl WorldState {
             height,
             &mut population_rng,
         )?;
-        match self.position_for_arrival(child_data.position, "population.crossover.position") {
-            Ok(position) => child_data.position = position,
-            Err(_) => {
-                self.agent_rng_counters.insert(parent_id, counters_before);
-                return Ok(None);
-            }
-        }
+        let Ok(position) =
+            self.position_for_arrival(child_data.position, "population.crossover.position")
+        else {
+            self.agent_rng_counters.insert(parent_id, counters_before);
+            return Ok(None);
+        };
+        child_data.position = position;
         let mut child_runtime = self.build_child_runtime(
             &parent_runtime,
             partner_runtime.as_ref(),
@@ -28817,16 +28817,13 @@ impl WorldState {
         desired: Position,
         path: &str,
     ) -> Result<Position, ScientificStateError> {
-        match self.contact_space() {
-            None => Ok(desired),
-            Some(space) => {
-                space
-                    .place(desired)
-                    .ok_or_else(|| ScientificStateError::CreatureContactBlocked {
-                        path: path.to_owned(),
-                    })
-            }
-        }
+        self.contact_space().map_or(Ok(desired), |space| {
+            space.place(desired).ok_or_else(|| {
+                ScientificStateError::CreatureContactBlocked {
+                    path: path.to_owned(),
+                }
+            })
+        })
     }
 
     fn insert_agent(

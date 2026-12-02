@@ -137,6 +137,7 @@ body.home {
 /* ---------- Hero: copy and the live instrument ---------- */
 .hero {
   position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: minmax(0, 27rem) minmax(0, 1fr);
   align-items: center;
@@ -148,6 +149,7 @@ body.home {
 .hero::before {
   content: "";
   position: absolute;
+  z-index: -1;
   inset: 0 calc(50% - 50vw) auto;
   height: 46rem;
   pointer-events: none;

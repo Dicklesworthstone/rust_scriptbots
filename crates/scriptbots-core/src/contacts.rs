@@ -30,7 +30,7 @@ struct Hit {
     center: Point,
 }
 
-pub(crate) struct ContactSpace {
+pub(super) struct ContactSpace {
     size: Point,
     diameter: f64,
     separation: f64,
@@ -83,7 +83,7 @@ impl ContactSpace {
         ]
     }
 
-    fn wrap_cell(&self, cell: Cell) -> Cell {
+    const fn wrap_cell(&self, cell: Cell) -> Cell {
         [
             cell[0].rem_euclid(self.cells_per_axis[0]),
             cell[1].rem_euclid(self.cells_per_axis[1]),
@@ -258,7 +258,8 @@ impl ContactSpace {
                         continue;
                     }
                     let gap = dot(relative, relative) - separation_sq;
-                    let discriminant = approach * approach - travel_sq * gap;
+                    let approach_squared = approach * approach;
+                    let discriminant = approach_squared - travel_sq * gap;
                     if discriminant <= 0.0 {
                         continue;
                     }
@@ -312,8 +313,9 @@ impl ContactSpace {
     }
 }
 
-/// Per-creature visible spike limits for a solid-body publication, in input
-/// order and world units. Each cone stays inside half the nearest center
+/// Per-creature visible spike limits in input order and world units.
+///
+/// Each cone stays inside half the nearest center
 /// separation, so two extended tips cannot cross. The simulation's requested
 /// extension and combat reach are independent of this drawing clearance.
 #[must_use]
@@ -389,6 +391,15 @@ mod tests {
             assert!(
                 (stop.x - desired).abs() > 1.0,
                 "continued past the impact at wheel speed"
+            );
+            let from = ContactSpace::point(start);
+            let travel = space.delta([f64::from(desired), 50.0], from)[0];
+            let gap = space.delta(ContactSpace::point(neighbor), from)[0] - space.separation;
+            let after_bounce = space.separation + (travel - gap) * RESTITUTION;
+            assert!(
+                (to_neighbor[0] - after_bounce).abs() < 0.00002,
+                "expected a rebound to {after_bounce}, got {}",
+                to_neighbor[0],
             );
         }
     }

@@ -174,7 +174,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     framingDirection = null;
     if (view === "perspective") {
       focus.set(-5, terrain.surface(-5, -2), -2);
-      const portrait = perspective.aspect < .9 ? .75 : 1;
+      const portrait = perspective.aspect < .9 ? .55 : 1;
       camera.position.copy(focus).addScaledVector(offset.set(-34, 19, 49), portrait);
       camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + .62);
       camera.lookAt(focus);

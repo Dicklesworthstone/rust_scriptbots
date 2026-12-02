@@ -5590,8 +5590,15 @@ mod tests {
         assert_eq!(boundary.now.as_nanos(), 140_000_000);
         assert_eq!(boundary.scientific_steps, 0);
         assert!(boundary.automatic_steps_due > 0);
-        assert_eq!(boundary.automatic_steps_due, boundary.automatic_steps_skipped);
-        assert!(interactive.drive_with_automatic_step_limit(139.0, 1).is_err());
+        assert_eq!(
+            boundary.automatic_steps_due,
+            boundary.automatic_steps_skipped
+        );
+        assert!(
+            interactive
+                .drive_with_automatic_step_limit(139.0, 1)
+                .is_err()
+        );
 
         for simulation in [&mut interactive, &mut legacy] {
             let pause = simulation.set_speed(0.0).expect("canonical pause");

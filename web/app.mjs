@@ -45,6 +45,8 @@ let dirty = true;
 let animate = false;
 let layout = false;
 let worldVisible = true;
+let viewportVisible = true;
+let creaturesNeedRefresh = false;
 let censusAt = -Infinity;
 const populationPulse = [];
 let cssWidth = 0;
@@ -209,9 +211,13 @@ function expandSpecimen(expanded) {
   syncSpecimen();
 }
 
+function findAgent(uid) {
+  return latest.snapshot.agents.find((agent) => agent.uid === uid);
+}
+
 function select(uid) {
   cameraControls.stopFollowing();
-  const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
+  const agent = uid == null ? undefined : findAgent(uid);
   const nextSelection = agent?.uid ?? null;
   const changed = nextSelection !== selection;
   selection = nextSelection;
@@ -233,7 +239,7 @@ function stopFollowing() {
   if (following) {
     following = false;
     cameraControls.stopFollowing();
-    showCreature(creatures.pose(selection)?.agent);
+    showCreature(findAgent(selection));
     layout = dirty = true;
   }
 }
@@ -251,16 +257,17 @@ async function accept(frame, now) {
   const solidBodies = String(Array.isArray(frame.spikeTipLimits));
   if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
   if (selection !== null) {
-    const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
+    const selected = findAgent(selection);
     if (selected) showCreature(selected);
     else select(null);
   }
   if (worldVisible) {
     // Control-only publications leave a settled scene intact. An in-flight
     // interpolation still takes the usual path so pausing settles it immediately.
-    if (!sameWorld || frame.terrain || animate
-        || previous.identity.scientificRevision !== frame.identity.scientificRevision
-        || previous.identity.configRevision !== frame.identity.configRevision) {
+    if (viewportVisible && !creaturesNeedRefresh
+        && (!sameWorld || frame.terrain || animate
+          || previous.identity.scientificRevision !== frame.identity.scientificRevision
+          || previous.identity.configRevision !== frame.identity.configRevision)) {
       applyCreatures(now, sameWorld && ready && !frame.playback.paused);
     }
     showDietMix(now);
@@ -274,6 +281,7 @@ function applyCreatures(now, interpolate) {
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
   creatures.setAgents(latest.snapshot.agents, now, interpolate && !tipLimits, tipLimits);
+  creaturesNeedRefresh = false;
   layout = dirty = true;
 }
 
@@ -292,7 +300,8 @@ function layoutCreatures(now) {
 
 function animateScene(now) {
   if (failed || frameWork || paintChecks) return;
-  if (!pending && (!worldVisible || !(dirty || layout || animate))) return;
+  const shouldDraw = worldVisible && viewportVisible && (dirty || layout || animate || creaturesNeedRefresh);
+  if (!pending && !shouldDraw) return;
   frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
 }
 
@@ -303,9 +312,10 @@ async function updateScene(now) {
     await accept(frame, now);
     worker.postMessage({ type: "ack" });
   }
-  if (!worldVisible) return;
+  if (!worldVisible || !viewportVisible) return;
+  if (creaturesNeedRefresh) applyCreatures(now, false);
   if (layout || animate) layoutCreatures(now);
-  if (dirty && worldVisible) {
+  if (dirty) {
     dirty = false;
     const camera = cameraControls.camera;
     const revision = viewRevision;
@@ -412,6 +422,12 @@ async function start(frame) {
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   new ResizeObserver(resized).observe(viewport);
+  // Edge contact alone exposes no canvas pixels. Resume from the current
+  // snapshot when the viewport next has visible area.
+  new IntersectionObserver((entries) => {
+    viewportVisible = entries.at(-1).intersectionRatio > 0;
+    if (!viewportVisible) creaturesNeedRefresh = true;
+  }, { threshold: Number.EPSILON }).observe(viewport);
   ready = true;
   censusAt = -Infinity;
   showDietMix(performance.now());
@@ -466,7 +482,7 @@ function bindControls() {
     else {
       following = true;
       clearPreset();
-      showCreature(creatures.pose(selection)?.agent);
+      showCreature(findAgent(selection));
       layout = dirty = true;
     }
   });
@@ -656,7 +672,7 @@ const desk = workbench({
     canvas.tabIndex = worldVisible ? 0 : -1;
     if (worldVisible && ready && !failed) {
       resized();
-      applyCreatures(performance.now(), false);
+      if (viewportVisible) applyCreatures(performance.now(), false);
       showDietMix(performance.now());
     }
   },
