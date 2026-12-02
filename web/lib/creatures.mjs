@@ -107,7 +107,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       // each allocation its own geometry so retiring it releases those uploads.
       const geometry = meshes.get(part.meshType).clone();
       part.mesh = new THREE.InstancedMesh(geometry, part.material, next * copies);
-      part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
       part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
       scene.add(part.mesh);
@@ -298,6 +297,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       }
     }
 
+    // Explicit versions let compilation and drawing reuse the same instance uploads.
     for (const { mesh, colored } of parts) {
       if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
       if (colored && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
