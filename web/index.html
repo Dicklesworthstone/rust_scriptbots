@@ -144,7 +144,7 @@
               <figcaption>Body radius is a world setting, 10 units by default, so size does not evolve. Where each eye points and how wide it sees are inherited, eye by eye.</figcaption>
             </figure>
             <div class="prose">
-              <p><strong>Wheels.</strong> Two outputs set the left and right wheel speeds. By default the world moves a creature with the original simulator’s two-rotation model, transcribed from the C++; conventional differential drive can be selected for experiments. Turning boost on (output above 0.5) moves it faster and costs energy.</p>
+              <p><strong>Wheels.</strong> Two outputs set the left and right wheel speeds. By default the world moves a creature with the original simulator’s two-rotation model, transcribed from the C++; conventional differential drive can be selected for experiments. Boost (output above 0.5) doubles both wheel speeds, and moving faster costs more.</p>
               <p><strong>Eyes.</strong> Four eyes each report how much is in view and its red, green and blue. Whether a lineage comes to read color, to find prey or to avoid hunters, is up to selection.</p>
               <p><strong>Spike.</strong> The brain sets a target spike length and the spike eases toward it. Only meat-leaning creatures (diet below 0.5) do damage, and only with the spike past half length. A grazer that raises its spike pays the energy and harms no one.</p>
               <p><strong>Color and sound.</strong> A creature sets its own body color and how loudly it calls. Others see the color through their eyes and hear the call through hearing, so both can become signals if selection favors them.</p>
@@ -164,13 +164,13 @@
               <ul>
                 <li><b>×16</b><span>Four eyes<em>For each: how much is in view, and its red, green and blue.</em></span></li>
                 <li><b>×1</b><span>Food<em>How much food is in the cell underneath.</em></span></li>
-                <li><b>×1</b><span>Smell<em>How close the neighbors are.</em></span></li>
+                <li><b>×1</b><span>Smell<em>How many neighbors are near, weighted by closeness.</em></span></li>
                 <li><b>×1</b><span>Sound<em>Movement noise from neighbors.</em></span></li>
                 <li><b>×1</b><span>Hearing<em>Deliberate calls from neighbors.</em></span></li>
                 <li><b>×1</b><span>Blood<em>Wounded creatures seen ahead.</em></span></li>
                 <li><b>×1</b><span>Health<em>Its own health. A creature cannot sense its energy reserve.</em></span></li>
                 <li><b>×2</b><span>Clocks<em>Two internal oscillators with inherited periods.</em></span></li>
-                <li><b>×1</b><span>Temperature<em>Discomfort from the west-to-east gradient.</em></span></li>
+                <li><b>×1</b><span>Temperature<em>How far the local temperature is from the one it prefers. It rises from the map’s center line toward the east and west edges.</em></span></li>
               </ul>
             </div>
             <div class="panel">
@@ -179,9 +179,9 @@
                 <li><b>×2</b><span>Wheels<em>Left and right speed.</em></span></li>
                 <li><b>×3</b><span>Body color<em>Red, green and blue.</em></span></li>
                 <li><b>×1</b><span>Spike<em>Target length.</em></span></li>
-                <li><b>×1</b><span>Boost<em>On above 0.5: faster, and costs energy.</em></span></li>
+                <li><b>×1</b><span>Boost<em>On above 0.5: double wheel speed.</em></span></li>
                 <li><b>×1</b><span>Sound<em>How loudly to call.</em></span></li>
-                <li><b>×1</b><span>Give<em>Willingness to share food with neighbors.</em></span></li>
+                <li><b>×1</b><span>Give<em>Willingness to pass energy to neighbors.</em></span></li>
               </ul>
             </div>
           </div>
@@ -195,18 +195,18 @@
           </div>
           <div class="split">
             <div class="prose">
-              <p><strong>Two budgets.</strong> Health and energy are tracked separately, each between 0 and 2, and every tick’s metabolism (a basal cost, movement and boost) comes out of both. Each creature also prefers a temperature, but discomfort costs nothing by default, as in the C++.</p>
+              <p><strong>Two budgets.</strong> Health and energy are tracked separately, each between 0 and 2. Every tick the same cost comes out of both: a basal 0.0002 plus a movement charge that grows with wheel effort. Grazing and gifts refill only energy; only meat restores health. So for a pure grazer, health is a lifetime budget: standing still from a health of 1, it lasts about 5,000 ticks. Each creature also prefers a temperature, but discomfort costs nothing by default, as in the C++.</p>
               <p><strong>Grazing.</strong> A creature eats from the food cell beneath it. Intake scales with how plant-leaning it is and with how slowly it moves, so a grazer that stops to eat gets more than one passing through. Food regrows in every cell, decays and diffuses, and fertile terrain holds more of it.</p>
               <p><strong>Hunting.</strong> Only a spike kill leaves meat. Creatures near the carcass share it, weighted toward meat-eaters and divided by the number sharing raised to the power 1.25, the rule from the C++. Meals also earn progress toward a child.</p>
-              <p><strong>Giving.</strong> A creature with a high give output hands food to neighbors within reach. Karpathy added food sharing in 2011 because it “potentially enables emergence of altruism”. The desktop branch studies include a cooperation treatment for testing that.</p>
+              <p><strong>Giving.</strong> A creature with a high give output passes a little energy, 0.001 a tick by default, to each neighbor within 50 units. Karpathy added food sharing in 2011 because it “potentially enables emergence of altruism”. The desktop branch studies include a cooperation treatment for testing that.</p>
             </div>
             <div class="panel">
               <p class="panel-title">How creatures die</p>
               <dl class="ledger">
-                <div><dt>Spike</dt><dd>Killed by a hunter. The body becomes meat for whoever is close.</dd></div>
-                <div><dt>Starvation</dt><dd>Metabolism drains health to zero.</dd></div>
-                <div><dt>Brain fault</dt><dd>An Assembly program’s arithmetic overflows. The creature is removed and the cause recorded separately.</dd></div>
-                <div><dt>Old age</dt><dd>Only a label. Health loss from aging is off by default, so “aging” is recorded for deaths with no other cause after 12,000 ticks of life.</dd></div>
+                <div><dt>Spike</dt><dd>Killed by a hunter’s spike. Only these deaths leave meat for whoever is close.</dd></div>
+                <div><dt>Worn out</dt><dd>The usual end: metabolism takes health every tick and only meat gives it back. The record says starvation only if the energy reserve is also empty and the creature lost food that tick; otherwise the cause is recorded as unknown.</dd></div>
+                <div><dt>Brain fault</dt><dd>An Assembly program produces a number that is not finite. The creature is removed and the cause recorded separately.</dd></div>
+                <div><dt>Old age</dt><dd>Only a label, and a rare one. Age advances once every 100 ticks and aging costs no health by default, so “aging” marks a death with no other cause at age 12,000, about 1.2 million ticks.</dd></div>
               </dl>
             </div>
           </div>
@@ -227,18 +227,18 @@
         <section class="sec" aria-labelledby="tick-title">
           <div class="sec-head">
             <p class="sec-num">02.1 · One tick</p>
-            <h3 id="tick-title">Ten phases, in the same order every tick.</h3>
-            <p>Each phase works from the state the one before it committed. Deaths are queued and then committed, sums and removals run in a fixed order, and creatures are sorted by their stable ID before every tick, so the outcome does not depend on thread scheduling or memory layout.</p>
+            <h3 id="tick-title">Fifteen stages, in the same order every tick.</h3>
+            <p>The code runs fifteen stages; here they are in ten groups. Each works from the state the one before it committed. Deaths are queued and then committed, sums and removals run in a fixed order, and creatures are sorted by their stable ID before every tick, so the outcome does not depend on thread scheduling or memory layout.</p>
           </div>
           <ol class="phases">
-            <li><h4>Age</h4><p>Ages advance and scheduled events fire.</p></li>
+            <li><h4>Events and age</h4><p>Scheduled interventions fire; every 100 ticks, ages advance.</p></li>
             <li><h4>Food</h4><p>Food regrows, decays and diffuses across the grid.</p></li>
             <li><h4>Sense</h4><p>Every creature reads its 25 inputs from one snapshot.</p></li>
             <li><h4>Think</h4><p>Each brain turns those inputs into 9 outputs.</p></li>
-            <li><h4>Act</h4><p>Wheels, spikes, colors and calls take effect.</p></li>
+            <li><h4>Act</h4><p>Wheels, spikes, colors and calls take effect, and metabolism is charged.</p></li>
             <li><h4>Eat and share</h4><p>Grazing and gifts settle in a fixed order.</p></li>
             <li><h4>Fight</h4><p>Spike damage lands; deaths are queued, then committed.</p></li>
-            <li><h4>Reproduce</h4><p>Children are born in stable order, mutated and crossed.</p></li>
+            <li><h4>Reproduce</h4><p>Children are born in stable order; arrivals keep the floor.</p></li>
             <li><h4>Record</h4><p>History is captured for the charts and, on desktop, the run database.</p></li>
             <li><h4>Settle</h4><p>Per-tick flags reset before the next tick begins.</p></li>
           </ol>
@@ -252,9 +252,9 @@
           <div class="split">
             <div class="prose">
               <p>Grazing and carcass meals always earn reproduction progress. In Meadow, time earns some as well; in Food-funded Meadow it earns nothing. With enough progress and energy, a creature has one child.</p>
-              <p>With probability 0.15 the oldest other creature joins in, and the child’s traits are blended from both. Brains only cross within a family: an MLP parent and a DWRAON parent can blend body traits, but the child’s brain comes whole from one family, the primary parent’s.</p>
-              <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The order of these changes follows the C++ <code>Agent::reproduce</code> exactly.</p>
-              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the older of two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
+              <p>With probability 0.15 the oldest other creature, wherever it is on the map, joins in, and the child’s traits are blended from both. Brains only cross within a family: an MLP parent and a DWRAON parent can blend body traits, but the child’s brain comes whole from one family, the primary parent’s.</p>
+              <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The steps run in the order of the C++ <code>Agent::reproduce</code>, though body traits move in much smaller steps than in the original.</p>
+              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the higher generation of its two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
             </div>
             <div class="panel">
               <p class="panel-title">What a child inherits</p>
@@ -266,7 +266,7 @@
                 <div><dt>Clocks</dt><dd>The periods of its two internal oscillators.</dd></div>
                 <div><dt>Temperature</dt><dd>The temperature it prefers.</dd></div>
                 <div><dt>Mutation rates</dt><dd>How much its own children will vary.</dd></div>
-                <div><dt>Color</dt><dd>The parents’ color averaged, plus a little noise.</dd></div>
+                <div><dt>First color</dt><dd>The parents’ color averaged, plus a little noise. From then on its brain sets it.</dd></div>
               </dl>
             </div>
           </div>
@@ -292,12 +292,12 @@
             <li class="card">
               <span class="tag on">In Meadow</span>
               <h4>Assembly</h4>
-              <p>A short instruction program that runs once per tick, with no loops. Karpathy added one in 2012 with the note “it needs much more work”; this one is experimental too. If its arithmetic overflows, the creature dies of a brain fault.</p>
+              <p>A program of 166 instruction slots, each visited once per tick, with no loops. Karpathy added one in 2012 with the note “it needs much more work”; this one is experimental too. A result that is not finite kills the creature with a brain fault.</p>
             </li>
             <li class="card">
-              <span class="tag">Desktop · optional</span>
+              <span class="tag">Desktop · --brain neuro</span>
               <h4>NeuroFlow</h4>
-              <p>A deterministic feed-forward network behind the <code>neuro</code> feature. It is kept out of mixed founder populations because it has no heredity contract yet.</p>
+              <p>A deterministic feed-forward network, built into the desktop app by default and chosen with <code>--brain neuro</code>. It has its own versioned heredity; the mixed founder preset leaves it out.</p>
             </li>
             <li class="card">
               <span class="tag">Desktop · opt-in</span>
@@ -324,7 +324,7 @@
               <li>
                 <span class="step-num">03.1</span>
                 <h3>Follow a creature</h3>
-                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. The camera stays with it until you press F or clear the selection.</p>
+                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. The camera stays with it until you press F, pan, pick a camera view or clear the selection.</p>
                 <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
               </li>
               <li>
@@ -363,13 +363,13 @@
           </div>
           <dl class="ledger">
             <div><dt>Living cohorts</dt><dd>Pick a diet, generation or age group and compare it with everyone else across eight traits: health, reserve, speed, spike reach, plant bias, age, boosting, and whether both health and reserve are low.</dd></div>
-            <div><dt>Cohort comparison</dt><dd>Any of those traits as a 12-bin histogram, the group against the rest. Choose a bin to follow an example.</dd></div>
-            <div><dt>Population history</dt><dd>The living count, births and deaths over the last 120 or 480 completed ticks. Pin a moment to read it.</dd></div>
+            <div><dt>Cohort comparison</dt><dd>Any of those traits as a histogram (12 bins, or 2 for the yes-or-no traits), the group against the rest. Choose a bin to follow an example.</dd></div>
+            <div><dt>Population history</dt><dd>The living count, births and deaths over the last 120 or 256 completed ticks; 256 is as much history as the browser keeps. Pin a moment to read it.</dd></div>
             <div><dt>Habitat atlas</dt><dd>The map in 50 regions, 10 by 5, shaded by crowding, forage, stress or movement. Visit a region to fly the camera there.</dd></div>
-            <div><dt>Health × reserve</dt><dd>A grid of health against energy reserve: how many of the living fall in each cell, and how many are low on both.</dd></div>
-            <div><dt>Living lineages</dt><dd>Founder families and how many living descendants each still has.</dd></div>
-            <div><dt>Anomaly signals</dt><dd>Flags when recent mean health or reserve leaves its reference range, compared in eight-tick blocks, and names a creature driving it.</dd></div>
-            <div><dt>Diet clustering</dt><dd>Whether hunters and grazers occupy different regions more than chance would put them: the observed association minus the median of 127 shuffles that keep group sizes and positions. Descriptive, not a significance test.</dd></div>
+            <div><dt>Health × reserve</dt><dd>An 8 × 8 grid of health against energy reserve in quarter-unit steps: how many of the living fall in each cell, how many would if the two were unrelated, and how many are low on both (health 0.5 or less, reserve 0.25 or less).</dd></div>
+            <div><dt>Living lineages</dt><dd>The four largest founder families, traced through first parents, and how many living descendants each has.</dd></div>
+            <div><dt>Anomaly signals</dt><dd>Flags when mean health or reserve in the newest eight-tick block leaves the range of up to 24 earlier blocks, and points to the living creatures furthest from the reference.</dd></div>
+            <div><dt>Diet clustering</dt><dd>Whether hunters, generalists and grazers live in different districts more than chance would put them: the mutual information between diet and a 4 × 3 grid of districts, from up to 512 creatures, minus the median of 127 shuffles that keep group sizes and positions. Descriptive, not a significance test.</dd></div>
           </dl>
         </section>
 
@@ -382,9 +382,9 @@
           <div class="split">
             <dl class="ledger">
               <div><dt>New world</dt><dd>Start Meadow (seed 42) or Food-funded Meadow (seed 11) from tick zero.</dd></div>
-              <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. Each lands on the scientific timeline.</dd></div>
+              <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. Each is recorded with the tick it applied and how many cells and creatures it touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
-              <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) that the desktop app opens too. Files stay on your disk.</dd></div>
+              <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) in the checkpoint format the desktop branch studies read. Files stay on your disk.</dd></div>
             </dl>
             <div class="panel">
               <p class="panel-title">Keyboard <small>with the world focused</small></p>
@@ -421,9 +421,9 @@
           </div>
           <div class="split">
             <div class="prose">
-              <p>One root seed derives six independent random streams: environment, food, population, lineage, mutation and crossover. Each creature also draws from substreams keyed by its stable ID instead of by where it sits in memory, so adding or removing one creature does not reshuffle anyone else’s luck.</p>
+              <p>One root seed derives six independent random streams: environment, food, population, lineage, mutation and crossover. Breeding draws (admission, partner choice and building the child) come from substreams keyed by each creature’s stable ID instead of its place in memory, so one creature’s arrival or death does not shift anyone else’s breeding luck. Even the seed hashing is pinned: FNV-1a instead of Rust’s <code>DefaultHasher</code>, which a compiler upgrade could change.</p>
               <p>Births are transactions. If a birth is rejected, every random draw, energy change and insertion it made is put back exactly, so a failed attempt cannot shift the numbers a retry or another creature would see.</p>
-              <p>The desktop build runs the world on many threads and can check itself against a single-threaded run with <code>--det-check</code>. The browser build is single-threaded, and the repository tests it against native fixtures.</p>
+              <p>The desktop build can check parallel steps against a serial run with <code>--det-check</code>. Eligible browsers use four Wasm workers for the live simulation. The serial browser build uses the same simulation rules.</p>
             </div>
             <div class="panel">
               <p class="panel-title">What a run records</p>
@@ -431,7 +431,7 @@
                 <div><dt>World digest</dt><dd>A hash of the full science state: bodies, genomes, food, terrain, every random-stream counter and the configuration that affects transitions. Rendering and analytics stay out of it.</dd></div>
                 <div><dt>Checkpoint</dt><dd>A compact, versioned save of that state with a BLAKE3 checksum. Restoring refuses missing, reordered or mismatched data.</dd></div>
                 <div><dt>Step trace</dt><dd>An opt-in record of six points inside one tick, for finding where two runs first diverge.</dd></div>
-                <div><dt>Run manifest</dt><dd>The seed, stream states, brain registry and starting digest a launch was bound to.</dd></div>
+                <div><dt>Run manifest</dt><dd>The seed, stream states, brain roster, normalized configuration and its digest, and the build a launch was bound to.</dd></div>
               </dl>
             </div>
           </div>
@@ -487,7 +487,7 @@
             <li><h4>Terrain</h4><p>Meshes and photo layers come from the Bevy edition, used when the terrain’s fingerprint matches.</p></li>
           </ol>
           <div class="prose sec-after">
-            <p>Lab comparisons run in a second worker. Once Meadow has opened, the tab keeps working offline: it can simulate, analyze, stage actions, compare and save files. Reloading offline depends on your browser’s cache. WebGPU is required, and there is no WebGL fallback.</p>
+            <p>Lab comparisons run in a second worker. Once Meadow has opened, the tab keeps working offline: it can simulate, analyze, stage actions, compare and save files. Reloading needs a connection, since the site has no service worker. WebGPU is required, and there is no WebGL fallback.</p>
           </div>
         </section>
 
@@ -501,9 +501,9 @@
             <li>Parity with the C++ is transcribed, not measured. Locomotion, the 25-input layout, carcass sharing and the temperature formula were copied, but there is no harness that runs the original beside this one.</li>
             <li>Meadow is not balanced. Its population passes 3,000 by about tick 1,200 on each declared seed.</li>
             <li>The Food-funded Meadow study (10,000 ticks on seeds 11, 42 and 137) is declared but has not been run, and makes no equilibrium claim.</li>
-            <li>A browser comparison is one seed: one control against one treatment. It describes that pair. Desktop studies across matched seeds add bootstrap intervals and sign-flip p-values, without correction for multiple comparisons.</li>
+            <li>A browser comparison is one seed: one control against one treatment. It describes that pair. Desktop branch studies across matched seeds add bootstrap intervals and sign-flip p-values without correcting for multiple comparisons; the experiment runner and <code>sb-analyze</code> apply Benjamini–Hochberg across their declared endpoints.</li>
             <li>Checkpoint checksums detect corruption. They are not signatures and say nothing about where a file came from.</li>
-            <li>Replay starts from checkpoints, which desktop runs take every 1,000 ticks. Restoring a complete session is still planned.</li>
+            <li>Replay starts from checkpoints, which desktop runs take every 1,000 ticks. A candidate for restoring a complete session exists but is not yet qualified.</li>
           </ul>
         </section>
       </section>
@@ -532,8 +532,8 @@
             </li>
             <li class="card">
               <span class="tag">--features gui</span>
-              <h4>GPUI window</h4>
-              <p>A GPU-accelerated desktop window with the World view, a tabbed Lab and a first-run guide that walks from one creature to a controlled study.</p>
+              <h4>GPUI windows</h4>
+              <p>Two GPU-accelerated windows side by side: the World, and a Lab with Overview, Inspect, Analytics, Timeline, Experiments, Checkpoints and Maps tabs.</p>
             </li>
             <li class="card">
               <span class="tag">bevy_render</span>
@@ -563,8 +563,8 @@
             <div><dt>MCP</dt><dd>An MCP server over HTTP at <code>127.0.0.1:8090</code>. An agent can read and patch configuration, schedule interventions, pause, step and set the speed, inspect creatures, read the Observatory, run and compare matched-seed experiments, take checkpoints, generate maps and export results.</dd></div>
             <div><dt>REST</dt><dd>The same control surface at <code>127.0.0.1:8088</code>, with Swagger UI at <code>/docs</code> and the OpenAPI spec at <code>/api-docs/openapi.json</code>.</dd></div>
             <div><dt>Studies</dt><dd><code>branch-study</code> restores a control and treatments (drought, resource shock, temperature shift, closed world, cooperation) from one checkpoint. <code>--seeds 42,137,999</code> repeats the study on matched seeds and reports 95% bootstrap intervals.</dd></div>
-            <div><dt>Storage</dt><dd>Runs record to FrankenSQLite, an embedded Rust SQLite engine, as a file or in memory. <code>--recover-storage</code> repairs an interrupted run.</dd></div>
-            <div><dt>Commands</dt><dd><code>control_cli</code>, <code>experiment</code>, <code>tournament</code> and <code>sb-analyze</code> cover scripted control, experiment batches, brain tournaments and offline analysis.</dd></div>
+            <div><dt>Storage</dt><dd>Runs record to FrankenSQLite, an embedded Rust SQLite engine, as a file or in memory. <code>--recover-storage</code> recovers an interrupted run’s storage and exits.</dd></div>
+            <div><dt>Commands</dt><dd>The <code>control_cli</code> and <code>sb-analyze</code> binaries cover scripted control and offline analysis; the app’s <code>experiment</code>, <code>tournament</code> and <code>branch-study</code> subcommands run experiment batches, brain tournaments and checkpoint studies.</dd></div>
           </dl>
         </section>
 
@@ -577,22 +577,22 @@
           <div class="split">
             <div class="cmds">
               <figure class="cmd">
-                <figcaption>Clone and run<button type="button" class="copy" data-copy="cmd-run">Copy</button></figcaption>
+                <figcaption>Clone and run the terminal lab<button type="button" class="copy" data-copy="cmd-run" aria-live="polite">Copy</button></figcaption>
                 <pre><code id="cmd-run">git clone https://github.com/Dicklesworthstone/rust_scriptbots.git
 cd rust_scriptbots
 cargo run -p scriptbots-app</code></pre>
               </figure>
               <figure class="cmd">
-                <figcaption>Terminal laboratory<button type="button" class="copy" data-copy="cmd-terminal">Copy</button></figcaption>
-                <pre><code id="cmd-terminal">SCRIPTBOTS_MODE=terminal cargo run -p scriptbots-app</code></pre>
+                <figcaption>GPUI windows<button type="button" class="copy" data-copy="cmd-gui" aria-live="polite">Copy</button></figcaption>
+                <pre><code id="cmd-gui">cargo run -p scriptbots-app --release --features gui -- --mode gui</code></pre>
               </figure>
               <figure class="cmd">
-                <figcaption>Bevy 3D on macOS<button type="button" class="copy" data-copy="cmd-bevy">Copy</button></figcaption>
+                <figcaption>Bevy 3D on macOS<button type="button" class="copy" data-copy="cmd-bevy" aria-live="polite">Copy</button></figcaption>
                 <pre><code id="cmd-bevy">./run_macos_version_with_bevy.sh</code></pre>
               </figure>
             </div>
             <div class="desktop-card">
-              <p>Each platform has its own guide in the README: drivers, GPU backends and the matching launch script.</p>
+              <p>Each platform has its own section in the README: the launch script, GPU backend, build flags and thread count.</p>
               <nav class="platforms" aria-label="Desktop build guides">
                 <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><b>macOS</b><small>Bevy · Metal</small></a>
                 <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><b>Linux</b><small>Bevy · Vulkan / GL</small></a>
@@ -611,7 +611,7 @@ cargo run -p scriptbots-app</code></pre>
           <div>
             <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 06 · Origins</p>
             <h2 id="origins-title">Karpathy’s ScriptBots, <span class="life">rebuilt in Rust.</span></h2>
-            <p class="thesis">Andrej Karpathy wrote ScriptBots in C++ with OpenGL and GLUT and released it under the BSD license, with contributions from Casey Link. This project is an independent Rust implementation written from scratch toward the original’s behavior, with a reference copy of the C++ kept in the repository.</p>
+            <p class="thesis">Andrej Karpathy wrote ScriptBots in C++ with OpenGL and GLUT and released it under the BSD license, with contributions from Casey Link. This project is an independent Rust reimplementation that ports the original’s behavior, with a reference copy of the C++ kept in the repository.</p>
           </div>
         </header>
 
@@ -627,10 +627,14 @@ cargo run -p scriptbots-app</code></pre>
               <tbody>
                 <tr><th scope="row">Senses and actions</th><td data-label="Original C++">25 inputs, 9 outputs, four eyes</td><td data-label="ScriptBots in Rust">The same layout, checked at compile time</td></tr>
                 <tr><th scope="row">Brains</th><td data-label="Original C++">200-node MLP and DWRAON, plus an unfinished Assembly brain added in 2012</td><td data-label="ScriptBots in Rust">All three in the browser; NeuroFlow and FtBrain optional on desktop</td></tr>
-                <tr><th scope="row">Births</th><td data-label="Original C++">Asexual, two babies at a time</td><td data-label="ScriptBots in Rust">One child; with probability 0.15, a second parent</td></tr>
-                <tr><th scope="row">Combat</th><td data-label="Original C++">Checked every second tick, within π/8 and twice the radius; the spike snaps back to zero</td><td data-label="ScriptBots in Rust">Every tick, reaching radius plus spike length; damage bonuses multiply; the spike partly retracts</td></tr>
-                <tr><th scope="row">Food</th><td data-label="Original C++">One random cell refilled every 15 ticks</td><td data-label="ScriptBots in Rust">Every cell regrows continuously</td></tr>
-                <tr><th scope="row">Population</th><td data-label="Original C++">Topped up to 70</td><td data-label="ScriptBots in Rust">No floor by default; scenarios set their own</td></tr>
+                <tr><th scope="row">Births</th><td data-label="Original C++">Asexual, two babies at a time; crossover only for newcomers</td><td data-label="ScriptBots in Rust">One child; with probability 0.15, a second parent</td></tr>
+                <tr><th scope="row">Combat</th><td data-label="Original C++">Checked every second tick, within π/8 and twice the radius; the spike snaps back to zero</td><td data-label="ScriptBots in Rust">Every tick, in the same π/8 cone out to 40 units plus spike length; damage bonuses multiply; after a hit the spike keeps a quarter of its length</td></tr>
+                <tr><th scope="row">Startle</th><td data-label="Original C++">A stab from behind retracts the victim’s own spike</td><td data-label="ScriptBots in Rust">Not ported</td></tr>
+                <tr><th scope="row">Food</th><td data-label="Original C++">One random cell refilled every 15 ticks</td><td data-label="ScriptBots in Rust">Every cell also regrows, decays and diffuses; the random refill stays (every 15 ticks by default, 25 in Meadow)</td></tr>
+                <tr><th scope="row">Giving</th><td data-label="Original C++">Gives health, and the loop includes the giver</td><td data-label="ScriptBots in Rust">Gives energy, only to others</td></tr>
+                <tr><th scope="row">Sensing range</th><td data-label="Original C++">150 units</td><td data-label="ScriptBots in Rust">120 units</td></tr>
+                <tr><th scope="row">Body mutation</th><td data-label="Original C++">Step size equal to the inherited rate; a 4% chance per birth to multiply the rates by up to 10</td><td data-label="ScriptBots in Rust">Steps a fiftieth of the inherited rate, with no burst; brains mutate at the full rate</td></tr>
+                <tr><th scope="row">Population</th><td data-label="Original C++">Topped up to 70, plus a newcomer every 100 ticks</td><td data-label="ScriptBots in Rust">A newcomer every 100 ticks in open worlds, as in the C++; each world sets its own floor (Meadow: 24)</td></tr>
                 <tr><th scope="row">Randomness</th><td data-label="Original C++">Global state</td><td data-label="ScriptBots in Rust">Six seeded streams per world, plus per-creature substreams</td></tr>
                 <tr><th scope="row">Platform</th><td data-label="Original C++">Desktop window</td><td data-label="ScriptBots in Rust">Rust 2024 in 13 crates: terminal, GPUI, Bevy, iOS, and WebAssembly with WebGPU here</td></tr>
               </tbody>
@@ -644,7 +648,7 @@ cargo run -p scriptbots-app</code></pre>
             <h3 id="releases-title">How it got here.</h3>
           </div>
           <ol class="timeline">
-            <li><time datetime="2026-11-13">13 Nov 2026</time><div><b>v0.5.0</b><span>Checkpoint branch studies, a map editor in the native Lab, Bevy viewer studies and security fixes. The browser gains remote viewing, a WebGPU renderer, brain activity inspection and checkpoint studies.</span></div></li>
+            <li><time datetime="2026-11-12">12 Nov 2026</time><div><b>v0.5.0</b><span>Checkpoint branch studies, a map editor in the native Lab, Bevy viewer studies and security fixes. The browser gains remote viewing, a WebGPU renderer, brain activity inspection and checkpoint studies.</span></div></li>
             <li><time datetime="2026-10-14">14 Oct 2026</time><div><b>v0.4.0</b><span>Maps with typed agent policies, hardened control servers, checkpoint continuation and journal archive v6.</span></div></li>
             <li><time datetime="2026-10-08">8 Oct 2026</time><div><b>v0.3.0</b><span>Replay of interactive runs, journal archive v4 and storage fixes.</span></div></li>
             <li><time datetime="2026-10-04">4 Oct 2026</time><div><b>v0.2.0</b><span>The experiment runner, archipelago worlds, replay verification and control-server hardening.</span></div></li>
@@ -673,7 +677,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>Will it keep running offline?</summary>
-            <div><p>Yes, once Meadow has opened. The loaded tab keeps simulating, analyzing, staging actions, running comparisons, and saving and loading files without a connection. Reloading offline depends on your browser’s cache; the site has no service worker.</p></div>
+            <div><p>Yes, once Meadow has opened. The loaded tab keeps simulating, analyzing, staging actions, running comparisons, and saving and loading files without a connection. Reloading needs a connection, since the site has no service worker.</p></div>
           </details>
           <details>
             <summary>Do the creatures learn during their lives?</summary>
@@ -681,15 +685,15 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>Why does the Meadow population grow so fast?</summary>
-            <div><p>In Meadow, time earns reproduction progress along with food, so births outrun deaths: on its declared seeds the population passes 3,000 by about tick 1,200. For a world where every birth has to be earned, open Food-funded Meadow in Lab. It is closed, only grazing and spiked-carcass meals pay for children, and a population there can die out.</p></div>
+            <div><p>Meadow makes births cheap. Every tick earns one unit of reproduction progress on top of what food earns, a birth needs only 60 units (the default is 300), and each child starts with full energy at no cost to its parent. Births outrun deaths: on its declared seeds the population passes 3,000 by about tick 1,200. For a world where every birth has to be earned, open Food-funded Meadow in Lab. It is closed, only grazing and spiked-carcass meals pay for children, and a population there can die out.</p></div>
           </details>
           <details>
             <summary>Is a run repeatable?</summary>
-            <div><p>Yes. The browser runs single-threaded with six seeded streams and a fixed order of effects, so the same seed with the same actions at the same ticks gives the same world. To carry an exact state somewhere else, save a scientific world cut (<code>.sbworld</code>); the desktop app opens it too.</p></div>
+            <div><p>Yes. Both browser builds use six seeded streams and a fixed order of effects, so the same seed with the same actions at the same ticks gives the same world. To carry an exact state somewhere else, save a scientific world cut (<code>.sbworld</code>). The desktop app opens it too.</p></div>
           </details>
           <details>
             <summary>How is this different from Karpathy’s original?</summary>
-            <div><p>It keeps the original’s 25 inputs and 9 outputs, two-rotation locomotion, carcass sharing and temperature formula. It changes some rules on purpose: one child per birth with an optional second parent, combat every tick, separate health and energy, food that regrows everywhere, and no population top-up. <a href="#origins">Origins</a> lists the differences.</p></div>
+            <div><p>It keeps the original’s 25 inputs and 9 outputs, two-rotation locomotion, carcass sharing and temperature formula. It changes some rules on purpose: one child per birth with an optional second parent, combat every tick, separate health and energy, food that regrows everywhere, and no fixed top-up to 70: each world sets its own floor. <a href="#origins">Origins</a> lists the differences.</p></div>
           </details>
           <details>
             <summary>Can an AI agent run experiments?</summary>

@@ -345,8 +345,8 @@ try {
   assert.equal(generationLabels.reduce((sum, label) => sum + Number(label.split(" · ")[1]), 0), atlasTotal,
     "Generation legend should account for the living census");
   await page.getByRole("button", { name: "History", exact: true }).click();
-  await page.getByRole("button", { name: "480 ticks" }).click();
-  await waitRead(() => document.getElementById("observatory-source").dataset.window === "480");
+  await page.getByRole("button", { name: "256 ticks" }).click();
+  await waitRead(() => document.getElementById("observatory-source").dataset.window === "256");
   await page.locator("#trend-cursor").focus();
   await page.keyboard.press("Home");
   await page.getByRole("button", { name: "Latest", exact: true }).click();

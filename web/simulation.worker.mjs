@@ -116,7 +116,7 @@ function handleRequest(data) {
   switch (data.action) {
     case "inspect": return sim.inspectAgent(data.uid);
     case "brain": return sim.inspectBrain(data.uid);
-    case "observatory": return sim.observatory(data.window === 480 ? 480 : 120);
+    case "observatory": return sim.observatory(data.window === 256 ? 256 : 120);
     case "timeline": return sim.narrativePage(data.after, data.session);
     case "intervene":
       dirty = true;
