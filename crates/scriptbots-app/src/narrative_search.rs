@@ -1071,18 +1071,28 @@ mod tests {
         for field in ["through_tick", "next_through_tick"] {
             let mut missing = encoded.clone();
             missing.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<NarrativePopulationDto>(missing).is_err(),
-                "a v2 response must include {field}, even when null");
+            assert!(
+                serde_json::from_value::<NarrativePopulationDto>(missing).is_err(),
+                "a v2 response must include {field}, even when null"
+            );
             let mut numeric = encoded.clone();
             numeric[field] = serde_json::json!(10);
-            assert!(serde_json::from_value::<NarrativePopulationDto>(numeric).is_err(),
-                "{field} must retain an exact decimal string or explicit null");
+            assert!(
+                serde_json::from_value::<NarrativePopulationDto>(numeric).is_err(),
+                "{field} must retain an exact decimal string or explicit null"
+            );
         }
-        let schema = serde_json::to_value(
-            <NarrativePopulationDto as utoipa::PartialSchema>::schema()).unwrap();
+        let schema =
+            serde_json::to_value(<NarrativePopulationDto as utoipa::PartialSchema>::schema())
+                .unwrap();
         for field in ["through_tick", "next_through_tick"] {
-            assert!(schema["required"].as_array().unwrap().contains(&serde_json::json!(field)),
-                "OpenAPI must expose the same required-nullable response contract");
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(field)),
+                "OpenAPI must expose the same required-nullable response contract"
+            );
         }
         let mutations: &[fn(&mut NarrativePopulationDto)] = &[
             |page| page.run_id = "0".repeat(32),
@@ -1103,12 +1113,18 @@ mod tests {
             |page| page.ticks.reverse(),
             |page| page.ticks[1].tick = page.ticks[0].tick.clone(),
             |page| page.ticks.push(page.ticks[0].clone()),
-            |page| { page.ticks.pop(); page.truncated = true; },
+            |page| {
+                page.ticks.pop();
+                page.truncated = true;
+            },
         ];
         for mutate in mutations {
             let mut invalid = good.clone();
             mutate(&mut invalid);
-            assert!(validate_population_response(&invalid, &query).is_err(), "{invalid:?}");
+            assert!(
+                validate_population_response(&invalid, &query).is_err(),
+                "{invalid:?}"
+            );
         }
         let mut empty = good;
         empty.ticks.clear();
