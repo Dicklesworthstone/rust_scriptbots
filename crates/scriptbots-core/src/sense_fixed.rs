@@ -183,8 +183,8 @@ fn to_fixed_with_saturation(value: f32) -> (i64, bool) {
         return (0, false);
     }
     let scaled = f64::from(value) * f64::from(ONE as u32);
-    // round-ties-to-even, matching IEEE's default and the shader's rounding.
-    let rounded = round_half_to_even(scaled);
+    // Match the shader's round-to-nearest-even quantization.
+    let rounded = scaled.round_ties_even();
     if rounded >= ACCUM_CEILING as f64 {
         return (ACCUM_CEILING, true);
     }
@@ -192,16 +192,6 @@ fn to_fixed_with_saturation(value: f32) -> (i64, bool) {
         return (-ACCUM_CEILING, true);
     }
     (rounded as i64, false)
-}
-
-fn round_half_to_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let frac = value - floor;
-    // Ties go to the even neighbour, matching IEEE's default rounding mode and
-    // therefore the shader's. A tie broken differently on the two lanes is a
-    // one-ULP disagreement that the accumulator would then carry forever.
-    let round_up = frac > 0.5 || (frac == 0.5 && (floor as i64) % 2 != 0);
-    if round_up { floor + 1.0 } else { floor }
 }
 
 /// Convert back to `f32`.
