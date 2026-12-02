@@ -49,13 +49,13 @@ async function unpack(blob, compact = false) {
 export async function loadDesktopScene(reportFieldStatus) {
   const maps = new Map(Object.entries(fields).map(([key, field]) => [key, { ...field }]));
   const byFile = new Map([...maps.values()].map((field) => [field.file, field]));
+  const scenarioFields = [...maps.values()].filter(({ prewarm }) => prewarm !== false);
   function scenarioField(id) {
     return byFile.get("field-" + scenarios[id]?.seed);
   }
   function reportFields() {
-    const entries = [...maps.values()];
-    const state = entries.some(({ state }) => state === "unavailable") ? "unavailable"
-      : entries.every(({ state }) => state === "ready") ? "ready" : "loading";
+    const state = scenarioFields.some(({ state }) => state === "unavailable") ? "unavailable"
+      : scenarioFields.every(({ state }) => state === "ready") ? "ready" : "loading";
     reportFieldStatus?.(state);
   }
   function loadField(field) {
@@ -95,7 +95,7 @@ export async function loadDesktopScene(reportFieldStatus) {
   return {
     creatures, photos, fields: maps, loadField,
     loadScenario(id) { return loadField(scenarioField(id)); },
-    prewarm() { return Promise.allSettled([...maps.values()].map(loadField)); },
+    prewarm() { return Promise.allSettled(scenarioFields.map(loadField)); },
   };
 }
 

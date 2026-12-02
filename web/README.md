@@ -132,6 +132,14 @@ revision for the Wasm build and the public site.
    ```sh
    cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
      /scratch/native 42,6000,3000,50 11,2000,1000,50
+   mkdir /scratch/closed-native
+   cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
+     /scratch/closed-native 137,800,500,50 173,1200,600,50
+   for seed in 137 173; do
+     for extension in bin txt; do
+       cp "/scratch/closed-native/field-$seed.$extension" "/scratch/native/field-closed-$seed.$extension"
+     done
+   done
    git rev-parse HEAD > /scratch/native/source-revision.txt
    ```
 6. Assemble fresh output with
