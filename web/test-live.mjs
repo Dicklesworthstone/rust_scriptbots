@@ -455,15 +455,15 @@ try {
   const mobileDock = await page.locator(".dock button, .dock select").evaluateAll((buttons) => {
     const dock = document.querySelector(".dock").getBoundingClientRect();
     return {
-      fitsDock: buttons.every((button) => {
+      clipped: buttons.filter((button) => {
         const rect = button.getBoundingClientRect();
-        return rect.left >= dock.left && rect.right <= dock.right && button.scrollWidth <= button.clientWidth;
-      }),
+        return rect.left < dock.left || rect.right > dock.right || button.scrollWidth > button.clientWidth;
+      }).map(({ id, scrollWidth, clientWidth }) => ({ id, scrollWidth, clientWidth })),
       buttonTops: buttons.filter(({ id }) => ["run", "step", "speed", "reset"].includes(id))
         .map((button) => button.getBoundingClientRect().top),
     };
   });
-  assert(mobileDock.fitsDock, "A narrow dock control was clipped");
+  assert.deepEqual(mobileDock.clipped, [], "A narrow dock control was clipped");
   const { buttonTops } = mobileDock;
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
