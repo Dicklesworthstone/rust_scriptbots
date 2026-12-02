@@ -30,12 +30,9 @@ cd "$repo_root"
 
 printf 'wasm-browser-stats-dom-e2e: executing real-browser DOM stats refresh proof...\n'
 
-if [[ -n "${SCRIPTBOTS_WASM_PROOF_DIR:-}" ]]; then
-  [[ -d "$SCRIPTBOTS_WASM_PROOF_DIR" ]] || fail "SCRIPTBOTS_WASM_PROOF_DIR must be an existing proof directory"
-  log_file="$(mktemp "$SCRIPTBOTS_WASM_PROOF_DIR/browser-stats.XXXXXX.log")"
-else
-  log_file="$(mktemp -t scriptbots_dom_stats_XXXXXX.log)"
-fi
+proof_dir="${SCRIPTBOTS_WASM_PROOF_DIR:-${TMPDIR:-/tmp}}"
+[[ -d "$proof_dir" ]] || fail "proof directory must exist: $proof_dir"
+log_file="$(mktemp "$proof_dir/browser-stats.log.XXXXXX")"
 printf 'wasm-browser-stats-dom-e2e: retained raw log: %s\n' "$log_file"
 
 bun crates/scriptbots-web/web/tests/stats_dom.test.js 2>&1 | tee "$log_file"
