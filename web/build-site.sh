@@ -45,11 +45,13 @@ export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer
 ENGINE
 
 release="$output/releases/$site_revision"
-mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/lib" "$release/media" "$output/licenses" "$output/play"
+mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play"
 cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
-cp web/media/*.webp "$release/media/"
-cp crates/scriptbots-bevy/src/ui-inter-regular.ttf "$release/assets/native/inter.ttf"
-cp crates/scriptbots-bevy/src/ui-inter-LICENSE.txt "$output/licenses/inter.txt"
+cp web/media/*.webp web/media/*.jpg "$release/media/"
+cp web/brand/* "$output/"
+cp web/fonts/*.woff2 "$release/assets/fonts/"
+cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
+cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
 cp web/lib/*.mjs "$release/lib/"
 cp web/_headers "$output/"
 cp LICENSE "$output/licenses/scriptbots.txt"
@@ -140,8 +142,10 @@ for page, links in {
         if html.count(source) != 1:
             raise ValueError(f"{page} must reference {old} exactly once")
         html = html.replace(source, f'"{prefix}{new}"')
+    # Share cards are release-scoped too, so a social preview never mixes builds.
+    html = html.replace('"https://scriptbots.org/media/', f'"https://scriptbots.org{prefix}media/')
     if page == "index.html":
-        html = html.replace('"./media/', f'"{prefix}media/')
+        html = html.replace('"./media/', f'"{prefix}media/').replace('"./assets/', f'"{prefix}assets/')
         play = pathlib.Path("web/play/index.html").read_text()
         workbench = play.split("<!-- begin live workbench -->", 1)[1].split("<!-- end live workbench -->", 1)[0]
         html = html.replace("<!-- live workbench -->", workbench)
