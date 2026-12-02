@@ -392,6 +392,8 @@ async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   await accept(frame, performance.now());
   layoutCreatures(performance.now());
+  // Consume the first draw's invalidation before any newer one can arrive.
+  dirty = false;
   await renderer.renderAsync(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
