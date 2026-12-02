@@ -145,7 +145,9 @@ function showCreature(agent) {
   byId("specimen-empty").hidden = Boolean(agent);
   const follow = byId("follow");
   follow.disabled = !agent;
-  follow.textContent = following ? "Follow: Selected" : "Follow: Off";
+  const state = following ? "Selected" : "Off";
+  byId("follow-label").textContent = ": " + state;
+  follow.setAttribute("aria-label", "Follow: " + state);
   follow.setAttribute("aria-pressed", String(following));
   if (!agent) return;
   byId("creature-title").textContent = `Creature ${agent.uid}`;

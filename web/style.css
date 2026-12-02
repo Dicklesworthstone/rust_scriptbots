@@ -270,6 +270,9 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
   .dock .run { min-width: 58px; }
   .playback, .view-tools, .dock-end { gap: 4px; }
   .view-tools, .dock-end { flex-basis: 100%; }
+  .view-tools { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .view-tools button { min-width: 0; padding-inline: 2px; }
+  .desktop-camera-label { display: none; }
   .dock-end { justify-content: space-between; }
   .site-back { font-size: .69rem; }
   .specimen-placeholder { width: min(250px, 70vw); }

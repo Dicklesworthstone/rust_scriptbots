@@ -452,8 +452,19 @@ try {
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
   await page.setViewportSize({ width: 320, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "Narrow Observatory horizontally overflows");
-  const buttonTops = await page.locator("#run, #step, #speed, #reset").evaluateAll((buttons) =>
-    buttons.map((button) => button.getBoundingClientRect().top));
+  const mobileDock = await page.locator(".dock button, .dock select").evaluateAll((buttons) => {
+    const dock = document.querySelector(".dock").getBoundingClientRect();
+    return {
+      fitsDock: buttons.every((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.left >= dock.left && rect.right <= dock.right && button.scrollWidth <= button.clientWidth;
+      }),
+      buttonTops: buttons.filter(({ id }) => ["run", "step", "speed", "reset"].includes(id))
+        .map((button) => button.getBoundingClientRect().top),
+    };
+  });
+  assert(mobileDock.fitsDock, "A narrow dock control was clipped");
+  const { buttonTops } = mobileDock;
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
 
