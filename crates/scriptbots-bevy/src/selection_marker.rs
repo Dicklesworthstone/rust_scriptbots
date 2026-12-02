@@ -110,10 +110,13 @@ struct ShadowGeometry {
 
 impl ShadowGeometry {
     fn into_mesh(self) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
     }
 }
 
@@ -135,7 +138,12 @@ pub(super) fn setup_contact_shadows(
     for y in 0..SIZE {
         for x in 0..SIZE {
             let point = Vec2::new(x as f32, y as f32) * (2.0 / (SIZE - 1) as f32) - Vec2::ONE;
-            rgba.extend([255, 255, 255, (255.0 * contact_opacity(point)).round() as u8]);
+            rgba.extend([
+                255,
+                255,
+                255,
+                (255.0 * contact_opacity(point)).round() as u8,
+            ]);
         }
     }
     let mut stamp = Image::new(
@@ -195,9 +203,12 @@ impl ShadowStamp {
                 let uv = Vec2::new(
                     delta.dot(self.forward) / (SHADOW_HALF_LENGTH * self.radius),
                     delta.dot(lateral) / (SHADOW_HALF_WIDTH * self.radius),
-                ) * 0.5 + Vec2::splat(0.5);
+                ) * 0.5
+                    + Vec2::splat(0.5);
                 let render = point - origin;
-                geometry.positions.push([render.x, vertex.y + SHADOW_LIFT, -render.y]);
+                geometry
+                    .positions
+                    .push([render.x, vertex.y + SHADOW_LIFT, -render.y]);
                 geometry.uv.push(uv.to_array());
                 geometry.colors.push([1.0, 1.0, 1.0, self.opacity]);
             }
@@ -247,7 +258,9 @@ pub(super) fn update_contact_shadows(
     mut frame: Local<ShadowFrame>,
 ) {
     let Some(snapshot) = &state.latest else {
-        if frame.view.take().is_some() && let Some(mesh) = meshes.get_mut(&batch.0) {
+        if frame.view.take().is_some()
+            && let Some(mesh) = meshes.get_mut(&batch.0)
+        {
             *mesh = ShadowGeometry::default().into_mesh();
         }
         frame.surface = None;
@@ -270,7 +283,9 @@ pub(super) fn update_contact_shadows(
         return;
     }
     frame.view = Some(view);
-    let ShadowFrame { nearby, heights, .. } = &mut *frame;
+    let ShadowFrame {
+        nearby, heights, ..
+    } = &mut *frame;
     nearby.clear();
     heights.clear();
     nearby.extend(roots.iter().filter_map(|(entity, pose, _)| {
@@ -498,7 +513,10 @@ mod tests {
             let mut geometry = ShadowGeometry::default();
             stamp.append(
                 &mut geometry,
-                ContactSurface { field: &terrain, exterior: None },
+                ContactSurface {
+                    field: &terrain,
+                    exterior: None,
+                },
                 origin,
                 &mut HashMap::new(),
             );
