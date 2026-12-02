@@ -45,11 +45,14 @@ export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer
 ENGINE
 
 release="$output/releases/$site_revision"
-mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play"
+mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play" "$output/research/data"
 cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
 cp web/media/*.webp web/media/*.jpg "$release/media/"
 cp web/brand/* "$output/"
 cp web/robots.txt web/sitemap.xml "$output/"
+# The Results chapter's scripts and data are published beside the page they are drawn into.
+cp web/research/README.md web/research/measure.mjs web/research/determinism.mjs web/research/charts.py "$output/research/"
+cp web/research/data/*.json "$output/research/data/"
 cp web/fonts/*.woff2 "$release/assets/fonts/"
 cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
 cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
@@ -170,6 +173,17 @@ for page, links in {
         play = pathlib.Path("web/play/index.html").read_text()
         workbench = play.split("<!-- begin live workbench -->", 1)[1].split("<!-- end live workbench -->", 1)[0]
         html = html.replace("<!-- live workbench -->", workbench)
+        # Each measured figure is drawn from the committed run data at build time.
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "web/research")
+        import charts
+        for name, figure in charts.render(pathlib.Path("web/research/data")).items():
+            marker = f"<!-- chart: {name} -->"
+            if html.count(marker) != 1:
+                raise ValueError(f"index.html must place chart {name} exactly once")
+            html = html.replace(marker, figure)
+        if "<!-- chart:" in html:
+            raise ValueError("index.html names a chart that charts.py does not draw")
     (out / page).write_text(html)
 scenarios = {}
 fields = {}

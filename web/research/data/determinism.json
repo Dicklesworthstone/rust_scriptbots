@@ -1,0 +1,55 @@
+{
+ "site": "298c0f4466a6847b2741640183928d78627ba292",
+ "assets": "https://scriptbots.org/releases/298c0f4466a6847b2741640183928d78627ba292/assets/",
+ "wasmSha256": "475ba9c9efdacb1b406fed60ba0de473a5f4ec79d17afea8a18c3586ce95947a",
+ "scenario": "meadow",
+ "locomotion": "solid",
+ "node": "v26.8.1",
+ "cpu": "Apple M5 Ultra",
+ "envelope": {
+  "ticks": 360,
+  "population_min": 10,
+  "population_max": 250,
+  "source": "scenarios/meadow.scenario.toml"
+ },
+ "first": {
+  "seed": 42,
+  "tick": 600,
+  "population": 967,
+  "bytes": 6779015,
+  "sha256": "ca5a707842c48ee67df115aa2eea3966b3483f8914366bfa57467bf686b3de0d"
+ },
+ "second": {
+  "seed": 42,
+  "tick": 600,
+  "population": 967,
+  "bytes": 6779015,
+  "sha256": "ca5a707842c48ee67df115aa2eea3966b3483f8914366bfa57467bf686b3de0d"
+ },
+ "other": {
+  "seed": 43,
+  "tick": 600,
+  "population": 1358,
+  "bytes": 9652514,
+  "sha256": "3b536b520dbc976d3f223ab9fd241b77a5c3fab8559e0aa8c0446f28583b2ff7"
+ },
+ "identical": true,
+ "otherSeedDiffers": true,
+ "horizon": [
+  {
+   "seed": 42,
+   "tick": 360,
+   "population": 301
+  },
+  {
+   "seed": 137,
+   "tick": 360,
+   "population": 359
+  },
+  {
+   "seed": 20260717,
+   "tick": 360,
+   "population": 307
+  }
+ ]
+}

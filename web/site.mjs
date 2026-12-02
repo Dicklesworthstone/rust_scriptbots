@@ -57,6 +57,80 @@ if (chapters.length && "IntersectionObserver" in window) {
   chapters.forEach((chapter) => observer.observe(chapter));
 }
 
+// Measured charts: a crosshair and readout follow the pointer, or the arrow keys once a chart has focus.
+// Each chart's numbers ride along in a JSON block; its table view holds the same values for everyone else.
+const SVG = "http://www.w3.org/2000/svg";
+const count = new Intl.NumberFormat("en-US");
+for (const chart of document.querySelectorAll(".chart")) {
+  const source = chart.querySelector(".chart-data");
+  const svg = chart.querySelector("svg");
+  const tip = chart.querySelector(".chart-tip");
+  const hair = chart.querySelector(".xhair");
+  if (!source || !svg || !tip || !hair) continue;
+  const data = JSON.parse(source.textContent);
+  const width = svg.viewBox.baseVal.width;
+  const dots = data.pct ? [] : data.series.map(({ cls }) => {
+    const dot = document.createElementNS(SVG, "circle");
+    dot.setAttribute("class", "hover-dot " + cls);
+    dot.setAttribute("r", "5");
+    svg.append(dot);
+    return dot;
+  });
+  let index = -1;
+  const show = (next) => {
+    index = Math.max(0, Math.min(data.xs.length - 1, next));
+    const x = data.x0 + data.w * data.xs[index] / data.xmax;
+    hair.setAttribute("x1", x);
+    hair.setAttribute("x2", x);
+    chart.classList.add("reading");
+    dots.forEach((dot, k) => {
+      dot.setAttribute("cx", x);
+      dot.setAttribute("cy", data.y0 + data.h * (1 - data.series[k].v[index] / data.ymax));
+    });
+    const rows = [Object.assign(document.createElement("b"), { textContent: "Tick " + count.format(data.xs[index]) })];
+    for (const series of data.series) {
+      const row = document.createElement("span");
+      const key = document.createElement("i");
+      key.className = "key " + series.cls;
+      const value = series.v[index];
+      row.append(key, series.name + " ", Object.assign(document.createElement("strong"), {
+        textContent: data.pct ? value + "% · " + count.format(series.n[index]) : count.format(value),
+      }));
+      rows.push(row);
+    }
+    tip.replaceChildren(...rows);
+    tip.hidden = false;
+    const box = svg.getBoundingClientRect();
+    const px = x / width * box.width;
+    const room = box.width - tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(room, px + (px + 16 + tip.offsetWidth > box.width ? -16 - tip.offsetWidth : 16))) + "px";
+  };
+  const hide = () => {
+    tip.hidden = true;
+    chart.classList.remove("reading");
+  };
+  const nearest = (clientX) => {
+    const box = svg.getBoundingClientRect();
+    const at = ((clientX - box.left) / box.width * width - data.x0) / data.w * data.xmax;
+    let best = 0;
+    data.xs.forEach((x, k) => { if (Math.abs(x - at) < Math.abs(data.xs[best] - at)) best = k; });
+    return best;
+  };
+  svg.addEventListener("pointermove", (event) => show(nearest(event.clientX)));
+  svg.addEventListener("pointerdown", (event) => show(nearest(event.clientX)));
+  svg.addEventListener("pointerleave", (event) => { if (event.pointerType === "mouse") hide(); });
+  svg.addEventListener("blur", hide);
+  svg.addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1, Home: -Infinity, End: Infinity }[event.key];
+    if (step === undefined) {
+      if (event.key === "Escape") hide();
+      return;
+    }
+    event.preventDefault();
+    show(index < 0 ? (step < 0 ? data.xs.length - 1 : 0) : Number.isFinite(step) ? index + step : step > 0 ? data.xs.length - 1 : 0);
+  });
+}
+
 // Commands copy exactly as shown.
 for (const button of document.querySelectorAll("[data-copy]")) {
   const code = byId(button.dataset.copy);

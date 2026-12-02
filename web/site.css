@@ -423,7 +423,6 @@ html.field-expanded .top { visibility: hidden; }
 
 /* Comparison with the original. */
 .compare { width: 100%; border-collapse: collapse; font-size: .92rem; }
-.compare caption { margin-bottom: .8rem; text-align: left; font: 600 .7rem var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--life); }
 .compare th, .compare td { padding: .85rem .9rem .85rem 0; border-top: 1px solid var(--hair); text-align: left; vertical-align: top; line-height: 1.5; }
 .compare thead th { border-top: 0; font: 600 .7rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--dim); }
 .compare tbody th { width: 22%; font-weight: 650; color: #fff; }
@@ -444,7 +443,6 @@ html.field-expanded .top { visibility: hidden; }
 .limits { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .limits li { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr); gap: .6rem; padding: .75rem 0; border-top: 1px solid var(--hair); font-size: .94rem; line-height: 1.55; color: var(--soft); }
 .limits li::before { content: "○"; font: 600 .9rem/1.6 var(--mono); color: var(--warm, #ffc36f); }
-.limits.done li::before { content: "●"; color: var(--life); }
 
 /* Questions. */
 .faq { display: grid; gap: 0; max-width: 62rem; border-bottom: 1px solid var(--hair); }
@@ -459,6 +457,113 @@ html.field-expanded .top { visibility: hidden; }
 .faq summary:hover { color: var(--life-2); }
 .faq details > div { max-width: 68ch; padding: 0 0 1.3rem; color: var(--soft); line-height: 1.68; }
 .faq details > div > * + * { margin-top: .8em; }
+
+/* Formulas and worked examples. */
+.eq {
+  margin: 0; padding: .9rem 1.1rem; overflow-x: auto; border: 1px solid var(--hair); border-left: 2px solid rgb(74 222 128 / .6);
+  border-radius: .35rem .8rem .8rem .35rem; background: #020703; scrollbar-width: thin; scrollbar-color: #3f7a55 transparent;
+}
+.eq code { font: 500 .84rem/1.75 var(--mono); color: #d1fae5; white-space: pre; }
+.panel .eq { margin-block: .25rem .9rem; }
+.panel-note { margin: .2rem 0 .9rem; font-size: .88rem; line-height: 1.55; color: var(--dim); }
+.panel-note:last-child { margin: 1rem 0 0; }
+.calc { width: 100%; border-collapse: collapse; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.calc th, .calc td { padding: .55rem .6rem .55rem 0; border-top: 1px solid var(--hair); text-align: left; vertical-align: baseline; line-height: 1.45; }
+.calc thead th { border-top: 0; font: 600 .66rem var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.calc tbody th { font-weight: 600; color: #fff; }
+.calc td { font: 500 .82rem var(--mono); color: var(--soft); }
+.calc td:last-child { padding-right: 0; text-align: right; color: #e8f1ea; white-space: nowrap; }
+.calc .total th, .calc .total td { border-top-color: rgb(74 222 128 / .4); color: var(--life-2); }
+.calc thead th:last-child { padding-right: 0; text-align: right; }
+.calc.isa thead th:last-child, .calc.isa td:last-child { text-align: left; }
+.calc.isa tbody th { width: 5.5rem; font: 500 .82rem var(--mono); }
+.home .formulas :is(.prose, .ledger, .panel-note, .sec-head, .thesis) code { white-space: normal; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; align-items: start; }
+.trio .panel h4 { margin: 0 0 .7rem; font-size: 1.2rem; font-weight: 750; letter-spacing: -.02em; color: #fff; }
+.trio .ledger > div { grid-template-columns: minmax(0, 1fr); gap: .2rem; padding: .75rem 0; }
+.trio .ledger dd { font-size: .9rem; }
+
+/* The scenario library. */
+.sec-after > .panel-title { justify-content: flex-start; margin-bottom: .6rem; }
+.library-note { max-width: 72ch; margin: 0 0 1.2rem; font-size: .95rem; line-height: 1.6; color: var(--dim); }
+.cards.library { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); }
+.cards.library dl div { flex-direction: column; gap: .2rem; }
+.cards.library dd { font: 400 .86rem/1.5 var(--sans); color: var(--soft); text-align: left; }
+.card .hypo { padding-left: .8rem; border-left: 2px solid rgb(255 195 111 / .5); color: var(--soft); }
+.card .hypo b { display: block; margin-bottom: .2rem; font: 600 .62rem var(--mono); letter-spacing: .14em; text-transform: uppercase; color: #ffc36f; }
+.card .card-note { padding-top: .55rem; border-top: 1px dashed var(--hair-2); font-size: .85rem; }
+.card dl dd { max-width: 70%; }
+.cards.library dl dd { max-width: none; }
+.home code.long { white-space: normal; overflow-wrap: anywhere; }
+
+/* Measured charts. Colors follow the entity: a seed, a diet group or a brain family keeps its color in every figure. */
+.k42 { --c: #4ade80; }
+.k137 { --c: #aebfb4; }
+.k2026 { --c: #71897a; }
+.k11 { --c: #8fa697; }
+.diet-hunt { --c: #e76624; }
+.diet-gen { --c: #338ced; }
+.diet-graze { --c: #00a888; }
+.fam-mlp { --c: #9887ef; }
+.fam-dwraon { --c: #e24d8b; }
+.fam-asm { --c: #d28e05; }
+.charts { display: grid; gap: clamp(2.5rem, 5vw, 4rem); }
+.charts-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(1.5rem, 3vw, 2.5rem); align-items: start; }
+.chart { min-width: 0; max-width: 54rem; margin: 0; }
+.chart-title { font-size: 1.08rem; font-weight: 700; letter-spacing: -.015em; color: #fff; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: .35rem 1.2rem; margin: .6rem 0 .3rem; padding: 0; list-style: none; font-size: .84rem; color: var(--soft); }
+.chart-legend li { display: inline-flex; align-items: center; gap: .5rem; }
+.key { display: inline-block; flex: none; width: 1.1rem; height: .3rem; border-radius: 2px; background: var(--c); }
+.key:is(.diet-hunt, .diet-gen, .diet-graze, .fam-mlp, .fam-dwraon, .fam-asm) { width: .7rem; height: .7rem; }
+.key.k137 { background: repeating-linear-gradient(90deg, var(--c) 0 .4rem, transparent .4rem .65rem); }
+.key.k2026 { background: repeating-linear-gradient(90deg, var(--c) 0 .15rem, transparent .15rem .4rem); }
+.key.k11 { background: repeating-linear-gradient(90deg, var(--c) 0 .55rem, transparent .55rem .7rem, var(--c) .7rem .8rem, transparent .8rem .95rem); }
+.chart-plot { overflow-x: auto; scrollbar-width: thin; scrollbar-color: #3f7a55 transparent; }
+.chart-canvas { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart svg:focus-visible { outline: 2px solid var(--life); outline-offset: 4px; border-radius: .4rem; }
+.chart svg text { font: 500 12.5px var(--mono); fill: var(--dim); }
+.chart .ytick, .chart .bar-label { text-anchor: end; }
+.chart .xtick, .chart .seg-label { text-anchor: middle; }
+.chart .xlabel { text-anchor: end; }
+.chart .ylabel { font: 600 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.chart .grid { stroke: rgb(255 255 255 / .07); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.chart .axis { stroke: rgb(255 255 255 / .28); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.chart .band { fill: rgb(255 195 111 / .08); }
+.chart .ref { stroke: rgb(255 195 111 / .6); stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+.chart text.ref-label { font-size: 11.5px; fill: #f5d6a8; }
+.chart .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.chart .line.k137 { stroke-dasharray: 7 5; }
+.chart .line.k2026 { stroke-dasharray: 1.5 4.5; }
+.chart .line.k11 { stroke-dasharray: 10 4 2 4; }
+.chart text.end { fill: #e8f1ea; font-weight: 600; }
+.chart .area { fill: var(--c); stroke: var(--bg, #030a05); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.chart .seg { fill: var(--c); }
+.chart text.seg-label { font: 650 11.5px var(--mono); fill: #030a05; pointer-events: none; }
+.chart text.bar-label { fill: #e8f1ea; font-size: 12px; }
+.chart text.bar-total { fill: var(--soft); }
+.chart .dot { fill: var(--c); fill-opacity: .8; stroke: #030a05; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.chart .xhair { stroke: rgb(255 255 255 / .5); stroke-width: 1; vector-effect: non-scaling-stroke; display: none; }
+.chart .hover-dot { fill: var(--c); stroke: #030a05; stroke-width: 2; vector-effect: non-scaling-stroke; display: none; }
+.chart.reading .xhair, .chart.reading .hover-dot { display: inline; }
+.chart-tip {
+  position: absolute; top: .4rem; left: 0; z-index: 1; display: grid; gap: .3rem; min-width: 12rem; padding: .65rem .8rem;
+  border: 1px solid var(--hair-2); border-radius: .7rem; background: rgb(3 10 5 / .94); box-shadow: 0 12px 30px -12px #000;
+  font: 500 .76rem/1.35 var(--mono); color: var(--soft); pointer-events: none;
+}
+.chart-tip[hidden] { display: none; }
+.chart-tip b { font-weight: 650; color: #fff; }
+.chart-tip span { display: flex; align-items: center; gap: .5rem; }
+.chart-tip strong { margin-left: auto; padding-left: 1rem; font-weight: 600; color: #fff; }
+.chart-note { max-width: 66ch; margin-top: .6rem; font-size: .9rem; line-height: 1.55; color: var(--dim); }
+.chart-table { margin-top: .6rem; font-size: .86rem; }
+.chart-table summary { display: inline-flex; align-items: center; min-height: 2.5rem; color: var(--life-2); font-weight: 600; cursor: pointer; }
+.chart-table table { width: 100%; max-width: 44rem; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.chart-table th, .chart-table td { padding: .4rem .9rem .4rem 0; border-top: 1px solid var(--hair); text-align: left; white-space: nowrap; }
+.chart-table thead th { font: 600 .66rem var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.chart-table tbody th { font-weight: 600; color: #fff; }
+.chart-table td { font: 500 .8rem var(--mono); color: var(--soft); }
+.chart-table .table-scroll { max-height: 22rem; overflow: auto; }
 
 .site-footer { margin-top: clamp(4.5rem, 9vw, 8rem); border-top: 1px solid var(--hair); }
 .foot {
@@ -477,10 +582,18 @@ html.field-expanded .top { visibility: hidden; }
 .foot nav a { display: inline-flex; align-items: center; min-height: 2.75rem; color: var(--soft); }
 
 /* ---------- Layout ---------- */
-@media (max-width: 1280px) {
+/* Nine chapters: numbers only where every label fits, then the guide, the rules, the results and the desktop. */
+@media (max-width: 1600px) {
   .chapters .num, .chapters .joint { display: none; }
-  .chapters a { padding-inline: .65rem; }
+  .chapters a { padding-inline: .6rem; }
+}
+@media (max-width: 1280px) {
   .cards.five { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .trio { grid-template-columns: minmax(0, 1fr); max-width: 52rem; }
+  .charts-pair { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 1240px) {
+  .chapters a:not([href="#guide"], [href="#rules"], [href="#results"], [href="#desktop"], [href="#faq"]) { display: none; }
 }
 @media (max-width: 1100px) {
   .hero { grid-template-columns: minmax(0, 1fr); gap: 2.25rem; }
@@ -492,10 +605,8 @@ html.field-expanded .top { visibility: hidden; }
   .split { grid-template-columns: minmax(0, 1fr); }
   .phases { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 960px) {
-  .chapters a:not([href="#guide"], [href="#desktop"], [href="#faq"]) { display: none; }
-}
 @media (max-width: 860px) {
+  .chapters a[href="#rules"] { display: none; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stats > div:nth-child(3) { border-left: 0; padding-left: 0; }
   .stats > div:nth-child(-n + 2) { border-bottom: 1px solid var(--hair); }
@@ -545,15 +656,28 @@ html.field-expanded .top { visibility: hidden; }
   /* The drawing shrinks to the phone's width: keep the part names legible and let the prose carry the rest. */
   .anatomy text { font-size: 19px; }
   .anatomy text.a-sub { display: none; }
+  /* A chart keeps a readable scale and scrolls sideways inside its own frame. */
+  .chart-canvas { min-width: 33rem; }
+  .eq code { font-size: .76rem; }
+  .calc { font-size: .84rem; }
+  .calc td { font-size: .76rem; }
+  .chapters a[href="#desktop"] { display: none; }
 }
 @media (max-width: 560px) {
-  .chapters a[href="#desktop"] { display: none; }
+  .chapters a[href="#results"] { display: none; }
 }
 @media (max-width: 440px) {
   .chapters a[href="#faq"] { display: none; }
+  /* Formulas are written 38 characters wide at most, which fits a 360px phone at this size. */
+  .eq { padding: .8rem .75rem; }
+  .eq code { font-size: .72rem; }
 }
 @media (max-width: 400px) {
   .chapters { display: none; }
+}
+@media (max-width: 340px) {
+  .eq { padding-inline: .6rem; }
+  .eq code { font-size: .64rem; }
 }
 @media (forced-colors: active) {
   .lit { background: none; color: CanvasText; }
