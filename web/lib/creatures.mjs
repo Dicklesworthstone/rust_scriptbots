@@ -88,8 +88,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   let lastPoses = new Map();
   const drawn = [];
   let laidOut = false;
+  let lastPerspective;
 
-  function preparePart(part, count) {
+  function preparePart(part, count, projectionChanged) {
     const copies = part.copies ?? 1;
     const detail = part.detailDiameter !== undefined;
     const capacity = part.mesh ? part.mesh.instanceMatrix.count / copies : 0;
@@ -111,6 +112,12 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       part.mesh.frustumCulled = false;
       part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
       scene.add(part.mesh);
+    } else if (projectionChanged) {
+      // The renderer creates new instance uploads for the new projection and
+      // retains the old ones until the source geometry is disposed.
+      const geometry = part.mesh.geometry;
+      part.mesh.geometry = geometry.clone();
+      geometry.dispose();
     }
     part.mesh.count = detail ? 0 : count * copies;
     if (detail) {
@@ -227,7 +234,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     }
     const selected = poses.get(selectedUid);
     if (selected && follow) camera = follow(selected);
+    const isPerspective = camera?.isPerspectiveCamera === true;
+    const projectionChanged = !!camera && lastPerspective !== undefined && lastPerspective !== isPerspective;
     if (camera) {
+      lastPerspective = isPerspective;
       camera.updateMatrixWorld();
       viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem, camera.reversedDepth);
@@ -238,7 +248,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     const focalRadius = projection && width > 0 && height > 0
       ? radius / 2 * Math.max(width * Math.abs(projection[0]), height * Math.abs(projection[5]))
       : Infinity;
-    const perspective = camera?.isPerspectiveCamera && Number.isFinite(focalRadius);
+    const perspective = isPerspective && Number.isFinite(focalRadius);
     drawn.length = 0;
     for (const part of details) part.visibleCount = 0;
     for (const pose of poses.values()) {
@@ -252,7 +262,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     }
     let resized = false;
     for (const part of parts) {
-      resized = preparePart(part, part.visibleCount ?? drawn.length) || resized;
+      resized = preparePart(part, part.visibleCount ?? drawn.length, projectionChanged) || resized;
     }
     for (let index = 0; index < drawn.length; index++) {
       const pose = drawn[index];
