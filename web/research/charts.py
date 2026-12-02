@@ -15,6 +15,7 @@ import math
 import pathlib
 import struct
 import sys
+import tomllib
 
 W, H = 640, 320
 L, R, T, B = 60, 112, 22, 40
@@ -453,6 +454,58 @@ def parameters(defaults, scenarios):
     return (f'<details class="params-wrap"><summary>Show all {len(listed)} settings</summary>'
             f'<div class="table-scroll"><table class="params"><thead><tr>{head}</tr></thead>{"".join(groups)}</table></div>'
             f'</details>\n')
+
+
+# The workspace map (07.4). Roles are written by hand; dependencies and sizes are read from the
+# checkout at build time, and the build fails if a crate is added or removed without a role here.
+CRATE_TIERS = [
+    ("Programs and views", [
+        ("scriptbots-app", "The desktop program: terminal lab, front-end selection, scenarios and config layers, experiment runner, MCP and REST control servers."),
+        ("scriptbots-bevy", "The 3D Bevy view, the iPhone and iPad app, and the exporter that bakes this page’s terrain."),
+        ("scriptbots-render", "The GPUI desktop view."),
+        ("scriptbots-web", "This page’s simulation: the WebAssembly build, its worker API and frame packets."),
+        ("scriptbots-analytics", "sb-analyze: read-only reports over finished run databases."),
+    ]),
+    ("Host and records", [
+        ("scriptbots-runtime", "The renderer-neutral host every front end drives: commands, snapshots, events and the deterministic owner of a world."),
+        ("scriptbots-storage", "Run databases on FrankenSQLite."),
+        ("scriptbots-world-gfx", "Offscreen wgpu rendering of the world, with framebuffer readback."),
+    ]),
+    ("Brains", [
+        ("scriptbots-brain", "The brain interface and the MLP, DWRAON and Assembly families."),
+        ("scriptbots-brain-neuro", "NeuroFlow, a feed-forward family, behind a feature."),
+        ("scriptbots-brain-ml", "Candle evaluation and the Frankentorch FtBrain family, behind features."),
+    ]),
+    ("Simulation", [
+        ("scriptbots-core", "The world: settings, the fifteen-stage tick, bodies, food, combat, birth, ancestry, checkpoints and replay."),
+        ("scriptbots-index", "The spatial index behind every neighbor query."),
+    ]),
+]
+
+
+def crate_map(root):
+    """Cards for every workspace crate: its role, its size in lines of Rust under src/, and the
+    workspace crates it depends on (dev-dependencies excluded)."""
+    members = [pathlib.Path(m).name for m in tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]]
+    described = [name for _, crates in CRATE_TIERS for name, _ in crates]
+    if sorted(members) != sorted(described):
+        raise ValueError(f"crate map out of date: workspace {sorted(members)} vs map {sorted(described)}")
+    tiers = []
+    total = 0
+    for title, crates in CRATE_TIERS:
+        cards = []
+        for name, role in crates:
+            manifest = tomllib.loads((root / "crates" / name / "Cargo.toml").read_text())
+            tables = [manifest.get("dependencies", {})]
+            tables += [target.get("dependencies", {}) for target in manifest.get("target", {}).values()]
+            uses = sorted({dep.removeprefix("scriptbots-") for table in tables for dep in table if dep.startswith("scriptbots-")})
+            lines = sum(path.read_bytes().count(b"\n") for path in (root / "crates" / name / "src").rglob("*.rs"))
+            total += lines
+            meta = f"{lines:,} lines of Rust" + (f" · uses {', '.join(uses)}" if uses else " · no workspace dependencies")
+            cards.append(f'<li><code>{esc(name)}</code><p>{esc(role)}</p><small>{esc(meta)}</small></li>')
+        tiers.append(f'<div class="tier"><h4>{esc(title)}</h4><ul class="crates">{"".join(cards)}</ul></div>')
+    return (f'<div class="tiers">{"".join(tiers)}</div>\n'
+            f'<p class="tiers-total">{total:,} lines of Rust across {len(members)} crates in this release.</p>\n')
 
 
 if __name__ == "__main__":

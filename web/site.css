@@ -569,6 +569,15 @@ html.field-expanded .top { visibility: hidden; }
 .chart-table tbody th { font-weight: 600; color: #fff; }
 .chart-table td { font: 500 .8rem var(--mono); color: var(--soft); }
 .chart-table .table-scroll { max-height: 22rem; overflow: auto; }
+/* 07.4: the workspace map, one row of crate cards per tier, top tier depending on those below. */
+.tiers { display: grid; gap: 1.6rem; }
+.tier h4 { margin: 0 0 .7rem; font: 600 .7rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--life); }
+.crates { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
+.crates li { display: grid; align-content: start; gap: .45rem; padding: 1rem 1.05rem; border: 1px solid var(--hair); border-radius: .9rem; background: rgb(255 255 255 / .02); }
+.crates code { font: 650 .84rem var(--mono); color: #fff; overflow-wrap: anywhere; }
+.crates p { margin: 0; color: var(--soft); font-size: .9rem; line-height: 1.5; }
+.crates small { font: 500 .72rem/1.5 var(--mono); color: var(--dim); }
+.tiers-total { margin: 1.2rem 0 0; font: 500 .78rem var(--mono); color: var(--dim); }
 /* 04.7: the parameter reference. Values are mono and right-aligned; a world's changes are bright. */
 .params-wrap > summary { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 1.1rem; border: 1px solid rgb(74 222 128 / .35); border-radius: .7rem; color: var(--life-2); font-weight: 650; cursor: pointer; }
 .params-wrap[open] > summary { margin-bottom: 1rem; }

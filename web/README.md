@@ -34,7 +34,9 @@ gives the commands that reproduce each file. Each data file records the
 release and Wasm hash it ran against. The rules chapter's table of every
 setting is built the same way: `research/defaults.mjs` reads `default_config()`
 from the Wasm being packaged and `charts.parameters()` sets it beside the three
-browser scenarios' changes.
+browser scenarios' changes. The Desktop chapter's workspace map comes from
+`charts.crate_map()`, which reads every crate's `Cargo.toml` and counts its
+Rust lines; the build fails if a workspace crate has no entry in that map.
 
 Run, Pause, Step, speed and Reset are available in all three views.
 

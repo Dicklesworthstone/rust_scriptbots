@@ -1121,6 +1121,15 @@ cargo run -p scriptbots-app</code></pre>
             </div>
           </div>
         </section>
+
+        <section class="sec" aria-labelledby="crates-title">
+          <div class="sec-head">
+            <p class="sec-num">07.4 · The workspace</p>
+            <h3 id="crates-title">Thirteen crates, one simulation.</h3>
+            <p>Every view drives the same world through the same host, so the terminal, the GPUI and Bevy windows, the iPhone app and this page run one <code>scriptbots-core</code>. The map is drawn from the checkout when the site is built: each crate’s size is its Rust source under <code>src/</code>, and “uses” lists the workspace crates it depends on, test-only dependencies left out. How the browser build reaches the screen is in <a href="#engine-title">06.3</a>, and what a tick costs in <a href="#cost-title">05.6</a>.</p>
+          </div>
+          <!-- chart: crates -->
+        </section>
       </section>
 
       <!-- 08 · Origins -->

@@ -186,6 +186,7 @@ for page, links in {
             {name: tomllib.loads(pathlib.Path("scenarios", f"{name}.scenario.toml").read_text())["config"]
              for name, _ in charts.WORLDS},
         )
+        figures["crates"] = charts.crate_map(pathlib.Path("."))
         for name, figure in figures.items():
             marker = f"<!-- chart: {name} -->"
             if html.count(marker) != 1:
