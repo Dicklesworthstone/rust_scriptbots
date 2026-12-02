@@ -7,7 +7,8 @@
 #   2. Consumes production camelCase snapshot contract after the 500ms stats boundary.
 #   3. Asserts population, average energy, average health, and TPS text on production DOM IDs.
 #   4. Accumulates >= 2 tick/time windows so TPS is proven derived from deltas.
-#   5. Snake_case negative control proves unhandled exception and loop freeze on legacy contract.
+#   5. Snake_case negative control proves presentation reports the invalid contract
+#      and recovers on the same owner once a valid snapshot arrives.
 #   6. Scheduling-path negative control proves stats do not fire before 500ms.
 #   7. Retains browser console logs and emits structured JSON evidence.
 #   8. Loads actual generated package glue/WASM and refuses corrupt WASM at bootstrap.
@@ -65,6 +66,9 @@ jq -e '
         .observations.schedulingNegative, .observations.realPackage] as $cases
        | .cases_passed == ($cases | length) and all($cases[]; .passed == true))
   and .observations.camelCasePositive.deltaTicksWindow2 > 0
+  and (.observations.snakeCaseNegative
+       | .popRemainedPlaceholder == true and .failedTick > 0
+       and .recoveredTick > .failedTick and .recoveredPopulation == "256")
   and (.observations.realPackage.loadedFiles | length == 2 and all(.[]; .status == 200 and .bytes > 0))
   and .observations.realPackage.corruptedWasmNegative.passed == true
   and .observations.realPackage.corruptedWasmNegative.requests == 1
