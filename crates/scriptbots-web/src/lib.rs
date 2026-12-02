@@ -11,6 +11,8 @@
 mod launch;
 
 pub use launch::LaunchInfo;
+#[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

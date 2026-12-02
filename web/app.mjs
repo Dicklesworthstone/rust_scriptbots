@@ -21,6 +21,7 @@ const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
+const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
 
 let worker;
 let renderer;
@@ -46,6 +47,7 @@ let animate = false;
 let layout = false;
 let worldVisible = true;
 let viewportVisible = true;
+let fastPresentation = false;
 let creaturesNeedRefresh = false;
 let censusAt = -Infinity;
 const populationPulse = [];
@@ -54,6 +56,19 @@ let cssHeight = 0;
 let pixelRatio = 0;
 let viewRevision = 0;
 let submittedViewRevision = 0;
+
+function wantsFastPresentation() {
+  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches
+    && worldVisible && viewportVisible && !document.hidden;
+}
+
+function syncPresentation() {
+  if (!ready || failed) return;
+  const fast = wantsFastPresentation();
+  if (fast === fastPresentation) return;
+  fastPresentation = fast;
+  worker.postMessage({ type: "presentation", fast });
+}
 
 function setStatus(text, tone) {
   const label = status.lastChild;
@@ -427,8 +442,10 @@ async function start(frame) {
   new IntersectionObserver((entries) => {
     viewportVisible = entries.at(-1).intersectionRatio > 0;
     if (!viewportVisible) creaturesNeedRefresh = true;
+    syncPresentation();
   }, { threshold: Number.EPSILON }).observe(viewport);
   ready = true;
+  syncPresentation();
   censusAt = -Infinity;
   showDietMix(performance.now());
   field.dataset.renderer = renderer.info.f3d.route;
@@ -617,6 +634,67 @@ async function compileSharedWasm() {
   }
 }
 
+function initializeWorker(target, { module, ...options }) {
+  try {
+    target.postMessage({ type: "init", module, ...options });
+  } catch (error) {
+    if (!module) throw error;
+    // A browser that cannot clone a module can load its default URL.
+    target.postMessage({ type: "init", ...options });
+  }
+}
+
+function launchSimulation(rendererReady, module, threads = 0, fallback) {
+  const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
+  worker = target;
+  fastPresentation = wantsFastPresentation();
+  let published = false;
+  let stopped = false;
+  let deadline;
+  function onFailure(error) {
+    if (stopped || failed) return;
+    stopped = true;
+    clearTimeout(deadline);
+    if (!published && fallback) {
+      target.terminate();
+      fallback().catch(fail);
+    } else {
+      fail(error);
+    }
+  }
+  target.addEventListener("error", (event) => {
+    event.preventDefault();
+    onFailure(new Error(event.message || "The simulation worker could not load."));
+  });
+  target.addEventListener("message", ({ data }) => {
+    if (stopped || failed) return;
+    if (data.type === "error") onFailure(new Error(data.message));
+    if (data.type === "reply") {
+      const entry = requests.get(data.id);
+      requests.delete(data.id);
+      if (data.error) entry?.reject(new Error(data.error));
+      else entry?.resolve(data);
+    }
+    if (data.type !== "frame") return;
+    if (!published) {
+      published = true;
+      clearTimeout(deadline);
+      field.dataset.simulationThreads = String(data.threads ?? 1);
+      rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
+    } else {
+      pending = data;
+    }
+  });
+  if (threads) {
+    deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
+  }
+  try {
+    initializeWorker(target, { module, fast: fastPresentation, threads });
+  } catch (error) {
+    onFailure(error);
+  }
+}
+
 async function boot() {
   if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
   const wasmModule = compileSharedWasm();
@@ -628,31 +706,28 @@ async function boot() {
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });
-  worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
+  const studyReady = wasmModule.then((module) => initializeWorker(studyWorker, { module }));
+  const fieldReady = Promise.all([rendererReady, studyReady]);
+  desktopDisplay.addEventListener("change", syncPresentation);
+  document.addEventListener("visibilitychange", syncPresentation);
   bindControls();
-  worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
-  worker.addEventListener("message", ({ data }) => {
-    if (data.type === "error") fail(new Error(data.message));
-    if (data.type === "reply") {
-      const entry = requests.get(data.id);
-      requests.delete(data.id);
-      if (data.error) entry?.reject(new Error(data.error));
-      else entry?.resolve(data);
-    }
-    if (data.type !== "frame" || failed) return;
-    if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
-    else pending = data;
+  const launchSerial = () => wasmModule.then((module) => {
+    if (!failed) launchSimulation(fieldReady, module);
   });
-  await Promise.all([rendererReady, wasmModule.then((module) => {
-    for (const target of [worker, studyWorker]) {
-      try {
-        target.postMessage({ type: "init", module });
-      } catch {
-        // A browser that cannot clone the module can load the worker's default URL.
-        target.postMessage({ type: "init" });
-      }
+  // Keep the larger shared heap on desktops with explicit memory headroom.
+  const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
+    && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
+  let ownerStart;
+  if (parallel) {
+    try {
+      launchSimulation(fieldReady, undefined, 4, launchSerial);
+    } catch {
+      ownerStart = launchSerial();
     }
-  })]);
+  } else {
+    ownerStart = launchSerial();
+  }
+  await Promise.all([fieldReady, ownerStart]);
 }
 
 // Start loading the study worker now so comparisons can run offline later.
@@ -668,6 +743,7 @@ const desk = workbench({
   studyWorker,
   changeView(view) {
     worldVisible = view === "world";
+    syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
     if (worldVisible && ready && !failed) {
