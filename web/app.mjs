@@ -479,6 +479,111 @@ function bindControls() {
   }
 }
 
+// The homepage frames the live field. The full window gives the same field, in the same state, the whole
+// browser; Escape, the button, E or the browser's Back returns it to the page.
+function bindFullWindow() {
+  const button = byId("expand");
+  const label = byId("expand-label");
+  if (!button || !label) return;
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let expanded = false;
+  let hiddenSiblings = [];
+  let returnFocus = null;
+  let afterClose = null;
+
+  function apply(value) {
+    field.dataset.expanded = String(value);
+    document.documentElement.classList.toggle("field-expanded", value);
+    label.textContent = value ? "Exit full window" : "Full window";
+    button.title = value ? "Exit full window (Esc)" : "Full window (E)";
+    button.setAttribute("aria-keyshortcuts", value ? "Escape E" : "E");
+    if (value) {
+      for (let node = field; node.parentElement && node !== document.body; node = node.parentElement) {
+        for (const sibling of node.parentElement.children) {
+          if (sibling === node || sibling.inert || sibling.localName === "script") continue;
+          sibling.inert = true;
+          hiddenSiblings.push(sibling);
+        }
+      }
+    } else {
+      for (const sibling of hiddenSiblings) sibling.inert = false;
+      hiddenSiblings = [];
+    }
+  }
+  function render(value, after) {
+    const update = () => {
+      apply(value);
+      after?.();
+    };
+    if (document.startViewTransition && !reducedMotion.matches && !document.hidden) document.startViewTransition(update);
+    else update();
+  }
+  function open(trigger) {
+    if (expanded) return;
+    expanded = true;
+    returnFocus = trigger;
+    render(true, () => {
+      if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
+    });
+    history.pushState({ ...history.state, scriptbotsFullWindow: true }, "");
+  }
+  function settle() {
+    if (!expanded) return;
+    expanded = false;
+    const focus = returnFocus?.isConnected ? returnFocus : button;
+    const next = afterClose;
+    returnFocus = afterClose = null;
+    render(false, () => {
+      focus.focus({ preventScroll: true });
+      next?.();
+    });
+  }
+  function close(then = null) {
+    if (!expanded) return;
+    afterClose = then;
+    if (history.state?.scriptbotsFullWindow) history.back();
+    else settle();
+  }
+
+  if (history.state?.scriptbotsFullWindow) history.replaceState({ ...history.state, scriptbotsFullWindow: false }, "");
+  addEventListener("popstate", () => {
+    if (expanded && !history.state?.scriptbotsFullWindow) settle();
+    else if (!expanded && history.state?.scriptbotsFullWindow && getComputedStyle(button).display !== "none") {
+      expanded = true;
+      returnFocus = button;
+      render(true);
+    }
+  });
+  button.addEventListener("click", () => expanded ? close() : open(button));
+  for (const trigger of document.querySelectorAll("[data-expand-field]")) {
+    trigger.addEventListener("click", () => open(trigger));
+  }
+  field.addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() !== "e" || event.repeat || event.defaultPrevented || event.metaKey || event.ctrlKey
+      || event.altKey || event.target.closest("input, select, textarea") || getComputedStyle(button).display === "none") return;
+    event.preventDefault();
+    if (expanded) close();
+    else open(button);
+  });
+  // Capture, so a focused control inside the field cannot swallow it. A focused canvas with a selected
+  // creature keeps its own Escape, which clears the selection first.
+  addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !expanded || (event.target === canvas && selection !== null)
+      || event.target.closest?.("select")) return;
+    event.preventDefault();
+    close();
+  }, true);
+  for (const link of field.querySelectorAll(".site-back")) {
+    link.addEventListener("click", (event) => {
+      const url = new URL(link.href);
+      const target = url.pathname === location.pathname && url.hash && document.getElementById(url.hash.slice(1));
+      if (!expanded || !target) return;
+      event.preventDefault();
+      close(() => target.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth" }));
+    });
+  }
+}
+
 async function compileSharedWasm() {
   if (typeof globalThis.WebAssembly?.compileStreaming !== "function") return;
   try {
@@ -618,4 +723,5 @@ export async function waitForMeadowPaint() {
   }
 }
 
+bindFullWindow();
 boot().catch(fail);
