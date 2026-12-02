@@ -4,6 +4,7 @@ import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
 import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
+import { linkFromHash } from "./lib/share.mjs";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scene");
@@ -96,6 +97,16 @@ function fail(error) {
   fastForwardMessage.hidden = true;
   message.hidden = false;
   console.error(error);
+}
+
+// A shared world in the address bar (#world=sbb1.…) opens instead of the default scenario.
+const startupLink = linkFromHash();
+
+function showNotice(text, tone = "error") {
+  const notice = byId("field-notice");
+  byId("field-notice-text").textContent = text;
+  notice.dataset.tone = tone;
+  notice.hidden = !text;
 }
 
 function request(action, params, transfer = [], worldId = latest?.world.id) {
@@ -509,6 +520,16 @@ new ResizeObserver(([size]) => {
 }).observe(document.querySelector(".dock"));
 
 function bindControls() {
+  byId("field-notice-close").addEventListener("click", () => showNotice(""));
+  // Pasting or following a world link into an open page opens that world. The page's own
+  // address updates use replaceState, which does not fire hashchange.
+  addEventListener("hashchange", async () => {
+    const link = linkFromHash();
+    if (!link || !ready || failed) return;
+    showNotice("");
+    const error = await desk.openLink(link);
+    if (error) showNotice("The shared world could not be opened (" + error + "). The world you had open is unchanged.");
+  });
   run.addEventListener("click", () => {
     worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
   });
@@ -700,6 +721,7 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
   target.addEventListener("message", ({ data }) => {
     if (stopped || failed) return;
     if (data.type === "error") onFailure(new Error(data.message));
+    if (data.type === "notice") showNotice(data.message);
     if (data.type === "reply") {
       const entry = requests.get(data.id);
       requests.delete(data.id);
@@ -720,7 +742,7 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
     deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
   }
   try {
-    initializeWorker(target, { module, fast: fastPresentation, threads });
+    initializeWorker(target, { module, fast: fastPresentation, threads, link: startupLink });
   } catch (error) {
     onFailure(error);
   }

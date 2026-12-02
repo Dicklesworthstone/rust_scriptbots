@@ -60,7 +60,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   control and treatment from one saved cut. Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
-  local files.
+  local files. Share and fork copies a `#world=sbb1.…` link that rebuilds
+  the open world at tick zero (the Wasm's `permalinkOf` launch recipe), or
+  opens a fork with one registry setting changed (`fork`). The page opens a
+  link from its address at load and on `hashchange` through
+  `init_from_permalink`, and Reset reopens a linked world.
 
 With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
