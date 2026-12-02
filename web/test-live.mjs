@@ -449,6 +449,9 @@ try {
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await page.locator("#specimen-expand").click();
   assert.equal(await page.locator("#specimen-details").isVisible(), true);
+  const expandedMobileTick = await tick();
+  await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(expandedMobileTick));
+  await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   await save("meadow-mobile-inspector.png", "#field");
   await page.locator("#specimen-expand").click();
   const midX = narrowRect.x + narrowRect.width / 2;
@@ -469,7 +472,15 @@ try {
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   const mobileTick = await tick();
+  assert(mobileTick > expandedMobileTick, "The world did not advance past the last expanded specimen sample");
+  assert.equal(await page.locator("#specimen-details").isVisible(), false);
+  await page.waitForTimeout(280);
+  assert.equal(await page.locator("#specimen-sample").getAttribute("data-tick"), String(expandedMobileTick),
+    "The collapsed specimen sample refreshed during Run and Pause");
+  await page.locator("#specimen-expand").click();
   await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(mobileTick));
+  await page.locator("#specimen-expand").click();
+  assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await save("meadow-mobile-follow.png", "#field");
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
