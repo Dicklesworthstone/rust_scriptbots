@@ -14,7 +14,8 @@ const mime = {
   ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8",
-  ".png": "image/png", ".webp": "image/webp", ".ttf": "font/ttf",
+  ".png": "image/png", ".webp": "image/webp", ".ttf": "font/ttf", ".woff2": "font/woff2",
+  ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
 };
 
 async function serve(directory) {
@@ -147,11 +148,11 @@ try {
   await page.setViewportSize({ width: 440, height: 763 });
   const layout = await page.evaluate(() => ({
     width: document.documentElement.scrollWidth,
-    hero: document.querySelector(".plate").getBoundingClientRect().top,
+    hero: document.querySelector("#field").getBoundingClientRect().top,
     title: document.querySelector("#hero-title").getBoundingClientRect().top,
   }));
   assert.equal(layout.width, 440, "The homepage overflows on a phone");
-  assert(layout.hero < layout.title, "The specimen needs to be first on a phone");
+  assert(layout.hero < layout.title, "The live field needs to be first on a phone");
   await page.evaluate(() => window.scrollTo(0, 0));
   await save("scriptbots-site-mobile.png");
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -162,9 +163,31 @@ try {
   assert(initial.terrain.every((size) => size > 60));
   assert.equal(initial.surface, "desktop", "Meadow did not select the native terrain matching its actual tiles");
   assert.deepEqual(initial.grid, [480, 240], "Meadow height geometry differs from the desktop mesh");
-  const canvasArea = await page.locator("#scene").boundingBox();
-  assert.equal(canvasArea.width, 1440, "The homepage field must occupy the browser width");
-  assert(canvasArea.height >= 900 && canvasArea.y + canvasArea.height <= 1001, "The homepage field and dock must fit above the guide");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const heroField = await page.locator("#scene").boundingBox();
+  const heroTitle = await page.locator("#hero-title").boundingBox();
+  assert(heroField.width >= 760 && heroField.y >= 0 && heroField.y + heroField.height <= 1000, "The live field must fit the first desktop viewport");
+  assert(heroTitle.x + heroTitle.width <= heroField.x, "The hero copy and the live field must sit side by side on desktop");
+  const beforeFull = await tick();
+  await page.getByRole("button", { name: "Full window", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  await page.keyboard.press("Escape");
+  await waitRead(() => document.getElementById("field").dataset.expanded === "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "expand", "Leaving the full window lost keyboard focus");
+  await page.getByRole("button", { name: "Open the full window", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  await page.goBack();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "false");
+  assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "Back from the full window left the page");
+  await page.getByRole("button", { name: "Full window", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  assert(await tick() >= beforeFull, "The full window restarted the world");
+  assert.equal(await page.locator("header.top").evaluate((header) => header.inert), true, "The page behind the full window stays focusable");
+  await waitRead(() => {
+    const area = document.getElementById("scene").getBoundingClientRect();
+    return area.x === 0 && area.y === 0 && area.width === 1440 && area.height === 1000;
+  });
+  console.log("Hero frame " + Math.round(heroField.width) + "×" + Math.round(heroField.height) + "; the full window opens and closes by button, Escape and Back");
   assert(Number(await page.locator("#population").innerText()) >= 10);
   await save("meadow-live.png");
   console.log(`Live scene: ${browser.version()}, ${initial.route}, tick ${initial.tick}, ${initial.nativeDrawCalls} native draw calls`);
@@ -412,6 +435,8 @@ try {
 
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0");
+  await page.getByRole("button", { name: "Exit full window", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "false");
   assert.equal(await page.locator("#specimen").isVisible(), false);
   const wideMap = await showView("Overhead");
   await page.setViewportSize({ width: 440, height: 763 });
@@ -476,6 +501,14 @@ try {
   const { buttonTops } = mobileDock;
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
+  await page.getByRole("button", { name: "Full window", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  const phoneFull = await page.locator("#field").boundingBox();
+  assert.deepEqual([phoneFull.x, phoneFull.y, phoneFull.width, phoneFull.height], [0, 0, 320, 844], "The phone full window must cover the browser");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "The phone full window horizontally overflows");
+  await save("workbench-mobile-full-window.png");
+  await page.goBack();
+  await waitRead(() => document.getElementById("field").dataset.expanded === "false");
 
   assert.equal([...requests].filter((request) => new URL(request).origin !== new URL(url).origin).length, 0, "Initial runtime contacted a third party");
   const prefix = entry.slice(0, entry.lastIndexOf("/") + 1);

@@ -3,96 +3,151 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#070e0b">
+  <meta name="theme-color" content="#030a05">
   <meta name="description" content="Run an evolving world in your browser. Follow creatures with heritable brains, trace population changes, and compare ecological experiments.">
-  <meta property="og:title" content="ScriptBots · An artificial life field lab">
-  <meta property="og:description" content="Follow a creature, read the population, or intervene in an evolving world.">
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ScriptBots">
+  <meta property="og:url" content="https://scriptbots.org/">
+  <meta property="og:title" content="ScriptBots · Run an evolving world">
+  <meta property="og:description" content="Creatures with heritable neural brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta property="og:image" content="https://scriptbots.org/media/share-1200x630.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ScriptBots: Run an evolving world. Horned creatures crossing the Meadow in the live WebGPU simulation.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ScriptBots · Run an evolving world">
+  <meta name="twitter:description" content="Creatures with heritable neural brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta name="twitter:image" content="https://scriptbots.org/media/share-1200x600.jpg">
+  <meta name="twitter:image:alt" content="ScriptBots: Run an evolving world. Horned creatures crossing the Meadow in the live WebGPU simulation.">
   <link rel="canonical" href="https://scriptbots.org/">
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="preload" href="./assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./site.css">
   <title>ScriptBots · An artificial life field lab</title>
 </head>
-<body>
+<body class="home">
   <a class="skip" href="#field">Skip to the live world</a>
-  <header class="mast wrap">
-    <a class="wordmark" href="./" aria-label="ScriptBots home"><span class="emblem" aria-hidden="true"></span>ScriptBots</a>
-    <nav aria-label="Site">
-      <a href="#field">The world</a>
-      <a href="#guide">Field guide</a>
-      <a href="#desktop">Desktop</a>
-      <a class="repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub ↗</a>
-    </nav>
+  <header class="top">
+    <div class="bar">
+      <a class="brand" href="./" aria-label="ScriptBots home"><img class="mark" src="/icon.svg" alt="" width="32" height="32">ScriptBots</a>
+      <nav class="chapters" aria-label="Site">
+        <a href="#field"><i class="joint" aria-hidden="true"></i><span class="num">01</span>Live world</a>
+        <a href="#guide"><i class="joint" aria-hidden="true"></i><span class="num">02</span>Field guide</a>
+        <a href="#desktop"><i class="joint" aria-hidden="true"></i><span class="num">03</span>Desktop</a>
+      </nav>
+      <a class="btn go sm repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
   </header>
   <main>
-    <div class="home-live"><!-- live workbench --></div>
-    <div class="hero-wrap">
-      <section class="hero wrap" aria-labelledby="hero-title">
-        <div class="hero-copy">
-          <p class="eyebrow">Artificial life field lab</p>
-          <h1 id="hero-title">Run an <strong>evolving world.</strong></h1>
-          <p class="lede">Each creature has a brain it can pass on. Watch how it feeds and moves, then see which traits spread when you change the conditions.</p>
-          <div class="actions">
-            <a class="action primary" href="#field">Back to the live world <span aria-hidden="true">↑</span></a>
-            <a class="action" href="#guide">Explore the field guide</a>
-          </div>
-          <p class="platform-note">Runs on your device in a WebGPU browser. Keep playing offline after the world opens.</p>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="kicker"><span class="orb" aria-hidden="true"></span>Artificial life · Rust · WebGPU</p>
+        <h1 id="hero-title">Run an<br><span class="lit">evolving world</span>.</h1>
+        <p class="lede">Each creature has a brain it can pass on. Watch how it feeds and moves, then see which traits spread when you change the conditions.</p>
+        <ul class="chips" aria-label="What this page runs">
+          <li>Heritable neural brains</li>
+          <li>Rust → Wasm worker</li>
+          <li>WebGPU field</li>
+          <li>Offline once open</li>
+        </ul>
+        <div class="cta">
+          <button type="button" class="btn go" data-expand-field>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+            Open the full window
+          </button>
+          <a class="btn" href="#guide">Field guide <span aria-hidden="true">↓</span></a>
         </div>
-        <figure class="specimen-plate" aria-label="ScriptBots field captures">
-          <div class="lens-bar" role="group" aria-label="Choose a field capture">
-            <button type="button" aria-pressed="true" data-lens data-image="./media/field.webp" data-position="50% 48%" data-alt="ScriptBots roaming grassy hills between shallow pools" data-note="The field, with shallow pools and grass over the same terrain the creatures navigate.">The field</button>
-            <button type="button" aria-pressed="false" data-lens data-image="./media/creatures.webp" data-position="49% 49%" data-alt="Close view of blue and violet ScriptBots with wheels, eyes and spikes" data-note="A close look at the two wheels, four eyes, and extendable spike.">Creatures</button>
-            <button type="button" aria-pressed="false" data-lens data-image="./media/observatory.webp" data-position="50% 26%" data-alt="ScriptBots Observatory showing a health and energy comparison" data-note="The Observatory connects measurements of the whole population to specific living creatures.">Observatory</button>
-          </div>
-          <div class="plate">
-            <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" fetchpriority="high">
-            <div class="plate-top"><span class="frame-index">Simulation capture</span><span id="plate-view" class="plate-view">The field</span></div>
-            <div class="plate-bottom"><span class="frame-index">ScriptBots</span><a href="#field">Back to the world ↑</a></div>
-          </div>
-          <figcaption id="plate-note" aria-live="polite">The field, with shallow pools and grass over the same terrain the creatures navigate.</figcaption>
-        </figure>
-      </section>
-    </div>
+        <p class="note">Runs on your device in a WebGPU browser. No account, no telemetry.</p>
+      </div>
+      <div class="hero-stage"><!-- live workbench --></div>
+    </section>
+
     <div class="wrap">
-      <dl class="specification" aria-label="Simulation details">
-        <div><dt>Creature</dt><dd>Heritable neural controller</dd></div>
-        <div><dt>Environment</dt><dd>Shared food and terrain</dd></div>
-        <div><dt>Experiments</dt><dd>Local checkpoints and paired trials</dd></div>
+      <dl class="stats" aria-label="The simulation in numbers">
+        <div><dt>Founders</dt><dd><b>64</b><span>Meadow opens with creatures of mixed brain families at seed 42.</span></dd></div>
+        <div><dt>Senses → outputs</dt><dd><b>25 → 9</b><span>Each tick, a heritable brain turns what a creature senses into what it does.</span></dd></div>
+        <div><dt>Views</dt><dd><b>3</b><span>World, Observatory and Lab all read the same live simulation.</span></dd></div>
+        <div><dt>Server round-trips</dt><dd><b>0</b><span>The Rust simulation runs in a worker on your device.</span></dd></div>
       </dl>
+
       <section class="chapter" id="guide" aria-labelledby="guide-title">
-        <p class="eyebrow">Field guide</p>
-        <h2 id="guide-title">Follow one. Then look at the whole world.</h2>
-        <div class="chapter-grid">
-          <figure class="chapter-picture"><img src="./media/creatures.webp" alt="The eye, wheel and spike geometry of ScriptBots on grassy terrain" width="1280" height="720" loading="lazy"></figure>
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">01</span>
           <div>
-            <ol class="chapter-list">
-              <li><h3>Follow a creature</h3><p>Click it to move in close and see its senses, wheel requests, health, reserves and inherited traits.</p></li>
-              <li><h3>Compare living cohorts</h3><p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world and follow a creature from a histogram bin.</p></li>
-              <li><h3>Change one condition</h3><p>In Lab, try a food bloom or a drought against a copy of the same world. Inspect both trajectories and bring the live world back from a checkpoint.</p></li>
-            </ol>
-            <a class="chapter-link" href="#field">Try it in the live world ↑</a>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 01 · Field guide</p>
+            <h2 id="guide-title">Follow one. Then read <span class="life">the whole world.</span></h2>
           </div>
+        </header>
+        <div class="chapter-grid">
+          <ol class="steps">
+            <li>
+              <span class="step-num">01.1</span>
+              <h3>Follow a creature</h3>
+              <p>Click it to move in close and see its senses, wheel requests, health, reserves and inherited traits.</p>
+              <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
+            </li>
+            <li>
+              <span class="step-num">01.2</span>
+              <h3>Compare living cohorts</h3>
+              <p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world and follow a creature from a histogram bin.</p>
+              <button type="button" class="try" data-try="observatory">Open the Observatory <span aria-hidden="true">↑</span></button>
+            </li>
+            <li>
+              <span class="step-num">01.3</span>
+              <h3>Change one condition</h3>
+              <p>In Lab, try a food bloom or a drought against a copy of the same world. Inspect both trajectories and bring the live world back from a checkpoint.</p>
+              <button type="button" class="try" data-try="lab">Open the Lab <span aria-hidden="true">↑</span></button>
+            </li>
+          </ol>
+          <figure class="specimen-plate" aria-label="ScriptBots field captures">
+            <div class="lens-bar" role="group" aria-label="Choose a field capture">
+              <button type="button" aria-pressed="true" data-lens data-image="./media/field.webp" data-position="50% 48%" data-alt="ScriptBots roaming grassy hills between shallow pools" data-note="The field, with shallow pools and grass over the same terrain the creatures navigate.">The field</button>
+              <button type="button" aria-pressed="false" data-lens data-image="./media/creatures.webp" data-position="49% 49%" data-alt="Close view of blue and violet ScriptBots with wheels, eyes and spikes" data-note="A close look at the two wheels, four eyes, and extendable spike.">Creatures</button>
+              <button type="button" aria-pressed="false" data-lens data-image="./media/observatory.webp" data-position="50% 26%" data-alt="ScriptBots Observatory showing a health and energy comparison" data-note="The Observatory connects measurements of the whole population to specific living creatures.">Observatory</button>
+            </div>
+            <div class="plate">
+              <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" decoding="async">
+              <p class="plate-tag"><i aria-hidden="true"></i>Simulation capture · <span id="plate-view">The field</span></p>
+            </div>
+            <figcaption id="plate-note" aria-live="polite">The field, with shallow pools and grass over the same terrain the creatures navigate.</figcaption>
+          </figure>
         </div>
       </section>
-      <section class="desktop" id="desktop" aria-labelledby="desktop-title">
-        <div>
-          <p class="eyebrow">Desktop edition</p>
-          <h2 id="desktop-title">Take the lab further.</h2>
+
+      <section class="chapter" id="desktop" aria-labelledby="desktop-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">02</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 02 · Desktop edition</p>
+            <h2 id="desktop-title">Take the lab <span class="life">further.</span></h2>
+          </div>
+        </header>
+        <div class="desktop-card">
           <p>Review recorded runs, connect agents over MCP, and run larger experiments in the native application.</p>
+          <nav class="platforms" aria-label="Desktop downloads and build instructions">
+            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><b>macOS</b><small>Bevy · Metal</small></a>
+            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><b>Linux</b><small>Bevy · Vulkan / GL</small></a>
+            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12"><b>Windows</b><small>Bevy · Vulkan / D3D12</small></a>
+            <a class="btn go" href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">Latest desktop release <span aria-hidden="true">↗</span></a>
+          </nav>
         </div>
-        <nav aria-label="Desktop downloads and build instructions">
-          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal">macOS</a>
-          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl">Linux</a>
-          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12">Windows</a>
-          <a href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">Latest desktop release ↗</a>
-        </nav>
       </section>
     </div>
   </main>
-  <footer class="site-footer wrap">
-    <span>ScriptBots · Open-source artificial life</span>
-    <a href="./licenses/">Licenses and credits</a>
+  <footer class="site-footer">
+    <div class="foot">
+      <a class="brand" href="./"><img class="mark" src="/icon.svg" alt="" width="32" height="32">ScriptBots</a>
+      <p>Open-source artificial life. A Rust port of Andrej Karpathy’s ScriptBots.</p>
+      <nav aria-label="Footer">
+        <a href="https://github.com/Dicklesworthstone/rust_scriptbots">Source on GitHub <span aria-hidden="true">↗</span></a>
+        <a href="./licenses/">Licenses and credits</a>
+      </nav>
+    </div>
   </footer>
   <script type="module" src="./site.mjs"></script>
   <script type="module" src="./app.mjs"></script>
