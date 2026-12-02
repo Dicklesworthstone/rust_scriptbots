@@ -8,9 +8,324 @@ use scriptbots_core::{
     PersistenceAdmissionSession, ReplayEventKind, ScriptBotsConfig, WorldCheckpointV1,
     WorldPersistence, WorldState,
 };
-use scriptbots_runtime::ScheduledConfigPatch;
-use scriptbots_storage::{PersistedReplayEvent, StorageReader};
+use scriptbots_runtime::{IslandId, ScheduledConfigPatch};
+use scriptbots_storage::{
+    INTERACTION_REPLAY_SEQ_BASE, NARRATIVE_INPUT_REPLAY_SEQ, PersistedReplayEvent, StorageReader,
+};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A retained replay identity cannot be interpreted as the event it names.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayIdentityError {
+    #[error(
+        "single-world replay requires island 0, but event at tick {tick}, sequence {seq} belongs to {island_id}; archipelago replay must preserve migration barriers"
+    )]
+    UnsupportedIsland {
+        island_id: IslandId,
+        tick: u64,
+        seq: u64,
+    },
+    #[error(
+        "ordinary replay event at enclosing tick {tick} uses sequence {seq}, entering the reserved narrative namespace beginning at {reserved_from}"
+    )]
+    OrdinarySequenceReserved {
+        tick: u64,
+        seq: u64,
+        reserved_from: u64,
+    },
+    #[error("interaction replay identity overflow at tick {tick}, ordinal {ordinal}")]
+    InteractionSequenceOverflow { tick: u64, ordinal: u64 },
+    #[error(
+        "interaction replay identity at tick {tick}, ordinal {ordinal} produces sequence {seq}, exceeding the durable SQLite identity limit {max}"
+    )]
+    InteractionSequenceOutOfRange {
+        tick: u64,
+        ordinal: u64,
+        seq: u64,
+        max: u64,
+    },
+    #[error(
+        "{kind} replay source tick {source_tick} exceeds its enclosing persistence tick {enclosing_tick}"
+    )]
+    SourceTickAfterEnclosing {
+        kind: &'static str,
+        source_tick: u64,
+        enclosing_tick: u64,
+    },
+    #[error(
+        "narrative replay identity at tick {tick} is invalid (record_schema_version={record_schema_version}, input_schema_version={input_schema_version}): {reason}"
+    )]
+    InvalidNarrativeRecord {
+        tick: u64,
+        record_schema_version: u32,
+        input_schema_version: u32,
+        reason: String,
+    },
+    #[error(
+        "replay row identity ({actual_tick}, {actual_seq}) aliases event identity ({expected_tick}, {expected_seq}): {event}"
+    )]
+    IdentityMismatch {
+        actual_tick: u64,
+        actual_seq: u64,
+        expected_tick: u64,
+        expected_seq: u64,
+        event: String,
+    },
+    #[error(
+        "duplicate replay identity on {island_id} at tick {tick}, sequence {seq}: first={first}; duplicate={duplicate}"
+    )]
+    Duplicate {
+        island_id: IslandId,
+        tick: u64,
+        seq: u64,
+        first: String,
+        duplicate: String,
+    },
+}
+
+/// Project a captured event into the durable replay tick and sequence namespaces.
+///
+/// Both single-world and archipelago replay use the storage protocol's embedded source
+/// ticks and reserved narrative/interaction identities, rather than array position alone.
+///
+/// # Errors
+///
+/// Refuses future source ticks, reserved ordinary sequences, invalid narrative records,
+/// and interaction identities outside the durable integer domain.
+pub fn replay_event_identity(
+    enclosing_tick: u64,
+    fallback_seq: u64,
+    event: &scriptbots_core::ReplayEvent,
+) -> std::result::Result<(u64, u64), ReplayIdentityError> {
+    match &event.kind {
+        ReplayEventKind::Action { tick, .. } => {
+            let event_tick = match tick {
+                Some(t) => {
+                    if t.0 > enclosing_tick {
+                        return Err(ReplayIdentityError::SourceTickAfterEnclosing {
+                            kind: "action",
+                            source_tick: t.0,
+                            enclosing_tick,
+                        });
+                    }
+                    t.0
+                }
+                None => enclosing_tick,
+            };
+            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
+                return Err(ReplayIdentityError::OrdinarySequenceReserved {
+                    tick: event_tick,
+                    seq: fallback_seq,
+                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
+                });
+            }
+            Ok((event_tick, fallback_seq))
+        }
+        ReplayEventKind::RealizedHearing {
+            observation_tick, ..
+        } => {
+            if observation_tick.0 > enclosing_tick {
+                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
+                    kind: "realized_hearing",
+                    source_tick: observation_tick.0,
+                    enclosing_tick,
+                });
+            }
+            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
+                return Err(ReplayIdentityError::OrdinarySequenceReserved {
+                    tick: observation_tick.0,
+                    seq: fallback_seq,
+                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
+                });
+            }
+            Ok((observation_tick.0, fallback_seq))
+        }
+        ReplayEventKind::CommunicationMiWindow { report } => {
+            if report.window.tick_hi > enclosing_tick {
+                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
+                    kind: "communication_mi_window",
+                    source_tick: report.window.tick_hi,
+                    enclosing_tick,
+                });
+            }
+            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
+                return Err(ReplayIdentityError::OrdinarySequenceReserved {
+                    tick: report.window.tick_hi,
+                    seq: fallback_seq,
+                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
+                });
+            }
+            Ok((report.window.tick_hi, fallback_seq))
+        }
+        ReplayEventKind::Interaction { tick, ordinal, .. } => {
+            if tick.0 > enclosing_tick {
+                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
+                    kind: "interaction",
+                    source_tick: tick.0,
+                    enclosing_tick,
+                });
+            }
+            let seq = INTERACTION_REPLAY_SEQ_BASE.checked_add(*ordinal).ok_or(
+                ReplayIdentityError::InteractionSequenceOverflow {
+                    tick: tick.0,
+                    ordinal: *ordinal,
+                },
+            )?;
+            let max = i64::MAX as u64;
+            if seq > max {
+                return Err(ReplayIdentityError::InteractionSequenceOutOfRange {
+                    tick: tick.0,
+                    ordinal: *ordinal,
+                    seq,
+                    max,
+                });
+            }
+            Ok((tick.0, seq))
+        }
+        ReplayEventKind::NarrativeInputV1 { record } => {
+            record
+                .validate()
+                .map_err(|error| ReplayIdentityError::InvalidNarrativeRecord {
+                    tick: record.input.tick.0,
+                    record_schema_version: record.record_schema_version,
+                    input_schema_version: record.input.schema_version,
+                    reason: error.to_string(),
+                })?;
+            if record.input.tick.0 > enclosing_tick {
+                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
+                    kind: "narrative",
+                    source_tick: record.input.tick.0,
+                    enclosing_tick,
+                });
+            }
+            Ok((record.input.tick.0, NARRATIVE_INPUT_REPLAY_SEQ))
+        }
+        _ if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ => {
+            Err(ReplayIdentityError::OrdinarySequenceReserved {
+                tick: enclosing_tick,
+                seq: fallback_seq,
+                reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
+            })
+        }
+        _ => Ok((enclosing_tick, fallback_seq)),
+    }
+}
+
+/// Validate embedded identities and sort by tick, island and sequence.
+///
+/// # Errors
+///
+/// Refuses invalid source identities, rows that alias their payload's identity, and
+/// duplicate identities within one island. Equal local identities on different islands
+/// are valid and remain distinct.
+pub fn canonicalize_replay_event_order(
+    events: &mut [PersistedReplayEvent],
+) -> std::result::Result<(), ReplayIdentityError> {
+    for entry in events.iter() {
+        let expected = replay_event_identity(entry.tick, entry.seq, &entry.event)?;
+        if expected != (entry.tick, entry.seq) {
+            return Err(ReplayIdentityError::IdentityMismatch {
+                actual_tick: entry.tick,
+                actual_seq: entry.seq,
+                expected_tick: expected.0,
+                expected_seq: expected.1,
+                event: format_replay_event(&entry.event),
+            });
+        }
+    }
+
+    // Stable ordering keeps duplicate diagnostics deterministic.
+    events.sort_by_key(|entry| (entry.tick, entry.island_id, entry.seq));
+    if let Some(pair) = events.windows(2).find(|pair| {
+        (pair[0].tick, pair[0].island_id, pair[0].seq)
+            == (pair[1].tick, pair[1].island_id, pair[1].seq)
+    }) {
+        return Err(ReplayIdentityError::Duplicate {
+            island_id: pair[0].island_id,
+            tick: pair[0].tick,
+            seq: pair[0].seq,
+            first: format_replay_event(&pair[0].event),
+            duplicate: format_replay_event(&pair[1].event),
+        });
+    }
+    Ok(())
+}
+
+/// Compact event detail for replay diagnostics; comparisons use the complete typed event.
+#[must_use]
+pub fn format_replay_event(event: &scriptbots_core::ReplayEvent) -> String {
+    match &event.kind {
+        ReplayEventKind::BrainOutputs { outputs } => format!(
+            "BrainOutputs(agent={:?}, len={})",
+            event.agent_uid,
+            outputs.len()
+        ),
+        ReplayEventKind::Action {
+            tick: _,
+            left_wheel,
+            right_wheel,
+            boost,
+            spike_target,
+            sound_level,
+            give_intent,
+        } => format!(
+            "Action(agent={:?}, lw={:.3}, rw={:.3}, boost={}, spike={:?}, sound={:.3}, give={:.3})",
+            event.agent_uid, left_wheel, right_wheel, boost, spike_target, sound_level, give_intent
+        ),
+        ReplayEventKind::RngSample {
+            scope,
+            range_min,
+            range_max,
+            value,
+        } => format!(
+            "RngSample(scope={scope:?}, min={range_min:.3}, max={range_max:.3}, value={value:.3})"
+        ),
+        ReplayEventKind::WorldDigest { overall } => {
+            format!(
+                "WorldDigest(agent={:?}, overall={overall})",
+                event.agent_uid
+            )
+        }
+        ReplayEventKind::Interaction {
+            tick,
+            ordinal,
+            kind,
+            magnitude,
+        } => format!(
+            "Interaction(tick={}, ordinal={ordinal}, kind={kind:?}, actor={:?}, target={:?}, magnitude={magnitude:.6})",
+            tick.0, event.agent_uid, event.counterpart
+        ),
+        ReplayEventKind::NarrativeInputV1 { record } => format!(
+            "NarrativeInputV1(record_schema_version={}, input_schema_version={}, tick={}, agents={}, average_energy_bits={:08x}, spike_hits={}, config_revision={}, interval={}, history_capacity={}, event_capacity={})",
+            record.record_schema_version,
+            record.input.schema_version,
+            record.input.tick.0,
+            record.input.agent_count,
+            record.input.average_energy.to_bits(),
+            record.input.spike_hits,
+            record.config_revision,
+            record.narrative_interval,
+            record.history_capacity,
+            record.event_capacity
+        ),
+        ReplayEventKind::RealizedHearing {
+            source_tick,
+            observation_tick,
+            hearing,
+        } => format!(
+            "RealizedHearing(agent={:?}, source_tick={}, observation_tick={}, hearing={:.3})",
+            event.agent_uid, source_tick.0, observation_tick.0, hearing
+        ),
+        ReplayEventKind::CommunicationMiWindow { report } => format!(
+            "CommunicationMiWindow(tick_lo={}, tick_hi={}, pair={}, bits={:.4}, p={:.4})",
+            report.window.tick_lo,
+            report.window.tick_hi,
+            report.window.pair,
+            report.estimate.bits_corrected,
+            report.estimate.p_value
+        ),
+    }
+}
 
 /// Ticks carrying a canonical world digest, up to `tick_limit`.
 pub fn recorded_digest_ticks(events: &[PersistedReplayEvent], tick_limit: u64) -> BTreeSet<u64> {

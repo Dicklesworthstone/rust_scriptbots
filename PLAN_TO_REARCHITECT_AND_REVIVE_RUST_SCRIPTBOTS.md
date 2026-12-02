@@ -2,6 +2,38 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Recorded archipelago replay (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5` and `bd-2z0.11.9`; native qualification remains open]
+
+`replay-archipelago` reconstructs the original seeded production owners, exact island
+configurations, founder recipe and migration policy. It re-executes the complete
+recorded horizon and compares every retained summary field, canonical typed replay
+event, per-island per-tick digest anchor and ordered applied migration, including
+terminal-barrier transfers. The comparison binds one selected finished run and its
+manifest identity. Missing or incoherent evidence refuses verification; a scientific
+difference emits bounded earliest-divergence evidence and an unsuccessful CLI exit.
+Before-migration science and after-migration transfers retain their distinct phases.
+Thread-count changes are allowed while source/compiler/target identity remains bound.
+
+Storage supplies a bounded, run-scoped migration cursor with strict typed decoding,
+UTF-8 rule-byte limits, complete barrier ordering and caller transaction preservation.
+Replay summaries are read in bounded windows. Work and retained-evidence limits do
+not claim a bound on engine memory, transient simulation allocations or tick latency.
+
+Regression source covers a real three-island recording with heterogeneous configs,
+actual migrations and complete digest coverage; replay with one and three threads;
+summary, action, digest and terminal-migration mutations; missing or malformed evidence;
+manifest/source-binding refusals; multiple-run selection; and unchanged source database
+bytes. Storage cases cover tick-zero and split-barrier pages, isolation, malformed
+selected rows and the actual runtime migration ledger.
+
+Pinned-nightly source parsing, whitespace checks and exact source/lock identity checks
+pass through DSR for all five changed Rust files. The locked offline native storage and
+application checks stop before compilation at the uncached pinned rust-xcb dependency.
+Native regressions were not executed. Complete scientific acceptance remains open;
+no parent bead is closed by source review.
+
 **Island-scoped lineage analysis and graph exports (2026-12-01):**
 [Source implementation — Codex; contributions to `bd-16g.5` and
 `bd-2z0.11.9`; native qualification remains open]

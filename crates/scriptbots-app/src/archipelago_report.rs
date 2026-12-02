@@ -1,7 +1,7 @@
 //! Recorded island runs, optional deterministic migration and offline reports.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -11,24 +11,38 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
-use scriptbots_core::{PersistenceBatch, ScriptBotsConfig, WorldState, WorldStateError};
+use scriptbots_core::{
+    PersistenceBatch, ReplayEventKind, ScriptBotsConfig, WorldState, WorldStateError,
+};
 use scriptbots_runtime::archipelago::{ArchipelagoCheckpointV1, MAX_ARCHIPELAGO_CHECKPOINT_BYTES};
 use scriptbots_runtime::migrator::EmigrantSelectionRule;
 use scriptbots_runtime::{
     Archipelago, ArchipelagoConfig, ArchipelagoMigration, EventJournalReader, HostCheckpointError,
     HostCoreOptions, HostJournalCutV1, HostSessionId, IslandId, IslandSpec, JournalAdmission,
-    JournalBatch, JournalBatchId, JournalPort, JournalReceipt, ShutdownCommitRequirement, Topology,
-    VolatileJournal, VolatileJournalCheckpointV1,
+    JournalBatch, JournalBatchId, JournalPort, JournalReceipt, RunId, ShutdownCommitRequirement,
+    Topology, VolatileJournal, VolatileJournalCheckpointV1,
 };
-use scriptbots_storage::{ArchipelagoBarrierSink, RunManifestRecord, Storage, StorageReader};
+use scriptbots_storage::{
+    ArchipelagoBarrierSink, ArchipelagoMigrationRecord, PersistedReplayEvent, PersistedTick,
+    RunManifestRecord, Storage, StorageReader,
+};
+use serde::{Deserialize, Serialize};
 
+use crate::persisted_replay::{canonicalize_replay_event_order, replay_event_identity};
 use crate::{
-    BrainPreset, BuildProvenanceV0, FounderRecipe, create_brain_registry_for_config,
+    BrainPreset, BuildProvenanceV0, FounderRecipe, RunManifestV3, create_brain_registry_for_config,
     install_brains, seed_founders,
 };
 
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORDED_TICKS: u64 = 10_000_000;
+const MAX_REPLAY_EVENTS: usize = 262_144;
+const MAX_REPLAY_EVENT_BYTES: usize = 64 * 1024 * 1024;
+const REPLAY_READ_PAGE: usize = 256;
+const REPLAY_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_REPLAY_MIGRATIONS: usize = 262_144;
+const MAX_REPLAY_GRID_CELLS: u64 = 1_048_576;
+const MAX_REPLAY_POPULATION: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MigrationSelection {
@@ -611,6 +625,869 @@ pub fn continue_archipelago(args: &ContinueArchipelagoArgs) -> Result<serde_json
             "checkpoint": saved, "islands": islands,
         }))
     })
+}
+
+/// Re-execute one complete recorded archipelago without opening a science writer.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ReplayArchipelagoArgs {
+    /// Finished run database created by --run-archipelago.
+    #[arg(value_name = "DB")]
+    pub db: PathBuf,
+    /// Select a run explicitly when the database contains several runs.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<RunId>,
+    /// Original executable brain preset; its complete registered roster is checked.
+    #[arg(long, value_enum, default_value_t = BrainPreset::Mixed)]
+    pub brain: BrainPreset,
+    /// Rayon threads used by the replayed scientific kernel (1..=64).
+    #[arg(long, default_value = "1", value_name = "N")]
+    pub threads: NonZeroUsize,
+    /// Refuse recordings whose complete tick count times island count exceeds this limit.
+    #[arg(long, default_value = "1000000", value_name = "N")]
+    pub max_island_transitions: NonZeroU64,
+}
+
+/// The first observed disagreement, retaining bounded source evidence for diagnosis.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchipelagoReplayDivergence {
+    pub tick: u64,
+    pub island_id: Option<u32>,
+    pub sequence: Option<u64>,
+    pub component: String,
+    pub expected: serde_json::Value,
+    pub actual: serde_json::Value,
+    /// Last three recorded movements strictly before the divergent barrier.
+    pub recent_migrations: Vec<ArchipelagoMigrationRecord>,
+}
+
+/// Observed comparison of retained science with the current executable.
+///
+/// `matched` covers the complete persisted tick summaries, replay rows, per-tick digest
+/// anchors, and ordered migration records. It is not a checkpoint-continuation claim,
+/// a performance result, or a promotion of incomplete source provenance.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchipelagoReplayReport {
+    pub schema: &'static str,
+    pub matched: bool,
+    pub run_id: RunId,
+    pub manifest_digest: String,
+    pub root_seed: u64,
+    pub recorded_ticks: u64,
+    pub verified_through_tick: u64,
+    pub island_count: usize,
+    pub checked_summaries: u64,
+    pub checked_replay_events: u64,
+    pub checked_digest_events: u64,
+    pub checked_migrations: u64,
+    pub recorded_threads: usize,
+    pub replay_threads: usize,
+    pub source_revision: Option<String>,
+    pub source_provenance_complete: bool,
+    pub source_reproducible: bool,
+    pub digest_phase: &'static str,
+    pub first_divergence: Option<ArchipelagoReplayDivergence>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedMigrationPolicy {
+    interval_ticks: u64,
+    emigrants_per_directed_edge: usize,
+    selection_rule: EmigrantSelectionRule,
+    topology: Topology,
+    edge_direction: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedArchipelagoManifest {
+    schema: String,
+    root_seed: u64,
+    primary_manifest_island: u32,
+    island_count: usize,
+    founder_recipe: String,
+    ticks: u64,
+    barrier_interval: u64,
+    migration: String,
+    migration_policy: Option<RecordedMigrationPolicy>,
+    tick_summary_phase: String,
+    membership_phase: String,
+    rayon_threads: usize,
+    step_topology: String,
+    host_journal: String,
+    science_storage: String,
+    islands: Vec<scriptbots_runtime::IslandMeta>,
+}
+
+struct ArchipelagoReplayInput {
+    manifest: RunManifestV3,
+    metadata: RecordedArchipelagoManifest,
+    manifest_digest: String,
+    founders: FounderRecipe,
+    config: ArchipelagoConfig,
+    events: BTreeMap<(u64, IslandId, u64), PersistedReplayEvent>,
+    migrations: Vec<ArchipelagoMigrationRecord>,
+}
+
+fn replay_build_matches(saved: &BuildProvenanceV0) -> bool {
+    let mut saved = saved.clone();
+    let mut current = BuildProvenanceV0::current();
+    // Thread-count variation is an intentional replay axis. These values describe
+    // the launch environment and pool, not the source/compiler/target contract.
+    saved.rayon_num_threads = None;
+    saved.scriptbots_max_threads = None;
+    saved.core.rayon_threads = 1;
+    current.rayon_num_threads = None;
+    current.scriptbots_max_threads = None;
+    current.core.rayon_threads = 1;
+    saved == current
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "replay preflight binds the retained manifest, bounded island catalog, construction configurations, and complete recording horizon before constructing owners"
+)]
+fn prepare_archipelago_replay(
+    reader: &StorageReader,
+    args: &ReplayArchipelagoArgs,
+) -> Result<ArchipelagoReplayInput> {
+    let record = reader.run_manifest()?;
+    let mut document: serde_json::Value = serde_json::from_str(&record.manifest_json)?;
+    // The recorder adds this one extension to the strict primary manifest. Remove only
+    // that understood extension from the local decoding copy, retaining the exact full
+    // durable JSON for the provenance projection and manifest identity below.
+    let extension = document
+        .as_object_mut()
+        .and_then(|object| object.remove("archipelago"))
+        .context("run has no recorded archipelago construction")?;
+    let manifest: RunManifestV3 = serde_json::from_value(document)
+        .context("archipelago replay requires a complete application run manifest")?;
+    let metadata: RecordedArchipelagoManifest =
+        serde_json::from_value(extension).context("unsupported recorded archipelago manifest")?;
+    let mut projection = manifest.to_storage_record()?;
+    projection.manifest_json.clone_from(&record.manifest_json);
+    ensure!(
+        projection == record,
+        "archipelago manifest and queryable run provenance disagree"
+    );
+    ensure!(
+        metadata.schema == "scriptbots.recorded-archipelago.v1"
+            && metadata.primary_manifest_island == 0
+            && metadata.barrier_interval == 1
+            && metadata.tick_summary_phase == "before_migration"
+            && metadata.membership_phase == "after_migration"
+            && metadata.step_topology == "sequential_ascending"
+            && metadata.host_journal == "committed_volatile"
+            && metadata.science_storage == "complete_barriers",
+        "unsupported recorded archipelago execution contract"
+    );
+    ensure!(
+        (1..=scriptbots_runtime::archipelago::MAX_ISLANDS).contains(&metadata.island_count)
+            && metadata.islands.len() == metadata.island_count
+            && metadata.rayon_threads > 0,
+        "archipelago island count or recorded thread count is invalid"
+    );
+    ensure!(
+        manifest.build.core.rayon_threads == metadata.rayon_threads
+            && manifest
+                .thread_policy
+                .as_ref()
+                .and_then(|policy| policy.threads)
+                .is_none_or(|threads| threads == metadata.rayon_threads),
+        "recorded archipelago thread count disagrees with its retained build or launch policy"
+    );
+    let transitions = metadata
+        .ticks
+        .checked_mul(u64::try_from(metadata.island_count)?)
+        .context("recorded island-transition count overflowed")?;
+    ensure!(
+        (1..=MAX_RECORDED_TICKS).contains(&metadata.ticks)
+            && transitions <= args.max_island_transitions.get(),
+        "recorded archipelago requires {transitions} island transitions; replay limit is {}",
+        args.max_island_transitions
+    );
+    ensure!(
+        manifest.identity.requested_tick_budget == Some(metadata.ticks)
+            && manifest.identity.live_run_policy.is_none()
+            && manifest.bootstrap_evidence.is_none()
+            && manifest.scenario.bootstrap_ticks == 0
+            && manifest.scenario.interventions.is_empty(),
+        "recorded archipelago replay requires the original finite tick-zero launch without external interventions"
+    );
+    ensure!(
+        replay_build_matches(&manifest.build),
+        "recorded archipelago build identity differs from this executable"
+    );
+    if let Some(policy) = &manifest.sense_policy {
+        ensure!(
+            policy.backend == crate::SenseBackendId::Cpu
+                && policy.determinism == crate::SenseDeterminism::Exact,
+            "archipelago replay does not reconstruct a GPU or approximate sensing provider"
+        );
+    }
+    let founders = FounderRecipe::from_population_recipe(&manifest.scenario.population_recipe)
+        .context("recorded archipelago founder recipe is not executable")?;
+    ensure!(
+        founders.id() == metadata.founder_recipe,
+        "archipelago founder recipe differs from the primary manifest"
+    );
+
+    let catalog = reader.island_catalog(scriptbots_runtime::archipelago::MAX_ISLANDS, None)?;
+    ensure!(
+        !catalog.truncated && catalog.islands.len() == metadata.island_count,
+        "retained island catalog differs from recorded construction"
+    );
+    let source = reader.select_finished_run(Some(reader.run_id()))?;
+    let mut specs = Vec::with_capacity(metadata.island_count);
+    let mut grid_cells = 0_u64;
+    let mut population_floors = 0_usize;
+    let mut spawn_counts = 0_usize;
+    ensure!(
+        manifest
+            .next_agent_uid
+            .saturating_sub(1)
+            .checked_mul(u64::try_from(metadata.island_count)?)
+            .is_some_and(|population| population <= MAX_REPLAY_POPULATION as u64),
+        "recorded founding population exceeds the replay admission bound"
+    );
+    for (index, (saved, retained)) in metadata.islands.iter().zip(&catalog.islands).enumerate() {
+        ensure!(
+            saved.id.0 == u32::try_from(index)?
+                && retained.island_id == saved.id
+                && retained.configured
+                && retained.label.as_deref() == Some(saved.label.as_str())
+                && retained.tick_count == metadata.ticks,
+            "island {} construction, label, or complete summary count differs from its recording",
+            saved.id.0
+        );
+        saved.effective_config.validate()?;
+        ensure!(
+            saved.effective_config.rng_seed.is_some()
+                && saved.effective_config.persistence_interval == 1
+                && saved.effective_config.replay_event_tick_cap > 0,
+            "island {} lacks a seeded per-tick digest recording contract",
+            saved.id.0
+        );
+        let endpoint = source.metric_endpoint(0, 1, Some(saved.id))?;
+        ensure!(
+            !endpoint.uses_run_configuration
+                && endpoint.island_config.as_ref() == Some(&saved.effective_config)
+                && endpoint.terminal_tick == Some(metadata.ticks),
+            "island {} stored configuration or terminal tick differs from its manifest",
+            saved.id.0
+        );
+        let width = saved.effective_config.world_width / saved.effective_config.food_cell_size;
+        let height = saved.effective_config.world_height / saved.effective_config.food_cell_size;
+        grid_cells = grid_cells
+            .checked_add(u64::from(width) * u64::from(height))
+            .context("archipelago replay grid budget overflowed")?;
+        if !saved.effective_config.closed {
+            population_floors = population_floors
+                .checked_add(saved.effective_config.population_minimum)
+                .context("archipelago population-floor budget overflowed")?;
+            if saved.effective_config.population_spawn_interval != 0 {
+                spawn_counts = spawn_counts
+                    .checked_add(usize::try_from(
+                        saved.effective_config.population_spawn_count,
+                    )?)
+                    .context("archipelago population-spawn budget overflowed")?;
+            }
+        }
+        ensure!(
+            grid_cells <= MAX_REPLAY_GRID_CELLS
+                && population_floors <= MAX_REPLAY_POPULATION
+                && spawn_counts <= MAX_REPLAY_POPULATION,
+            "archipelago replay exceeds its grid or population admission bound"
+        );
+        specs.push(IslandSpec::new(
+            saved.id,
+            saved.label.clone(),
+            saved.effective_config.clone(),
+        ));
+    }
+    let (topology, migration) = match (&*metadata.migration, &metadata.migration_policy) {
+        ("disabled", None) => (Topology::Custom(Vec::new()), None),
+        ("enabled", Some(policy)) => {
+            ensure!(
+                metadata.island_count >= 2
+                    && policy.interval_ticks > 0
+                    && policy.emigrants_per_directed_edge > 0
+                    && policy.edge_direction == "bidirectional"
+                    && matches!(policy.topology, Topology::Ring | Topology::FullyConnected),
+                "unsupported recorded migration policy"
+            );
+            (
+                policy.topology.clone(),
+                Some(ArchipelagoMigration {
+                    interval_ticks: policy.interval_ticks,
+                    emigrants_per_edge: policy.emigrants_per_directed_edge,
+                    selection_rule: policy.selection_rule,
+                }),
+            )
+        }
+        _ => bail!("recorded migration status and policy disagree"),
+    };
+    let watermarks = reader.persistence_watermarks()?;
+    ensure!(
+        watermarks.admitted.map(|id| id.get()) == Some(metadata.ticks)
+            && watermarks.admitted == watermarks.applied
+            && watermarks.applied == watermarks.durable
+            && reader.max_tick()? == Some(metadata.ticks),
+        "recorded archipelago does not retain the complete durable barrier horizon"
+    );
+    let known_islands: BTreeSet<_> = metadata.islands.iter().map(|island| island.id).collect();
+    let events =
+        read_archipelago_replay_events(reader, &known_islands, metadata.ticks, transitions)?;
+    let migrations = read_archipelago_migrations(reader, &known_islands, metadata.ticks)?;
+    ensure!(
+        migration.is_some() || migrations.is_empty(),
+        "migration-disabled recording contains migration rows"
+    );
+    let config = ArchipelagoConfig {
+        islands: specs,
+        topology,
+        barrier_interval: NonZeroU64::MIN,
+        master_seed: metadata.root_seed,
+        host_options: HostCoreOptions::default(),
+        migration,
+    };
+    Ok(ArchipelagoReplayInput {
+        manifest,
+        metadata,
+        manifest_digest: record.manifest_digest()?,
+        founders,
+        config,
+        events,
+        migrations,
+    })
+}
+
+fn read_archipelago_replay_events(
+    reader: &StorageReader,
+    islands: &BTreeSet<IslandId>,
+    ticks: u64,
+    transitions: u64,
+) -> Result<BTreeMap<(u64, IslandId, u64), PersistedReplayEvent>> {
+    let mut events = BTreeMap::new();
+    let mut anchors = BTreeSet::new();
+    let mut retained_bytes = 0_usize;
+    reader.visit_finished_replay_event_range::<anyhow::Error>(
+        0, i64::MAX as u64, REPLAY_READ_PAGE, REPLAY_PAGE_BYTES,
+        |event| {
+            ensure!(
+                event.tick <= ticks && islands.contains(&event.island_id),
+                "recorded replay row lies outside the declared island/tick horizon"
+            );
+            let identity = replay_event_identity(event.tick, event.seq, &event.event)?;
+            ensure!(identity == (event.tick, event.seq), "recorded replay row aliases its event identity");
+            retained_bytes = retained_bytes.checked_add(serde_json::to_vec(&event)?.len())
+                .context("retained replay byte count overflowed")?;
+            ensure!(
+                events.len() < MAX_REPLAY_EVENTS && retained_bytes <= MAX_REPLAY_EVENT_BYTES,
+                "recorded replay exceeds {MAX_REPLAY_EVENTS} events or {MAX_REPLAY_EVENT_BYTES} serialized evidence bytes"
+            );
+            if matches!(&event.event.kind, ReplayEventKind::WorldDigest { .. }) {
+                ensure!(
+                    event.tick > 0 && anchors.insert((event.tick, event.island_id)),
+                    "duplicate or tick-zero world digest in recorded archipelago"
+                );
+            }
+            let key = (event.tick, event.island_id, event.seq);
+            ensure!(events.insert(key, event).is_none(), "duplicate recorded archipelago replay identity");
+            Ok(())
+        },
+    )?;
+    ensure!(
+        u64::try_from(anchors.len())? == transitions,
+        "archipelago replay requires exactly one world digest per island per tick; found {} for {transitions} island transitions",
+        anchors.len()
+    );
+    Ok(events)
+}
+
+fn read_archipelago_migrations(
+    reader: &StorageReader,
+    islands: &BTreeSet<IslandId>,
+    ticks: u64,
+) -> Result<Vec<ArchipelagoMigrationRecord>> {
+    let mut records = Vec::new();
+    let mut after = None;
+    loop {
+        let page = reader.migration_page(REPLAY_READ_PAGE, after)?;
+        if page.is_empty() {
+            break;
+        }
+        for record in page {
+            ensure!(
+                record.tick > 0
+                    && record.tick <= ticks
+                    && islands.contains(&IslandId(record.island_id_from))
+                    && islands.contains(&IslandId(record.island_id_to))
+                    && record.island_id_from != record.island_id_to
+                    && record.agent_uid > 0
+                    && record.agent_uid_to > 0,
+                "recorded migration lies outside the declared island/agent/tick domain"
+            );
+            let expected_sequence =
+                records
+                    .last()
+                    .map_or(0, |previous: &ArchipelagoMigrationRecord| {
+                        if previous.tick == record.tick {
+                            previous.seq + 1
+                        } else {
+                            0
+                        }
+                    });
+            ensure!(
+                record.seq == expected_sequence,
+                "recorded migration sequence is not contiguous within its barrier"
+            );
+            ensure!(
+                records.len() < MAX_REPLAY_MIGRATIONS,
+                "archipelago replay exceeds {MAX_REPLAY_MIGRATIONS} retained migrations"
+            );
+            after = Some((record.tick, record.seq));
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+/// Reconstruct the original owners and compare their complete retained recording.
+///
+/// All database access shares one finished-run identity lease and read-only connection.
+/// Owners, journals and captures are constructed inside the requested Rayon pool; neither
+/// a connection nor a `HostCore` crosses threads. Evidence and work caps bound retained
+/// comparison inputs, not database-engine work, transient tick allocations, or wall time.
+///
+/// # Errors
+///
+/// Refuses incomplete/unsupported recordings, incoherent construction or build metadata,
+/// unavailable executable brain families, exceeded bounds and owner/storage errors. Valid
+/// evidence that disagrees with the reconstructed trace returns `matched: false` and its
+/// earliest diagnostic instead of being promoted to a successful verification.
+pub fn replay_archipelago(args: &ReplayArchipelagoArgs) -> Result<ArchipelagoReplayReport> {
+    ensure!(args.threads.get() <= 64, "replay threads must be in 1..=64");
+    ensure!(
+        args.max_island_transitions.get() <= MAX_RECORDED_TICKS,
+        "archipelago replay transition limit cannot exceed {MAX_RECORDED_TICKS}"
+    );
+    let path = args
+        .db
+        .to_str()
+        .context("archipelago replay database path is not UTF-8")?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.threads.get())
+        .build()?;
+    pool.install(|| {
+        let reader = match args.run_id {
+            Some(run_id) => StorageReader::open_finished_for_run(path, run_id),
+            None => StorageReader::open_finished(path),
+        }
+        .context("archipelago replay requires an immutable finished run")?;
+        let result = replay_archipelago_reader(&reader, args);
+        let close = reader.close();
+        match (result, close) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Err(error), Err(close_error)) => {
+                bail!("{error:#}; read-only close also failed: {close_error}")
+            }
+        }
+    })
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one replay owns the original construction, complete barrier sequence, all paired evidence comparisons, and the final non-vacuous verdict"
+)]
+fn replay_archipelago_reader(
+    reader: &StorageReader,
+    args: &ReplayArchipelagoArgs,
+) -> Result<ArchipelagoReplayReport> {
+    let ArchipelagoReplayInput {
+        manifest,
+        metadata,
+        manifest_digest,
+        founders,
+        config,
+        mut events,
+        migrations,
+    } = prepare_archipelago_replay(reader, args)?;
+    let capture = Rc::new(RefCell::new(BarrierCapture::default()));
+    let mut archipelago = build_seeded_archipelago(config, args.brain, founders, |meta| {
+        Some(Box::new(IslandCaptureJournal {
+            island: meta.id,
+            capture: Rc::clone(&capture),
+            journal: VolatileJournal::default(),
+        }))
+    })?;
+    let reconstructed: Vec<_> = archipelago.islands().cloned().collect();
+    ensure!(
+        serde_json::to_value(&reconstructed)? == serde_json::to_value(&metadata.islands)?,
+        "reconstructed island configurations, hashes, or session identities differ from the recorded launch"
+    );
+    let observed_manifest = archipelago.with_island_world(IslandId(0), |world| {
+        RunManifestV3::from_world_with_provenance(
+            manifest.identity.clone(),
+            manifest.scenario.clone(),
+            world,
+            manifest.build.clone(),
+        )
+    })??;
+    let declared = serde_json::to_value(&manifest)?;
+    let observed = serde_json::to_value(&observed_manifest)?;
+    for field in [
+        "root_seed",
+        "random_streams",
+        "agent_substream_protocol",
+        "agent_rng_counters",
+        "next_agent_uid",
+        "next_spawn_ordinal",
+        "next_birth_ordinal",
+        "normalized_config",
+        "config_digest",
+        "config_digest_encoding",
+        "brain_roster",
+    ] {
+        ensure!(
+            declared[field] == observed[field],
+            "reconstructed primary-island {field} differs from the recorded launch"
+        );
+    }
+    validate_replay_population(&archipelago)?;
+    let mut report = ArchipelagoReplayReport {
+        schema: "scriptbots.archipelago-replay.v1",
+        matched: false,
+        run_id: reader.run_id(),
+        manifest_digest,
+        root_seed: metadata.root_seed,
+        recorded_ticks: metadata.ticks,
+        verified_through_tick: 0,
+        island_count: metadata.island_count,
+        checked_summaries: 0,
+        checked_replay_events: 0,
+        checked_digest_events: 0,
+        checked_migrations: 0,
+        recorded_threads: metadata.rayon_threads,
+        replay_threads: rayon::current_num_threads(),
+        source_revision: manifest.build.source_revision.clone(),
+        source_provenance_complete: manifest.build.provenance_complete,
+        source_reproducible: manifest.reproducible,
+        digest_phase: "before_migration",
+        first_divergence: None,
+    };
+    let mut migration_cursor = 0_usize;
+    let mut summaries = BTreeMap::new();
+    for tick in 1..=metadata.ticks {
+        if (tick - 1) % REPLAY_READ_PAGE as u64 == 0 {
+            summaries = read_replay_summary_window(reader, &metadata, tick)?;
+        }
+        let barrier = archipelago
+            .step_to_barrier()
+            .with_context(|| format!("re-execute recorded archipelago barrier {tick}"))?;
+        ensure!(
+            barrier.barrier_tick.0 == tick,
+            "replayed barrier differs from its requested tick"
+        );
+        validate_replay_population(&archipelago)?;
+        let mut captured = capture.borrow_mut();
+        ensure!(
+            captured.batches.len() == metadata.island_count,
+            "replayed barrier is missing an island's persistence batch"
+        );
+        for island in &metadata.islands {
+            let (_, batch) = captured
+                .batches
+                .get(&island.id)
+                .context("replayed barrier is missing a declared island")?;
+            ensure!(
+                batch.summary.tick.0 == tick,
+                "replayed island supplied a stale persistence batch"
+            );
+            let offset = usize::try_from((tick - 1) % REPLAY_READ_PAGE as u64)?;
+            let recorded = summaries
+                .get(&island.id)
+                .and_then(|window| window.get(offset))
+                .filter(|summary| summary.tick == tick)
+                .context("bounded summary window lost its exact island/tick binding")?;
+            let actual = persisted_replay_summary(batch);
+            report.checked_summaries += 1;
+            if recorded != &actual {
+                retain_replay_divergence(
+                    &mut report,
+                    tick,
+                    Some(island.id.0),
+                    None,
+                    "tick_summary",
+                    summary_evidence(recorded),
+                    summary_evidence(&actual),
+                    &migrations,
+                )?;
+            }
+            let mut actual_events = Vec::with_capacity(batch.replay_events.len());
+            for (ordinal, event) in batch.replay_events.iter().enumerate() {
+                let (source_tick, sequence) =
+                    replay_event_identity(tick, u64::try_from(ordinal)?, event)?;
+                actual_events.push(PersistedReplayEvent {
+                    tick: source_tick,
+                    island_id: island.id,
+                    seq: sequence,
+                    event: event.clone(),
+                });
+            }
+            canonicalize_replay_event_order(&mut actual_events)?;
+            let digest_count = actual_events
+                .iter()
+                .filter(|event| {
+                    event.tick == tick
+                        && matches!(&event.event.kind, ReplayEventKind::WorldDigest { .. })
+                })
+                .count();
+            ensure!(
+                digest_count == 1,
+                "replayed island {} at tick {tick} did not emit exactly one digest anchor",
+                island.id.0
+            );
+            for actual in actual_events {
+                let expected = events.remove(&(actual.tick, actual.island_id, actual.seq));
+                report.checked_replay_events += 1;
+                let is_digest = matches!(&actual.event.kind, ReplayEventKind::WorldDigest { .. });
+                if is_digest {
+                    report.checked_digest_events += 1;
+                }
+                if expected.as_ref() != Some(&actual) {
+                    retain_replay_divergence(
+                        &mut report,
+                        actual.tick,
+                        Some(actual.island_id.0),
+                        Some(actual.seq),
+                        if is_digest {
+                            "world_digest"
+                        } else {
+                            "replay_event"
+                        },
+                        serde_json::to_value(expected)?,
+                        serde_json::to_value(&actual)?,
+                        &migrations,
+                    )?;
+                }
+            }
+        }
+        captured.batches.clear();
+        captured.bytes = 0;
+        drop(captured);
+
+        let first_migration = migration_cursor;
+        while migrations
+            .get(migration_cursor)
+            .is_some_and(|movement| movement.tick == tick)
+        {
+            migration_cursor += 1;
+        }
+        let recorded = &migrations[first_migration..migration_cursor];
+        let actual: Vec<_> = barrier
+            .migration
+            .as_ref()
+            .map_or(&[][..], |migration| migration.moves.as_slice())
+            .iter()
+            .enumerate()
+            .map(|(sequence, movement)| -> Result<_> {
+                Ok(ArchipelagoMigrationRecord {
+                    tick,
+                    seq: u64::try_from(sequence)?,
+                    island_id_from: movement.from.island.0,
+                    island_id_to: movement.to.island.0,
+                    agent_uid: movement.from.uid.0,
+                    agent_uid_to: movement.to.uid.0,
+                    rule: format!("{:?}", movement.rule),
+                    key_value: movement.key_value,
+                    rank: movement.rank,
+                })
+            })
+            .collect::<Result<_>>()?;
+        for index in 0..recorded.len().max(actual.len()) {
+            let expected = recorded.get(index);
+            let observed = actual.get(index);
+            report.checked_migrations += 1;
+            if expected != observed {
+                retain_replay_divergence(
+                    &mut report,
+                    tick,
+                    expected
+                        .or(observed)
+                        .map(|movement| movement.island_id_from),
+                    Some(u64::try_from(index)?),
+                    "migration",
+                    serde_json::to_value(expected)?,
+                    serde_json::to_value(observed)?,
+                    &migrations,
+                )?;
+            }
+        }
+    }
+    ensure!(
+        migration_cursor == migrations.len(),
+        "retained migration cursor did not reach the declared horizon"
+    );
+    for (_, expected) in events {
+        report.checked_replay_events += 1;
+        retain_replay_divergence(
+            &mut report,
+            expected.tick,
+            Some(expected.island_id.0),
+            Some(expected.seq),
+            "replay_event",
+            serde_json::to_value(expected)?,
+            serde_json::Value::Null,
+            &migrations,
+        )?;
+    }
+    report.matched = report.first_divergence.is_none();
+    report.verified_through_tick = report
+        .first_divergence
+        .as_ref()
+        .map_or(metadata.ticks, |difference| {
+            difference.tick.saturating_sub(1)
+        });
+    reader
+        .select_finished_run(Some(reader.run_id()))?
+        .verify_database_path(
+            args.db
+                .to_str()
+                .context("archipelago replay database path is not UTF-8")?,
+        )?;
+    Ok(report)
+}
+
+fn read_replay_summary_window(
+    reader: &StorageReader,
+    metadata: &RecordedArchipelagoManifest,
+    first_tick: u64,
+) -> Result<BTreeMap<IslandId, Vec<PersistedTick>>> {
+    let last_tick = metadata.ticks.min(first_tick + REPLAY_READ_PAGE as u64 - 1);
+    let count = usize::try_from(last_tick - first_tick + 1)?;
+    let mut windows = BTreeMap::new();
+    for island in &metadata.islands {
+        let page = reader.tick_page_through(count, Some(island.id), Some(last_tick))?;
+        ensure!(
+            page.run_id == reader.run_id()
+                && page.island_id == island.id
+                && page.ticks.len() == count
+                && page
+                    .ticks
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, summary)| { summary.tick == first_tick + offset as u64 }),
+            "island {} has an incomplete or noncanonical summary window {first_tick}..={last_tick}",
+            island.id.0
+        );
+        windows.insert(island.id, page.ticks);
+    }
+    Ok(windows)
+}
+
+fn validate_replay_population(archipelago: &Archipelago) -> Result<()> {
+    let mut population = 0_usize;
+    for island in archipelago.islands() {
+        let snapshot = archipelago
+            .island_snapshot(island.id)
+            .context("missing committed replay island snapshot")?;
+        population = population
+            .checked_add(snapshot.world.agents.len())
+            .context("archipelago replay population overflowed")?;
+    }
+    ensure!(
+        population <= MAX_REPLAY_POPULATION,
+        "archipelago replay exceeds {MAX_REPLAY_POPULATION} completed agents"
+    );
+    Ok(())
+}
+
+fn persisted_replay_summary(batch: &PersistenceBatch) -> PersistedTick {
+    PersistedTick {
+        tick: batch.summary.tick.0,
+        epoch: batch.epoch,
+        closed: batch.closed,
+        agent_count: batch.summary.agent_count,
+        births: batch.summary.births,
+        deaths: batch.summary.deaths,
+        total_energy: f64::from(batch.summary.total_energy),
+        average_energy: f64::from(batch.summary.average_energy),
+        average_health: f64::from(batch.summary.average_health),
+    }
+}
+
+fn summary_evidence(summary: &PersistedTick) -> serde_json::Value {
+    serde_json::json!({
+        "tick": summary.tick, "epoch": summary.epoch, "closed": summary.closed,
+        "agent_count": summary.agent_count, "births": summary.births, "deaths": summary.deaths,
+        "total_energy": summary.total_energy, "average_energy": summary.average_energy,
+        "average_health": summary.average_health,
+    })
+}
+
+fn bounded_replay_diagnostic(value: serde_json::Value) -> Result<serde_json::Value> {
+    let encoded = serde_json::to_vec(&value)?;
+    if encoded.len() <= 8192 {
+        return Ok(value);
+    }
+    Ok(serde_json::json!({
+        "truncated": true, "serialized_bytes": encoded.len(),
+        "blake3": blake3::hash(&encoded).to_hex().to_string(),
+    }))
+}
+
+fn divergence_order(difference: &ArchipelagoReplayDivergence) -> (u64, u8, u32, u64) {
+    let stage = match difference.component.as_str() {
+        "tick_summary" => 0,
+        "migration" => 2,
+        _ => 1,
+    };
+    (
+        difference.tick,
+        stage,
+        difference.island_id.unwrap_or(u32::MAX),
+        difference.sequence.unwrap_or(0),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the diagnostic binds one typed comparison to its exact source row identity"
+)]
+fn retain_replay_divergence(
+    report: &mut ArchipelagoReplayReport,
+    tick: u64,
+    island_id: Option<u32>,
+    sequence: Option<u64>,
+    component: &str,
+    expected: serde_json::Value,
+    actual: serde_json::Value,
+    migrations: &[ArchipelagoMigrationRecord],
+) -> Result<()> {
+    let difference = ArchipelagoReplayDivergence {
+        tick,
+        island_id,
+        sequence,
+        component: component.to_owned(),
+        expected: bounded_replay_diagnostic(expected)?,
+        actual: bounded_replay_diagnostic(actual)?,
+        recent_migrations: Vec::new(),
+    };
+    if report
+        .first_divergence
+        .as_ref()
+        .is_none_or(|previous| divergence_order(&difference) < divergence_order(previous))
+    {
+        let before = migrations.partition_point(|movement| movement.tick < tick);
+        report.first_divergence = Some(ArchipelagoReplayDivergence {
+            recent_migrations: migrations[before.saturating_sub(3)..before].to_vec(),
+            ..difference
+        });
+    }
+    Ok(())
 }
 
 fn checkpoint_parent(path: &Path) -> &Path {

@@ -711,8 +711,9 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    deterministic runtime policy. Connectivity is **bidirectional**: each ring connection
    permits movement in both directions. Actual moves and all island science are persisted
    in the same complete-barrier transaction; the manifest records the exact policy.
-   Tick summaries describe the tick before migration; final membership and world digests
-   describe the state after migration. Result fields label these phases and report the
+   Persisted tick summaries and replay digest anchors describe the tick before migration;
+   final membership and world digests in the launcher result describe the state after
+   migration. Result fields label these phases and report the
    number of moves persisted, which can be zero if no migration falls within the run.
    This mode currently has no scheduled interventions or bootstrap. The JSON result
    reports the observed database durability watermarks.
@@ -732,9 +733,34 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    # Add --migration-interval 25 --migration-selection random for gene flow.
    cargo run -p scriptbots-app -- report-archipelago runs/islands.sqlite \
      --verify-conservation --json runs/islands-report.json
+   cargo run -p scriptbots-app -- replay-archipelago runs/islands.sqlite \
+     --brain mlp --threads 2
    cargo run -p scriptbots-app -- continue-archipelago runs/islands-t100.checkpoint \
      --barriers 100 --brain mlp --threads 2 --output runs/islands-t200.checkpoint
    ```
+
+   `replay-archipelago` reconstructs the original seeded owners, heterogeneous island
+   configurations, founder recipe and migration policy, then re-executes the complete
+   recorded horizon. It compares every retained tick-summary field, canonical typed
+   replay event, per-island per-tick digest anchor and ordered applied migration record,
+   including moves at the final barrier. Summaries and digest anchors are compared
+   before migration; movement records are compared after that barrier's transfers.
+   Choose the original `--brain` preset and use the same executable build; `--threads`
+   may differ from the recorded thread count. Add `--run-id ID` to select one run in a
+   database containing several runs.
+
+   The command emits JSON with `matched`, the verified horizon, comparison counts,
+   source provenance and `first_divergence`. A difference includes its tick, island,
+   sequence, expected/actual evidence and up to three preceding migrations, and exits
+   unsuccessfully. Missing digest coverage, incomplete summaries, unsupported construction
+   metadata and inconsistent run identity refuse verification. The original database
+   is opened read-only through a finished-run lease. The default work budget is one
+   million aggregate island transitions; `--max-island-transitions N` may raise it to
+   ten million. Additional limits admit at most 64 islands, 64 replay threads, 262,144
+   replay events, 64 MiB of serialized event evidence and 262,144 migration records.
+   These are work and retained-evidence limits, not bounds on database-engine memory
+   or time spent in an individual simulation tick. Successful comparison preserves
+   any incomplete source-provenance qualifiers in the recording.
 
    `continue-archipelago` advances exactly the requested additional barriers using
    the saved cadence and migration policy. Choose the original `--brain` preset;
