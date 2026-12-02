@@ -13,6 +13,8 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const tangent = Math.tan(perspective.fov * Math.PI / 360);
   const focus = new THREE.Vector3();
   const raycaster = new THREE.Raycaster();
+  const dragRaycaster = new THREE.Raycaster();
+  const dragFocus = new THREE.Vector3();
   const waterPlane = new THREE.Plane(UP, -terrain.waterLevel);
   const pointer = new THREE.Vector2();
   const forward = new THREE.Vector3();
@@ -21,6 +23,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const yaw = new THREE.Quaternion();
   const pitch = new THREE.Quaternion();
   const touches = new Map();
+  const movedTouches = new Set();
   const listeners = new AbortController();
   let drag = null;
   let followPosition = null;
@@ -57,16 +60,15 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     camera.updateProjectionMatrix();
   }
 
-  function ray(x, y) {
+  function ray(x, y, cursor = raycaster) {
     const rect = canvas.getBoundingClientRect();
     pointer.set(2 * (x - rect.left) / rect.width - 1, 1 - 2 * (y - rect.top) / rect.height);
     camera.updateMatrixWorld();
-    raycaster.setFromCamera(pointer, camera);
-    return raycaster;
+    cursor.setFromCamera(pointer, camera);
+    return cursor;
   }
 
-  function hit(x, y) {
-    const cursor = ray(x, y);
+  function hit(cursor) {
     const ground = cursor.intersectObjects(terrain.occluders, false)[0];
     if (terrain.waterMesh) {
       const wet = cursor.intersectObject(terrain.waterMesh, false)[0];
@@ -81,7 +83,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function pivotAt(x, y) {
-    return hit(x, y)?.point ?? focus.clone();
+    return hit(ray(x, y))?.point ?? focus.clone();
   }
 
   function aboveGround(position) {
@@ -173,7 +175,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     framingDirection = null;
     if (view === "perspective") {
       focus.set(-5, terrain.surface(-5, -2), -2);
-      const portrait = perspective.aspect < .9 ? .75 : 1;
+      const portrait = perspective.aspect < .9 ? .55 : 1;
       camera.position.copy(focus).addScaledVector(offset.set(-34, 19, 49), portrait);
       camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + .62);
       camera.lookAt(focus);
@@ -229,15 +231,18 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     const next = fingers();
     const dx = next.x - gesture.panX;
     const dy = next.y - gesture.panY;
-    // Defer until both pointer updates have arrived. A centered pinch should
-    // zoom through the follow camera rather than be mistaken for a pan.
-    const panned = Math.hypot(dx, dy) >= 2;
+    // A browser can deliver the two pointer moves on different animation
+    // frames. Only paired movement can break follow through a pan.
+    const paired = movedTouches.size === 2;
+    if (paired) movedTouches.clear();
+    const panned = paired && Math.hypot(dx, dy) >= 2;
     if (panned) pan(dx, dy);
     if (gesture.span > 6 && next.span > 6) zoom(Math.log(gesture.span / next.span), pivotAt(next.x, next.y));
     gesture = { ...next, panX: panned ? next.x : gesture.panX, panY: panned ? next.y : gesture.panY };
   }
 
   function startGesture() {
+    movedTouches.clear();
     if (touches.size !== 2) return null;
     const point = fingers();
     return { ...point, panX: point.x, panY: point.y };
@@ -259,18 +264,26 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
         return;
       }
     } else if (drag) return;
+    if (event.button === 0) {
+      // The camera can move between the press and the first drag update.
+      ray(event.clientX, event.clientY, dragRaycaster);
+      dragFocus.copy(focus);
+    }
     drag = {
       id: event.pointerId, x: event.clientX, y: event.clientY,
       startX: event.clientX, startY: event.clientY, button: event.button,
-      pivot: pivotAt(event.clientX, event.clientY), moved: false,
+      pivot: null, moved: false,
     };
   });
 
   listen("pointermove", (event) => {
     const { clientX: x, clientY: y } = event;
-    if (touches.has(event.pointerId)) {
+    const previous = touches.get(event.pointerId);
+    if (previous) {
       touches.set(event.pointerId, { x, y });
       if (gesture) {
+        if (x === previous.x && y === previous.y) return;
+        movedTouches.add(event.pointerId);
         if (!touchUpdate) touchUpdate = requestAnimationFrame(moveFingers);
         return;
       }
@@ -283,8 +296,12 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     const scale = event.ctrlKey ? .25 : 1;
     drag.x = x;
     drag.y = y;
-    if (drag.button !== 0) pan(dx, dy, scale);
-    else if (event.altKey) zoom(dy * .013 * scale, drag.pivot);
+    if (drag.button !== 0) {
+      pan(dx, dy, scale);
+      return;
+    }
+    drag.pivot ??= hit(dragRaycaster)?.point ?? dragFocus;
+    if (event.altKey) zoom(dy * .013 * scale, drag.pivot);
     else orbit(dx, dy, drag.pivot, scale);
   });
 
@@ -343,7 +360,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       if (framingDirection) frameBounds(framingDirection);
       updateProjection();
     },
-    groundPoint: (x, y) => hit(x, y)?.point,
+    groundPoint: (x, y) => hit(ray(x, y))?.point,
     dispose() {
       listeners.abort();
       if (touchUpdate) cancelAnimationFrame(touchUpdate);

@@ -17,8 +17,9 @@ const mime = {
   ".png": "image/png", ".webp": "image/webp", ".ttf": "font/ttf", ".woff2": "font/woff2",
   ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
 };
+const alternateAsset = "/assets/native/field-11.bin.gz";
 
-async function serve(directory) {
+async function serve(directory, alternateResponse) {
   const root = resolve(directory);
   const lines = (await readFile(resolve(root, "_headers"), "utf8")).split("\n");
   const headers = Object.fromEntries(lines.filter((line) => /^  [\w-]+:/.test(line)).map((line) => {
@@ -31,6 +32,7 @@ async function serve(directory) {
     const path = resolve(root, "." + requestPath);
     if (!path.startsWith(root + sep)) { response.writeHead(403).end(); return; }
     try {
+      if (requestPath.endsWith(alternateAsset)) await alternateResponse;
       const data = await readFile(path);
       response.writeHead(200, { ...headers, "Content-Type": mime[extname(path)] ?? "application/octet-stream" });
       response.end(data);
@@ -47,9 +49,12 @@ async function serve(directory) {
 const distance = (a, b) => Math.hypot(...a.map((value, i) => value - b[i]));
 await mkdir(output);
 const hosted = /^https:\/\//.test(target);
-const { server, url } = hosted ? { url: new URL(target).href } : await serve(target);
+let releaseAlternate;
+const alternateResponse = new Promise((resolve) => { releaseAlternate = resolve; });
+const { server, url } = hosted ? { url: new URL(target).href } : await serve(target, alternateResponse);
 const errors = [];
 const requests = new Set();
+let alternateRequests = 0;
 const screenshots = [];
 let browser;
 let page;
@@ -124,7 +129,10 @@ try {
   page = await context.newPage();
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
-  context.on("request", (request) => requests.add(request.url()));
+  context.on("request", (request) => {
+    requests.add(request.url());
+    if (new URL(request.url()).pathname.endsWith(alternateAsset)) alternateRequests++;
+  });
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
   entry = await page.locator('script[type=module][src$="/app.mjs"]').getAttribute("src");
@@ -135,7 +143,14 @@ try {
     if (status.dataset.tone === "error") throw Error(document.getElementById("scene-detail").textContent);
     return field.dataset.renderer && BigInt(field.dataset.tick) >= 12n;
   });
+  if (!hosted) {
+    assert.equal(await page.locator("#field").getAttribute("data-scenario-assets"), "loading",
+      "Meadow must present and run while the alternate field response is held");
+    releaseAlternate();
+  }
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
+  assert.equal(await page.locator("#field").getAttribute("data-solid-bodies"), "true",
+    "The landing page must use solid creature bodies");
   await save("scriptbots-site-desktop.png");
   await page.locator("#plate-image").evaluate((image) => image.decode());
   await page.getByRole("button", { name: "Creatures", exact: true }).click();
@@ -264,7 +279,10 @@ try {
   await waitRead(() => document.querySelectorAll("#sensors .signal").length === 9);
   await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
-  await waitRead(() => document.getElementById("field").dataset.studyReady === "true");
+  await waitRead(() => {
+    const { scenarioAssets, studyReady } = document.getElementById("field").dataset;
+    return scenarioAssets === "ready" && studyReady === "true";
+  });
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
   const offline = await page.evaluate(async () => {
@@ -345,8 +363,8 @@ try {
   assert.equal(generationLabels.reduce((sum, label) => sum + Number(label.split(" · ")[1]), 0), atlasTotal,
     "Generation legend should account for the living census");
   await page.getByRole("button", { name: "History", exact: true }).click();
-  await page.getByRole("button", { name: "480 ticks" }).click();
-  await waitRead(() => document.getElementById("observatory-source").dataset.window === "480");
+  await page.getByRole("button", { name: "256 ticks" }).click();
+  await waitRead(() => document.getElementById("observatory-source").dataset.window === "256");
   await page.locator("#trend-cursor").focus();
   await page.keyboard.press("Home");
   await page.getByRole("button", { name: "Latest", exact: true }).click();
@@ -463,6 +481,9 @@ try {
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await page.locator("#specimen-expand").click();
   assert.equal(await page.locator("#specimen-details").isVisible(), true);
+  const expandedMobileTick = await tick();
+  await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(expandedMobileTick));
+  await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   await save("meadow-mobile-inspector.png", "#field");
   await page.locator("#specimen-expand").click();
   const midX = narrowRect.x + narrowRect.width / 2;
@@ -472,8 +493,15 @@ try {
   ];
   const beforePinch = (await observe()).range;
   await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touchPoints(30) });
+  let previousRadius = 30;
   for (const radius of [38, 46, 57]) {
+    const firstFinger = touchPoints(radius);
+    firstFinger[1].x = midX + previousRadius;
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: firstFinger });
+    // Force one rendered frame between the two pointer updates.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touchPoints(radius) });
+    previousRadius = radius;
   }
   await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   assert((await observe()).range < beforePinch * .8, "Two-finger pinch did not zoom");
@@ -483,7 +511,15 @@ try {
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   const mobileTick = await tick();
+  assert(mobileTick > expandedMobileTick, "The world did not advance past the last expanded specimen sample");
+  assert.equal(await page.locator("#specimen-details").isVisible(), false);
+  await page.waitForTimeout(280);
+  assert.equal(await page.locator("#specimen-sample").getAttribute("data-tick"), String(expandedMobileTick),
+    "The collapsed specimen sample refreshed during Run and Pause");
+  await page.locator("#specimen-expand").click();
   await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(mobileTick));
+  await page.locator("#specimen-expand").click();
+  assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await save("meadow-mobile-follow.png", "#field");
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
@@ -507,8 +543,7 @@ try {
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
   await page.getByRole("button", { name: "Full window", exact: true }).click();
-  // The capture waits for the opening transition, so it shows the settled full window.
-  await waitRead(() => document.getElementById("field").dataset.expanded === "true" && !document.documentElement.dataset.fieldTransition);
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
   const phoneFull = await page.locator("#field").boundingBox();
   assert.deepEqual([phoneFull.x, phoneFull.y, phoneFull.width, phoneFull.height], [0, 0, 320, 844], "The phone full window must cover the browser");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "The phone full window horizontally overflows");
@@ -521,6 +556,7 @@ try {
   const runtimePaths = [...requests].map((request) => new URL(request).pathname).filter((path) => /\.(css|m?js|wasm)$/.test(path));
   assert(runtimePaths.includes(prefix + "assets/wasm/scriptbots_web_bg.wasm"), "Chromium did not fetch the namespaced Wasm");
   assert(runtimePaths.every((path) => path.startsWith(prefix)), "Chromium loaded runtime assets from different release paths");
+  assert.equal(alternateRequests, 1, "The alternate field must be fetched once and reused offline");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
@@ -543,6 +579,7 @@ try {
   }
   process.exitCode = 1;
 } finally {
+  releaseAlternate();
   await browser?.close();
   server?.close();
 }

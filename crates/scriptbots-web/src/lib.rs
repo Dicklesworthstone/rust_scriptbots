@@ -11,6 +11,8 @@
 mod launch;
 
 pub use launch::LaunchInfo;
+#[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -241,6 +243,9 @@ struct BrowserFrame<'a> {
     playback: BrowserRemotePlayback,
     #[serde(serialize_with = "serialize_browser_snapshot")]
     snapshot: &'a SimulationSnapshot,
+    body_radius: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spike_tip_limits: Option<Vec<Option<f32>>>,
     environment: Option<BrowserEnvironment<'a>>,
 }
 
@@ -419,6 +424,16 @@ impl<'a> BrowserFrame<'a> {
                 speed_multiplier: publication.playback.speed_multiplier,
             },
             snapshot: &publication.world,
+            body_radius: publication.config.bot_radius.max(1.0),
+            spike_tip_limits: scriptbots_core::solid_spike_tip_limits(
+                &publication.config,
+                publication.world.agents.iter().map(|agent| {
+                    (
+                        scriptbots_core::Position::new(agent.position[0], agent.position[1]),
+                        agent.spike_length,
+                    )
+                }),
+            ),
             environment: None,
         }
     }
@@ -1149,6 +1164,14 @@ impl Simulation {
     }
 
     fn drive(&mut self, elapsed_ms: f64) -> Result<DriveReceipt> {
+        self.drive_with_automatic_step_limit(elapsed_ms, self.core.max_automatic_steps_per_drive())
+    }
+
+    fn drive_with_automatic_step_limit(
+        &mut self,
+        elapsed_ms: f64,
+        step_limit: usize,
+    ) -> Result<DriveReceipt> {
         let retry_retained = self.core.journal_full_retry_needed();
         if self.core.health().fault().is_some() {
             if self.core.drive_interest() != HostDriveInterest::Draining {
@@ -1177,7 +1200,7 @@ impl Simulation {
         }
         let receipt = self
             .core
-            .drive(ManualInstant::from_nanos(self.now_nanos))
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(self.now_nanos), step_limit)
             .context("HostCore failed at the browser time boundary")?;
         // Polling above releases the live-memory journal's outstanding capacity.
         // A restored owner may have a smaller archive than one catch-up batch.
@@ -1258,8 +1281,10 @@ impl Simulation {
             .controls
             .submit(command, None)
             .context("browser host command was not admitted")?;
+        // A command boundary can clear journal backpressure at this timestamp.
+        // Keep any resulting automatic catch-up out of the command turn.
         self.core
-            .drive(ManualInstant::from_nanos(self.now_nanos))
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(self.now_nanos), 0)
             .context("HostCore failed while applying the browser host command")?;
         let status = self
             .controls
@@ -1452,6 +1477,34 @@ impl SimHandle {
             .drive(elapsed_ms)
             .map_err(js_error)?;
         to_value(&receipt).map_err(js_error)
+    }
+
+    /// Drive the same monotonic clock with a per-call automatic step limit.
+    /// The receipt reports discarded wall-clock opportunities. A zero limit
+    /// allows a control to observe elapsed time without advancing automatic science.
+    #[wasm_bindgen(js_name = driveBounded)]
+    pub fn drive_bounded_js(&self, elapsed_ms: f64, step_limit: usize) -> Result<JsValue, JsValue> {
+        let receipt = self
+            .inner
+            .borrow_mut()
+            .drive_with_automatic_step_limit(elapsed_ms, step_limit)
+            .map_err(js_error)?;
+        to_value(&receipt).map_err(js_error)
+    }
+
+    /// Nominal elapsed milliseconds per automatic step at normal playback speed.
+    #[must_use]
+    #[wasm_bindgen(js_name = automaticTickPeriodMs)]
+    pub fn automatic_tick_period_ms_js(&self) -> f64 {
+        std::time::Duration::from_nanos(self.inner.borrow().core.tick_period_nanos()).as_secs_f64()
+            * 1_000.0
+    }
+
+    /// Configured ceiling for automatic catch-up at one drive boundary.
+    #[must_use]
+    #[wasm_bindgen(js_name = maxAutomaticStepsPerDrive)]
+    pub fn max_automatic_steps_per_drive_js(&self) -> usize {
+        self.inner.borrow().core.max_automatic_steps_per_drive()
     }
 
     /// Read canonical owner health and lifecycle without driving time or polling receipts.
@@ -5548,6 +5601,46 @@ mod tests {
             .expect("representable late boundary");
         assert_eq!(safe.scientific_steps, max_steps);
         assert!(safe.now.as_nanos() < (1_u64 << f64::MANTISSA_DIGITS));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_bounded_drive_and_pause_preserve_explicit_step_science() {
+        let mut interactive = browser_clock_simulation();
+        let mut legacy = browser_clock_simulation();
+        let bounded = interactive
+            .drive_with_automatic_step_limit(100.0, 1)
+            .expect("bounded late turn");
+        assert_eq!(bounded.scientific_steps, 1);
+        assert!(bounded.automatic_steps_skipped > 0);
+        assert_eq!(legacy.drive(25.0).unwrap().scientific_steps, 1);
+
+        let boundary = interactive
+            .drive_with_automatic_step_limit(140.0, 0)
+            .expect("elapsed time before pause");
+        assert_eq!(boundary.now.as_nanos(), 140_000_000);
+        assert_eq!(boundary.scientific_steps, 0);
+        assert!(boundary.automatic_steps_due > 0);
+        assert_eq!(
+            boundary.automatic_steps_due,
+            boundary.automatic_steps_skipped
+        );
+        assert!(
+            interactive
+                .drive_with_automatic_step_limit(139.0, 1)
+                .is_err()
+        );
+
+        for simulation in [&mut interactive, &mut legacy] {
+            let pause = simulation.set_speed(0.0).expect("canonical pause");
+            assert!(matches!(pause.application(), ApplicationState::Applied(_)));
+            assert_eq!(simulation.snapshot().tick, 1);
+            assert_eq!(simulation.tick(1).expect("explicit step").tick, 2);
+        }
+        assert_eq!(
+            interactive.core.scientific_digest_v1().unwrap(),
+            legacy.core.scientific_digest_v1().unwrap(),
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

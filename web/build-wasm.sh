@@ -26,4 +26,24 @@ cargo build --offline --locked --release -j 1 --target wasm32-unknown-unknown -p
 mkdir "$output"
 "$bindgen" --target web --out-dir "$output" \
     "$target_directory/wasm32-unknown-unknown/release/scriptbots_web.wasm"
+
+# Shared memory is a link-time choice. Keep the compatible artifact above
+# unshared and let the browser load this companion only on capable desktops.
+threaded_target="${SCRIPTBOTS_THREADED_TARGET_DIR:-$target_directory/threaded}"
+threaded_flags=(
+    -C target-feature=+atomics,+bulk-memory,+mutable-globals
+    -C link-arg=--shared-memory
+    -C link-arg=--import-memory
+    -C link-arg=--max-memory=2147483648
+    -C link-arg=--export=__heap_base
+    -C link-arg=--export=__tls_base
+    -C link-arg=--export=__tls_size
+    -C link-arg=--export=__tls_align
+    -C link-arg=--export=__wasm_init_tls
+)
+CARGO_TARGET_DIR="$threaded_target" RUSTFLAGS="${threaded_flags[*]}" \
+    cargo build --offline --locked --release -j 1 --target wasm32-unknown-unknown \
+        --features wasm-threads -Z build-std=std,panic_abort -p scriptbots-web
+"$bindgen" --target web --out-dir "$output/threaded" \
+    "$threaded_target/wasm32-unknown-unknown/release/scriptbots_web.wasm"
 printf '%s\n' "$SCRIPTBOTS_SOURCE_REVISION" > "$output/source-revision.txt"

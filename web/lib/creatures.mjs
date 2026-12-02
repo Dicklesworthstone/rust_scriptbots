@@ -61,13 +61,14 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const rim = ringTemplate.getAttribute("position");
   const ringGeometry = ringTemplate.clone();
   const ringPositions = ringGeometry.getAttribute("position");
-  ringPositions.setUsage(THREE.DynamicDrawUsage);
   const ring = new THREE.Mesh(ringGeometry, new THREE.MeshBasicMaterial({
     color: "#a7d5dc", vertexColors: true, side: THREE.DoubleSide,
   }));
   ring.frustumCulled = false;
   ring.visible = false;
   scene.add(ring);
+  let ringX;
+  let ringZ;
 
   const object = new THREE.Object3D();
   const rootRotation = new THREE.Quaternion();
@@ -86,10 +87,15 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   let receivedAt = 0;
   let interpolation = 0;
   let lastPoses = new Map();
+  let lastBlend;
+  let supports = new Float64Array(0);
+  let supportReady = new Uint8Array(0);
   const drawn = [];
+  const detailMasks = [];
   let laidOut = false;
+  let lastPerspective;
 
-  function preparePart(part, count) {
+  function preparePart(part, count, projectionChanged) {
     const copies = part.copies ?? 1;
     const detail = part.detailDiameter !== undefined;
     const capacity = part.mesh ? part.mesh.instanceMatrix.count / copies : 0;
@@ -101,12 +107,22 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       if (part.mesh) {
         scene.remove(part.mesh);
         part.mesh.dispose();
+        part.mesh.geometry.dispose();
       }
-      part.mesh = new THREE.InstancedMesh(meshes.get(part.meshType), part.material, next * copies);
+      // The renderer retains instance uploads under the source geometry. Give
+      // each allocation its own geometry so retiring it releases those uploads.
+      const geometry = meshes.get(part.meshType).clone();
+      part.mesh = new THREE.InstancedMesh(geometry, part.material, next * copies);
       part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
       part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
       scene.add(part.mesh);
+    } else if (projectionChanged) {
+      // The renderer creates new instance uploads for the new projection and
+      // retains the old ones until the source geometry is disposed.
+      const geometry = part.mesh.geometry;
+      part.mesh.geometry = geometry.clone();
+      geometry.dispose();
     }
     part.mesh.count = detail ? 0 : count * copies;
     if (detail) {
@@ -116,14 +132,15 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     return resized;
   }
 
-  function setAgents(agents, now, animate) {
+  function setAgents(agents, now, animate, tipLimits) {
     interpolation = animate && laidOut ? THREE.MathUtils.clamp(now - receivedAt, 25, 90) : 0;
     receivedAt = now;
-    entries = agents.map((agent) => {
+    lastBlend = undefined;
+    entries = agents.map((agent, index) => {
       const [x, z] = terrain.point(agent.position);
       const previous = lastPoses.get(agent.uid);
       return {
-        agent, x, z, heading: agent.heading,
+        agent, x, z, heading: agent.heading, tipLimit: tipLimits?.[index],
         startX: previous?.x ?? x, startZ: previous?.z ?? z, startHeading: previous?.heading ?? agent.heading,
       };
     });
@@ -139,18 +156,43 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     part.mesh.setMatrixAt(index, object.matrix);
   }
 
-  function placeWheels(wheel, joint, index) {
+  function wheelLift(side) {
+    hub.set(0, -.46, side).multiplyScalar(radius).applyQuaternion(rootRotation).add(center);
+    let lift = -Infinity;
+    for (const point of tirePoints) {
+      contact.copy(point).applyQuaternion(rootRotation).add(hub);
+      lift = Math.max(lift, terrain.surface(contact.x, contact.z) - contact.y);
+    }
+    return Math.max(-radius * .24, lift) + radius * .018;
+  }
+
+  function alignWithTerrain(pose) {
+    const { x, y, z, heading, index } = pose;
+    const offset = index * 6;
+    center.set(x, y, z);
+    if (supportReady[index]) {
+      rootRotation.fromArray(supports, offset);
+    } else {
+      normal.set(
+        terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
+        terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
+      ).normalize();
+      slope.setFromUnitVectors(UP, normal);
+      rootRotation.setFromAxisAngle(UP, terrain.kind === "desktop" ? heading : -heading).premultiply(slope);
+      rootRotation.toArray(supports, offset);
+      supports[offset + 4] = wheelLift(-.9856);
+      supports[offset + 5] = wheelLift(.9856);
+      supportReady[index] = 1;
+    }
+    return offset + 4;
+  }
+
+  function placeWheels(index, offset) {
     for (const [tire, sign] of [-1, 1].entries()) {
       const side = sign * .9856;
-      hub.set(0, -.46, side).multiplyScalar(radius).applyQuaternion(rootRotation).add(center);
-      let lift = -Infinity;
-      for (const point of tirePoints) {
-        contact.copy(point).applyQuaternion(rootRotation).add(hub);
-        lift = Math.max(lift, terrain.surface(contact.x, contact.z) - contact.y);
-      }
       // Travel on each hub follows local undulations while the chassis keeps
       // its contour-aligned orientation across the four contacts.
-      lift = Math.max(-radius * .24, lift) + radius * .018;
+      const lift = supports[offset + tire];
       place(wheel, index * 2 + tire, 0, -.46, side, .75, .4, .75, AXLE_TURN, lift);
       place(joint, index * 2 + tire, 0, -.46, sign * 1.055, .35, .35, .35, null, lift);
       joint.mesh.setColorAt(index * 2 + tire, color);
@@ -160,12 +202,17 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   function markSelection(pose) {
     ring.visible = !!pose;
     if (!pose) return;
+    // The mounted terrain and selected X/Z determine every ring vertex.
+    if (Object.is(pose.x, ringX) && Object.is(pose.z, ringZ)) return;
     for (let i = 0; i < rim.count; i++) {
       const x = pose.x + rim.getX(i) * radius * 1.65;
       const z = pose.z + rim.getZ(i) * radius * 1.65;
       ringPositions.setXYZ(i, x, terrain.surface(x, z) + .014, z);
     }
+    // The default static usage lets the renderer reuse this version's upload.
     ringPositions.needsUpdate = true;
+    ringX = pose.x;
+    ringZ = pose.z;
   }
 
   function inView(pose) {
@@ -211,19 +258,43 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   // could cover a pixel in the drawing buffer, and keep every selected part.
   const showDetail = (part, pose) => pose.detailPixels * part.detailDiameter >= 1;
 
-  function layout(now, selectedUid, camera, follow, width, height) {
-    const t = interpolation ? Math.min(1, (now - receivedAt) / interpolation) : 1;
+  function samplePoses(t) {
     const poses = new Map();
-    for (const entry of entries) {
+    if (supportReady.length < entries.length) {
+      const capacity = 2 ** Math.ceil(Math.log2(entries.length));
+      supports = new Float64Array(capacity * 6);
+      supportReady = new Uint8Array(capacity);
+    } else {
+      supportReady.fill(0, 0, entries.length);
+    }
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
       const { agent, startX, startZ, startHeading } = entry;
       const x = wrap(startX + closestDelta(startX, entry.x, terrain.sizeX) * t, terrain.sizeX);
       const z = wrap(startZ + closestDelta(startZ, entry.z, terrain.sizeZ) * t, terrain.sizeZ);
       const heading = startHeading + closestDelta(startHeading, entry.heading, TURN) * t;
-      poses.set(agent.uid, { x, y: terrain.surface(x, z) + radius * .93, z, heading, agent });
+      poses.set(agent.uid, {
+        x, y: terrain.surface(x, z) + radius * .93, z, heading, agent, tipLimit: entry.tipLimit, index,
+      });
     }
+    return poses;
+  }
+
+  function layout(now, selectedUid, camera, follow, width, height) {
+    const t = interpolation ? Math.min(1, (now - receivedAt) / interpolation) : 1;
+    // Camera motion changes visibility, while settled terrain contacts and
+    // world transforms belong to the last simulation cut.
+    if (lastBlend !== t) {
+      lastPoses = samplePoses(t);
+      lastBlend = t;
+    }
+    const poses = lastPoses;
     const selected = poses.get(selectedUid);
     if (selected && follow) camera = follow(selected);
+    const isPerspective = camera?.isPerspectiveCamera === true;
+    const projectionChanged = !!camera && lastPerspective !== undefined && lastPerspective !== isPerspective;
     if (camera) {
+      lastPerspective = isPerspective;
       camera.updateMatrixWorld();
       viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem, camera.reversedDepth);
@@ -234,35 +305,44 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     const focalRadius = projection && width > 0 && height > 0
       ? radius / 2 * Math.max(width * Math.abs(projection[0]), height * Math.abs(projection[5]))
       : Infinity;
-    const perspective = camera?.isPerspectiveCamera && Number.isFinite(focalRadius);
-    drawn.length = 0;
+    const perspective = isPerspective && Number.isFinite(focalRadius);
+    const previousCount = drawn.length;
+    let drawCount = 0;
+    let instancesChanged = !laidOut || projectionChanged;
     for (const part of details) part.visibleCount = 0;
     for (const pose of poses.values()) {
       if (camera && !inView(pose)) continue;
-      drawn.push(pose);
       pose.detailPixels = pose === selected ? Infinity
         : perspective ? perspectiveRadius(pose, camera, focalRadius) : focalRadius;
-      for (const part of details) {
-        if (showDetail(part, pose)) part.visibleCount++;
+      let mask = 0;
+      for (let index = 0; index < details.length; index++) {
+        const part = details[index];
+        if (showDetail(part, pose)) {
+          part.visibleCount++;
+          mask |= 1 << index;
+        }
       }
+      instancesChanged ||= drawn[drawCount] !== pose || detailMasks[drawCount] !== mask;
+      drawn[drawCount] = pose;
+      detailMasks[drawCount++] = mask;
+    }
+    drawn.length = detailMasks.length = drawCount;
+    const animating = t < 1;
+    markSelection(selected);
+    if (!instancesChanged && drawCount === previousCount) {
+      return { animating, resized: false };
     }
     let resized = false;
     for (const part of parts) {
-      resized = preparePart(part, part.visibleCount ?? drawn.length) || resized;
+      resized = preparePart(part, part.visibleCount ?? drawn.length, projectionChanged) || resized;
     }
     for (let index = 0; index < drawn.length; index++) {
       const pose = drawn[index];
-      const { x, y, z, heading, agent } = pose;
-      normal.set(
-        terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
-        terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
-      ).normalize();
-      slope.setFromUnitVectors(UP, normal);
-      rootRotation.setFromAxisAngle(UP, terrain.kind === "desktop" ? heading : -heading).premultiply(slope);
-      center.set(x, y, z);
+      const { agent, tipLimit } = pose;
+      const wheelOffset = alignWithTerrain(pose);
       color.setRGB(...agent.color, THREE.SRGBColorSpace)
         .lerp(agent.herbivoreTendency >= .5 ? cool : warm, .60);
-      placeWheels(wheel, joint, index);
+      placeWheels(index, wheelOffset);
       place(shell, index, 0, 0, 0, 1.76, 2.35 / 2.6, 1.76, BODY_TURN);
       shell.mesh.setColorAt(index, color);
       place(stripe, index, 0, 0, 0, 1, 1, 1);
@@ -272,7 +352,12 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         const size = nose.detailDiameter;
         place(nose, nose.mesh.count++, 1.15, .24, 0, size, size, size);
       }
-      const length = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
+      const requestedLength = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
+      // Use the same clearance as Bevy, including room for the cone's
+      // vertical offset when the chassis tilts on a slope.
+      const length = Number.isFinite(tipLimit)
+        ? Math.min(requestedLength, Math.max(.06 / radiusInWorld, tipLimit / radiusInWorld - 1.19))
+        : requestedLength;
       place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
       if (showDetail(ear, pose)) {
         for (const side of [-1, 1]) {
@@ -298,10 +383,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
       if (colored && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     }
-    lastPoses = poses;
     laidOut = true;
-    markSelection(selected);
-    return { animating: t < 1, resized };
+    return { animating, resized };
   }
 
   function pick(ray, ndc, width, height, camera) {
@@ -332,10 +415,14 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   function reset() {
     entries = [];
     drawn.length = 0;
+    detailMasks.length = 0;
     for (const { mesh } of parts) if (mesh) mesh.count = 0;
     lastPoses.clear();
+    lastBlend = undefined;
     laidOut = false;
     ring.visible = false;
+    ringX = undefined;
+    ringZ = undefined;
   }
 
   return { setAgents, layout, pick, reset, pose: (uid) => lastPoses.get(uid), poses: () => lastPoses.values() };
