@@ -525,11 +525,9 @@ function bindFullWindow() {
   const button = byId("expand");
   const label = byId("expand-label");
   if (!button || !label) return;
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   let expanded = false;
   let hiddenSiblings = [];
   let returnFocus = null;
-  let afterClose = null;
 
   function apply(value) {
     field.dataset.expanded = String(value);
@@ -564,15 +562,12 @@ function bindFullWindow() {
     if (!expanded) return;
     expanded = false;
     const focus = returnFocus?.isConnected ? returnFocus : button;
-    const next = afterClose;
-    returnFocus = afterClose = null;
+    returnFocus = null;
     apply(false);
     focus.focus({ preventScroll: true });
-    next?.();
   }
-  function close(then = null) {
+  function close() {
     if (!expanded) return;
-    afterClose = then;
     if (history.state?.scriptbotsFullWindow) history.back();
     else settle();
   }
@@ -605,15 +600,6 @@ function bindFullWindow() {
     event.preventDefault();
     close();
   }, true);
-  for (const link of field.querySelectorAll(".site-back")) {
-    link.addEventListener("click", (event) => {
-      const url = new URL(link.href);
-      const target = url.pathname === location.pathname && url.hash && document.getElementById(url.hash.slice(1));
-      if (!expanded || !target) return;
-      event.preventDefault();
-      close(() => target.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth" }));
-    });
-  }
 }
 
 async function compileSharedWasm() {
