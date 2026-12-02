@@ -22598,8 +22598,6 @@ pub struct WorldState {
     work_sound_emitters: Vec<f32>,
     work_positions: Vec<Position>,
     work_headings: Vec<f32>,
-    work_heading_dir_x: Vec<f32>,
-    work_heading_dir_y: Vec<f32>,
     work_spike_lengths: Vec<f32>,
     work_peak_wheel_outputs: Vec<f32>,
     work_combat_views: Vec<CombatAgentView>,
@@ -23608,8 +23606,6 @@ impl WorldState {
             work_sound_emitters: Vec::new(),
             work_positions: Vec::new(),
             work_headings: Vec::new(),
-            work_heading_dir_x: Vec::new(),
-            work_heading_dir_y: Vec::new(),
             work_spike_lengths: Vec::new(),
             work_peak_wheel_outputs: Vec::new(),
             work_combat_views: Vec::new(),
@@ -24679,8 +24675,10 @@ impl WorldState {
                 sensors[13] = clamp01(eye_r[2]);
                 sensors[14] = clamp01(eye_g[2]);
                 sensors[15] = clamp01(eye_b[2]);
-                sensors[16] = (tick_value / clocks[idx][0].max(1.0)).sin().abs();
-                sensors[17] = (tick_value / clocks[idx][1].max(1.0)).sin().abs();
+                // A tiny difference in a clock input feeds back through the
+                // recurrent brain and becomes measurable trajectory drift.
+                sensors[16] = libm::sinf(tick_value / clocks[idx][0].max(1.0)).abs();
+                sensors[17] = libm::sinf(tick_value / clocks[idx][1].max(1.0)).abs();
                 sensors[18] = clamp01(hearing_channel);
                 sensors[19] = clamp01(blood);
                 let env_temperature =
@@ -24936,8 +24934,8 @@ impl WorldState {
         raw[13] = eye_r[2];
         raw[14] = eye_g[2];
         raw[15] = eye_b[2];
-        raw[16] = (tick_value / clocks[0].max(1.0)).sin().abs();
-        raw[17] = (tick_value / clocks[1].max(1.0)).sin().abs();
+        raw[16] = libm::sinf(tick_value / clocks[0].max(1.0)).abs();
+        raw[17] = libm::sinf(tick_value / clocks[1].max(1.0)).abs();
         raw[18] = hearing_channel;
         raw[19] = blood;
         raw[20] = discomfort;
@@ -25452,8 +25450,8 @@ impl WorldState {
         reason = "rotation preserves the established separate multiply and add sequence used by scientific digests"
     )]
     fn rotate_vector_ccw(x: f32, y: f32, angle: f32) -> (f32, f32) {
-        let cosine = angle.cos();
-        let sine = angle.sin();
+        let cosine = libm::cosf(angle);
+        let sine = libm::sinf(angle);
         (x * cosine - y * sine, x * sine + y * cosine)
     }
 
@@ -25542,7 +25540,8 @@ impl WorldState {
         if params.topography_enabled && params.cell_size > 0.0 {
             let (gradient_x, gradient_y) =
                 terrain.gradient_world(position.x, position.y, params.cell_size);
-            slope_along = gradient_x * steering_heading.cos() + gradient_y * steering_heading.sin();
+            slope_along = gradient_x * libm::cosf(steering_heading)
+                + gradient_y * libm::sinf(steering_heading);
             if params.topography_speed_gain > 0.0 {
                 let downhill = (-slope_along).max(0.0);
                 let uphill = slope_along.max(0.0);
@@ -25570,8 +25569,8 @@ impl WorldState {
             LocomotionModel::Differential => {
                 let linear = (left_speed + right_speed) * 0.5;
                 let velocity = Velocity::new(
-                    steering_heading.cos() * linear,
-                    steering_heading.sin() * linear,
+                    libm::cosf(steering_heading) * linear,
+                    libm::sinf(steering_heading) * linear,
                 );
                 LocomotionStep {
                     heading: steering_heading,
@@ -25682,16 +25681,6 @@ impl WorldState {
         self.work_spike_lengths.clear();
         self.work_positions.extend_from_slice(columns.positions());
         self.work_headings.extend_from_slice(columns.headings());
-        self.work_heading_dir_x.clear();
-        self.work_heading_dir_y.clear();
-        self.work_heading_dir_x
-            .resize(self.work_headings.len(), 0.0);
-        self.work_heading_dir_y
-            .resize(self.work_headings.len(), 0.0);
-        for (i, &h) in self.work_headings.iter().enumerate() {
-            self.work_heading_dir_x[i] = h.cos();
-            self.work_heading_dir_y[i] = h.sin();
-        }
         self.work_spike_lengths
             .extend_from_slice(columns.spike_lengths());
         let positions_snapshot = &self.work_positions;
@@ -26133,7 +26122,7 @@ impl WorldState {
             for (idx, uid, boost_magnitude, is_spike) in visual_boosts_and_spikes {
                 let pos = positions[idx];
                 let heading = headings[idx];
-                let heading_dir = [heading.cos(), heading.sin()];
+                let heading_dir = [libm::cosf(heading), libm::sinf(heading)];
                 if let Some(magnitude) = boost_magnitude {
                     events.push((
                         Some(uid),
@@ -26190,6 +26179,15 @@ impl WorldState {
         self.work_penalties.resize(handles.len(), 0.0);
         let penalties = &mut self.work_penalties;
         let temperature_field = self.temperature.as_ref();
+        // Apply the same power and rounding to SIMD lanes and scalar tails.
+        let scaled_penalty = |value: f32| {
+            let power = if exponent.to_bits() == 2.0_f32.to_bits() {
+                value * value
+            } else {
+                libm::powf(value, exponent)
+            };
+            rate * power
+        };
 
         #[cfg(feature = "simd_wide")]
         {
@@ -26250,13 +26248,7 @@ impl WorldState {
                 for lane in 0..4 {
                     let a = above[lane];
                     if a > 0.0 {
-                        // Fast path for exponent ~ 2
-                        let val = if (exponent - 2.0).abs() < 1e-6 {
-                            a * a
-                        } else {
-                            a.powf(exponent)
-                        };
-                        pen[lane] = rate * val;
+                        pen[lane] = scaled_penalty(a);
                     }
                 }
                 // Store penalties back
@@ -26284,7 +26276,7 @@ impl WorldState {
                     continue;
                 }
                 discomfort = (discomfort - comfort_band).max(0.0);
-                let penalty = rate * discomfort.powf(exponent);
+                let penalty = scaled_penalty(discomfort);
                 if penalty > 0.0 {
                     penalties[idx] = penalty;
                 }
@@ -26307,7 +26299,7 @@ impl WorldState {
                 continue;
             }
             discomfort = (discomfort - comfort_band).max(0.0);
-            let penalty = rate * discomfort.powf(exponent);
+            let penalty = scaled_penalty(discomfort);
             if penalty > 0.0 {
                 penalties[idx] = penalty;
             }

@@ -186,7 +186,8 @@ impl MlpBrain {
     }
 
     fn logistic(value: f32) -> f32 {
-        1.0 / (1.0 + (-value).exp())
+        // Keep recurrent activation on the same f32 kernel in native and WASM.
+        1.0 / (1.0 + libm::expf(-value))
     }
 
     fn gaussian(rng: &mut dyn RandomStream) -> f32 {
