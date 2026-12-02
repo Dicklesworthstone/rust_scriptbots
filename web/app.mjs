@@ -42,7 +42,6 @@ let failed = false;
 let dirty = true;
 let animate = false;
 let layout = false;
-let compileNeeded = false;
 let worldVisible = true;
 let censusAt = -Infinity;
 const populationPulse = [];
@@ -268,14 +267,13 @@ function layoutCreatures(now) {
   const result = creatures.layout(now, selection, cameraControls.camera,
     following ? followCreature : undefined, canvas.width, canvas.height);
   animate = result.animating;
-  compileNeeded ||= result.resized;
   layout = false;
   dirty = true;
 }
 
 function animateScene(now) {
   if (failed || frameWork || paintChecks) return;
-  if (!pending && (!worldVisible || !(dirty || layout || animate || compileNeeded))) return;
+  if (!pending && (!worldVisible || !(dirty || layout || animate))) return;
   frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
 }
 
@@ -288,10 +286,6 @@ async function updateScene(now) {
   }
   if (!worldVisible) return;
   if (layout || animate) layoutCreatures(now);
-  if (compileNeeded) {
-    compileNeeded = false;
-    await renderer.compileAsync(scene, cameraControls.camera);
-  }
   if (dirty && worldVisible) {
     dirty = false;
     const camera = cameraControls.camera;
@@ -385,16 +379,13 @@ async function mountWorld(frame) {
   cameraControls.preset("perspective");
   clearPreset();
   byId("perspective").setAttribute("aria-pressed", "true");
-  compileNeeded = true;
 }
 
 async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   await accept(frame, performance.now());
   layoutCreatures(performance.now());
-  compileNeeded = false;
-  await renderer.compileAsync(scene, cameraControls.camera);
-  renderer.render(scene, cameraControls.camera);
+  await renderer.renderAsync(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   new ResizeObserver(resized).observe(viewport);
