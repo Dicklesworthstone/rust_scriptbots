@@ -2779,8 +2779,7 @@ async function runTests() {
             throw new Error("Packaged initialization admitted invalid food-grid geometry");
           } catch (error) {
             invalidGeometryError = error.message;
-            if (!invalidGeometryError.includes("failed to initialize ScriptBots world state")
-                || !invalidGeometryError.includes("world_width must be divisible by food_cell_size")) {
+            if (invalidGeometryError !== "invalid configuration: world_width must be divisible by food_cell_size") {
               throw error;
             }
           }
