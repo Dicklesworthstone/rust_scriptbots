@@ -38474,7 +38474,7 @@ mod tests {
 
             let record = &app.world().resource::<AgentRegistry>().records[&uid];
             let entity = app.world().entity(record.boost.entity);
-            assert_eq!(entity.get::<Mesh3d>().unwrap().0, quad);
+            assert_eq!(entity.get::<Mesh3d>().unwrap().0, glow);
             assert_eq!(
                 *entity.get::<Visibility>().unwrap(),
                 if strength > 0.02 {
