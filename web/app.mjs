@@ -14,7 +14,6 @@ const status = byId("status");
 const run = byId("run");
 const speed = byId("speed");
 const specimen = byId("specimen");
-const compactSpecimen = matchMedia("(max-width: 620px)"); // Matches the specimen breakpoint in style.css.
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
@@ -39,6 +38,7 @@ let pending;
 let nextRequest = 0;
 let selection = null;
 let following = false;
+let compactSpecimen = false;
 let ready = false;
 let failed = false;
 let dirty = true;
@@ -198,7 +198,7 @@ function fillMeter(id, value) {
 }
 
 function syncSpecimen() {
-  desk.setSpecimen(selection, !compactSpecimen.matches || specimen.dataset.expanded === "true");
+  desk.setSpecimen(selection, !compactSpecimen || specimen.dataset.expanded === "true");
 }
 
 function expandSpecimen(expanded) {
@@ -440,7 +440,14 @@ function bindControls() {
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
-  compactSpecimen.addEventListener("change", syncSpecimen);
+  new ResizeObserver(([entry]) => {
+    // The inspector's CSS container query uses the field, including in the hero frame.
+    const compact = entry.contentRect.width <= 620;
+    if (compact !== compactSpecimen) {
+      compactSpecimen = compact;
+      syncSpecimen();
+    }
+  }).observe(field);
   const cameraMenu = byId("camera-menu");
   function setCameraMenu(open) {
     field.dataset.cameraOpen = String(open);

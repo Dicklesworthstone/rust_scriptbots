@@ -11,7 +11,12 @@ let sim;
 let started;
 let speed = 0;
 let timer;
+let timerWake = Infinity;
 let nextDrive = 0;
+let tickPeriodMs;
+let maximumSteps;
+let stepLimit = 1;
+let estimatedStepMs = 0;
 let revision;
 let terrainPublished = false;
 let awaitingAck = false;
@@ -21,8 +26,18 @@ let scenarioId = "meadow";
 let worldId = 0;
 let world;
 
-function elapsed() {
-  return performance.now() - started;
+function driveDelay() {
+  // Leave room for timer jitter before the next turn would exceed its step limit.
+  return Math.min(DRIVE_INTERVAL, 0.8 * stepLimit * tickPeriodMs / speed);
+}
+
+function resetDriveClock() {
+  tickPeriodMs = sim.automaticTickPeriodMs();
+  maximumSteps = sim.maxAutomaticStepsPerDrive();
+  estimatedStepMs = 0;
+  stepLimit = 1;
+  started = performance.now();
+  nextDrive = started + driveDelay();
 }
 
 function publish(now) {
@@ -45,35 +60,56 @@ function publish(now) {
   lastFrame = now;
 }
 
-function fail(error) {
+function wakeAt(wake) {
+  if (wake === timerWake) return;
   clearTimeout(timer);
+  timerWake = wake;
+  if (Number.isFinite(wake)) {
+    timer = setTimeout(() => {
+      timerWake = Infinity;
+      pump(true);
+    }, Math.max(0, wake - performance.now()));
+  }
+}
+
+function fail(error) {
+  wakeAt(Infinity);
   postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) });
 }
 
-function pump() {
-  clearTimeout(timer);
-  const now = performance.now();
+function pump(fromTimer = false) {
+  let now = performance.now();
   try {
-    if (speed > 0 && now >= nextDrive) {
-      const result = sim.drive(now - started);
-      nextDrive = now + DRIVE_INTERVAL;
+    // A command or frame acknowledgment returns to the event loop before any automatic science.
+    if (fromTimer && speed > 0 && now >= nextDrive) {
+      const result = sim.driveBounded(now - started, stepLimit);
+      const finished = performance.now();
+      const completedSteps = Number(result.scientific_steps);
+      if (completedSteps > 0) {
+        const measuredStepMs = (finished - now) / completedSteps;
+        // Shrink immediately when steps get expensive and expand gradually as they get cheaper.
+        estimatedStepMs = Math.max(measuredStepMs, estimatedStepMs * 0.75);
+        stepLimit = Math.max(1, Math.min(maximumSteps, Math.floor(DRIVE_INTERVAL / estimatedStepMs)));
+      }
+      nextDrive = now + driveDelay();
       dirty ||= result.snapshots_published > 0;
+      now = finished;
     }
     publish(now);
     let wake = speed > 0 ? nextDrive : Infinity;
     if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + FRAME_INTERVAL);
-    if (Number.isFinite(wake)) timer = setTimeout(pump, Math.max(0, wake - performance.now()));
+    wakeAt(wake);
   } catch (error) {
     fail(error);
   }
 }
 
 function changeSpeed(value) {
-  // Observe current time in the outgoing playback mode before switching.
-  sim.drive(elapsed());
+  // Observe the outgoing clock without delaying this command with catch-up work.
+  sim.driveBounded(performance.now() - started, 0);
   sim.setSpeed(value);
   speed = value;
-  nextDrive = performance.now() + DRIVE_INTERVAL;
+  nextDrive = performance.now() + driveDelay();
 }
 
 function scenarioOwner(id) {
@@ -98,9 +134,8 @@ function replaceOwner(next, label, seed, playbackSpeed = 0) {
   sim?.free();
   sim = next;
   world = { id: ++worldId, label, seed };
-  started = performance.now();
-  nextDrive = started + DRIVE_INTERVAL;
   speed = playbackSpeed;
+  resetDriveClock();
   revision = undefined;
   terrainPublished = false;
   dirty = true;
@@ -180,8 +215,7 @@ function handleMessage({ data }) {
         sim.reset(world.seed);
         sim.setSpeed(speed);
         world = { ...world, id: ++worldId };
-        started = performance.now();
-        nextDrive = started + DRIVE_INTERVAL;
+        resetDriveClock();
         revision = undefined;
       }
     }
