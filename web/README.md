@@ -1,14 +1,20 @@
 # ScriptBots on the web
 
 [Open ScriptBots](https://scriptbots.org/) in a WebGPU-capable browser. The
-live world opens in the homepage hero, framed beside the introduction on wide
-screens and first on narrow ones; the field guide is below it. **Full window**
-(or E with the world focused) gives the same running world the whole browser
-window; Escape, the same button or the browser's Back returns it to the page.
-The console, inspector and Observatory and Lab panels lay themselves out for
-the room the field actually has, so the frame and the full window each get a
-fitting arrangement. The [standalone workbench](https://scriptbots.org/play/)
-fills the viewport.
+live world opens in the homepage hero, beside the introduction on wide screens
+and above it on narrow ones. **Full window** (or E with the world focused)
+gives the same running world the whole browser window; Escape, the same button
+or the browser's Back returns it to the page. The field is a CSS size
+container, so the console, inspector and the Observatory and Lab panels are
+laid out for the field's own size, framed or full. The
+[standalone workbench](https://scriptbots.org/play/) fills the viewport.
+
+Below the hero, six chapters and an FAQ explain the creature (body, the 25
+inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
+brain families), the field guide, the method (determinism, scenarios, how the
+page runs and what is not yet claimed), the desktop edition and the project's
+origins. Each fact there is taken from the repository README or the code;
+change the page when either changes.
 Run, Pause, Step, speed and Reset are available in all three views.
 
 - **World.** Drag to orbit about the grabbed point, right-drag to pan, and
@@ -61,12 +67,12 @@ browser cache.
 The site has no API, account, or telemetry service. The desktop edition
 provides native control servers and recorded-run review.
 
-The site icon (`brand/icon.svg`, a horned ScriptBot) and its favicon, Apple
-touch, PWA and maskable rasters are published at the site root with
-`site.webmanifest`. The Open Graph (1200 × 630) and X (1200 × 600) share
-cards in `media/` crop the real `creatures.webp` capture; the site builder
+The site icon (`brand/icon.svg`, a ScriptBot with its spike raised) and its
+favicon, Apple touch, PWA and maskable rasters are published at the site root
+with `site.webmanifest`. The Open Graph (1200 × 630) and X (1200 × 600) share
+cards in `media/` crop the real `creatures.webp` capture. The site builder
 rewrites their absolute URLs into the release namespace, so a cached social
-preview always matches the build that served it.
+preview shows the build that served it.
 
 ## Build and verify
 

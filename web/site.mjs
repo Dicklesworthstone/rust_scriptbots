@@ -56,3 +56,27 @@ if (chapters.length && "IntersectionObserver" in window) {
   }, { rootMargin: "-45% 0px -50% 0px" });
   chapters.forEach((chapter) => observer.observe(chapter));
 }
+
+// Commands copy exactly as shown.
+for (const button of document.querySelectorAll("[data-copy]")) {
+  const code = byId(button.dataset.copy);
+  if (!code || !navigator.clipboard) {
+    button.hidden = true;
+    continue;
+  }
+  let reset = 0;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent.trim());
+      button.textContent = "Copied";
+      button.dataset.copied = "";
+    } catch {
+      button.textContent = "Select and copy";
+    }
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      button.textContent = "Copy";
+      delete button.dataset.copied;
+    }, 1800);
+  });
+}
