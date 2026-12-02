@@ -3964,7 +3964,7 @@ mod tests {
     fn full_checkpoint_preserves_fitness_archive_and_detached_science_review() {
         let (mut original, key) = world_with_checkpoint_family();
         let mut config = original.config.clone();
-        config.persistence_interval = 1;
+        config.persistence_interval = 2;
         config.reproduction_energy_threshold = f32::MAX;
         config.archive_enabled = true;
         config.archive_interval = 1;
@@ -3984,6 +3984,7 @@ mod tests {
         for _ in 0..2 {
             source_session.step(&mut original).unwrap();
         }
+        assert_eq!(source_session.last_admitted_tick(), Some(Tick(2)));
         assert!(original.archive.as_ref().unwrap().coverage_count() > 0);
         assert_eq!(original.agent_stats.len(), 2);
         assert!(
@@ -4018,7 +4019,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(projected.config.persistence_interval, 0);
-        assert_eq!(restored.config.persistence_interval, 1);
+        assert_eq!(restored.config.persistence_interval, 2);
         assert_eq!(projected.config_revision, original.config_revision);
         assert_eq!(
             serde_json::to_value(&projected.config_audit).unwrap(),
@@ -4032,6 +4033,19 @@ mod tests {
             prepared_checkpoint_registry(),
         )
         .unwrap();
+        let mut restored_session = restored
+            .bind_persistence(Box::new(crate::NullPersistence))
+            .unwrap();
+        // All branches leave the admitted cut before accepting an external
+        // arrival. The next step after that admission persists the resurrection.
+        source_session.step(&mut original).unwrap();
+        restored_session.step(&mut restored).unwrap();
+        projected.step().unwrap();
+        archive_loss.step().unwrap();
+        assert_eq!(
+            original.persistence_boundary,
+            PersistenceBoundaryStatus::Open { tick: Tick(3) }
+        );
         archive_loss.archive = Some(
             crate::MapElitesArchive::new(
                 archive_loss.config.archive_space.clone(),
@@ -4045,9 +4059,6 @@ mod tests {
             original.world_digest_v1().unwrap(),
             archive_loss.world_digest_v1().unwrap()
         );
-        let mut restored_session = restored
-            .bind_persistence(Box::new(crate::NullPersistence))
-            .unwrap();
         for world in [
             &mut original,
             &mut restored,
@@ -4070,6 +4081,8 @@ mod tests {
         restored_session.step(&mut restored).unwrap();
         projected.step().unwrap();
         archive_loss.step().unwrap();
+        assert_eq!(source_session.last_admitted_tick(), Some(Tick(4)));
+        assert_eq!(restored_session.last_admitted_tick(), Some(Tick(4)));
         assert_eq!(
             original.agent_count(),
             3,

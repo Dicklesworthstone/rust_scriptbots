@@ -9,12 +9,35 @@ container, so the console, inspector and the Observatory and Lab panels are
 laid out for the field's own size, framed or full. The
 [standalone workbench](https://scriptbots.org/play/) fills the viewport.
 
-Below the hero, six chapters and an FAQ explain the creature (body, the 25
+Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
-brain families), the field guide, the method (determinism, scenarios, how the
-page runs and what is not yet claimed), the desktop edition and the project's
-origins. Each fact there is taken from the repository README or the code;
-change the page when either changes.
+what each brain family computes), the field guide, the rules (the Evolution,
+Timed and Food-funded Meadow settings, with the drain, grazing, combat,
+breeding and food-field formulas, worked examples and a table of every
+setting), results measured in the
+browser build, the method (determinism, the eight scenarios, how the page runs
+and what is not yet claimed), the desktop edition and the project's origins.
+Each fact there is taken from the repository README or the code; change the
+page when either changes. A release that changes the Rust simulation changes
+the measured runs too: rerun every file in `research/data/` against its serial
+Wasm and update the numbers the Results chapter quotes.
+
+The Results chapter's charts come from `research/`. `measure.mjs` runs a
+release's serial Wasm simulation in Node exactly as the page's worker
+configures it, `determinism.mjs` compares checkpoints of repeated runs, and
+their JSON output is committed in `research/data/`. At build time
+`research/charts.py` turns that data into inline SVG figures with a table view,
+and `build-site.sh` replaces each `<!-- chart: name -->` marker in
+`index.html` with its figure, failing if a marker and a figure do not pair up.
+The site publishes the scripts and data at `/research/`; `research/README.md`
+gives the commands that reproduce each file. Each data file records the
+release and Wasm hash it ran against. The rules chapter's table of every
+setting is built the same way: `research/defaults.mjs` reads `default_config()`
+from the Wasm being packaged and `charts.parameters()` sets it beside the three
+browser scenarios' changes. The Desktop chapter's workspace map comes from
+`charts.crate_map()`, which reads every crate's `Cargo.toml` and counts its
+Rust lines; the build fails if a workspace crate has no entry in that map.
+
 Run, Pause, Step, speed and Reset are available in all three views.
 
 - **World.** Drag to orbit about the grabbed point, right-drag to pan, and
@@ -25,11 +48,14 @@ Run, Pause, Step, speed and Reset are available in all three views.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose
-  120 or 480 completed ticks and pin a chart interval.
+  120 or 256 completed ticks (all the history the world keeps) and pin a
+  chart interval.
   Visit an atlas region from the crowding, forage, stress or movement
   layer. Follow a living example from the condition map or lineage and
   anomaly reports.
-- **Lab.** Start Meadow or Food-funded Meadow. Read the scientific
+- **Lab.** Start Evolution Meadow, the closed Food-funded Meadow, or the
+  historical Timed Meadow. Open an evolved population in Presets or save
+  the current world by name. Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
@@ -40,8 +66,10 @@ With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
 
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
-`scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
-founders with the scenario's first seed. New browser worlds use swept solid
+`scenarios/evolution_meadow_v1.scenario.toml` to the Rust defaults and seeds
+64 mixed-brain founders with the scenario's first seed. Meals earn progress
+toward reproduction and a parent pays the new creature's starting reserve.
+Fast-forward suspends 3D drawing while the same world continues. New browser worlds use swept solid
 body contact, as do default native desktop runs. Saved worlds retain the
 locomotion model they were created with so they can be replayed exactly.
 On eligible cross-origin-isolated desktops, the live owner uses four Wasm

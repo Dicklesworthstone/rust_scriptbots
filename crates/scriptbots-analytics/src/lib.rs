@@ -118,6 +118,9 @@ pub use lineage::{
 /// [`NARRATIVE_TIMELINE_SCHEMA_VERSION`], without relabeling unrelated reports.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
+/// Metric distribution v2 reports descriptive KS distance for fitted candidates.
+pub const METRIC_DISTRIBUTION_SCHEMA_VERSION: u32 = 2;
+
 /// Typed narrative timeline schema; v1 exposed low-level replay records instead.
 ///
 /// V2 preserves complete narrative identities and records, identifies the selected
@@ -3350,11 +3353,8 @@ impl Report for RunComparison {
 /// `metric-distribution`: per-metric shape and normality (bd-2z0.11.6 item 2).
 ///
 /// For every metric the run recorded, reports its skewness and excess kurtosis and runs a
-/// Jarque-Bera normality test ([`distribution`]) — a native, `erf`-free assessment of "is this
-/// metric normal, and how is it shaped?". A skewed or heavy-tailed metric is exactly the case
-/// where a mean-and-SD summary (the `metric-summary` report) understates the story, so this is its
-/// companion. Full distribution FITTING (candidate lognormal/gamma) stays with the `fsci` adapter
-/// decision (bd-2z0.11.3).
+/// Jarque-Bera normality test ([`distribution`]). The best-fitting distribution is chosen by
+/// descriptive Kolmogorov-Smirnov distance among the candidate families.
 struct MetricDistribution;
 
 #[derive(Debug, Serialize)]
@@ -3388,9 +3388,9 @@ struct MetricDistributionRow {
     /// Best fitting continuous candidate distribution (Normal, Lognormal, Uniform).
     #[serde(skip_serializing_if = "Option::is_none")]
     best_fit: Option<String>,
-    /// Kolmogorov-Smirnov goodness-of-fit p-value for the best-fitting distribution.
+    /// Kolmogorov-Smirnov distance to the best-fitting candidate CDF.
     #[serde(skip_serializing_if = "Option::is_none")]
-    ks_p_value: Option<f64>,
+    ks_statistic: Option<f64>,
     /// Continuous bimodality score in [0, 1] from `scriptbots-core::detect`.
     bimodality_score: f64,
     /// Whether the detector's bimodality criterion was met.
@@ -3413,9 +3413,7 @@ fn summarize_metric_distributions(
         }
         let summary =
             distribution::summarize(&values).map_err(|error| metric_stats_error(&error))?;
-        let (best_fit, ks_p_value) = summary.best_fit.as_ref().map_or((None, None), |fit| {
-            (Some(fit.distribution.clone()), Some(fit.ks_p_value))
-        });
+        let best_fit = summary.best_fit.as_ref();
         rows.push(MetricDistributionRow {
             name,
             n: summary.n,
@@ -3427,8 +3425,8 @@ fn summarize_metric_distributions(
             jb_p_value: summary.jb_p_value,
             degenerate: summary.degenerate,
             non_normal: summary.rejects_normality(alpha),
-            best_fit,
-            ks_p_value,
+            best_fit: best_fit.map(|fit| fit.distribution.clone()),
+            ks_statistic: best_fit.map(|fit| fit.ks_statistic),
             bimodality_score: summary.bimodality.score,
             is_bimodal: summary.bimodality.is_bimodal,
         });
@@ -3459,19 +3457,19 @@ fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> S
 
     let _ = writeln!(
         md,
-        "| metric | n | mean | sd | skew | ex.kurt | JB | p | normal? | best fit | bimodal? |"
+        "| metric | n | mean | sd | skew | ex.kurt | JB | JB p | Normality | best fit (KS D) | bimodal? |"
     );
     let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|");
     for row in &machine.metrics {
         let verdict = if row.degenerate {
             "constant"
         } else if row.non_normal {
-            "no"
+            "rejected"
         } else {
-            "yes"
+            "no rejection"
         };
-        let fit_str = match (&row.best_fit, row.ks_p_value) {
-            (Some(dist), Some(p)) => format!("{dist} (p={p:.3})"),
+        let fit_str = match (&row.best_fit, row.ks_statistic) {
+            (Some(dist), Some(distance)) => format!("{dist} ({distance:.3})"),
             (Some(dist), None) => dist.clone(),
             _ => "-".to_string(),
         };
@@ -3496,6 +3494,10 @@ fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> S
             bimodal_str,
         );
     }
+    let _ = writeln!(
+        md,
+        "\nKS D measures distance to a CDF fitted to the same sample. Smaller values indicate a closer fit."
+    );
     md
 }
 
@@ -3510,15 +3512,13 @@ impl Report for MetricDistribution {
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
         params.validate_keys(&["alpha", "island_id"])?;
-        let alpha = params
-            .get("alpha")
-            .map(str::parse::<f64>)
-            .transpose()
-            .map_err(|e| AnalyticsError::BadParam {
+        let alpha = params.get_f64("alpha")?.unwrap_or(0.05);
+        if !(0.0 < alpha && alpha < 1.0) {
+            return Err(AnalyticsError::BadParam {
                 name: "alpha".to_owned(),
-                reason: e.to_string(),
-            })?
-            .unwrap_or(0.05);
+                reason: "expected a significance level strictly between 0 and 1".to_owned(),
+            });
+        }
 
         let read_started = Instant::now();
         let (readings, source) = report_metric_page(cx, params)?;
@@ -3540,13 +3540,14 @@ impl Report for MetricDistribution {
 
         let md = render_metric_distribution_markdown(&machine);
 
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             machine.metrics.len(),
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = METRIC_DISTRIBUTION_SCHEMA_VERSION;
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }

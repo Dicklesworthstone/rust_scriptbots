@@ -6,7 +6,7 @@
 //! groups them, and reports the right shape verdict — a normal metric is not flagged, a skewed one
 //! is, and a constant one is reported as constant rather than normal-looking.
 
-use scriptbots_analytics::{ReaderCtx, Registry, ReportParams};
+use scriptbots_analytics::{AnalyticsError, ReaderCtx, Registry, ReportOutput, ReportParams};
 use scriptbots_core::{MetricSample, PersistenceBatch, Tick, TickSummary};
 use scriptbots_storage::Storage;
 
@@ -75,7 +75,7 @@ fn fixture(dir: &tempfile::TempDir) -> String {
             MetricSample::new("gaussian", draws.normal()),
             // A strongly right-skewed but modest finite series: exp(0.01)..exp(8).
             MetricSample::new("skewed", (ramp / 100.0).exp()),
-            MetricSample::new("constant", 3.0),
+            MetricSample::new("constant", 0.1),
         ];
         storage.persist(&batch(tick, metrics)).expect("persist");
     }
@@ -84,12 +84,11 @@ fn fixture(dir: &tempfile::TempDir) -> String {
     path
 }
 
-fn run_report(path: &str) -> serde_json::Value {
+fn run_report(path: &str) -> ReportOutput {
     let cx = ReaderCtx::open(path).expect("open reader");
-    let out = Registry::builtin()
+    Registry::builtin()
         .run("metric-distribution", &cx, &ReportParams::default())
-        .expect("metric-distribution runs");
-    out.machine
+        .expect("metric-distribution runs")
 }
 
 fn metric<'a>(machine: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
@@ -105,14 +104,15 @@ fn metric<'a>(machine: &'a serde_json::Value, name: &str) -> &'a serde_json::Val
 fn the_report_characterizes_each_metric_shape_correctly() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = fixture(&dir);
-    let machine = run_report(&path);
+    let output = run_report(&path);
+    let machine = &output.machine;
 
     // gaussian: near-zero skew. NOTE: we do NOT assert the binary "not flagged" verdict — the
     // Jarque-Bera test rejects a genuinely normal sample ~alpha of the time by construction, so a
     // binary verdict at 0.05 would be ~5% flaky. We assert the robust facts: small skew, and that
     // it is far MORE normal (much smaller JB, much larger p) than the skewed metric.
-    let gaussian = metric(&machine, "gaussian");
-    let skewed = metric(&machine, "skewed");
+    let gaussian = metric(machine, "gaussian");
+    let skewed = metric(machine, "skewed");
     assert!(
         gaussian["skewness"].as_f64().unwrap().abs() < 0.3,
         "a gaussian metric should have near-zero skewness; got {}",
@@ -139,7 +139,7 @@ fn the_report_characterizes_each_metric_shape_correctly() {
     );
 
     // constant: reported as degenerate, and never non-normal.
-    let constant = metric(&machine, "constant");
+    let constant = metric(machine, "constant");
     assert_eq!(
         constant["degenerate"], true,
         "a constant metric must be flagged degenerate"
@@ -148,11 +148,40 @@ fn the_report_characterizes_each_metric_shape_correctly() {
         constant["non_normal"], false,
         "a constant metric has no shape and must not be flagged non-normal"
     );
+    assert_eq!(constant["mean"], 0.1);
+    assert_eq!(constant["std_dev"], 0.0);
 
     assert_eq!(
         machine["metrics_examined"], 3,
         "all three metrics have enough values"
     );
+    let distance = gaussian["ks_statistic"].as_f64().expect("fit distance");
+    assert!((0.0..=1.0).contains(&distance));
+    assert_eq!(output.schema_version, 2);
+    assert!(gaussian.get("ks_p_value").is_none());
+    assert!(constant.get("ks_statistic").is_none());
+    assert!(output.human_md.contains("best fit (KS D)"));
+    assert!(output.human_md.contains("fitted to the same sample"));
+}
+
+#[test]
+fn an_invalid_alpha_is_rejected_before_metrics_are_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("empty.sqlite");
+    Storage::create_unattributed_file(path.to_str().unwrap())
+        .expect("create run db")
+        .close()
+        .expect("close");
+    let cx = ReaderCtx::open(path.to_str().unwrap()).expect("open reader");
+    let registry = Registry::builtin();
+    for alpha in ["NaN", "inf", "-0.01", "0", "1", "1.01"] {
+        let params = ReportParams::from_pairs([format!("alpha={alpha}")]).unwrap();
+        let result = registry.run("metric-distribution", &cx, &params);
+        assert!(
+            matches!(result, Err(AnalyticsError::BadParam { name, .. }) if name == "alpha"),
+            "invalid alpha {alpha} was accepted"
+        );
+    }
 }
 
 #[test]
@@ -160,8 +189,8 @@ fn the_report_is_deterministic_and_registered() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = fixture(&dir);
     assert_eq!(
-        run_report(&path),
-        run_report(&path),
+        run_report(&path).machine,
+        run_report(&path).machine,
         "the report must be deterministic"
     );
     assert!(

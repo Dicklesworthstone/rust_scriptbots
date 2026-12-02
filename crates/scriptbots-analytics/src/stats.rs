@@ -128,6 +128,12 @@ pub enum StatsError {
         /// The statistic that received the non-finite value.
         what: &'static str,
     },
+    /// A nonzero result is too large or too small to represent.
+    #[error("statistic `{what}` is outside the representable f64 range")]
+    Unrepresentable {
+        /// The statistic whose result is outside the range.
+        what: &'static str,
+    },
 }
 
 /// The arithmetic mean. Errors on an empty sample rather than returning `NaN`.

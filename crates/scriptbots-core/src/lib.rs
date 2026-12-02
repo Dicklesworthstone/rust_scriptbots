@@ -13651,11 +13651,12 @@ pub struct ScriptBotsConfig {
     pub food_growth_fertility: f32,
     /// Multiplier controlling how strongly infertility increases decay.
     pub food_decay_infertility: f32,
-    /// Radius used for food sharing with friendly neighbors.
+    /// Upper bound on the radius used for food sharing.
     pub food_sharing_radius: f32,
-    /// Fraction of energy shared per neighbor when donating.
+    /// Maximum fraction of a donor's current reserve shared with each neighbor.
+    /// Values at or above one allow the donor's entire reserve.
     pub food_sharing_rate: f32,
-    /// Constant amount of energy transferred during altruistic sharing.
+    /// Maximum fixed amount of energy transferred per recipient.
     pub food_transfer_rate: f32,
     /// Distance threshold for altruistic sharing interactions.
     pub food_sharing_distance: f32,
@@ -14853,11 +14854,32 @@ impl ScriptBotsConfig {
         *self = self.with_overlay(overlay)?;
         Ok(())
     }
+
+    /// Apply the configuration table from a packaged TOML scenario.
+    pub fn with_scenario_toml(&self, contents: &str) -> Result<Self, ConfigOverlayError> {
+        #[derive(Deserialize)]
+        struct Scenario {
+            config: serde_json::Value,
+        }
+
+        let scenario: Scenario = toml::from_str(contents).map_err(|error| {
+            ConfigOverlayError::ScenarioDeserialization {
+                detail: error.to_string(),
+            }
+        })?;
+        self.with_overlay(&scenario.config)
+    }
 }
 
 /// Failure when applying a partial configuration overlay to [`ScriptBotsConfig`].
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigOverlayError {
+    /// The scenario could not be read as a TOML configuration overlay.
+    #[error("failed to read scenario: {detail}")]
+    ScenarioDeserialization {
+        /// Underlying error description.
+        detail: String,
+    },
     /// Serialization of base config to intermediate JSON failed.
     #[error("failed to serialize base configuration: {detail}")]
     BaseSerialization {
@@ -26854,6 +26876,8 @@ impl WorldState {
     ///
     /// Returns [`ScientificStateError::PersistenceBoundaryUnresolved`] while an exact completed
     /// persistence batch still needs admission.
+    /// Returns [`ScientificStateError::PersistenceBoundarySealed`] when an intervention
+    /// would add an arrival to an already admitted boundary.
     ///
     /// Returns [`WorldStateError::InvalidConfig`] when the intervention is not
     /// honourable as asked. It is rejected, never silently clamped into a
@@ -26879,17 +26903,19 @@ impl WorldState {
             genome: CohortSource::RegisteredBrain { key },
             ..
         } = intervention
-            && self.brain_registry.family(key).is_none()
         {
-            let error = InterventionError::UnknownBrainKey { key };
-            diag_error!(
-                target: "scriptbots::intervention",
-                tick = self.tick.0,
-                kind = intervention.kind_label(),
-                %error,
-                "intervention rejected"
-            );
-            return Err(error.into());
+            self.validate_external_arrival_boundary()?;
+            if self.brain_registry.family(key).is_none() {
+                let error = InterventionError::UnknownBrainKey { key };
+                diag_error!(
+                    target: "scriptbots::intervention",
+                    tick = self.tick.0,
+                    kind = intervention.kind_label(),
+                    %error,
+                    "intervention rejected"
+                );
+                return Err(error.into());
+            }
         }
         self.validate_archive_spawn(&intervention)?;
         self.pending_interventions.push(intervention);
@@ -26928,6 +26954,9 @@ impl WorldState {
                     "intervention rejected"
                 );
                 return Err(error.into());
+            }
+            if !matched_entries.is_empty() {
+                self.validate_external_arrival_boundary()?;
             }
             for entry in &matched_entries {
                 let family_id = entry.genome.family_id();
@@ -27876,14 +27905,14 @@ impl WorldState {
         let handles = &self.work_handles;
 
         let transfer_rate = self.config.food_transfer_rate;
-        if transfer_rate <= 0.0 {
+        let donor_fraction = self.config.food_sharing_rate.min(1.0);
+        if transfer_rate <= 0.0 || donor_fraction <= 0.0 {
             return activity;
         }
-        let distance = if self.config.food_sharing_distance > 0.0 {
-            self.config.food_sharing_distance
-        } else {
-            self.config.food_sharing_radius
-        };
+        let distance = self
+            .config
+            .food_sharing_distance
+            .min(self.config.food_sharing_radius);
         let distance_sq = distance * distance;
         let world_width = validated_world_unit_f32(self.config.world_width);
         let world_height = validated_world_unit_f32(self.config.world_height);
@@ -27951,7 +27980,7 @@ impl WorldState {
                 if capacity <= 0.0 {
                     continue;
                 }
-                let requested_transfer = transfer_rate.min(giver_energy);
+                let requested_transfer = transfer_rate.min(giver_energy * donor_fraction);
                 let actual_transfer = requested_transfer.min(capacity);
                 if actual_transfer <= 0.0 {
                     continue;
@@ -28055,7 +28084,9 @@ impl WorldState {
         adapter.validate_genome(genome)?;
         adapter.validate_evaluator_state(state)?;
         let evaluator = adapter.evaluator(genome, state)?;
-        let reconstructed = adapter.checkpoint_evaluator_for_genome(genome, evaluator.as_ref())?;
+        // This evaluator has just validated and loaded the exact genome/state pair. The
+        // checkpoint equality check can use that evaluator directly.
+        let reconstructed = adapter.checkpoint_evaluator(evaluator.as_ref())?;
         if reconstructed != *state {
             return Err(BrainProtocolError::EvaluatorStateRoundTripMismatch {
                 family_id: adapter.family_id().clone(),
@@ -30369,6 +30400,7 @@ impl WorldState {
         runtime.sensors = [0.0; INPUT_SIZE];
         runtime.outputs = [0.0; OUTPUT_SIZE];
         runtime.food_delta = 0.0;
+        runtime.food_balance_total = 0.0;
         runtime.spiked = false;
         runtime.sound_output = 0.0;
         runtime.give_intent = 0.0;
@@ -35289,6 +35321,36 @@ mod tests {
             err,
             ConfigOverlayError::InvalidConfiguration { .. }
         ));
+    }
+
+    #[test]
+    fn scenario_config_changes_ecology_without_replacing_recording_settings() {
+        let base = ScriptBotsConfig {
+            persistence_interval: 71,
+            history_capacity: 700,
+            ..ScriptBotsConfig::default()
+        };
+        let configured = base
+            .with_scenario_toml(
+                r#"
+id = "test"
+[config]
+reproduction_rate_herbivore = 0.0
+reproduction_rate_carnivore = 0.0
+reproduction_energy_cost = 0.25
+reproduction_child_energy = 0.25
+"#,
+            )
+            .expect("valid food-funded scenario");
+        assert_eq!(configured.persistence_interval, 71);
+        assert_eq!(configured.history_capacity, 700);
+        assert_eq!(configured.reproduction_rate_herbivore.to_bits(), 0);
+        assert_eq!(configured.reproduction_rate_carnivore.to_bits(), 0);
+        assert_eq!(
+            configured.reproduction_energy_cost.to_bits(),
+            0.25_f32.to_bits()
+        );
+        assert!(base.with_scenario_toml("id = 'missing-config'").is_err());
     }
 
     #[test]
@@ -40497,10 +40559,14 @@ mod tests {
         assert!(!world.config().closed, "reopened after the next boundary");
     }
 
-    fn cohort_intervention_world(family: FixtureBrainFamily) -> (WorldState, u64) {
+    fn cohort_intervention_bootstrap(
+        family: FixtureBrainFamily,
+        persistence_interval: u32,
+    ) -> (WorldState, u64) {
         let genome = family.genome(1, 0, BrainProvenance::default());
         let config = ScriptBotsConfig {
             archive_enabled: true,
+            persistence_interval,
             archive_space: BehaviorSpaceV0 {
                 version: qd::BEHAVIOR_SPACE_SCHEMA_VERSION_V0,
                 axes: vec![
@@ -40517,6 +40583,11 @@ mod tests {
         for slot in 0..2 {
             insert_cohort_archive_entry(&mut world, genome.clone(), slot);
         }
+        (world, key)
+    }
+
+    fn cohort_intervention_world(family: FixtureBrainFamily) -> (WorldState, u64) {
+        let (mut world, key) = cohort_intervention_bootstrap(family, 0);
         let completion = world.step_outcome().expect("advance past bootstrap");
         assert!(completion.fault.is_none());
         world
@@ -40813,10 +40884,11 @@ mod tests {
                 0,
                 Arc::clone(&constructions),
             );
-            let (mut world, key) = cohort_intervention_world(family);
-            let mut config = world.config().clone();
-            config.persistence_interval = 1;
-            world.apply_config_update(config).unwrap();
+            let (mut world, key) = cohort_intervention_bootstrap(family, 1);
+            world
+                .try_spawn_agent(AgentData::default())
+                .expect("seed before persistence");
+            world.set_resource_ledger_enabled(true);
             let mut session = world.bind_persistence(Box::new(NullPersistence)).unwrap();
             session
                 .step(&mut world)
@@ -40826,9 +40898,17 @@ mod tests {
                 world.persistence_boundary,
                 PersistenceBoundaryStatus::Sealed { tick }
             );
-            world
-                .enqueue_intervention(cohort_intervention_command(key, from_archive))
-                .unwrap();
+            let command = cohort_intervention_command(key, from_archive);
+            let before_admission = cohort_intervention_state(&world);
+            assert!(matches!(
+                world.enqueue_intervention(command.clone()),
+                Err(WorldStateError::InvalidState(error)) if error == sealed_agent_boundary(tick.0)
+            ));
+            assert_eq!(cohort_intervention_state(&world), before_admission);
+            assert_eq!(constructions.load(AtomicUsizeOrdering::Relaxed), 0);
+
+            // Also validate the execution boundary for an already staged command.
+            world.pending_interventions.push(command);
             let before = cohort_intervention_state(&world);
             let WorldStepError::BrainSpawn(error) = session
                 .step(&mut world)
@@ -40845,6 +40925,9 @@ mod tests {
             assert_eq!(cohort_intervention_state(&world), before);
             assert_eq!(session.last_admitted_tick(), Some(tick));
             assert!(!session.has_pending_batch());
+            assert!(world.pending_interventions.pop().is_some());
+            session.step(&mut world).expect("refusal leaves Run usable");
+            assert_eq!(world.tick(), tick.next());
         }
     }
 
@@ -53382,6 +53465,9 @@ mod tests {
         let config = food_funded_reproduction_config();
         let (mut dry, dry_parent) = food_funded_reproduction_world(config.clone(), 1.0);
         let (mut fed, fed_parent) = food_funded_reproduction_world(config, 1.0);
+        fed.agent_runtime_mut(fed_parent)
+            .expect("fed parent")
+            .food_balance_total = 64.0;
         fed.food.fill(0.5).expect("two ground meals per cell");
 
         for tick in 1..=2 {
@@ -53418,12 +53504,18 @@ mod tests {
             .iter_handles()
             .find(|id| *id != fed_parent)
             .expect("food-earned child");
+        let newborn = fed.agent_runtime(child).expect("newborn");
+        assert_eq!(newborn.reproduction_counter.to_bits(), 0);
         assert_eq!(
-            fed.agent_runtime(child)
-                .expect("newborn")
-                .reproduction_counter
-                .to_bits(),
-            0
+            newborn.food_balance_total.to_bits(),
+            0,
+            "a newborn must start its own lifetime intake tally"
+        );
+        assert!(
+            fed.agent_runtime(fed_parent)
+                .expect("parent")
+                .food_balance_total
+                > 64.0
         );
         assert_eq!(
             fed.agent_runtime(fed_parent)
@@ -55932,6 +56024,29 @@ mod tests {
             giver_runtime.give_intent > 0.5,
             "give intent should persist for downstream consumers"
         );
+
+        // A live config edit can make the donor's reserve the active bound.
+        let expected_transfer = giver_runtime.energy * 0.005;
+        let mut config = world.config().clone();
+        config.food_sharing_rate = 0.005;
+        world.apply_config_update(config.clone()).unwrap();
+        let activity = world.stage_food();
+        assert!((activity.shared_energy - f64::from(expected_transfer)).abs() < 1e-8);
+        assert!(
+            (world.agent_runtime(giver).unwrap().energy - (0.99 - expected_transfer)).abs() < 1e-6
+        );
+        assert!(
+            (world.agent_runtime(receiver).unwrap().energy - (0.51 + expected_transfer)).abs()
+                < 1e-6
+        );
+
+        config.food_sharing_rate = 0.0;
+        world.apply_config_update(config.clone()).unwrap();
+        assert_eq!(world.stage_food().shared_energy, 0.0);
+        config.food_sharing_rate = 1.0;
+        config.food_sharing_radius = 1.0;
+        world.apply_config_update(config).unwrap();
+        assert_eq!(world.stage_food().shared_energy, 0.0);
     }
 
     #[test]
@@ -55998,6 +56113,7 @@ mod tests {
             initial_food: 0.0,
             food_respawn_interval: 0,
             food_intake_rate: 0.0,
+            food_sharing_rate: 1.0,
             food_transfer_rate: 0.01,
             food_sharing_distance: 5.0,
             rng_seed: Some(204),

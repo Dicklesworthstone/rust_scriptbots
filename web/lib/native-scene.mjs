@@ -1,5 +1,5 @@
 import * as THREE from "../assets/engine.mjs";
-import { scenarios } from "../assets/meadow.mjs";
+import { defaultScenario, scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
 
 export const WORLD_SCALE = 1 / 44;
@@ -77,7 +77,7 @@ export async function loadDesktopScene(reportFieldStatus) {
     return field.request;
   }
 
-  const first = scenarioField("meadow");
+  const first = scenarioField(defaultScenario);
   if (!first) throw new Error("Missing desktop Meadow geometry.");
   const loader = new THREE.TextureLoader();
   const loadPhoto = async (name) => {

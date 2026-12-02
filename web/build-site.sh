@@ -45,11 +45,15 @@ export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer
 ENGINE
 
 release="$output/releases/$site_revision"
-mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play"
+mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play" "$output/research/data"
 cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
 cp web/media/*.webp web/media/*.jpg "$release/media/"
 cp web/brand/* "$output/"
 cp web/robots.txt web/sitemap.xml "$output/"
+# The Results chapter's scripts and data are published beside the page they are drawn into.
+cp web/research/README.md web/research/measure.mjs web/research/determinism.mjs web/research/defaults.mjs web/research/charts.py "$output/research/"
+cp web/research/data/*.json "$output/research/data/"
+cp scenarios/evolution_meadow_v1.scenario.toml "$output/research/"
 cp web/fonts/*.woff2 "$release/assets/fonts/"
 cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
 cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
@@ -61,6 +65,8 @@ cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
 cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
 cp -R "$wasm/threaded" "$release/assets/wasm/"
+# The homepage's parameter table is drawn from the defaults of the Wasm this site ships.
+bun web/research/defaults.mjs "$release/assets/wasm" > "$work/defaults.json"
 cp "$desktop_assets/"{water,grass,rock}.png "$release/assets/native/"
 gzip -n -c "$desktop_assets/creatures.bin" > "$release/assets/native/creatures.bin.gz"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
@@ -68,7 +74,7 @@ for module in inspector narrative interventions local-study; do
     bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
         --outfile "$release/lib/$module.js"
 done
-python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
+SCRIPTBOTS_DEFAULTS="$work/defaults.json" python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
 import gzip
 import hashlib
 import json
@@ -170,11 +176,30 @@ for page, links in {
         play = pathlib.Path("web/play/index.html").read_text()
         workbench = play.split("<!-- begin live workbench -->", 1)[1].split("<!-- end live workbench -->", 1)[0]
         html = html.replace("<!-- live workbench -->", workbench)
+        # Each measured figure is drawn from the committed run data at build time.
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "web/research")
+        import charts
+        figures = charts.render(pathlib.Path("web/research/data"))
+        figures["parameters"] = charts.parameters(
+            json.loads(pathlib.Path(os.environ["SCRIPTBOTS_DEFAULTS"]).read_text()),
+            {name: tomllib.loads(pathlib.Path("scenarios", f"{name}.scenario.toml").read_text())["config"]
+             for name, _ in charts.WORLDS},
+        )
+        figures["crates"] = charts.crate_map(pathlib.Path("."))
+        for name, figure in figures.items():
+            marker = f"<!-- chart: {name} -->"
+            if html.count(marker) != 1:
+                raise ValueError(f"index.html must place chart {name} exactly once")
+            html = html.replace(marker, figure)
+        if "<!-- chart:" in html:
+            raise ValueError("index.html names a chart that charts.py does not draw")
     (out / page).write_text(html)
 scenarios = {}
 fields = {}
 desktop = pathlib.Path(sys.argv[-1])
-for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded Meadow")):
+for name, label in (("evolution_meadow_v1", "Evolution Meadow"), ("meadow", "Timed Meadow"),
+                    ("food_funded_meadow_v1", "Food-funded Meadow")):
     source = pathlib.Path("scenarios", f"{name}.scenario.toml")
     scenario = tomllib.loads(source.read_text())
     scenarios[name] = {"label": label, "seed": scenario["seeds"][0], "config": scenario["config"]}
@@ -184,13 +209,29 @@ for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded
     fields[key] = {"file": stem, "columns": int(cols), "rows": int(rows), "waterline": float(waterline)}
     if len(key) != 64 or int(vertices) != (int(cols) + 1) * (int(rows) + 1):
         raise ValueError(f"Invalid geometry metadata for {name}")
-    with (desktop / f"{stem}.bin").open("rb") as source, (release / "assets" / "native" / f"{stem}.bin.gz").open("xb") as target:
-        with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
-            pack_field(source, packed)
+    packed_path = release / "assets" / "native" / f"{stem}.bin.gz"
+    if not packed_path.exists():
+        with (desktop / f"{stem}.bin").open("rb") as source, packed_path.open("xb") as target:
+            with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
+                pack_field(source, packed)
 (release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
+presets_root = pathlib.Path("web/presets")
+presets = json.loads((presets_root / "index.json").read_text())
+preset_output = release / "assets" / "presets"
+preset_output.mkdir()
+for preset in presets:
+    ident = preset["id"]
+    if not ident or not all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in ident):
+        raise ValueError(f"Invalid evolved preset ID {ident!r}")
+    name = f"{ident}.sbworld"
+    contents = (presets_root / name).read_bytes()
+    if hashlib.sha256(contents).hexdigest() != preset["sha256"]:
+        raise ValueError(f"Scientific preset hash mismatch: {name}")
+    (preset_output / name).write_bytes(contents)
+(preset_output / "catalog.mjs").write_text("export const presets = " + json.dumps(presets, separators=(",", ":")) + ";\n")
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))
-    + ";\nexport const meadow = scenarios.meadow;\n"
+    + ";\nexport const defaultScenario = 'evolution_meadow_v1';\nexport const meadow = scenarios[defaultScenario];\n"
 )
 paths = sorted(path for path in out.rglob("*") if path.is_file())
 manifest = dict(zip(("site", "wasm", "desktopAssets", "frankenThreeD", "three"), sys.argv[2:-1], strict=True))

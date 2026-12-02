@@ -13,9 +13,11 @@ const message = byId("scene-message");
 const status = byId("status");
 const run = byId("run");
 const speed = byId("speed");
+const fastForwardButton = byId("fast-forward");
+const fastForwardMessage = byId("fast-forward-message");
 const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
-const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
+const controls = [run, byId("step"), speed, byId("reset"), fastForwardButton, byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
 const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
 const projected = new THREE.Vector3();
@@ -48,6 +50,8 @@ let layout = false;
 let worldVisible = true;
 let viewportVisible = true;
 let fastPresentation = false;
+let fastForward = false;
+let requestedFastForward = null;
 let creaturesNeedRefresh = false;
 let censusAt = -Infinity;
 const populationPulse = [];
@@ -59,7 +63,7 @@ let submittedViewRevision = 0;
 
 function wantsFastPresentation() {
   return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches
-    && worldVisible && viewportVisible && !document.hidden;
+    && !fastForward && worldVisible && viewportVisible && !document.hidden;
 }
 
 function syncPresentation() {
@@ -89,6 +93,7 @@ function fail(error) {
   setStatus("Field unavailable", "error");
   byId("scene-title").textContent = "Meadow couldn’t start";
   byId("scene-detail").textContent = error.message || String(error);
+  fastForwardMessage.hidden = true;
   message.hidden = false;
   console.error(error);
 }
@@ -128,7 +133,7 @@ function configureScene() {
 function resized() {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  if (!worldVisible || !width || !height || !cameraControls) return;
+  if (fastForward || !worldVisible || !width || !height || !cameraControls) return;
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
@@ -151,7 +156,13 @@ function reportChanges({ identity, snapshot, playback, world }) {
   byId("births").textContent = tickFormat.format(snapshot.summary.births);
   byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
   run.textContent = playback.paused ? "Run" : "Pause";
-  setStatus(playback.paused ? "Paused" : "Running locally", playback.paused ? "idle" : "live");
+  setStatus(playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
+    playback.paused ? "idle" : "live");
+  if (fastForward) {
+    const generation = snapshot.agents.reduce((highest, agent) => Math.max(highest, agent.generation), 0);
+    byId("fast-forward-generation").textContent = snapshot.agents.length
+      ? "Highest living generation " + tickFormat.format(generation) : "No living creatures";
+  }
   if (populationPulse.at(-1)?.tick !== identity.tick) {
     populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
     if (populationPulse.length > 32) populationPulse.shift();
@@ -215,7 +226,7 @@ function fillMeter(id, value) {
 }
 
 function syncSpecimen() {
-  desk.setSpecimen(selection, !compactSpecimen || specimen.dataset.expanded === "true");
+  desk.setSpecimen(selection, !fastForward && (!compactSpecimen || specimen.dataset.expanded === "true"));
 }
 
 function expandSpecimen(expanded) {
@@ -261,7 +272,26 @@ function stopFollowing() {
 
 async function accept(frame, now) {
   const previous = latest;
+  const wasFastForward = fastForward;
   const sameWorld = previous?.world.id === frame.world.id;
+  fastForward = frame.fastForward;
+  if (!sameWorld || requestedFastForward === fastForward) {
+    requestedFastForward = null;
+    fastForwardButton.disabled = false;
+  }
+  if (fastForward !== wasFastForward) {
+    fastForwardButton.textContent = fastForward ? "Show field" : "Fast-forward";
+    fastForwardButton.title = fastForward ? "Resume drawing at normal playback speed" : "Run at up to 32× with the 3D view off";
+    speed.disabled = fastForward;
+    speed.title = fastForward ? "Playback speed after showing the field" : "";
+    if (fastForward) {
+      field.dataset.fastForward = "true";
+      fastForwardMessage.hidden = false;
+      desk.setSpecimen(selection, false);
+    }
+    creaturesNeedRefresh = true;
+    syncPresentation();
+  }
   if (previous && !sameWorld) {
     populationPulse.length = 0;
     select(null);
@@ -269,14 +299,19 @@ async function accept(frame, now) {
   }
   if (frame.terrain) await mountWorld(frame);
   latest = frame;
+  reportChanges(frame);
   const solidBodies = String(Array.isArray(frame.spikeTipLimits));
   if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
-  if (selection !== null) {
+  if (selection !== null && !fastForward) {
     const selected = findAgent(selection);
-    if (selected) showCreature(selected);
-    else select(null);
+    if (selected) {
+      showCreature(selected);
+      if (wasFastForward) syncSpecimen();
+    } else {
+      select(null);
+    }
   }
-  if (worldVisible) {
+  if (worldVisible && !fastForward) {
     // Control-only publications leave a settled scene intact. An in-flight
     // interpolation still takes the usual path so pausing settles it immediately.
     if (viewportVisible && !creaturesNeedRefresh
@@ -287,7 +322,6 @@ async function accept(frame, now) {
     }
     showDietMix(now);
   }
-  reportChanges(frame);
   desk.frame(frame);
 }
 
@@ -315,7 +349,8 @@ function layoutCreatures(now) {
 
 function animateScene(now) {
   if (failed || frameWork || paintChecks) return;
-  const shouldDraw = worldVisible && viewportVisible && (dirty || layout || animate || creaturesNeedRefresh);
+  const shouldDraw = !fastForward && worldVisible && viewportVisible
+    && (dirty || layout || animate || creaturesNeedRefresh);
   if (!pending && !shouldDraw) return;
   frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
 }
@@ -327,7 +362,13 @@ async function updateScene(now) {
     await accept(frame, now);
     worker.postMessage({ type: "ack" });
   }
-  if (!worldVisible || !viewportVisible) return;
+  if (fastForward) return;
+  if (!worldVisible || !viewportVisible) {
+    field.dataset.fastForward = "false";
+    fastForwardMessage.hidden = true;
+    return;
+  }
+  if (field.dataset.fastForward === "true") resized();
   if (creaturesNeedRefresh) applyCreatures(now, false);
   if (layout || animate) layoutCreatures(now);
   if (dirty) {
@@ -337,6 +378,10 @@ async function updateScene(now) {
     scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
     await renderer.renderAsync(scene, camera);
     submittedViewRevision = revision;
+  }
+  if (field.dataset.fastForward === "true") {
+    field.dataset.fastForward = "false";
+    fastForwardMessage.hidden = true;
   }
 }
 
@@ -450,6 +495,7 @@ async function start(frame) {
   showDietMix(performance.now());
   field.dataset.renderer = renderer.info.f3d.route;
   void visualAssets.prewarm();
+  void desk.prewarmPresets().then((ready) => { field.dataset.presets = ready ? "ready" : "unavailable"; });
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
@@ -468,7 +514,14 @@ function bindControls() {
   });
   byId("step").addEventListener("click", () => worker.postMessage({ type: "step" }));
   speed.addEventListener("change", () => {
-    if (!latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+    if (!fastForward && !latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+  });
+  fastForwardButton.addEventListener("click", () => {
+    if (requestedFastForward !== null) return;
+    if (!fastForward) desk.show("world", true);
+    requestedFastForward = !fastForward;
+    fastForwardButton.disabled = true;
+    worker.postMessage({ type: "fast-forward", enabled: requestedFastForward, speed: Number(speed.value) });
   });
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
@@ -724,7 +777,7 @@ const desk = workbench({
     syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
-    if (worldVisible && ready && !failed) {
+    if (worldVisible && ready && !failed && !fastForward) {
       resized();
       if (viewportVisible) applyCreatures(performance.now(), false);
       showDietMix(performance.now());

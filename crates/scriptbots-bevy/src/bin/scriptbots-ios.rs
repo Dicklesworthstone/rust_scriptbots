@@ -4,7 +4,12 @@
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
     use scriptbots_bevy::{BevyRendererContext, LoggingOwnership, run_renderer};
-    use scriptbots_brain::{MlpBrain, mlp::MlpBrainFamily};
+    use scriptbots_brain::{
+        MlpBrain,
+        assembly::{AssemblyBrain, AssemblyFamilyAdapter},
+        dwraon::{DwraonBrain, DwraonFamilyAdapter},
+        mlp::MlpBrainFamily,
+    };
     use scriptbots_core::{RenderQuality, RenderSettings, ScriptBotsConfig, WorldState};
     use scriptbots_runtime::{
         CommandEnvelope, CommandId, FixedDeadlineHost, HostCommand, HostCore, HostCoreOptions,
@@ -25,21 +30,29 @@ fn main() -> anyhow::Result<()> {
     let owner = thread::Builder::new()
         .name("scriptbots-ios-owner".into())
         .spawn(move || -> anyhow::Result<()> {
-            let mut world = WorldState::new(ScriptBotsConfig {
+            let config = ScriptBotsConfig {
                 persistence_interval: 0,
-                population_minimum: 20,
-                // In the mobile meadow, foraging funds births. The legacy
-                // time-driven policy can overwhelm a phone in a few minutes.
-                reproduction_rate_herbivore: 0.0,
-                reproduction_rate_carnivore: 0.0,
                 render: RenderSettings {
                     quality: Some(RenderQuality::Medium),
                     ..RenderSettings::default()
                 },
                 ..ScriptBotsConfig::default()
-            })?;
+            }
+            .with_scenario_toml(include_str!(
+                "../../../../scenarios/evolution_meadow_v1.scenario.toml"
+            ))
+            .context("invalid built-in Evolution Meadow scenario")?;
+            let mut world = WorldState::new(config)?;
             world
                 .register_brain_family(MlpBrain::KIND.as_str(), Box::new(MlpBrainFamily::new()))?;
+            world.register_brain_family(
+                DwraonBrain::KIND.as_str(),
+                Box::new(DwraonFamilyAdapter::default()),
+            )?;
+            world.register_brain_family(
+                AssemblyBrain::KIND.as_str(),
+                Box::new(AssemblyFamilyAdapter::new()?),
+            )?;
             let core = HostCore::new(
                 HostSessionId::new(u64::from(std::process::id())),
                 world,
