@@ -550,21 +550,14 @@ function bindFullWindow() {
       hiddenSiblings = [];
     }
   }
-  function render(value, after) {
-    const update = () => {
-      apply(value);
-      after?.();
-    };
-    if (document.startViewTransition && !reducedMotion.matches && !document.hidden) document.startViewTransition(update);
-    else update();
-  }
   function open(trigger) {
     if (expanded) return;
     expanded = true;
     returnFocus = trigger;
-    render(true, () => {
-      if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
-    });
+    // A snapshot transition composites old and new copies of the live
+    // canvas. Resize the existing canvas directly while its owner keeps running.
+    apply(true);
+    if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
     history.pushState({ ...history.state, scriptbotsFullWindow: true }, "");
   }
   function settle() {
@@ -573,10 +566,9 @@ function bindFullWindow() {
     const focus = returnFocus?.isConnected ? returnFocus : button;
     const next = afterClose;
     returnFocus = afterClose = null;
-    render(false, () => {
-      focus.focus({ preventScroll: true });
-      next?.();
-    });
+    apply(false);
+    focus.focus({ preventScroll: true });
+    next?.();
   }
   function close(then = null) {
     if (!expanded) return;
@@ -591,7 +583,7 @@ function bindFullWindow() {
     else if (!expanded && history.state?.scriptbotsFullWindow && getComputedStyle(button).display !== "none") {
       expanded = true;
       returnFocus = button;
-      render(true);
+      apply(true);
     }
   });
   button.addEventListener("click", () => expanded ? close() : open(button));
