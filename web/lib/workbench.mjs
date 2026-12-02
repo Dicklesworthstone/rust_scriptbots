@@ -103,7 +103,7 @@ function download(bytes, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function workbench({ request, changeView, follow, visit }) {
+export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -116,7 +116,7 @@ export function workbench({ request, changeView, follow, visit }) {
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
-  const experiments = labExperiments(request);
+  const experiments = labExperiments(request, studyWorker);
   let active = "world";
   let enabled = false;
   let busy = false;

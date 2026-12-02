@@ -463,8 +463,19 @@ function bindControls() {
   }
 }
 
+async function compileSharedWasm() {
+  if (typeof globalThis.WebAssembly?.compileStreaming !== "function") return;
+  try {
+    const url = new URL("./assets/wasm/scriptbots_web_bg.wasm", import.meta.url);
+    return await WebAssembly.compileStreaming(fetch(url));
+  } catch {
+    // The workers' wasm-bindgen loader can fall back on a non-Wasm MIME type.
+  }
+}
+
 async function boot() {
   if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
+  const wasmModule = compileSharedWasm();
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
@@ -487,11 +498,23 @@ async function boot() {
     if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
     else pending = data;
   });
-  await rendererReady;
+  await Promise.all([rendererReady, wasmModule.then((module) => {
+    for (const target of [worker, studyWorker]) {
+      try {
+        target.postMessage({ type: "init", module });
+      } catch {
+        // A browser that cannot clone the module can load the worker's default URL.
+        target.postMessage({ type: "init" });
+      }
+    }
+  })]);
 }
 
+// Start loading the study worker now so comparisons can run offline later.
+const studyWorker = new Worker(new URL("./study.worker.mjs", import.meta.url), { type: "module" });
 const desk = workbench({
   request,
+  studyWorker,
   changeView(view) {
     worldVisible = view === "world";
     field.dataset.panel = view;

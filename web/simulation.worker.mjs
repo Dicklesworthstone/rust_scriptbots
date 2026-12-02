@@ -147,7 +147,7 @@ function handleRequest(data) {
   }
 }
 
-onmessage = ({ data }) => {
+function handleMessage({ data }) {
   if (data.type === "request") {
     try {
       if (data.worldId !== world.id) throw new Error("This request belongs to a previous world.");
@@ -189,12 +189,18 @@ onmessage = ({ data }) => {
   } catch (error) {
     fail(error);
   }
-};
+}
 
-async function boot() {
-  await init();
+async function boot(module) {
+  onmessage = null;
+  onmessageerror = null;
+  await init(module ? { module_or_path: module } : undefined);
   openScenario("meadow");
+  onmessage = handleMessage;
   pump();
 }
 
-boot().catch(fail);
+onmessage = ({ data }) => {
+  if (data.type === "init") boot(data.module).catch(fail);
+};
+onmessageerror = () => boot().catch(fail);
