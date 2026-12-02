@@ -24,7 +24,8 @@ const requests = new Map();
 let worker;
 let renderer;
 let visualAssets;
-let preparing = false;
+let frameWork;
+let paintChecks = 0;
 let terrain;
 let creatures;
 let cameraControls;
@@ -40,7 +41,6 @@ let failed = false;
 let dirty = true;
 let animate = false;
 let layout = false;
-let compiling = false;
 let compileNeeded = false;
 let worldVisible = true;
 let censusAt = -Infinity;
@@ -247,39 +247,38 @@ function applyCreatures(now, interpolate) {
   layout = dirty = true;
 }
 
-async function animateScene(now = performance.now()) {
-  if (failed || compiling || preparing) return;
-  try {
-    if (pending) {
-      preparing = true;
-      try { await accept(pending, now); }
-      finally { preparing = false; }
-      pending = null;
-      worker.postMessage({ type: "ack" });
-    }
-    if (!worldVisible) return;
-    if (layout || animate) {
-      animate = creatures.layout(now, selection);
-      layout = false;
-      const pose = following && creatures.pose(selection);
-      if (pose) cameraControls.follow(pose.x, pose.y, pose.z);
-      dirty = true;
-    }
-    if (compileNeeded) {
-      compileNeeded = false;
-      compiling = true;
-      try { await renderer.compileAsync(scene, cameraControls.camera); }
-      finally { compiling = false; }
-    }
-    if (dirty && worldVisible) {
-      dirty = false;
-      const camera = cameraControls.camera;
-      scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
-      renderer.render(scene, camera);
-      submittedViewRevision = viewRevision;
-    }
-  } catch (error) {
-    fail(error);
+function animateScene(now) {
+  if (failed || frameWork || paintChecks) return;
+  if (!pending && (!worldVisible || !(dirty || layout || animate || compileNeeded))) return;
+  frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
+}
+
+async function updateScene(now) {
+  if (pending) {
+    const frame = pending;
+    pending = null;
+    await accept(frame, now);
+    worker.postMessage({ type: "ack" });
+  }
+  if (!worldVisible) return;
+  if (layout || animate) {
+    animate = creatures.layout(now, selection);
+    layout = false;
+    const pose = following && creatures.pose(selection);
+    if (pose) cameraControls.follow(pose.x, pose.y, pose.z);
+    dirty = true;
+  }
+  if (compileNeeded) {
+    compileNeeded = false;
+    await renderer.compileAsync(scene, cameraControls.camera);
+  }
+  if (dirty && worldVisible) {
+    dirty = false;
+    const camera = cameraControls.camera;
+    const revision = viewRevision;
+    scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
+    await renderer.renderAsync(scene, camera);
+    submittedViewRevision = revision;
   }
 }
 
@@ -529,9 +528,18 @@ export function observeMeadow(probe) {
 // The browser replay samples the composited frame after deferred preparation
 // and GPU work complete. Keep the interactive rendering path asynchronous.
 export async function waitForMeadowPaint() {
-  await renderer.waitForGPU();
-  await renderer.backend.device.queue.onSubmittedWorkDone();
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  // Start with the most recent animation frame, then hold submissions while
+  // waiting for its exact resource generations and the browser compositor.
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  paintChecks++;
+  try {
+    await frameWork;
+    await renderer.waitForGPU();
+    await renderer.backend.device.queue.onSubmittedWorkDone();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  } finally {
+    paintChecks--;
+  }
 }
 
 boot().catch(fail);

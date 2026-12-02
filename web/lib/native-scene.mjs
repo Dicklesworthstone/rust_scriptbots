@@ -77,8 +77,9 @@ export async function loadDesktopScene() {
   return { creatures, photos, fields: new Map(maps) };
 }
 
-function landMaterial(photos) {
-  const { texture, uv, vertexColor, vec3, dot, max, mix, sqrt, float } = THREE.TSL;
+function landMaterial(photos, cell) {
+  const { texture, uv, vertexColor, vec3, dot, max, mix, sqrt, float,
+    Fn, normalView, positionView, smoothstep } = THREE.TSL;
   const weights = uv(1).clamp(0, 1);
   const rock = max(float(0), float(1).sub(weights.x).sub(weights.y));
   const total = max(float(.00001), weights.x.add(weights.y).add(rock));
@@ -93,11 +94,26 @@ function landMaterial(photos) {
   const tint = vertexColor().rgb;
   const land = float(1).sub(shares.x);
   const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17));
+  const heightHint = dot(grass.rgb.mul(shares.y).add(stone.rgb.mul(shares.z)), luma);
   const material = new THREE.MeshStandardNodeMaterial({ roughness: .75, metalness: 0 });
   material.colorNode = base.mul(shares.z.mul(1.2).add(1)).mul(detail);
-  material.roughnessNode = dot(shares, vec3(.62, .78, .64));
+  material.roughnessNode = dot(shares, vec3(.62, .78, .64)).mul(mix(.92, 1.08, heightHint));
   material.emissiveNode = base.mul(dot(shares, vec3(.19, .25, .19)))
     .add(sqrt(max(base, vec3(0))).mul(vec3(.067, .050, .030)).mul(land));
+  // Same surface-gradient relief as the desktop material. Use view-space
+  // derivatives since the Three node material expects a view-space normal.
+  material.normalNode = Fn(() => {
+    const dx = positionView.dFdx();
+    const dy = positionView.dFdy();
+    const rx = dy.cross(normalView);
+    const ry = normalView.cross(dx);
+    const determinant = dx.dot(rx);
+    const gradient = rx.mul(heightHint.dFdx()).add(ry.mul(heightHint.dFdy()))
+      .mul(determinant.sign().div(max(determinant.abs(), .000001)));
+    const range = smoothstep(4, 12, positionView.length().div(cell));
+    const relief = gradient.mul(.025 * cell).mul(float(1).sub(range));
+    return normalView.sub(relief.div(max(1, relief.length().div(.4)))).normalize();
+  })();
   return material;
 }
 
@@ -105,8 +121,11 @@ export async function desktopTerrain(scene, visual, key, world) {
   const field = visual.fields.get(key);
   if (!field) return null;
   const meshes = await unpack(field.blob, true);
-  const land = landMaterial(visual.photos);
-  const grass = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: .97 });
+  const land = landMaterial(visual.photos, world.width * WORLD_SCALE * 4 / field.columns);
+  const grass = new THREE.MeshStandardNodeMaterial({
+    vertexColors: true, side: THREE.DoubleSide, roughness: .97,
+  });
+  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.28);
   const water = new THREE.MeshPhysicalMaterial({
     vertexColors: true, roughness: .46, transparent: true, depthWrite: false,
   });

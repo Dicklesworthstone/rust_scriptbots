@@ -15,15 +15,24 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
   const meshes = new Map(assets.map(({ type, geometry }) => [type, geometry]));
   const material = (color, roughness, vertexColors = false) =>
     new THREE.MeshStandardMaterial({ color, roughness, vertexColors });
+  const spikeGeometry = meshes.get(5);
+  if (!spikeGeometry.hasAttribute("color")) {
+    const normals = spikeGeometry.getAttribute("normal");
+    const tint = new THREE.Color("#ffd1f5");
+    const colors = new Float32Array(normals.count * 3);
+    for (let index = 0; index < normals.count; index++) {
+      const light = .62 + .38 * Math.max(0, -normals.getX(index));
+      colors.set([tint.r * light, tint.g * light, tint.b * light], index * 3);
+    }
+    spikeGeometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  }
   const parts = [
     { meshType: 0, material: material("#ffffff", .31, true), colored: true },
     { meshType: 1, material: material("#ffffff", .38), colored: true },
     { meshType: 2, material: material("#243629", .73) },
     { meshType: 3, material: material("#182334", .81, true), copies: 2 },
     { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
-    { meshType: 5, material: new THREE.MeshStandardMaterial({
-      color: "#e7bed5", roughness: .48, emissive: "#dc9ac3", emissiveIntensity: .28,
-    }) },
+    { meshType: 5, material: new THREE.MeshBasicMaterial({ vertexColors: true }) },
     { meshType: 6, material: material("#d8edf5", .35), copies: 4 },
     { meshType: 6, material: material("#18202a", .47), copies: 4 },
     { meshType: 6, material: material("#3e7485", .46), copies: 2 },
