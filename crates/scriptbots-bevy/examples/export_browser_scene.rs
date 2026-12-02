@@ -8,7 +8,10 @@ fn main() -> anyhow::Result<()> {
     let fields = args
         .map(|argument| parse_field(&argument))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    anyhow::ensure!(!fields.is_empty(), "expected a seed,width,height,cell-size field");
+    anyhow::ensure!(
+        !fields.is_empty(),
+        "expected a seed,width,height,cell-size field"
+    );
     scriptbots_bevy::browser_scene::export(std::path::Path::new(&directory), fields)
 }
 

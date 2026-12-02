@@ -14,7 +14,7 @@ const mime = {
   ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8",
-  ".png": "image/png", ".webp": "image/webp",
+  ".png": "image/png", ".webp": "image/webp", ".ttf": "font/ttf",
 };
 
 async function serve(directory) {
@@ -78,6 +78,8 @@ async function tick() { return BigInt(await page.locator("#field").getAttribute(
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
+  } else if (!entry) {
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   }
   const surface = selector ? page.locator(selector) : page;
   await surface.screenshot({ path: resolve(output, name) });
@@ -266,7 +268,7 @@ try {
   assert(panel && panel.x >= rect.x && panel.y >= rect.y);
   await drag(x, y, 50, -15, "right");
   assert.equal((await observe()).following, false);
-  await page.getByRole("button", { name: "Follow creature", exact: true }).click();
+  await page.getByRole("button", { name: "Follow: Off", exact: true }).click();
   assert.equal((await observe()).following, true);
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();

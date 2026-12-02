@@ -52,7 +52,7 @@ button { color: inherit; font: inherit; }
 .hero { display: grid; grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); align-items: center; gap: clamp(25px, 4vw, 70px); padding: clamp(36px, 5.8vw, 94px) 0 clamp(30px, 4.2vw, 65px); }
 .hero-copy .eyebrow { display: flex; align-items: center; gap: 9px; margin-bottom: 20px; }
 .hero-copy .eyebrow::before { content: ""; width: 15px; height: 1px; background: #a1e7b6; }
-h1 { font-size: clamp(3.55rem, 6.1vw, 6.75rem); line-height: .92; font-weight: 790; letter-spacing: -.076em; }
+h1 { font-size: clamp(3.55rem, 5.9vw, 6.6rem); line-height: .94; font-weight: 790; letter-spacing: -.065em; }
 h1 strong { display: block; color: var(--field-green); font-weight: inherit; background: linear-gradient(100deg, #c8f28f, #77e99f 57%, #50c8b1 92%); background-clip: text; -webkit-text-fill-color: transparent; }
 .lede { margin-top: clamp(16px, 2vw, 30px); max-width: 38ch; color: #c2d0c8; font-size: clamp(1rem, 1.35vw, 1.2rem); line-height: 1.6; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: clamp(21px, 2.5vw, 35px); }

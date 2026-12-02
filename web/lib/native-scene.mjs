@@ -10,7 +10,7 @@ async function meshBuffer(name) {
   return response.blob();
 }
 
-async function unpack(blob) {
+async function unpack(blob, compact = false) {
   const buffer = await new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
   const header = new DataView(buffer);
   if (header.getUint32(0, false) !== 0x53424d31) throw new Error("Unrecognized desktop geometry.");
@@ -27,7 +27,21 @@ async function unpack(blob) {
     const attribute = (name, size) => {
       const values = new Float32Array(buffer, offset, vertices * size);
       offset += values.byteLength;
-      geometry.setAttribute(name, new THREE.BufferAttribute(values, size));
+      // Positions stay exact. Normal and color precision are already below a
+      // visible step at field scale. Pack them before the renderer snapshots
+      // buffers so large static fields leave room for animated instances.
+      if (compact && name === "color") {
+        const color = Uint8Array.from(values, (value) => Math.round(255 * Math.max(0, Math.min(1, value))));
+        geometry.setAttribute(name, new THREE.BufferAttribute(color, size, true));
+      } else if (compact && name === "normal") {
+        const normal = new Int16Array(vertices * 4);
+        for (let vertex = 0; vertex < vertices; vertex++) {
+          for (let axis = 0; axis < 3; axis++) normal[vertex * 4 + axis] = Math.round(32767 * values[vertex * 3 + axis]);
+        }
+        geometry.setAttribute(name, new THREE.BufferAttribute(normal, 4, true));
+      } else {
+        geometry.setAttribute(name, new THREE.BufferAttribute(values, size));
+      }
     };
     attribute("position", 3);
     attribute("normal", 3);
@@ -90,7 +104,7 @@ function landMaterial(photos) {
 export async function desktopTerrain(scene, visual, key, world) {
   const field = visual.fields.get(key);
   if (!field) return null;
-  const meshes = await unpack(field.blob);
+  const meshes = await unpack(field.blob, true);
   const land = landMaterial(visual.photos);
   const grass = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: .97 });
   const water = new THREE.MeshPhysicalMaterial({
@@ -102,7 +116,8 @@ export async function desktopTerrain(scene, visual, key, world) {
   let waterMesh;
   for (const { type, geometry } of meshes) {
     if (!materials[type]) throw new Error("Unexpected desktop field layer.");
-    geometry.scale(WORLD_SCALE, WORLD_SCALE, WORLD_SCALE);
+    const position = geometry.getAttribute("position");
+    for (let index = 0; index < position.array.length; index++) position.array[index] *= WORLD_SCALE;
     const layer = new THREE.Mesh(geometry, materials[type]);
     layer.receiveShadow = true;
     if (type < 2) surfaces.push(layer);

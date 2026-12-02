@@ -46,8 +46,10 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     } else {
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
-      if (followPosition && perspective.aspect < .82 && width && height) {
-        perspective.setViewOffset(width, height, 0, Math.round(height * .17), width, height);
+      if (followPosition && width && height) {
+        const portrait = perspective.aspect < .82;
+        perspective.setViewOffset(width, height, portrait ? 0 : -Math.round(width * .12),
+          portrait ? Math.round(height * .17) : 0, width, height);
       } else if (perspective.view?.enabled) {
         perspective.clearViewOffset();
       }

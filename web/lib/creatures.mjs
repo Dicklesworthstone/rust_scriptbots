@@ -21,7 +21,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
     { meshType: 2, material: material("#243629", .73) },
     { meshType: 3, material: material("#182334", .81, true), copies: 2 },
     { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
-    { meshType: 5, material: material("#e7bed5", .48) },
+    { meshType: 5, material: new THREE.MeshStandardMaterial({
+      color: "#e7bed5", roughness: .48, emissive: "#dc9ac3", emissiveIntensity: .28,
+    }) },
     { meshType: 6, material: material("#d8edf5", .35), copies: 4 },
     { meshType: 6, material: material("#18202a", .47), copies: 4 },
     { meshType: 6, material: material("#3e7485", .46), copies: 2 },
@@ -205,5 +207,12 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
     return uid;
   }
 
-  return { setAgents, layout, pick, pose: (uid) => lastPoses.get(uid), poses: () => lastPoses.values() };
+  function reset() {
+    entries = [];
+    lastPoses.clear();
+    laidOut = false;
+    ring.visible = false;
+  }
+
+  return { setAgents, layout, pick, reset, pose: (uid) => lastPoses.get(uid), poses: () => lastPoses.values() };
 }

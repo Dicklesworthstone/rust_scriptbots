@@ -29,6 +29,7 @@ let terrain;
 let creatures;
 let cameraControls;
 let worldGroup;
+let desktopKey;
 let latest;
 let pending;
 let nextRequest = 0;
@@ -326,14 +327,23 @@ function drawMinimap() {
 }
 
 async function mountWorld(frame) {
+  if (desktopKey && desktopKey === frame.terrain.desktopKey) {
+    creatures.reset();
+    cameraControls.preset("perspective");
+    clearPreset();
+    byId("perspective").setAttribute("aria-pressed", "true");
+    return;
+  }
   const group = new THREE.Group();
   terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
     ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
   creatures = creatureLayer(group, terrain, visualAssets.creatures);
+  desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
   field.dataset.terrainSource = terrain.kind ?? "live-grid";
   drawMinimap();
   cameraControls?.dispose();
   if (worldGroup) {
+    await renderer.waitForGPU();
     scene.remove(worldGroup);
     disposeWorld(worldGroup);
   }
