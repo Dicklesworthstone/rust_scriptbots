@@ -536,8 +536,7 @@ try {
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
   await page.getByRole("button", { name: "Full window", exact: true }).click();
-  // The capture waits for the opening transition, so it shows the settled full window.
-  await waitRead(() => document.getElementById("field").dataset.expanded === "true" && !document.documentElement.dataset.fieldTransition);
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
   const phoneFull = await page.locator("#field").boundingBox();
   assert.deepEqual([phoneFull.x, phoneFull.y, phoneFull.width, phoneFull.height], [0, 0, 320, 844], "The phone full window must cover the browser");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "The phone full window horizontally overflows");

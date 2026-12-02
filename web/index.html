@@ -423,7 +423,7 @@
             <div class="prose">
               <p>One root seed derives six independent random streams: environment, food, population, lineage, mutation and crossover. Each creature also draws from substreams keyed by its stable ID instead of by where it sits in memory, so adding or removing one creature does not reshuffle anyone else’s luck.</p>
               <p>Births are transactions. If a birth is rejected, every random draw, energy change and insertion it made is put back exactly, so a failed attempt cannot shift the numbers a retry or another creature would see.</p>
-              <p>The desktop build runs the world on many threads and can check itself against a single-threaded run with <code>--det-check</code>. The browser build is single-threaded, and the repository tests it against native fixtures.</p>
+              <p>The desktop build can check parallel steps against a serial run with <code>--det-check</code>. Eligible browsers use four Wasm workers for the live simulation. The serial browser build uses the same simulation rules.</p>
             </div>
             <div class="panel">
               <p class="panel-title">What a run records</p>
@@ -685,7 +685,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>Is a run repeatable?</summary>
-            <div><p>Yes. The browser runs single-threaded with six seeded streams and a fixed order of effects, so the same seed with the same actions at the same ticks gives the same world. To carry an exact state somewhere else, save a scientific world cut (<code>.sbworld</code>); the desktop app opens it too.</p></div>
+            <div><p>Yes. Both browser builds use six seeded streams and a fixed order of effects, so the same seed with the same actions at the same ticks gives the same world. To carry an exact state somewhere else, save a scientific world cut (<code>.sbworld</code>). The desktop app opens it too.</p></div>
           </details>
           <details>
             <summary>How is this different from Karpathy’s original?</summary>
