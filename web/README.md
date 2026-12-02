@@ -38,6 +38,10 @@ The browser runs the Rust owner in a dedicated Wasm worker. It applies
 founders with the scenario's first seed. New browser worlds use swept solid
 body contact, as do default native desktop runs. Saved worlds retain the
 locomotion model they were created with so they can be replayed exactly.
+On eligible cross-origin-isolated desktops, the live owner uses four Wasm
+workers for the same scientific steps. Phones, browsers without reported
+memory headroom, and failed pool startups use the serial artifact. Studies
+keep their own serial owner.
 The worker has at most one unpublished
 frame packet awaiting the viewport's acknowledgement. For the two packaged
 scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
@@ -67,13 +71,14 @@ preview always matches the build that served it.
 ## Build and verify
 
 Set up an external scratch directory, the locked Cargo dependencies, the
-`wasm32-unknown-unknown` Rust target, the `wasm-bindgen` CLI version from
+`wasm32-unknown-unknown` Rust target, the `rust-src` component for the pinned
+nightly, the `wasm-bindgen` CLI version from
 `Cargo.lock`, Bun, and Python 3.11 or newer. Run commands below as DSR quality
 checks with the ScriptBots checkout as the work directory. Use a clean source
 revision for the Wasm build and the public site.
 
 1. Fetch the locked browser dependencies with `cargo fetch --locked --target wasm32-unknown-unknown`.
-2. Build the release with `CARGO_TARGET_DIR=/scratch/target bash web/build-wasm.sh /scratch/wasm`.
+2. Build both browser artifacts with `CARGO_TARGET_DIR=/scratch/target bash web/build-wasm.sh /scratch/wasm`.
 3. Archive the exact FrankenThreeD source with Git.
    ```sh
    git -C /path/to/franken_threed -c tar.umask=0002 archive --format=tar \
