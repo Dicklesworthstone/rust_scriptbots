@@ -4,22 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#030a05">
-  <meta name="description" content="Run an evolving world in your browser. Follow creatures with heritable brains, trace population changes, and compare ecological experiments.">
+  <meta name="description" content="Run an evolving world in your browser. Creatures with inherited brains graze, hunt and breed; follow one, read the whole population, or change the conditions and compare.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ScriptBots">
   <meta property="og:url" content="https://scriptbots.org/">
   <meta property="og:title" content="ScriptBots · Run an evolving world">
-  <meta property="og:description" content="Creatures with heritable neural brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta property="og:description" content="Creatures with heritable brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
   <meta property="og:image" content="https://scriptbots.org/media/share-1200x630.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="ScriptBots: Run an evolving world. Horned creatures crossing the Meadow in the live WebGPU simulation.">
+  <meta property="og:image:alt" content="ScriptBots: Run an evolving world. Spiked creatures crossing the Meadow in the live WebGPU simulation.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ScriptBots · Run an evolving world">
-  <meta name="twitter:description" content="Creatures with heritable neural brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta name="twitter:description" content="Creatures with heritable brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
   <meta name="twitter:image" content="https://scriptbots.org/media/share-1200x600.jpg">
-  <meta name="twitter:image:alt" content="ScriptBots: Run an evolving world. Horned creatures crossing the Meadow in the live WebGPU simulation.">
+  <meta name="twitter:image:alt" content="ScriptBots: Run an evolving world. Spiked creatures crossing the Meadow in the live WebGPU simulation.">
   <link rel="canonical" href="https://scriptbots.org/">
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -36,9 +36,13 @@
     <div class="bar">
       <a class="brand" href="./" aria-label="ScriptBots home"><img class="mark" src="/icon.svg" alt="" width="32" height="32">ScriptBots</a>
       <nav class="chapters" aria-label="Site">
-        <a href="#field"><i class="joint" aria-hidden="true"></i><span class="num">01</span>Live world</a>
-        <a href="#guide"><i class="joint" aria-hidden="true"></i><span class="num">02</span>Field guide</a>
-        <a href="#desktop"><i class="joint" aria-hidden="true"></i><span class="num">03</span>Desktop</a>
+        <a href="#creature"><i class="joint" aria-hidden="true"></i><span class="num">01</span>Creature</a>
+        <a href="#evolution"><i class="joint" aria-hidden="true"></i><span class="num">02</span>Evolution</a>
+        <a href="#guide"><i class="joint" aria-hidden="true"></i><span class="num">03</span>Field guide</a>
+        <a href="#method"><i class="joint" aria-hidden="true"></i><span class="num">04</span>Method</a>
+        <a href="#desktop"><i class="joint" aria-hidden="true"></i><span class="num">05</span>Desktop</a>
+        <a href="#origins"><i class="joint" aria-hidden="true"></i><span class="num">06</span>Origins</a>
+        <a href="#faq"><i class="joint" aria-hidden="true"></i>FAQ</a>
       </nav>
       <a class="btn go sm repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub <span aria-hidden="true">↗</span></a>
     </div>
@@ -48,9 +52,9 @@
       <div class="hero-copy">
         <p class="kicker"><span class="orb" aria-hidden="true"></span>Artificial life · Rust · WebGPU</p>
         <h1 id="hero-title">Run an<br><span class="lit">evolving world</span>.</h1>
-        <p class="lede">Each creature has a brain it can pass on. Watch how it feeds and moves, then see which traits spread when you change the conditions.</p>
+        <p class="lede">Sixty-four founders with heritable brains graze, hunt and breed across a meadow drawn live in 3D. Follow one creature, read the whole population, or change the conditions and compare what happens.</p>
         <ul class="chips" aria-label="What this page runs">
-          <li>Heritable neural brains</li>
+          <li>Heritable brains</li>
           <li>Rust → Wasm worker</li>
           <li>WebGPU field</li>
           <li>Offline once open</li>
@@ -60,7 +64,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
             Open the full window
           </button>
-          <a class="btn" href="#guide">Field guide <span aria-hidden="true">↓</span></a>
+          <a class="btn" href="#creature">How it works <span aria-hidden="true">↓</span></a>
         </div>
         <p class="note">Runs on your device in a WebGPU browser. No account, no telemetry.</p>
       </div>
@@ -69,72 +73,636 @@
 
     <div class="wrap">
       <dl class="stats" aria-label="The simulation in numbers">
-        <div><dt>Founders</dt><dd><b>64</b><span>Meadow opens with creatures of mixed brain families at seed 42.</span></dd></div>
-        <div><dt>Senses → outputs</dt><dd><b>25 → 9</b><span>Each tick, a heritable brain turns what a creature senses into what it does.</span></dd></div>
-        <div><dt>Views</dt><dd><b>3</b><span>World, Observatory and Lab all read the same live simulation.</span></dd></div>
+        <div><dt>Founders</dt><dd><b>64</b><span>Meadow at seed 42 opens with 22 MLP, 21 DWRAON and 21 Assembly brains.</span></dd></div>
+        <div><dt>Senses → actions</dt><dd><b>25 → 9</b><span>Every tick, each brain turns 25 sensor values into 9 actions.</span></dd></div>
+        <div><dt>Seeded streams</dt><dd><b>6</b><span>Environment, food, population, lineage, mutation and crossover each draw their own randomness.</span></dd></div>
         <div><dt>Server round-trips</dt><dd><b>0</b><span>The Rust simulation runs in a worker on your device.</span></dd></div>
       </dl>
 
-      <section class="chapter" id="guide" aria-labelledby="guide-title">
+      <!-- 01 · The creature -->
+      <section class="chapter" id="creature" aria-labelledby="creature-title">
         <header class="chapter-head">
           <span class="numeral" aria-hidden="true">01</span>
           <div>
-            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 01 · Field guide</p>
-            <h2 id="guide-title">Follow one. Then read <span class="life">the whole world.</span></h2>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 01 · The creature</p>
+            <h2 id="creature-title">Two wheels, four eyes, <span class="life">one brain.</span></h2>
+            <p class="thesis">A ScriptBot is a round body on two wheels, living on a flat world that wraps at its edges. Each tick its brain reads 25 numbers about its surroundings and itself and writes 9 back: how fast to turn each wheel, what color to be, how far to extend its spike, whether to boost, how loudly to call, and whether to share food.</p>
           </div>
         </header>
-        <div class="chapter-grid">
-          <ol class="steps">
-            <li>
-              <span class="step-num">01.1</span>
-              <h3>Follow a creature</h3>
-              <p>Click it to move in close and see its senses, wheel requests, health, reserves and inherited traits.</p>
-              <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
-            </li>
-            <li>
-              <span class="step-num">01.2</span>
-              <h3>Compare living cohorts</h3>
-              <p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world and follow a creature from a histogram bin.</p>
-              <button type="button" class="try" data-try="observatory">Open the Observatory <span aria-hidden="true">↑</span></button>
-            </li>
-            <li>
-              <span class="step-num">01.3</span>
-              <h3>Change one condition</h3>
-              <p>In Lab, try a food bloom or a drought against a copy of the same world. Inspect both trajectories and bring the live world back from a checkpoint.</p>
-              <button type="button" class="try" data-try="lab">Open the Lab <span aria-hidden="true">↑</span></button>
-            </li>
-          </ol>
-          <figure class="specimen-plate" aria-label="ScriptBots field captures">
-            <div class="lens-bar" role="group" aria-label="Choose a field capture">
-              <button type="button" aria-pressed="true" data-lens data-image="./media/field.webp" data-position="50% 48%" data-alt="ScriptBots roaming grassy hills between shallow pools" data-note="The field, with shallow pools and grass over the same terrain the creatures navigate.">The field</button>
-              <button type="button" aria-pressed="false" data-lens data-image="./media/creatures.webp" data-position="49% 49%" data-alt="Close view of blue and violet ScriptBots with wheels, eyes and spikes" data-note="A close look at the two wheels, four eyes, and extendable spike.">Creatures</button>
-              <button type="button" aria-pressed="false" data-lens data-image="./media/observatory.webp" data-position="50% 26%" data-alt="ScriptBots Observatory showing a health and energy comparison" data-note="The Observatory connects measurements of the whole population to specific living creatures.">Observatory</button>
+
+        <section class="sec" aria-labelledby="body-title">
+          <div class="sec-head">
+            <p class="sec-num">01.1 · The body</p>
+            <h3 id="body-title">What a ScriptBot is made of.</h3>
+            <p>The science runs in two dimensions. A creature has a position, heading, velocity, health, body color, spike length and age, plus the generation it was born into. The browser and the desktop Bevy view draw that plane in 3D over generated terrain: deep and shallow water, sand, grass, bloom and rock. Terrain sets how fertile each food cell is.</p>
+          </div>
+          <div class="split">
+            <figure class="panel anatomy">
+              <p class="panel-title">Seen from above <small>illustration</small></p>
+              <svg viewBox="0 0 560 392" role="img" aria-labelledby="anatomy-title anatomy-desc">
+                <title id="anatomy-title">A ScriptBot seen from above</title>
+                <desc id="anatomy-desc">A round body with a wheel on each side, four eyes with their own view cones, and a spike pointing forward, inside its sensing range.</desc>
+                <defs><radialGradient id="a-skin" cx="38%" cy="34%" r="70%"><stop offset="0" stop-color="#8ff0b4"/><stop offset=".55" stop-color="#2f9a5c"/><stop offset="1" stop-color="#14502f"/></radialGradient></defs>
+                <circle class="a-ring" cx="262" cy="196" r="168"/>
+                <path class="a-cone" d="M262 196 L332.7 63.7 A150 150 0 0 1 395 126.7 Z"/>
+                <path class="a-cone" d="M262 196 L397.7 132.1 A150 150 0 0 1 411.9 190 Z"/>
+                <path class="a-cone" d="M262 196 L411.7 205 A150 150 0 0 1 396.4 262.6 Z"/>
+                <path class="a-cone" d="M262 196 L392.2 270.5 A150 150 0 0 1 327.4 331 Z"/>
+                <rect class="a-wheel" x="240" y="138" width="44" height="13" rx="4"/>
+                <rect class="a-wheel" x="240" y="241" width="44" height="13" rx="4"/>
+                <circle class="a-body" cx="262" cy="196" r="44"/>
+                <line class="a-spike" x1="306" y1="196" x2="346" y2="196"/>
+                <circle class="a-eye" cx="284.7" cy="173.5" r="5.5"/>
+                <circle class="a-eye" cx="293.1" cy="188.4" r="5.5"/>
+                <circle class="a-eye" cx="292.9" cy="204.2" r="5.5"/>
+                <circle class="a-eye" cx="283.8" cy="219.4" r="5.5"/>
+                <path class="a-lead" d="M240 144 L154 60"/>
+                <circle class="a-dot" cx="240" cy="144" r="2.5"/>
+                <text x="36" y="64">LEFT WHEEL</text>
+                <text class="a-sub" x="36" y="80">speed set by the brain</text>
+                <path class="a-lead" d="M240 248 L154 332"/>
+                <circle class="a-dot" cx="240" cy="248" r="2.5"/>
+                <text x="36" y="336">RIGHT WHEEL</text>
+                <text class="a-sub" x="36" y="352">unequal speeds turn it</text>
+                <path class="a-lead" d="M232 206 L154 196"/>
+                <circle class="a-dot" cx="232" cy="206" r="2.5"/>
+                <text x="36" y="200">BODY COLOR</text>
+                <text class="a-sub" x="36" y="216">red, green, blue outputs</text>
+                <path class="a-lead" d="M343 69.8 L372 34"/>
+                <circle class="a-dot" cx="343" cy="69.8" r="2.5"/>
+                <text x="380" y="38">EYES ×4</text>
+                <text class="a-sub" x="380" y="54">aim and width are inherited</text>
+                <path class="a-lead" d="M346 196 L422 192"/>
+                <circle class="a-dot" cx="346" cy="196" r="2.5"/>
+                <text x="430" y="196">SPIKE</text>
+                <text class="a-sub" x="430" y="212">extends to attack</text>
+                <path class="a-lead" d="M366.4 327.6 L384 358"/>
+                <circle class="a-dot" cx="366.4" cy="327.6" r="2.5"/>
+                <text x="392" y="362">SENSING RANGE</text>
+                <text class="a-sub" x="392" y="378">smell, sound, hearing, blood</text>
+              </svg>
+              <figcaption>Body radius is a world setting, 10 units by default, so size does not evolve. Where each eye points and how wide it sees are inherited, eye by eye.</figcaption>
+            </figure>
+            <div class="prose">
+              <p><strong>Wheels.</strong> Two outputs set the left and right wheel speeds. By default the world moves a creature with the original simulator’s two-rotation model, transcribed from the C++; conventional differential drive can be selected for experiments. Turning boost on (output above 0.5) moves it faster and costs energy.</p>
+              <p><strong>Eyes.</strong> Four eyes each report how much is in view and its red, green and blue. Whether a lineage comes to read color, to find prey or to avoid hunters, is up to selection.</p>
+              <p><strong>Spike.</strong> The brain sets a target spike length and the spike eases toward it. Only meat-leaning creatures (diet below 0.5) do damage, and only with the spike past half length. A grazer that raises its spike pays the energy and harms no one.</p>
+              <p><strong>Color and sound.</strong> A creature sets its own body color and how loudly it calls. Others see the color through their eyes and hear the call through hearing, so both can become signals if selection favors them.</p>
             </div>
-            <div class="plate">
-              <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" decoding="async">
-              <p class="plate-tag"><i aria-hidden="true"></i>Simulation capture · <span id="plate-view">The field</span></p>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="io-title">
+          <div class="sec-head">
+            <p class="sec-num">01.2 · Senses and actions</p>
+            <h3 id="io-title">25 numbers in, 9 numbers out.</h3>
+            <p>Every brain family speaks the same layout, transcribed from Karpathy’s C++ and enforced at compile time. The check exists because a hand-indexed version once failed: combat read output 3 as boost for months, but index 3 is the green channel, so hunters were rewarded for being green. Click any creature in the world above to watch these values live.</p>
+          </div>
+          <div class="io">
+            <div class="panel">
+              <h4>Senses <span>25 inputs</span></h4>
+              <ul>
+                <li><b>×16</b><span>Four eyes<em>For each: how much is in view, and its red, green and blue.</em></span></li>
+                <li><b>×1</b><span>Food<em>How much food is in the cell underneath.</em></span></li>
+                <li><b>×1</b><span>Smell<em>How close the neighbors are.</em></span></li>
+                <li><b>×1</b><span>Sound<em>Movement noise from neighbors.</em></span></li>
+                <li><b>×1</b><span>Hearing<em>Deliberate calls from neighbors.</em></span></li>
+                <li><b>×1</b><span>Blood<em>Wounded creatures seen ahead.</em></span></li>
+                <li><b>×1</b><span>Health<em>Its own health. A creature cannot sense its energy reserve.</em></span></li>
+                <li><b>×2</b><span>Clocks<em>Two internal oscillators with inherited periods.</em></span></li>
+                <li><b>×1</b><span>Temperature<em>Discomfort from the west-to-east gradient.</em></span></li>
+              </ul>
             </div>
-            <figcaption id="plate-note" aria-live="polite">The field, with shallow pools and grass over the same terrain the creatures navigate.</figcaption>
-          </figure>
-        </div>
+            <div class="panel">
+              <h4>Actions <span>9 outputs</span></h4>
+              <ul>
+                <li><b>×2</b><span>Wheels<em>Left and right speed.</em></span></li>
+                <li><b>×3</b><span>Body color<em>Red, green and blue.</em></span></li>
+                <li><b>×1</b><span>Spike<em>Target length.</em></span></li>
+                <li><b>×1</b><span>Boost<em>On above 0.5: faster, and costs energy.</em></span></li>
+                <li><b>×1</b><span>Sound<em>How loudly to call.</em></span></li>
+                <li><b>×1</b><span>Give<em>Willingness to share food with neighbors.</em></span></li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="diet-title">
+          <div class="sec-head">
+            <p class="sec-num">01.3 · Energy, diet and death</p>
+            <h3 id="diet-title">Graze, hunt, or a little of both.</h3>
+            <p>Diet is one inherited number between 0, meat, and 1, plants. It decides what a creature can eat and how it is counted: the Observatory sorts the living into Hunters, Generalists and Grazers by it.</p>
+          </div>
+          <div class="split">
+            <div class="prose">
+              <p><strong>Two budgets.</strong> Health and energy are tracked separately, each between 0 and 2, and every tick’s metabolism (a basal cost, movement and boost) comes out of both. Each creature also prefers a temperature, but discomfort costs nothing by default, as in the C++.</p>
+              <p><strong>Grazing.</strong> A creature eats from the food cell beneath it. Intake scales with how plant-leaning it is and with how slowly it moves, so a grazer that stops to eat gets more than one passing through. Food regrows in every cell, decays and diffuses, and fertile terrain holds more of it.</p>
+              <p><strong>Hunting.</strong> Only a spike kill leaves meat. Creatures near the carcass share it, weighted toward meat-eaters and divided by the number sharing raised to the power 1.25, the rule from the C++. Meals also earn progress toward a child.</p>
+              <p><strong>Giving.</strong> A creature with a high give output hands food to neighbors within reach. Karpathy added food sharing in 2011 because it “potentially enables emergence of altruism”. The desktop branch studies include a cooperation treatment for testing that.</p>
+            </div>
+            <div class="panel">
+              <p class="panel-title">How creatures die</p>
+              <dl class="ledger">
+                <div><dt>Spike</dt><dd>Killed by a hunter. The body becomes meat for whoever is close.</dd></div>
+                <div><dt>Starvation</dt><dd>Metabolism drains health to zero.</dd></div>
+                <div><dt>Brain fault</dt><dd>An Assembly program’s arithmetic overflows. The creature is removed and the cause recorded separately.</dd></div>
+                <div><dt>Old age</dt><dd>Only a label. Health loss from aging is off by default, so “aging” is recorded for deaths with no other cause after 12,000 ticks of life.</dd></div>
+              </dl>
+            </div>
+          </div>
+        </section>
       </section>
 
-      <section class="chapter" id="desktop" aria-labelledby="desktop-title">
+      <!-- 02 · Evolution -->
+      <section class="chapter" id="evolution" aria-labelledby="evolution-title">
         <header class="chapter-head">
           <span class="numeral" aria-hidden="true">02</span>
           <div>
-            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 02 · Desktop edition</p>
-            <h2 id="desktop-title">Take the lab <span class="life">further.</span></h2>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 02 · Evolution</p>
+            <h2 id="evolution-title">A brain is <span class="life">inherited.</span></h2>
+            <p class="thesis">No one trains these brains, and a brain’s wiring does not change during its owner’s life. A creature that gathers enough reproduction progress has a child, whose brain is a copy of its parent’s with small random changes. Brains that keep their owners fed long enough to breed spread; the rest die out with them.</p>
           </div>
         </header>
-        <div class="desktop-card">
-          <p>Review recorded runs, connect agents over MCP, and run larger experiments in the native application.</p>
-          <nav class="platforms" aria-label="Desktop downloads and build instructions">
-            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><b>macOS</b><small>Bevy · Metal</small></a>
-            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><b>Linux</b><small>Bevy · Vulkan / GL</small></a>
-            <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12"><b>Windows</b><small>Bevy · Vulkan / D3D12</small></a>
-            <a class="btn go" href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">Latest desktop release <span aria-hidden="true">↗</span></a>
-          </nav>
+
+        <section class="sec" aria-labelledby="tick-title">
+          <div class="sec-head">
+            <p class="sec-num">02.1 · One tick</p>
+            <h3 id="tick-title">Ten phases, in the same order every tick.</h3>
+            <p>Each phase works from the state the one before it committed. Deaths are queued and then committed, sums and removals run in a fixed order, and creatures are sorted by their stable ID before every tick, so the outcome does not depend on thread scheduling or memory layout.</p>
+          </div>
+          <ol class="phases">
+            <li><h4>Age</h4><p>Ages advance and scheduled events fire.</p></li>
+            <li><h4>Food</h4><p>Food regrows, decays and diffuses across the grid.</p></li>
+            <li><h4>Sense</h4><p>Every creature reads its 25 inputs from one snapshot.</p></li>
+            <li><h4>Think</h4><p>Each brain turns those inputs into 9 outputs.</p></li>
+            <li><h4>Act</h4><p>Wheels, spikes, colors and calls take effect.</p></li>
+            <li><h4>Eat and share</h4><p>Grazing and gifts settle in a fixed order.</p></li>
+            <li><h4>Fight</h4><p>Spike damage lands; deaths are queued, then committed.</p></li>
+            <li><h4>Reproduce</h4><p>Children are born in stable order, mutated and crossed.</p></li>
+            <li><h4>Record</h4><p>History is captured for the charts and, on desktop, the run database.</p></li>
+            <li><h4>Settle</h4><p>Per-tick flags reset before the next tick begins.</p></li>
+          </ol>
+        </section>
+
+        <section class="sec" aria-labelledby="birth-title">
+          <div class="sec-head">
+            <p class="sec-num">02.2 · Birth and inheritance</p>
+            <h3 id="birth-title">One child, sometimes two parents.</h3>
+          </div>
+          <div class="split">
+            <div class="prose">
+              <p>Grazing and carcass meals always earn reproduction progress. In Meadow, time earns some as well; in Food-funded Meadow it earns nothing. With enough progress and energy, a creature has one child.</p>
+              <p>With probability 0.15 the oldest other creature joins in, and the child’s traits are blended from both. Brains only cross within a family: an MLP parent and a DWRAON parent can blend body traits, but the child’s brain comes whole from one family, the primary parent’s.</p>
+              <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The order of these changes follows the C++ <code>Agent::reproduce</code> exactly.</p>
+              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the older of two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
+            </div>
+            <div class="panel">
+              <p class="panel-title">What a child inherits</p>
+              <dl class="ledger">
+                <div><dt>Brain</dt><dd>The parent’s genome, mutated. Crossover only within one family.</dd></div>
+                <div><dt>Diet</dt><dd>Where it sits between meat (0) and plants (1).</dd></div>
+                <div><dt>Senses</dt><dd>How sensitive its smell, sound, hearing, eyes and blood sense are.</dd></div>
+                <div><dt>Eyes</dt><dd>Each eye’s direction and field of view.</dd></div>
+                <div><dt>Clocks</dt><dd>The periods of its two internal oscillators.</dd></div>
+                <div><dt>Temperature</dt><dd>The temperature it prefers.</dd></div>
+                <div><dt>Mutation rates</dt><dd>How much its own children will vary.</dd></div>
+                <div><dt>Color</dt><dd>The parents’ color averaged, plus a little noise.</dd></div>
+              </dl>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="brains-title">
+          <div class="sec-head">
+            <p class="sec-num">02.3 · Brain families</p>
+            <h3 id="brains-title">Three kinds of brain share one world.</h3>
+            <p>Meadow deals its 64 founders out in turn to MLP, DWRAON and Assembly: 22, 21 and 21. All three live under the same physics and read the same 25 inputs. The desktop app can add two more families.</p>
+          </div>
+          <ul class="cards five">
+            <li class="card">
+              <span class="tag on">In Meadow</span>
+              <h4>MLP</h4>
+              <p>A recurrent network in the style of the original: 200 nodes, each with 4 weighted connections. Its state carries from tick to tick.</p>
+            </li>
+            <li class="card">
+              <span class="tag on">In Meadow</span>
+              <h4>DWRAON</h4>
+              <p>Damped Weighted Recurrent AND/OR Network, from Karpathy’s 2011 release. Each of 200 nodes combines 4 weighted, optionally inverted inputs as an AND or an OR, with its own bias and damping.</p>
+            </li>
+            <li class="card">
+              <span class="tag on">In Meadow</span>
+              <h4>Assembly</h4>
+              <p>A short instruction program that runs once per tick, with no loops. Karpathy added one in 2012 with the note “it needs much more work”; this one is experimental too. If its arithmetic overflows, the creature dies of a brain fault.</p>
+            </li>
+            <li class="card">
+              <span class="tag">Desktop · optional</span>
+              <h4>NeuroFlow</h4>
+              <p>A deterministic feed-forward network behind the <code>neuro</code> feature. It is kept out of mixed founder populations because it has no heredity contract yet.</p>
+            </li>
+            <li class="card">
+              <span class="tag">Desktop · opt-in</span>
+              <h4>FtBrain</h4>
+              <p>A dense feed-forward network on Frankentorch behind <code>brain-ft</code>. Its acceptance is still pending; with it enabled, desktop founders include a fourth family.</p>
+            </li>
+          </ul>
+        </section>
+      </section>
+
+      <!-- 03 · Field guide -->
+      <section class="chapter" id="guide" aria-labelledby="guide-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">03</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 03 · Field guide</p>
+            <h2 id="guide-title">Follow one. Then read <span class="life">the whole world.</span></h2>
+            <p class="thesis">The world at the top of this page has three views over one running simulation. World is the 3D field. Observatory measures the living population. Lab changes the conditions and compares outcomes. Switching views does not restart anything.</p>
+          </div>
+        </header>
+        <div class="sec">
+          <div class="chapter-grid">
+            <ol class="steps">
+              <li>
+                <span class="step-num">03.1</span>
+                <h3>Follow a creature</h3>
+                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. The camera stays with it until you press F or clear the selection.</p>
+                <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
+              </li>
+              <li>
+                <span class="step-num">03.2</span>
+                <h3>Compare living cohorts</h3>
+                <p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world, then follow a creature from any histogram bin.</p>
+                <button type="button" class="try" data-try="observatory">Open the Observatory <span aria-hidden="true">↑</span></button>
+              </li>
+              <li>
+                <span class="step-num">03.3</span>
+                <h3>Change one condition</h3>
+                <p>In Lab, stage a food bloom or a drought, or compare a control and a treatment from one saved cut. Save the world to a file and bring it back later.</p>
+                <button type="button" class="try" data-try="lab">Open the Lab <span aria-hidden="true">↑</span></button>
+              </li>
+            </ol>
+            <figure class="specimen-plate" aria-label="ScriptBots field captures">
+              <div class="lens-bar" role="group" aria-label="Choose a field capture">
+                <button type="button" aria-pressed="true" data-lens data-image="./media/field.webp" data-position="50% 48%" data-alt="ScriptBots roaming grassy hills between shallow pools" data-note="Meadow from above: grass, sand and shallow water. Terrain sets how fertile each food cell is.">The field</button>
+                <button type="button" aria-pressed="false" data-lens data-image="./media/creatures.webp" data-position="49% 49%" data-alt="Close view of blue and violet ScriptBots with wheels, eyes and spikes" data-note="Up close: the wheels, four eyes and spike. Each creature sets its own body color.">Creatures</button>
+                <button type="button" aria-pressed="false" data-lens data-image="./media/observatory.webp" data-position="50% 26%" data-alt="ScriptBots Observatory showing a health and energy comparison" data-note="The Observatory ties measurements of the whole population back to individual living creatures.">Observatory</button>
+              </div>
+              <div class="plate">
+                <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" decoding="async">
+                <p class="plate-tag"><i aria-hidden="true"></i>Simulation capture · <span id="plate-view">The field</span></p>
+              </div>
+              <figcaption id="plate-note" aria-live="polite">Meadow from above: grass, sand and shallow water. Terrain sets how fertile each food cell is.</figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <section class="sec" aria-labelledby="observatory-title">
+          <div class="sec-head">
+            <p class="sec-num">03.4 · Observatory</p>
+            <h3 id="observatory-title">What the Observatory measures.</h3>
+            <p>The worker computes every report from the live roster, using the same cohort and ecosystem code as the desktop app. Wherever a chart shows a group, you can jump to a living member of it.</p>
+          </div>
+          <dl class="ledger">
+            <div><dt>Living cohorts</dt><dd>Pick a diet, generation or age group and compare it with everyone else across eight traits: health, reserve, speed, spike reach, plant bias, age, boosting, and whether both health and reserve are low.</dd></div>
+            <div><dt>Cohort comparison</dt><dd>Any of those traits as a 12-bin histogram, the group against the rest. Choose a bin to follow an example.</dd></div>
+            <div><dt>Population history</dt><dd>The living count, births and deaths over the last 120 or 480 completed ticks. Pin a moment to read it.</dd></div>
+            <div><dt>Habitat atlas</dt><dd>The map in 50 regions, 10 by 5, shaded by crowding, forage, stress or movement. Visit a region to fly the camera there.</dd></div>
+            <div><dt>Health × reserve</dt><dd>A grid of health against energy reserve: how many of the living fall in each cell, and how many are low on both.</dd></div>
+            <div><dt>Living lineages</dt><dd>Founder families and how many living descendants each still has.</dd></div>
+            <div><dt>Anomaly signals</dt><dd>Flags when recent mean health or reserve leaves its reference range, compared in eight-tick blocks, and names a creature driving it.</dd></div>
+            <div><dt>Diet clustering</dt><dd>Whether hunters and grazers occupy different regions more than chance would put them: the observed association minus the median of 127 shuffles that keep group sizes and positions. Descriptive, not a significance test.</dd></div>
+          </dl>
+        </section>
+
+        <section class="sec" aria-labelledby="lab-title">
+          <div class="sec-head">
+            <p class="sec-num">03.5 · Lab</p>
+            <h3 id="lab-title">Change one thing, keep the rest.</h3>
+            <p>Lab acts on the same world you are watching. Comparisons run their two arms in a separate worker, so the live world keeps its own state while they run.</p>
+          </div>
+          <div class="split">
+            <dl class="ledger">
+              <div><dt>New world</dt><dd>Start Meadow (seed 42) or Food-funded Meadow (seed 11) from tick zero.</dd></div>
+              <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. Each lands on the scientific timeline.</dd></div>
+              <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
+              <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) that the desktop app opens too. Files stay on your disk.</dd></div>
+            </dl>
+            <div class="panel">
+              <p class="panel-title">Keyboard <small>with the world focused</small></p>
+              <dl class="ledger">
+                <div><dt><kbd>Space</kbd></dt><dd>Run or pause.</dd></div>
+                <div><dt><kbd>E</kbd></dt><dd>Full window, and back.</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Clear the selection, then leave the full window.</dd></div>
+                <div><dt><kbd>F</kbd></dt><dd>Follow the selected creature, or stop.</dd></div>
+                <div><dt><kbd>O</kbd> <kbd>L</kbd></dt><dd>Open Observatory or Lab.</dd></div>
+                <div><dt><kbd>Arrows</kbd> <kbd>+</kbd> <kbd>-</kbd></dt><dd>Pan and zoom the camera from the keyboard.</dd></div>
+                <div><dt>Mouse</dt><dd>Drag to orbit, right-drag to pan, scroll to zoom at the pointer. Hold Ctrl for fine control; Alt-drag dollies.</dd></div>
+                <div><dt>Touch</dt><dd>Drag to orbit; two fingers pan and pinch to zoom.</dd></div>
+              </dl>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- 04 · Method -->
+      <section class="chapter" id="method" aria-labelledby="method-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">04</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 04 · Method</p>
+            <h2 id="method-title">Same seed, <span class="life">same world.</span></h2>
+            <p class="thesis">ScriptBots is built so a run can be repeated and checked. Randomness comes from seeded streams, effects happen in a fixed order, and the complete scientific state can be hashed and saved at completed ticks.</p>
+          </div>
+        </header>
+
+        <section class="sec" aria-labelledby="determinism-title">
+          <div class="sec-head">
+            <p class="sec-num">04.1 · Determinism</p>
+            <h3 id="determinism-title">Where the randomness comes from.</h3>
+          </div>
+          <div class="split">
+            <div class="prose">
+              <p>One root seed derives six independent random streams: environment, food, population, lineage, mutation and crossover. Each creature also draws from substreams keyed by its stable ID instead of by where it sits in memory, so adding or removing one creature does not reshuffle anyone else’s luck.</p>
+              <p>Births are transactions. If a birth is rejected, every random draw, energy change and insertion it made is put back exactly, so a failed attempt cannot shift the numbers a retry or another creature would see.</p>
+              <p>The desktop build runs the world on many threads and can check itself against a single-threaded run with <code>--det-check</code>. The browser build is single-threaded, and the repository tests it against native fixtures.</p>
+            </div>
+            <div class="panel">
+              <p class="panel-title">What a run records</p>
+              <dl class="ledger">
+                <div><dt>World digest</dt><dd>A hash of the full science state: bodies, genomes, food, terrain, every random-stream counter and the configuration that affects transitions. Rendering and analytics stay out of it.</dd></div>
+                <div><dt>Checkpoint</dt><dd>A compact, versioned save of that state with a BLAKE3 checksum. Restoring refuses missing, reordered or mismatched data.</dd></div>
+                <div><dt>Step trace</dt><dd>An opt-in record of six points inside one tick, for finding where two runs first diverge.</dd></div>
+                <div><dt>Run manifest</dt><dd>The seed, stream states, brain registry and starting digest a launch was bound to.</dd></div>
+              </dl>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="scenarios-title">
+          <div class="sec-head">
+            <p class="sec-num">04.2 · Scenarios</p>
+            <h3 id="scenarios-title">Two worlds you can open here.</h3>
+            <p>Scenarios are TOML files in the repository. The browser applies each one to the Rust defaults and starts from its first declared seed.</p>
+          </div>
+          <ul class="cards">
+            <li class="card">
+              <span class="tag on">Opens on load</span>
+              <h4>Meadow</h4>
+              <p>“Balanced introductory ecosystem: open world, moderate food, mixed brains.” Its 360-tick check passes, but on all three declared seeds the population passes 3,000 by about tick 1,200, so treat it as a lively start rather than an equilibrium.</p>
+              <dl>
+                <div><dt>Seed</dt><dd>42</dd></div>
+                <div><dt>World</dt><dd>6000 × 3000, open</dd></div>
+                <div><dt>Floor</dt><dd>24, plus 2 arrivals per 600 ticks</dd></div>
+                <div><dt>Births</dt><dd>Food and time</dd></div>
+                <div><dt>Food regrowth</dt><dd>0.01</dd></div>
+              </dl>
+              <p><a href="https://github.com/Dicklesworthstone/rust_scriptbots/blob/main/scenarios/meadow.scenario.toml">meadow.scenario.toml</a></p>
+            </li>
+            <li class="card">
+              <span class="tag">In Lab</span>
+              <h4>Food-funded Meadow</h4>
+              <p>“A closed meadow where grazing and spiked-carcass meals fund reproduction; time alone earns no reproductive progress.” Each birth needs 7 earned units, and the parent pays the child’s 0.25 starting energy. Extinction is allowed.</p>
+              <dl>
+                <div><dt>Seed</dt><dd>11</dd></div>
+                <div><dt>World</dt><dd>2000 × 1000, closed</dd></div>
+                <div><dt>Floor</dt><dd>None</dd></div>
+                <div><dt>Births</dt><dd>Food only</dd></div>
+                <div><dt>Food regrowth</dt><dd>0.0005</dd></div>
+              </dl>
+              <p><a href="https://github.com/Dicklesworthstone/rust_scriptbots/blob/main/scenarios/food_funded_meadow_v1.scenario.toml">food_funded_meadow_v1.scenario.toml</a></p>
+            </li>
+          </ul>
+        </section>
+
+        <section class="sec" aria-labelledby="engine-title">
+          <div class="sec-head">
+            <p class="sec-num">04.3 · How this page runs</p>
+            <h3 id="engine-title">The whole simulation is in your tab.</h3>
+            <p>The site is static files. There is no simulation server, account or analytics; the page’s security policy only lets it load its own files from scriptbots.org.</p>
+          </div>
+          <ol class="phases">
+            <li><h4>Rust core</h4><p>The same <code>scriptbots-core</code> crate as the desktop app, compiled to WebAssembly.</p></li>
+            <li><h4>Worker</h4><p>A dedicated Web Worker owns the world, off the page’s main thread.</p></li>
+            <li><h4>Frames</h4><p>It sends one frame packet at a time and waits for the view to acknowledge it.</p></li>
+            <li><h4>WebGPU</h4><p>FrankenThreeD draws the field with Three.js scene objects and geometry.</p></li>
+            <li><h4>Terrain</h4><p>Meshes and photo layers come from the Bevy edition, used when the terrain’s fingerprint matches.</p></li>
+          </ol>
+          <div class="prose sec-after">
+            <p>Lab comparisons run in a second worker. Once Meadow has opened, the tab keeps working offline: it can simulate, analyze, stage actions, compare and save files. Reloading offline depends on your browser’s cache. WebGPU is required, and there is no WebGL fallback.</p>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="limits-title">
+          <div class="sec-head">
+            <p class="sec-num">04.4 · Open questions</p>
+            <h3 id="limits-title">What is not claimed yet.</h3>
+            <p>These are written down so that a result is not read as more than it is.</p>
+          </div>
+          <ul class="limits">
+            <li>Parity with the C++ is transcribed, not measured. Locomotion, the 25-input layout, carcass sharing and the temperature formula were copied, but there is no harness that runs the original beside this one.</li>
+            <li>Meadow is not balanced. Its population passes 3,000 by about tick 1,200 on each declared seed.</li>
+            <li>The Food-funded Meadow study (10,000 ticks on seeds 11, 42 and 137) is declared but has not been run, and makes no equilibrium claim.</li>
+            <li>A browser comparison is one seed: one control against one treatment. It describes that pair. Desktop studies across matched seeds add bootstrap intervals and sign-flip p-values, without correction for multiple comparisons.</li>
+            <li>Checkpoint checksums detect corruption. They are not signatures and say nothing about where a file came from.</li>
+            <li>Replay starts from checkpoints, which desktop runs take every 1,000 ticks. Restoring a complete session is still planned.</li>
+          </ul>
+        </section>
+      </section>
+
+      <!-- 05 · Desktop -->
+      <section class="chapter" id="desktop" aria-labelledby="desktop-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">05</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 05 · Desktop edition</p>
+            <h2 id="desktop-title">Take the lab <span class="life">further.</span></h2>
+            <p class="thesis">The desktop edition runs the same Rust simulation with native views, a run database, and control servers that scripts and AI agents can drive. It builds from source on macOS, Linux and Windows. Releases so far are source releases, without prebuilt binaries.</p>
+          </div>
+        </header>
+
+        <section class="sec" aria-labelledby="frontends-title">
+          <div class="sec-head">
+            <p class="sec-num">05.1 · Views</p>
+            <h3 id="frontends-title">Five ways to run it.</h3>
+          </div>
+          <ul class="cards five">
+            <li class="card">
+              <span class="tag">Text mode</span>
+              <h4>Terminal laboratory</h4>
+              <p>A text-mode lab on FrankenTUI with a map, inspector, command palette, and views for lineages, a brain arena, experiments, replay, environment and diagnostics.</p>
+            </li>
+            <li class="card">
+              <span class="tag">--features gui</span>
+              <h4>GPUI window</h4>
+              <p>A GPU-accelerated desktop window with the World view, a tabbed Lab and a first-run guide that walks from one creature to a controlled study.</p>
+            </li>
+            <li class="card">
+              <span class="tag">bevy_render</span>
+              <h4>Bevy 3D field</h4>
+              <p>The 3D view this page’s terrain comes from: textured terrain, rendered food, creature inspection, camera presets and a follow tray.</p>
+            </li>
+            <li class="card">
+              <span class="tag">iPhone · iPad</span>
+              <h4>iOS app</h4>
+              <p>The Bevy field, inspector and Observatory on device in landscape, with MLP brains, food-funded reproduction and an in-memory run. Built locally with Xcode.</p>
+            </li>
+            <li class="card">
+              <span class="tag">--mode server</span>
+              <h4>Headless server</h4>
+              <p>No window at all: a long run driven over REST or MCP and recorded to its run database.</p>
+            </li>
+          </ul>
+        </section>
+
+        <section class="sec" aria-labelledby="control-title">
+          <div class="sec-head">
+            <p class="sec-num">05.2 · Control</p>
+            <h3 id="control-title">Drive it from a script or an agent.</h3>
+            <p>The README describes an external LLM agent acting “as an autonomous lab assistant”: it steers experiments, sweeps parameters, logs what it sees and drafts reports. These are the interfaces it uses.</p>
+          </div>
+          <dl class="ledger">
+            <div><dt>MCP</dt><dd>An MCP server over HTTP at <code>127.0.0.1:8090</code>. An agent can read and patch configuration, schedule interventions, pause, step and set the speed, inspect creatures, read the Observatory, run and compare matched-seed experiments, take checkpoints, generate maps and export results.</dd></div>
+            <div><dt>REST</dt><dd>The same control surface at <code>127.0.0.1:8088</code>, with Swagger UI at <code>/docs</code> and the OpenAPI spec at <code>/api-docs/openapi.json</code>.</dd></div>
+            <div><dt>Studies</dt><dd><code>branch-study</code> restores a control and treatments (drought, resource shock, temperature shift, closed world, cooperation) from one checkpoint. <code>--seeds 42,137,999</code> repeats the study on matched seeds and reports 95% bootstrap intervals.</dd></div>
+            <div><dt>Storage</dt><dd>Runs record to FrankenSQLite, an embedded Rust SQLite engine, as a file or in memory. <code>--recover-storage</code> repairs an interrupted run.</dd></div>
+            <div><dt>Commands</dt><dd><code>control_cli</code>, <code>experiment</code>, <code>tournament</code> and <code>sb-analyze</code> cover scripted control, experiment batches, brain tournaments and offline analysis.</dd></div>
+          </dl>
+        </section>
+
+        <section class="sec" aria-labelledby="build-title">
+          <div class="sec-head">
+            <p class="sec-num">05.3 · Build</p>
+            <h3 id="build-title">Build it from source.</h3>
+            <p>Install Rust with <a href="https://rustup.rs/">rustup</a>. The repository pins its toolchain (<code>nightly-2026-08-31</code>) in <code>rust-toolchain.toml</code>, so rustup selects it inside the repository.</p>
+          </div>
+          <div class="split">
+            <div class="cmds">
+              <figure class="cmd">
+                <figcaption>Clone and run<button type="button" class="copy" data-copy="cmd-run">Copy</button></figcaption>
+                <pre><code id="cmd-run">git clone https://github.com/Dicklesworthstone/rust_scriptbots.git
+cd rust_scriptbots
+cargo run -p scriptbots-app</code></pre>
+              </figure>
+              <figure class="cmd">
+                <figcaption>Terminal laboratory<button type="button" class="copy" data-copy="cmd-terminal">Copy</button></figcaption>
+                <pre><code id="cmd-terminal">SCRIPTBOTS_MODE=terminal cargo run -p scriptbots-app</code></pre>
+              </figure>
+              <figure class="cmd">
+                <figcaption>Bevy 3D on macOS<button type="button" class="copy" data-copy="cmd-bevy">Copy</button></figcaption>
+                <pre><code id="cmd-bevy">./run_macos_version_with_bevy.sh</code></pre>
+              </figure>
+            </div>
+            <div class="desktop-card">
+              <p>Each platform has its own guide in the README: drivers, GPU backends and the matching launch script.</p>
+              <nav class="platforms" aria-label="Desktop build guides">
+                <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><b>macOS</b><small>Bevy · Metal</small></a>
+                <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><b>Linux</b><small>Bevy · Vulkan / GL</small></a>
+                <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12"><b>Windows</b><small>Bevy · Vulkan / D3D12</small></a>
+                <a class="btn go" href="https://github.com/Dicklesworthstone/rust_scriptbots/releases">Release notes <span aria-hidden="true">↗</span></a>
+              </nav>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- 06 · Origins -->
+      <section class="chapter" id="origins" aria-labelledby="origins-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">06</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 06 · Origins</p>
+            <h2 id="origins-title">Karpathy’s ScriptBots, <span class="life">rebuilt in Rust.</span></h2>
+            <p class="thesis">Andrej Karpathy wrote ScriptBots in C++ with OpenGL and GLUT and released it under the BSD license, with contributions from Casey Link. This project is an independent Rust implementation written from scratch toward the original’s behavior, with a reference copy of the C++ kept in the repository.</p>
+          </div>
+        </header>
+
+        <section class="sec" aria-labelledby="compare-title">
+          <div class="sec-head">
+            <p class="sec-num">06.1 · What changed</p>
+            <h3 id="compare-title">Kept from the original, and changed on purpose.</h3>
+            <p>Version 1.2 of the original, released on 19 January 2011, added the DWRAON brain, a continuous diet in place of fixed herbivores and carnivores, meat only from the dead, a blood sensor, two clock neurons, hearing and sound, and food sharing. All of those are here.</p>
+          </div>
+          <div class="table-scroll">
+            <table class="compare">
+              <thead><tr><th scope="col">Aspect</th><th scope="col">Original C++</th><th scope="col">ScriptBots in Rust</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Senses and actions</th><td data-label="Original C++">25 inputs, 9 outputs, four eyes</td><td data-label="ScriptBots in Rust">The same layout, checked at compile time</td></tr>
+                <tr><th scope="row">Brains</th><td data-label="Original C++">200-node MLP and DWRAON, plus an unfinished Assembly brain added in 2012</td><td data-label="ScriptBots in Rust">All three in the browser; NeuroFlow and FtBrain optional on desktop</td></tr>
+                <tr><th scope="row">Births</th><td data-label="Original C++">Asexual, two babies at a time</td><td data-label="ScriptBots in Rust">One child; with probability 0.15, a second parent</td></tr>
+                <tr><th scope="row">Combat</th><td data-label="Original C++">Checked every second tick, within π/8 and twice the radius; the spike snaps back to zero</td><td data-label="ScriptBots in Rust">Every tick, reaching radius plus spike length; damage bonuses multiply; the spike partly retracts</td></tr>
+                <tr><th scope="row">Food</th><td data-label="Original C++">One random cell refilled every 15 ticks</td><td data-label="ScriptBots in Rust">Every cell regrows continuously</td></tr>
+                <tr><th scope="row">Population</th><td data-label="Original C++">Topped up to 70</td><td data-label="ScriptBots in Rust">No floor by default; scenarios set their own</td></tr>
+                <tr><th scope="row">Randomness</th><td data-label="Original C++">Global state</td><td data-label="ScriptBots in Rust">Six seeded streams per world, plus per-creature substreams</td></tr>
+                <tr><th scope="row">Platform</th><td data-label="Original C++">Desktop window</td><td data-label="ScriptBots in Rust">Rust 2024 in 13 crates: terminal, GPUI, Bevy, iOS, and WebAssembly with WebGPU here</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="releases-title">
+          <div class="sec-head">
+            <p class="sec-num">06.2 · Releases</p>
+            <h3 id="releases-title">How it got here.</h3>
+          </div>
+          <ol class="timeline">
+            <li><time datetime="2026-11-13">13 Nov 2026</time><div><b>v0.5.0</b><span>Checkpoint branch studies, a map editor in the native Lab, Bevy viewer studies and security fixes. The browser gains remote viewing, a WebGPU renderer, brain activity inspection and checkpoint studies.</span></div></li>
+            <li><time datetime="2026-10-14">14 Oct 2026</time><div><b>v0.4.0</b><span>Maps with typed agent policies, hardened control servers, checkpoint continuation and journal archive v6.</span></div></li>
+            <li><time datetime="2026-10-08">8 Oct 2026</time><div><b>v0.3.0</b><span>Replay of interactive runs, journal archive v4 and storage fixes.</span></div></li>
+            <li><time datetime="2026-10-04">4 Oct 2026</time><div><b>v0.2.0</b><span>The experiment runner, archipelago worlds, replay verification and control-server hardening.</span></div></li>
+            <li><time datetime="2026-07-22">22 Jul 2026</time><div><b>v0.1.1</b><span>The autonomous science lab and experiment engine.</span></div></li>
+          </ol>
+        </section>
+      </section>
+
+      <!-- FAQ -->
+      <section class="chapter" id="faq" aria-labelledby="faq-title">
+        <header class="chapter-head">
+          <span class="numeral" aria-hidden="true">?</span>
+          <div>
+            <p class="kicker"><i class="dot" aria-hidden="true"></i>Questions</p>
+            <h2 id="faq-title">Common <span class="life">questions.</span></h2>
+          </div>
+        </header>
+        <div class="faq">
+          <details>
+            <summary>Which browsers can run it?</summary>
+            <div><p>Any browser with WebGPU. Current Chrome and Edge have it on desktop and on recent Android phones, and Safari 26 has it on macOS, iPhone and iPad. In Firefox, support depends on the version and platform. Without WebGPU the page says so instead of starting the world; there is no WebGL fallback.</p></div>
+          </details>
+          <details>
+            <summary>Does anything I do leave my device?</summary>
+            <div><p>No. The world runs in a worker inside your tab. The site has no API, account or telemetry service, Cloudflare’s analytics injection is off, and the security policy only lets the page fetch its own files from scriptbots.org. Files you save in Lab go to your own disk.</p></div>
+          </details>
+          <details>
+            <summary>Will it keep running offline?</summary>
+            <div><p>Yes, once Meadow has opened. The loaded tab keeps simulating, analyzing, staging actions, running comparisons, and saving and loading files without a connection. Reloading offline depends on your browser’s cache; the site has no service worker.</p></div>
+          </details>
+          <details>
+            <summary>Do the creatures learn during their lives?</summary>
+            <div><p>No. A creature’s brain genome is fixed from birth to death. It changes only between generations, through mutation and, within one brain family, crossover. Any improvement comes from selection: creatures whose brains keep them fed leave more children.</p></div>
+          </details>
+          <details>
+            <summary>Why does the Meadow population grow so fast?</summary>
+            <div><p>In Meadow, time earns reproduction progress along with food, so births outrun deaths: on its declared seeds the population passes 3,000 by about tick 1,200. For a world where every birth has to be earned, open Food-funded Meadow in Lab. It is closed, only grazing and spiked-carcass meals pay for children, and a population there can die out.</p></div>
+          </details>
+          <details>
+            <summary>Is a run repeatable?</summary>
+            <div><p>Yes. The browser runs single-threaded with six seeded streams and a fixed order of effects, so the same seed with the same actions at the same ticks gives the same world. To carry an exact state somewhere else, save a scientific world cut (<code>.sbworld</code>); the desktop app opens it too.</p></div>
+          </details>
+          <details>
+            <summary>How is this different from Karpathy’s original?</summary>
+            <div><p>It keeps the original’s 25 inputs and 9 outputs, two-rotation locomotion, carcass sharing and temperature formula. It changes some rules on purpose: one child per birth with an optional second parent, combat every tick, separate health and energy, food that regrows everywhere, and no population top-up. <a href="#origins">Origins</a> lists the differences.</p></div>
+          </details>
+          <details>
+            <summary>Can an AI agent run experiments?</summary>
+            <div><p>On desktop, yes. The MCP server gives an agent the controls a person has in the Lab, and more: configuration, interventions, stepping, creature inspection, the Observatory, matched-seed experiments, checkpoints and exports. The REST API offers the same through an OpenAPI spec. The website has no API.</p></div>
+          </details>
+          <details>
+            <summary>Can I download the desktop app?</summary>
+            <div><p>Not as a binary yet. Releases v0.1.1 through v0.5.0 are source releases, so build it with Cargo using the <a href="#build-title">commands above</a> on macOS, Linux or Windows.</p></div>
+          </details>
+          <details>
+            <summary>What is the license?</summary>
+            <div><p>The source is on GitHub under the MIT license with a rider: it grants no rights to OpenAI, Anthropic, their affiliates or parties acting for them, and any distribution must carry the rider unmodified. Three.js, FrankenThreeD and the fonts carry their own licenses, listed on the <a href="./licenses/">licenses page</a>.</p></div>
+          </details>
         </div>
       </section>
     </div>
@@ -142,9 +710,10 @@
   <footer class="site-footer">
     <div class="foot">
       <a class="brand" href="./"><img class="mark" src="/icon.svg" alt="" width="32" height="32">ScriptBots</a>
-      <p>Open-source artificial life. A Rust port of Andrej Karpathy’s ScriptBots.</p>
+      <p>Open-source artificial life. A Rust rebuild of Andrej Karpathy’s ScriptBots.</p>
       <nav aria-label="Footer">
         <a href="https://github.com/Dicklesworthstone/rust_scriptbots">Source on GitHub <span aria-hidden="true">↗</span></a>
+        <a href="./play/">Standalone workbench</a>
         <a href="./licenses/">Licenses and credits</a>
       </nav>
     </div>

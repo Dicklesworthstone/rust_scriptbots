@@ -281,7 +281,12 @@ try {
   await page.getByLabel("Simulation speed").selectOption("2");
   await page.getByRole("button", { name: "Run", exact: true }).click();
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) >= BigInt(start) + 18n, String(tickBefore));
-  const offlineEnd = await observe();
+  // A followed creature can pause for a few ticks, so the running world gets a few seconds to move it.
+  let offlineEnd = await observe();
+  for (let poll = 0; poll < 40 && distance(offlineStart.position, offlineEnd.position) <= .035; poll++) {
+    await page.waitForTimeout(250);
+    offlineEnd = await observe();
+  }
   assert(offlineEnd.following && offlineEnd.selection === selected.selection, "Follow did not persist offline");
   assert(distance(offlineStart.position, offlineEnd.position) > .035, "The follow camera did not move with its creature");
   assert(offlineEnd.presentedRenders > offlineStart.presentedRenders, "Offline GPU presentation did not progress");
@@ -502,7 +507,8 @@ try {
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
   await page.getByRole("button", { name: "Full window", exact: true }).click();
-  await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  // The capture waits for the opening transition, so it shows the settled full window.
+  await waitRead(() => document.getElementById("field").dataset.expanded === "true" && !document.documentElement.dataset.fieldTransition);
   const phoneFull = await page.locator("#field").boundingBox();
   assert.deepEqual([phoneFull.x, phoneFull.y, phoneFull.width, phoneFull.height], [0, 0, 320, 844], "The phone full window must cover the browser");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "The phone full window horizontally overflows");

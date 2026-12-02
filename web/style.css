@@ -343,7 +343,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .wrap { width: min(1380px, calc(100% - 36px)); margin-inline: auto; }
 .mast { padding-block: 18px; border-bottom: 1px solid var(--line); }
 .wordmark { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: -.03em; }
-.wordmark::before { content: ""; width: 20px; aspect-ratio: 1; border-radius: 50%; background: radial-gradient(circle at 34% 30%, #fff 0%, var(--green) 32%, #19623a 78%); box-shadow: 0 0 16px -2px rgb(74 222 128 / .7); }
+.wordmark img { display: block; width: 24px; height: 24px; border-radius: 6px; }
 .legal { padding-block: 48px; }
 .legal h1 { margin-bottom: 18px; font-size: clamp(2.2rem, 6vw, 4rem); font-weight: 800; letter-spacing: -.045em; }
 .legal p, .legal ul { max-width: 73ch; line-height: 1.65; color: #c5d3c9; }
@@ -442,8 +442,15 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   .touch-help { display: block; }
 }
 
+/* The full window grows out of the frame and shrinks back into it. Only one snapshot shows at a time (the
+   frame's HUD and the full window's HUD differ), and closing hands over to the live page at the very end. */
 ::view-transition-group(scriptbots-field) { animation-duration: .42s; animation-timing-function: cubic-bezier(.19, 1, .22, 1); overflow: clip; }
-::view-transition-old(scriptbots-field), ::view-transition-new(scriptbots-field) { height: 100%; object-fit: cover; }
+::view-transition-old(scriptbots-field), ::view-transition-new(scriptbots-field) { height: 100%; object-fit: cover; animation: none; }
+:root[data-field-transition="open"]::view-transition-old(scriptbots-field) { opacity: 0; }
+:root[data-field-transition="close"]::view-transition-old(scriptbots-field) { animation: field-snapshot-out .42s both; }
+:root[data-field-transition="close"]::view-transition-new(scriptbots-field) { animation: field-snapshot-in .42s both; }
+@keyframes field-snapshot-out { 0%, 72% { opacity: 1; } to { opacity: 0; } }
+@keyframes field-snapshot-in { 0%, 72% { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .field:has(#status[data-tone="live"]) .field-badge i { animation: none; }
   button, select { transition: none; }

@@ -472,7 +472,7 @@ function bindFullWindow() {
   let expanded = false;
   let hiddenSiblings = [];
   let returnFocus = null;
-  let afterClose = null;
+  let transition = null;
 
   function apply(value) {
     field.dataset.expanded = String(value);
@@ -493,13 +493,23 @@ function bindFullWindow() {
       hiddenSiblings = [];
     }
   }
+  // The root carries the direction while the transition runs, so CSS shows one snapshot at a time: the two
+  // HUD layouts never cross-fade into a double image.
   function render(value, after) {
     const update = () => {
       apply(value);
       after?.();
     };
-    if (document.startViewTransition && !reducedMotion.matches && !document.hidden) document.startViewTransition(update);
-    else update();
+    if (!document.startViewTransition || reducedMotion.matches || document.hidden) return update();
+    const root = document.documentElement;
+    root.dataset.fieldTransition = value ? "open" : "close";
+    const current = transition = document.startViewTransition(update);
+    const done = () => {
+      if (transition !== current) return;
+      transition = null;
+      delete root.dataset.fieldTransition;
+    };
+    current.finished.then(done, done);
   }
   function open(trigger) {
     if (expanded) return;
@@ -514,16 +524,11 @@ function bindFullWindow() {
     if (!expanded) return;
     expanded = false;
     const focus = returnFocus?.isConnected ? returnFocus : button;
-    const next = afterClose;
-    returnFocus = afterClose = null;
-    render(false, () => {
-      focus.focus({ preventScroll: true });
-      next?.();
-    });
+    returnFocus = null;
+    render(false, () => focus.focus({ preventScroll: true }));
   }
-  function close(then = null) {
+  function close() {
     if (!expanded) return;
-    afterClose = then;
     if (history.state?.scriptbotsFullWindow) history.back();
     else settle();
   }
@@ -556,15 +561,6 @@ function bindFullWindow() {
     event.preventDefault();
     close();
   }, true);
-  for (const link of field.querySelectorAll(".site-back")) {
-    link.addEventListener("click", (event) => {
-      const url = new URL(link.href);
-      const target = url.pathname === location.pathname && url.hash && document.getElementById(url.hash.slice(1));
-      if (!expanded || !target) return;
-      event.preventDefault();
-      close(() => target.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth" }));
-    });
-  }
 }
 
 async function boot() {
