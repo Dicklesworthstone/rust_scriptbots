@@ -148,6 +148,8 @@ try {
     releaseAlternate();
   }
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
+  assert.equal(await page.locator("#field").getAttribute("data-solid-bodies"), "true",
+    "The landing page must use solid creature bodies");
   await save("scriptbots-site-desktop.png");
   await page.locator("#plate-image").evaluate((image) => image.decode());
   await page.getByRole("button", { name: "Creatures", exact: true }).click();

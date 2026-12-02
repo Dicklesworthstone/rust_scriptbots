@@ -28,7 +28,7 @@ function elapsed() {
 function publish(now) {
   if (!dirty || awaitingAck || now - lastFrame < FRAME_INTERVAL) return;
   const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
-  const { snapshot, identity, playback, environment } = frame;
+  const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits } = frame;
   dirty = false;
   if (revision === identity.publicationRevision) return;
   const terrain = terrainPublished ? null : {
@@ -37,7 +37,8 @@ function publish(now) {
     elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
     desktopKey: sim.terrainSceneKey(),
   };
-  postMessage({ type: "frame", snapshot, identity, playback, terrain, world }, terrain ? [terrain.elevations.buffer] : []);
+  postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits },
+    terrain ? [terrain.elevations.buffer] : []);
   terrainPublished = true;
   revision = identity.publicationRevision;
   awaitingAck = true;
@@ -81,7 +82,7 @@ function scenarioOwner(id) {
   return init_sim({
     seed: scenario.seed,
     population: 64,
-    config: { ...default_config(), ...scenario.config },
+    config: { ...default_config(), ...scenario.config, locomotion_model: "solid" },
     mixed_brains: true,
     preserve_population_config: true,
   });

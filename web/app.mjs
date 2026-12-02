@@ -33,6 +33,7 @@ let creatures;
 let cameraControls;
 let worldGroup;
 let desktopKey;
+let creatureRadius;
 let latest;
 let pending;
 let nextRequest = 0;
@@ -247,6 +248,8 @@ async function accept(frame, now) {
   }
   if (frame.terrain) await mountWorld(frame);
   latest = frame;
+  const solidBodies = String(Array.isArray(frame.spikeTipLimits));
+  if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
   if (selection !== null) {
     const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
     if (selected) showCreature(selected);
@@ -267,7 +270,10 @@ async function accept(frame, now) {
 }
 
 function applyCreatures(now, interpolate) {
-  creatures.setAgents(latest.snapshot.agents, now, interpolate);
+  const tipLimits = latest.spikeTipLimits;
+  // Solid ticks can include a bounce. The straight chord between two safe
+  // endpoints may go through another body.
+  creatures.setAgents(latest.snapshot.agents, now, interpolate && !tipLimits, tipLimits);
   layout = dirty = true;
 }
 
@@ -353,7 +359,8 @@ function drawMinimap() {
 }
 
 async function mountWorld(frame) {
-  if (desktopKey && desktopKey === frame.terrain.desktopKey) {
+  const bodyRadius = frame.bodyRadius ?? 10;
+  if (desktopKey && desktopKey === frame.terrain.desktopKey && creatureRadius === bodyRadius) {
     creatures.reset();
     cameraControls.preset("perspective");
     clearPreset();
@@ -363,7 +370,8 @@ async function mountWorld(frame) {
   const group = new THREE.Group();
   terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
     ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(group, terrain, visualAssets.creatures, undefined, sun);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures, bodyRadius, sun);
+  creatureRadius = bodyRadius;
   desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
   field.dataset.terrainSource = terrain.kind ?? "live-grid";
   drawMinimap();

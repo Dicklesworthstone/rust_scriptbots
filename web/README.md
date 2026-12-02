@@ -29,7 +29,10 @@ open Observatory and Lab, and F toggles follow for a selected creature.
 
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
 `scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
-founders with the scenario's first seed. The worker has at most one unpublished
+founders with the scenario's first seed. New browser worlds use swept solid
+body contact, as do default native desktop runs. Saved worlds retain the
+locomotion model they were created with so they can be replayed exactly.
+The worker has at most one unpublished
 frame packet awaiting the viewport's acknowledgement. For the two packaged
 scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
 landscape, grass, water, creature meshes and terrain photo layers. The

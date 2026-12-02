@@ -128,14 +128,14 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     return resized;
   }
 
-  function setAgents(agents, now, animate) {
+  function setAgents(agents, now, animate, tipLimits) {
     interpolation = animate && laidOut ? THREE.MathUtils.clamp(now - receivedAt, 25, 90) : 0;
     receivedAt = now;
-    entries = agents.map((agent) => {
+    entries = agents.map((agent, index) => {
       const [x, z] = terrain.point(agent.position);
       const previous = lastPoses.get(agent.uid);
       return {
-        agent, x, z, heading: agent.heading,
+        agent, x, z, heading: agent.heading, tipLimit: tipLimits?.[index],
         startX: previous?.x ?? x, startZ: previous?.z ?? z, startHeading: previous?.heading ?? agent.heading,
       };
     });
@@ -236,7 +236,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       const x = wrap(startX + closestDelta(startX, entry.x, terrain.sizeX) * t, terrain.sizeX);
       const z = wrap(startZ + closestDelta(startZ, entry.z, terrain.sizeZ) * t, terrain.sizeZ);
       const heading = startHeading + closestDelta(startHeading, entry.heading, TURN) * t;
-      poses.set(agent.uid, { x, y: terrain.surface(x, z) + radius * .93, z, heading, agent });
+      poses.set(agent.uid, { x, y: terrain.surface(x, z) + radius * .93, z, heading, agent, tipLimit: entry.tipLimit });
     }
     const selected = poses.get(selectedUid);
     if (selected && follow) camera = follow(selected);
@@ -272,7 +272,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     }
     for (let index = 0; index < drawn.length; index++) {
       const pose = drawn[index];
-      const { x, y, z, heading, agent } = pose;
+      const { x, y, z, heading, agent, tipLimit } = pose;
       normal.set(
         terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
         terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
@@ -292,7 +292,12 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         const size = nose.detailDiameter;
         place(nose, nose.mesh.count++, 1.15, .24, 0, size, size, size);
       }
-      const length = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
+      const requestedLength = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
+      // Use the same clearance as Bevy, including room for the cone's
+      // vertical offset when the chassis tilts on a slope.
+      const length = Number.isFinite(tipLimit)
+        ? Math.min(requestedLength, Math.max(.06 / radiusInWorld, tipLimit / radiusInWorld - 1.19))
+        : requestedLength;
       place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
       if (showDetail(ear, pose)) {
         for (const side of [-1, 1]) {
