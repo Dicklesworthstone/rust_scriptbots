@@ -1,7 +1,9 @@
-//! Project selection marks onto the same triangles that support the wheels.
+//! Project creature markings and soft contact shadows onto the wheel support surface.
 
 use super::*;
 use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy_mesh::VertexAttributeValues;
 
 #[derive(Component)]
@@ -89,6 +91,220 @@ pub(super) fn conform_selection_ring(
 // Small relative to the creature and the terrain grid, with enough clearance
 // for rasterized depth at grazing angles. The underlying plane is exact.
 pub(super) const GROUND_LIFT: f32 = 0.22;
+
+const SHADOW_LIFT: f32 = 0.08;
+const SHADOW_HALF_LENGTH: f32 = 1.46;
+const SHADOW_HALF_WIDTH: f32 = 1.72;
+const SHADOW_FAR: f32 = 1250.0;
+const SHADOW_CAPACITY: usize = 192;
+
+#[derive(Resource)]
+pub(super) struct ContactShadows(Handle<Mesh>);
+
+#[derive(Default)]
+struct ShadowGeometry {
+    positions: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+}
+
+impl ShadowGeometry {
+    fn into_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+    }
+}
+
+fn contact_opacity(point: Vec2) -> f32 {
+    let body = (1.0 - point.length_squared()).max(0.0).powi(2) * 0.43;
+    let wheel = Vec2::new(point.x / 0.43, (point.y.abs() - 0.57) / 0.30);
+    let tire = (1.0 - wheel.length_squared()).max(0.0).powi(2) * 0.36;
+    1.0 - (1.0 - body) * (1.0 - tire)
+}
+
+pub(super) fn setup_contact_shadows(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    const SIZE: u32 = 64;
+    let mut rgba = Vec::with_capacity((4 * SIZE * SIZE) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let point = Vec2::new(x as f32, y as f32) * (2.0 / (SIZE - 1) as f32) - Vec2::ONE;
+            rgba.extend([255, 255, 255, (255.0 * contact_opacity(point)).round() as u8]);
+        }
+    }
+    let mut stamp = Image::new(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    stamp.sampler = bevy::image::ImageSampler::linear();
+    let material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.014, 0.015, 0.018),
+        base_color_texture: Some(images.add(stamp)),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        cull_mode: None,
+        ..default()
+    });
+    let mesh = meshes.add(ShadowGeometry::default().into_mesh());
+    commands.spawn((
+        Name::new("Creature contact shadows"),
+        Mesh3d(mesh.clone()),
+        MeshMaterial3d(material),
+        NoFrustumCulling,
+        bevy::light::NotShadowCaster,
+    ));
+    commands.insert_resource(ContactShadows(mesh));
+}
+
+struct ShadowStamp {
+    center: Vec2,
+    forward: Vec2,
+    radius: f32,
+    opacity: f32,
+}
+
+impl ShadowStamp {
+    fn append(
+        &self,
+        geometry: &mut ShadowGeometry,
+        surface: ContactSurface<'_>,
+        origin: Vec2,
+        heights: &mut HashMap<UVec2, f32>,
+    ) {
+        let extent = Vec2::splat(SHADOW_HALF_WIDTH * self.radius);
+        let min = self.center - extent;
+        let max = self.center + extent;
+        let lateral = self.forward.perp();
+        let mut emit = |triangle: [Vec3; 3]| {
+            for vertex in triangle {
+                let point = Vec2::new(vertex.x, vertex.z);
+                let delta = point - self.center;
+                let uv = Vec2::new(
+                    delta.dot(self.forward) / (SHADOW_HALF_LENGTH * self.radius),
+                    delta.dot(lateral) / (SHADOW_HALF_WIDTH * self.radius),
+                ) * 0.5 + Vec2::splat(0.5);
+                let render = point - origin;
+                geometry.positions.push([render.x, vertex.y + SHADOW_LIFT, -render.y]);
+                geometry.uv.push(uv.to_array());
+                geometry.colors.push([1.0, 1.0, 1.0, self.opacity]);
+            }
+        };
+        let terrain = surface.field;
+        let step = terrain.cell_size.max(1) as f32 / TERRAIN_SUBDIVISIONS as f32;
+        let field_last = terrain.dims * TERRAIN_SUBDIVISIONS;
+        let lower = (min / step).floor().as_uvec2().min(field_last);
+        let upper = (max / step).ceil().as_uvec2().min(field_last);
+        let mut vertex = |x, z| {
+            let height = *heights.entry(UVec2::new(x, z)).or_insert_with(|| {
+                terrain_render_vertex_height(terrain, x, z, TERRAIN_HEIGHT_SCALE)
+            });
+            Vec3::new(x as f32 * step, height, z as f32 * step)
+        };
+        for z in lower.y..upper.y {
+            for x in lower.x..upper.x {
+                let a = vertex(x, z);
+                let b = vertex(x + 1, z);
+                let c = vertex(x, z + 1);
+                let d = vertex(x + 1, z + 1);
+                emit([a, b, c]);
+                emit([b, d, c]);
+            }
+        }
+        if let Some(exterior) = surface.exterior {
+            exterior.for_each_exterior_triangle(min, max, emit);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ShadowFrame {
+    surface: Option<TerrainSupportSurface>,
+    view: Option<(Vec3, usize, Option<AssetId<Mesh>>)>,
+    nearby: Vec<(f32, Entity)>,
+    heights: HashMap<UVec2, f32>,
+}
+
+pub(super) fn update_contact_shadows(
+    batch: Res<ContactShadows>,
+    state: Res<SnapshotState>,
+    cover: Option<Res<terrain_cover::Cover>>,
+    camera: Single<&Transform, With<PrimaryCamera>>,
+    roots: Query<(Entity, Ref<Transform>, Ref<AgentGroundFootprint>), With<AgentDisplayPose>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut frame: Local<ShadowFrame>,
+) {
+    let Some(snapshot) = &state.latest else {
+        if frame.view.take().is_some() && let Some(mesh) = meshes.get_mut(&batch.0) {
+            *mesh = ShadowGeometry::default().into_mesh();
+        }
+        frame.surface = None;
+        return;
+    };
+    let surface_changed = TerrainSupportSurface::refresh(&mut frame.surface, snapshot);
+    let exterior = cover.as_deref();
+    let camera_position = camera.translation;
+    let view = (
+        camera_position,
+        roots.iter().len(),
+        exterior.and_then(terrain_cover::Cover::landscape_mesh_id),
+    );
+    if !surface_changed
+        && frame.view == Some(view)
+        && !roots
+            .iter()
+            .any(|(_, pose, footprint)| pose.is_changed() || footprint.is_changed())
+    {
+        return;
+    }
+    frame.view = Some(view);
+    let ShadowFrame { nearby, heights, .. } = &mut *frame;
+    nearby.clear();
+    heights.clear();
+    nearby.extend(roots.iter().filter_map(|(entity, pose, _)| {
+        let distance_squared = camera_position.distance_squared(pose.translation);
+        (distance_squared < SHADOW_FAR * SHADOW_FAR).then_some((distance_squared, entity))
+    }));
+    if nearby.len() > SHADOW_CAPACITY {
+        nearby.select_nth_unstable_by(SHADOW_CAPACITY, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+        nearby.truncate(SHADOW_CAPACITY);
+    }
+    let mut geometry = ShadowGeometry::default();
+    let origin = snapshot.world_size * 0.5;
+    for &(distance_squared, entity) in nearby.iter() {
+        let Ok((_, pose, footprint)) = roots.get(entity) else {
+            continue;
+        };
+        let center = Vec2::new(pose.translation.x, -pose.translation.z) + origin;
+        let forward = pose.rotation * Vec3::X;
+        let stamp = ShadowStamp {
+            center,
+            forward: Vec2::new(forward.x, -forward.z).normalize_or(Vec2::X),
+            radius: footprint.radius,
+            opacity: ((1.0 - distance_squared.sqrt() / SHADOW_FAR) * 3.0).clamp(0.0, 1.0),
+        };
+        let surface =
+            ContactSurface::near_creature(&snapshot.terrain_height, exterior, center, *footprint);
+        stamp.append(&mut geometry, surface, origin, heights);
+    }
+    if let Some(mesh) = meshes.get_mut(&batch.0) {
+        *mesh = geometry.into_mesh();
+    }
+}
 
 /// Split each marker triangle at the terrain grid lines and cell diagonal.
 /// Every emitted face lies on exactly one plane of the field.
@@ -248,5 +464,60 @@ fn clip_into(input: &[Vec2], normal: Vec2, constant: f32, output: &mut Vec<Vec2>
         }
         previous = point;
         previous_distance = distance;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_shadow_stays_on_saddle_and_field_edge() {
+        let terrain = TerrainHeightSnapshot {
+            dims: UVec2::splat(3),
+            cell_size: 20,
+            elevation: vec![0.1, 0.7, 0.2, 0.8, 0.2, 0.6, 0.0, 0.5, 0.2].into(),
+            moisture: vec![0.5; 9],
+            accent: vec![0.0; 9],
+            water_depth: vec![0.0; 9],
+            has_hydrology: false,
+            fertility: vec![0.0; 9],
+            temperature: vec![0.0; 9],
+            kinds: vec![TerrainKind::Grass; 9].into(),
+            daylight: 1.0,
+            smooth_grid: None,
+        };
+        let origin = Vec2::splat(30.0);
+        for center in [Vec2::splat(19.0), Vec2::new(59.0, 2.0)] {
+            let stamp = ShadowStamp {
+                center,
+                forward: Vec2::new(0.6, -0.8),
+                radius: 8.0,
+                opacity: 0.7,
+            };
+            let mut geometry = ShadowGeometry::default();
+            stamp.append(
+                &mut geometry,
+                ContactSurface { field: &terrain, exterior: None },
+                origin,
+                &mut HashMap::new(),
+            );
+            assert!(!geometry.positions.is_empty());
+            assert_eq!(geometry.positions.len(), geometry.uv.len());
+            for triangle in geometry.positions.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(Vec3::from_array);
+                for sample in [a, b, c, (a + b + c) / 3.0] {
+                    let point = Vec2::new(sample.x, -sample.z) + origin;
+                    let expected = sample_height_world(&terrain, point, TERRAIN_HEIGHT_SCALE);
+                    assert!((sample.y - expected - SHADOW_LIFT).abs() < 0.001);
+                }
+            }
+        }
+        assert!(contact_opacity(Vec2::ZERO) > 0.4);
+        assert!(contact_opacity(Vec2::new(0.0, 0.57)) > 0.4);
+        for x in [-1.0, 1.0] {
+            assert_eq!(contact_opacity(Vec2::new(x, 0.0)), 0.0);
+            assert_eq!(contact_opacity(Vec2::new(0.0, x)), 0.0);
+        }
     }
 }

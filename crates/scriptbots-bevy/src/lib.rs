@@ -1058,7 +1058,22 @@ pub fn run_renderer_with_presets(
     .add_plugins(AppearancePlugin)
     .add_plugins(particle_render::ParticleRenderPlugin)
     .add_plugins(AutoExposurePlugin)
-    .add_systems(Startup, (initialize_ssao_support, setup_scene).chain())
+    .add_systems(
+        Startup,
+        (
+            initialize_ssao_support,
+            setup_scene,
+            selection_marker::setup_contact_shadows,
+        )
+            .chain(),
+    )
+    .add_systems(
+        Update,
+        selection_marker::update_contact_shadows
+            .after(conform_agent_wheels)
+            .after(control_camera)
+            .run_if(field_drawing_enabled),
+    )
     .add_systems(
         Update,
         (
