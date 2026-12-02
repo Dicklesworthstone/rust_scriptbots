@@ -38,7 +38,7 @@ use scriptbots_brain::{AssemblyBrain, DwraonBrain, MlpBrain};
 use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::sense_fixed::SenseProvider;
 use scriptbots_core::{
-    LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
+    AgentUid, LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
     PersistenceAdmissionSession, RenderQuality, RenderTonemapMode, ReplayEventKind,
     ReplayInteractionKind, RuleBasedMapGenerator, ScriptBotsConfig, TickSummary, WorldDigestV1,
     WorldPersistence, WorldState, default_tileset_spec, map_legacy_render_env,
@@ -4080,17 +4080,50 @@ struct OpenPresetArgs {
     control: bool,
 }
 
-const EVOLVED_PRESETS: [(&str, &str, &[u8]); 2] = [
-    (
-        "evolved-meadow-42",
-        "Evolved Meadow · Seed 42",
-        include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
-    ),
-    (
-        "evolved-meadow-137",
-        "Evolved Meadow · Seed 137",
-        include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
-    ),
+struct ScientificPreset {
+    id: &'static str,
+    name: &'static str,
+    bytes: &'static [u8],
+    follow_uid: Option<AgentUid>,
+}
+
+const EVOLVED_PRESETS: &[ScientificPreset] = &[
+    ScientificPreset {
+        id: "evolved-meadow-42",
+        name: "Evolved Meadow · Seed 42",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "evolved-meadow-137",
+        name: "Evolved Meadow · Seed 137",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "deep-meadow-137",
+        name: "Deep Meadow · Generation 20,000",
+        bytes: include_bytes!("../../../web/presets/deep-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-million",
+        name: "Closed Basin · 1,000,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-basin-million.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-hunt",
+        name: "Closed Basin · Two-sided hunt",
+        bytes: include_bytes!("../../../web/presets/closed-basin-hunt.sbworld"),
+        follow_uid: Some(AgentUid(24631)),
+    },
+    ScientificPreset {
+        id: "closed-meadow-350k",
+        name: "Closed Meadow · 350,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-meadow-350k.sbworld"),
+        follow_uid: None,
+    },
 ];
 
 fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
@@ -4124,17 +4157,30 @@ fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
 fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
     let built_in = EVOLVED_PRESETS
         .iter()
-        .find(|(id, _, _)| args.source == Path::new(id));
+        .find(|preset| args.source == Path::new(preset.id));
     let owned;
-    let bytes = if let Some((_, _, bytes)) = built_in {
-        *bytes
+    let bytes = if let Some(preset) = built_in {
+        preset.bytes
     } else {
         owned = read_scientific_preset(&args.source)?;
         &owned
     };
-    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes)?;
+    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes).with_context(|| {
+        if let Some(preset) = built_in {
+            format!("Decode the {} preset", preset.name)
+        } else {
+            format!("Decode world checkpoint {}", args.source.display())
+        }
+    })?;
     configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
     let mut world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
+    let follow_uid = built_in.and_then(|preset| preset.follow_uid);
+    if let Some(uid) = follow_uid {
+        ensure!(
+            world.find_agent_by_uid(uid).is_some(),
+            "Preset follow target {uid} is missing from the saved world"
+        );
+    }
     let mut persistence = world.bind_persistence(Box::new(NullPersistence))?;
     let start = world.tick().0;
     let source_digest = world.world_digest_v1()?.overall;
@@ -4176,7 +4222,7 @@ fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
     #[cfg(feature = "bevy_render")]
     {
         info!(tick = start, digest = %source_digest, "Opening preset at verified scientific boundary");
-        return open_preset_window(world, persistence, args.control);
+        return open_preset_window(world, persistence, args.control, follow_uid);
     }
     #[cfg(not(feature = "bevy_render"))]
     {
@@ -4188,10 +4234,28 @@ fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
 
 #[cfg(feature = "bevy_render")]
 fn open_preset_window(
-    world: WorldState,
+    mut world: WorldState,
     persistence: PersistenceAdmissionSession,
     control: bool,
+    follow_uid: Option<AgentUid>,
 ) -> Result<()> {
+    use scriptbots_core::{SelectionMode, SelectionState, SelectionUpdate};
+    use slotmap::Key as _;
+
+    if let Some(uid) = follow_uid {
+        let agent = world
+            .find_agent_by_uid(uid)
+            .with_context(|| format!("Preset follow target {uid} is missing"))?;
+        let result = world.apply_selection_update(SelectionUpdate {
+            mode: SelectionMode::Replace,
+            agent_ids: vec![agent.data().as_ffi()],
+            state: SelectionState::Selected,
+        });
+        ensure!(
+            result.remaining_selected == 1,
+            "Could not select preset follow target {uid}"
+        );
+    }
     let mut config = if control {
         ControlServerConfig::try_from_env()?
     } else {
@@ -4228,7 +4292,7 @@ fn open_preset_window(
     let result = reservation.launch(host.port(), false);
     let result = match result {
         Ok((runtime, commands)) => {
-            let view = run_bevy_window(host.port(), &runtime, commands);
+            let view = run_bevy_window(host.port(), &runtime, commands, follow_uid.is_some());
             view.and(runtime.shutdown())
         }
         Err(error) => Err(error),
@@ -5902,7 +5966,7 @@ impl Renderer for BevyRenderer {
     }
 
     fn run(&self, ctx: RendererContext<'_>) -> Result<()> {
-        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit)
+        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit, false)
     }
 }
 
@@ -5911,6 +5975,7 @@ fn run_bevy_window(
     host: scriptbots_runtime::channel::ChannelHostPort,
     control: &scriptbots_app::ControlRuntime,
     commands: scriptbots_app::CommandSubmit,
+    follow_selection: bool,
 ) -> Result<()> {
     prepare_linux_gui_backend();
     let control_health: scriptbots_bevy::ControlHealthFn = Arc::new(control.health_probe());
@@ -5930,7 +5995,8 @@ fn run_bevy_window(
     };
     let presets = EVOLVED_PRESETS
         .iter()
-        .map(|&(id, name, _)| {
+        .map(|preset| {
+            let ScientificPreset { id, name, .. } = *preset;
             let open = Arc::new(move || {
                 let mut child = Command::new(std::env::current_exe()?)
                     .args(["open-preset", id])
@@ -5947,7 +6013,12 @@ fn run_bevy_window(
             scriptbots_bevy::NativePreset { name, open }
         })
         .collect();
-    let result = scriptbots_bevy::run_renderer_with_presets(bevy_ctx, Some(native_view), presets);
+    let result = scriptbots_bevy::run_renderer_with_presets(
+        bevy_ctx,
+        Some(native_view),
+        presets,
+        follow_selection,
+    );
     result.and(lab_control.attach_native_view(None).map_err(Into::into))
 }
 

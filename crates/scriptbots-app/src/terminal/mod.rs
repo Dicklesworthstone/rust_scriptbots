@@ -38,8 +38,9 @@ use ratatui::{
 use scriptbots_core::{AgentId, ControlDisposition, TerrainLayer, WorldState};
 use scriptbots_core::{
     BrainActivations, BrainInspectionClientId, BrainInspectionRevision, ControlCommand,
-    ControlSettings, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode, SelectionState,
-    SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind, TickSummary,
+    ControlSettings, DietClass, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode,
+    SelectionState, SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind,
+    TickSummary,
     attribution::{AttributionMethod, EffectiveOutput, OutputExplanation, explain_outputs},
     narrative::{
         EventKind as NarrativeEventKind, EventRecord as NarrativeEventRecord, FocusResolution,
@@ -9501,12 +9502,10 @@ impl<'a> TerminalApp<'a> {
                 self.palette.header_style(),
             ));
 
-        let diet_desc = if tooltip.diet < 0.33 {
-            "Plant"
-        } else if tooltip.diet > 0.66 {
-            "Meat"
-        } else {
-            "Omni"
+        let diet_desc = match DietClass::from_tendency(tooltip.diet) {
+            DietClass::Herbivore => "Plant",
+            DietClass::Omnivore => "Omni",
+            DietClass::Carnivore => "Meat",
         };
         let brain_label = tooltip
             .brain_key
@@ -10833,25 +10832,6 @@ impl DietSplit {
             DietClass::Herbivore => self.herbivores += 1,
             DietClass::Omnivore => self.omnivores += 1,
             DietClass::Carnivore => self.carnivores += 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum DietClass {
-    Herbivore,
-    Omnivore,
-    Carnivore,
-}
-
-impl DietClass {
-    fn from_tendency(tendency: f32) -> Self {
-        if tendency <= 0.33 {
-            DietClass::Herbivore
-        } else if tendency >= 0.66 {
-            DietClass::Carnivore
-        } else {
-            DietClass::Omnivore
         }
     }
 }

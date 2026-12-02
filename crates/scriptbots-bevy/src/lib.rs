@@ -881,7 +881,7 @@ pub fn run_renderer_with_view_control(
     ctx: BevyRendererContext,
     view_control: Option<native_view::NativeViewControl>,
 ) -> Result<()> {
-    run_renderer_with_presets(ctx, view_control, Vec::new())
+    run_renderer_with_presets(ctx, view_control, Vec::new(), false)
 }
 
 /// A prepared world that the application can open in a separate live window.
@@ -891,13 +891,18 @@ pub struct NativePreset {
 }
 
 #[derive(Resource)]
-struct NativePresetMenu(Vec<NativePreset>);
+struct NativePresetMenu {
+    choices: Vec<NativePreset>,
+    initial_follow_radius: Option<f32>,
+}
 
 /// Present the application-owned preset choices alongside the ordinary field controls.
+/// When requested, frame the creature selected in the initial owner snapshot.
 pub fn run_renderer_with_presets(
     ctx: BevyRendererContext,
     view_control: Option<native_view::NativeViewControl>,
     presets: Vec<NativePreset>,
+    follow_selection: bool,
 ) -> Result<()> {
     info!("Launching Bevy renderer from host snapshots");
 
@@ -1020,7 +1025,10 @@ pub fn run_renderer_with_presets(
     .init_resource::<HudDisplaySettings>()
     .init_resource::<HudFollowMenu>()
     .init_resource::<FastForwardMode>()
-    .insert_resource(NativePresetMenu(presets))
+    .insert_resource(NativePresetMenu {
+        choices: presets,
+        initial_follow_radius: follow_selection.then_some(initial.config.bot_radius),
+    })
     .insert_non_send_resource(BevyLifecycleFailureInbox {
         receiver: failure_rx,
         first_failure: Arc::clone(&first_worker_failure),
@@ -5956,7 +5964,7 @@ fn handle_native_presets(
                 };
             }
             NativePresetButton::Open(index) => {
-                let Some(preset) = presets.0.get(index) else {
+                let Some(preset) = presets.choices.get(index) else {
                     continue;
                 };
                 match (preset.open)() {
@@ -7701,7 +7709,16 @@ fn setup_scene(
         height_scale: TERRAIN_HEIGHT_SCALE,
         ..default()
     });
-    commands.insert_resource(CameraRig::startup());
+    let mut rig = CameraRig::startup();
+    if let Some(radius) = preset_menu
+        .as_ref()
+        .and_then(|menu| menu.initial_follow_radius)
+    {
+        rig.pending_fit = None;
+        rig.follow_clicked_creature(radius);
+        rig.distance_smoothed = rig.distance;
+    }
+    commands.insert_resource(rig);
 
     commands.insert_resource(environment);
 
@@ -9470,7 +9487,7 @@ fn setup_scene(
     commands.entity(controls_root).add_child(controls_content);
     let has_presets = preset_menu
         .as_ref()
-        .is_some_and(|presets| !presets.0.is_empty());
+        .is_some_and(|presets| !presets.choices.is_empty());
     commands.entity(controls_content).with_children(|parent| {
         let playback_buttons = [
             (PlaybackAction::Play, "Run"),
@@ -9780,13 +9797,16 @@ fn setup_scene(
                 });
             });
 
-        if let Some(presets) = preset_menu.as_ref().filter(|presets| !presets.0.is_empty()) {
+        if let Some(presets) = preset_menu
+            .as_ref()
+            .filter(|presets| !presets.choices.is_empty())
+        {
             let mut preset_row = button_row_node.clone();
             preset_row.display = Display::None;
             parent
                 .spawn((preset_row, NativePresetPanel))
                 .with_children(|row| {
-                    for (index, preset) in presets.0.iter().enumerate() {
+                    for (index, preset) in presets.choices.iter().enumerate() {
                         row.spawn((
                             Button,
                             button_node.clone(),

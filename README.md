@@ -23,11 +23,13 @@ drawing and run at up to 32×. **Pause** still holds the current tick.
 The fast-forward view shows the highest living generation separately from
 the completed tick.
 
-Open **Lab › Presets** in the browser or **Presets** in the Bevy dock for
-meadows grown to tick 500,000. The snapshots carry living genomes and their
-world state. The browser can also save a paused world as a named local preset.
-Bevy opens a preset in a new paused window. To open a portable scientific
-world cut from a file, use `scriptbots-app open-preset path/to/world.sbworld`.
+Open **Lab › Presets** in the browser or **Presets** in the Bevy dock to
+continue an evolved population. Closed Basin and Closed Meadow restart at
+ticks 1,000,000 and 350,000. The two-sided hunt opens following hunter 24631
+at tick 400,574. Step through 400,594 and 400,602 to see the two strikes.
+Bevy opens presets in new paused windows. The browser can also save a paused
+world as a named local preset. To open a portable scientific world cut from a
+file, use `scriptbots-app open-preset path/to/world.sbworld`.
 To continue a cut without a window and keep the result, run
 `scriptbots-app open-preset evolved-meadow-42 --headless-ticks 100000 --output evolved-next.sbworld`.
 

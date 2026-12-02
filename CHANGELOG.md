@@ -171,7 +171,6 @@ Source release (GitHub Release notes, same venue as v0.4.0; no prebuilt binaries
 - `bevy_scene_cpu_surrogate_raster_matches_semantic_golden` (scriptbots-bevy `snapshot`) fails: its mean channel difference from the semantic golden is 62.63, which the test rejects as too high.
 - Eleven scriptbots-render map sandbox tests fail (`command_characterization_tests::map_sandbox_*`): eight cannot read their map draft (`invalid type: map, expected f32`), and in three the first map cell is not fully inside the 480 by 1400 test window.
 - `lab_workflows::tests::gpui_lab_buttons_compare_and_review_checkpoint_without_advancing_live_owner` (scriptbots-render) fails: the native Lab result does not arrive.
-- Two scriptbots-web library tests fail under `cargo test`: `launch::tests::browser_forks_preserve_full_recipe_and_restart_at_tick_zero` (an equality assertion in `launch.rs`) and `tests::browser_checkpoint_refuses_cross_family_registry_substitution` (the browser owner is not checkpointable at that boundary).
 
 ---
 

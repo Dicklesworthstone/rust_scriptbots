@@ -6,9 +6,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 use scriptbots_core::{narrative::EventRecord, rng_domains::IslandId};
+use scriptbots_runtime::RunId;
 use scriptbots_storage::{
-    IslandCatalogPage, NarrativeHit, RecentTickPage, RunCatalogEntry, RunId, StorageError,
-    StorageReader,
+    IslandCatalogPage, NarrativeHit, RecentTickPage, RunCatalogEntry, StorageError, StorageReader,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1084,8 +1084,8 @@ mod tests {
             assert!(schema["required"].as_array().unwrap().contains(&serde_json::json!(field)),
                 "OpenAPI must expose the same required-nullable response contract");
         }
-        for mutate in [
-            |page: &mut NarrativePopulationDto| page.run_id = "0".repeat(32),
+        let mutations: &[fn(&mut NarrativePopulationDto)] = &[
+            |page| page.run_id = "0".repeat(32),
             |page| page.island_id = 0,
             |page| page.row_limit = 3,
             |page| page.schema = "future".to_owned(),
@@ -1104,7 +1104,8 @@ mod tests {
             |page| page.ticks[1].tick = page.ticks[0].tick.clone(),
             |page| page.ticks.push(page.ticks[0].clone()),
             |page| { page.ticks.pop(); page.truncated = true; },
-        ] {
+        ];
+        for mutate in mutations {
             let mut invalid = good.clone();
             mutate(&mut invalid);
             assert!(validate_population_response(&invalid, &query).is_err(), "{invalid:?}");

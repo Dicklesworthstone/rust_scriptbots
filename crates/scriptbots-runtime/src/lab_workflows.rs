@@ -4886,6 +4886,19 @@ impl LabWorkflows {
         }
     }
 
+    fn cancel_result(&mut self) {
+        self.invalidate();
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(&job.request, LabWorkflowRequest::ExportArtifact { .. }))
+        {
+            self.set_notice("Viewing context discarded. The file export is still running and may complete; its observed receipt will be retained. The worker slot remains occupied.");
+        } else {
+            self.set_notice("Result cancelled. The worker remains occupied until it finishes; submitted actions may still complete. Unconfirmed saves and admissions retain their retry identity.");
+        }
+    }
+
     fn retry_failed_experiment(&mut self, action: LabAction) {
         if self.failed_experiment_retry_action().as_ref() != Some(&action) {
             self.set_notice("Refresh the selected failed experiment before retrying; its source or observed generation changed, or a request is still pending.");

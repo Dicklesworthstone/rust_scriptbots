@@ -87,7 +87,10 @@ pub struct RecordedArchipelagoOptions {
 
 impl RecordedArchipelagoOptions {
     /// Resolve requested island treatments once, before constructing the owners.
-    pub(crate) fn island_specs(
+    ///
+    /// # Errors
+    /// Refuses invalid, duplicate, or out-of-range island overlays.
+    pub fn island_specs(
         &self,
         config: &ScriptBotsConfig,
         island_count: u32,
@@ -264,7 +267,10 @@ pub fn parse_island_overlay(spec: &str) -> Result<(u32, serde_json::Value)> {
 }
 
 /// Construct each island using the application's brain installation and founder recipe.
-pub(crate) fn build_seeded_archipelago(
+///
+/// # Errors
+/// Returns an error if the archipelago configuration, brain installation, or founder seeding fails.
+pub fn build_seeded_archipelago(
     config: ArchipelagoConfig,
     preset: BrainPreset,
     founders: FounderRecipe,

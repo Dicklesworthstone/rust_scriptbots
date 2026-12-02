@@ -2117,13 +2117,13 @@ pub enum DietClass {
 }
 
 impl DietClass {
-    /// Classify an herbivore tendency into a coarse diet class.
+    /// Classify plant preference. A low tendency favors meat.
     #[must_use]
     pub const fn from_tendency(tendency: f32) -> Self {
         if tendency <= 0.33 {
-            Self::Herbivore
-        } else if tendency >= 0.66 {
             Self::Carnivore
+        } else if tendency >= 0.66 {
+            Self::Herbivore
         } else {
             Self::Omnivore
         }
@@ -54417,6 +54417,7 @@ reproduction_child_energy = 0.25
 
         let selected = world.agent_debug_view(AgentDebugQuery {
             selection: Some(SelectionState::Selected),
+            diet: Some(DietClass::Herbivore),
             ..AgentDebugQuery::default()
         });
         assert_eq!(selected.len(), 1);
@@ -54428,7 +54429,7 @@ reproduction_child_energy = 0.25
             ..AgentDebugQuery::default()
         });
         assert_eq!(carnivores.len(), 1);
-        assert_eq!(carnivores[0].agent_id, id_a.data().as_ffi());
+        assert_eq!(carnivores[0].agent_id, id_b.data().as_ffi());
 
         let specific = world.agent_debug_view(AgentDebugQuery {
             ids: Some(vec![id_b.data().as_ffi()]),

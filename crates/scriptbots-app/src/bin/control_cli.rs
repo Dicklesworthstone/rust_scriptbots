@@ -4353,7 +4353,7 @@ mod tests {
                 let island_id = match sub {
                     NarrativeSubcommand::Search { island_id, .. }
                     | NarrativeSubcommand::Around { island_id, .. } => island_id,
-                    NarrativeSubcommand::Runs { .. } => panic!("event query expected"),
+                    other => panic!("expected an event query, got {other:?}"),
                 };
                 assert_eq!(island_id, expected);
             }

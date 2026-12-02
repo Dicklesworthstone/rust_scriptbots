@@ -10429,6 +10429,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scoreboard_keeps_plant_specialists_out_of_predator_rankings() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let ids = [(0.8, 1.9), (0.5, 1.6), (0.1, 0.8)].map(|(tendency, energy)| {
+            world
+                .try_spawn_agent_with(scriptbots_core::AgentData::default(), |runtime| {
+                    runtime.herbivore_tendency = tendency;
+                    runtime.energy = energy;
+                })
+                .unwrap()
+                .data()
+                .as_ffi()
+        });
+        let host = TestHost::spawn(world);
+        let board = host.handle().compute_scoreboard(3).unwrap();
+        assert_eq!(board.top_predators.len(), 1);
+        assert_eq!(board.top_predators[0].agent_id, ids[2]);
+        assert_eq!(board.oldest.len(), 3);
+        for (agent_id, expected) in ids.into_iter().zip([
+            DietClass::Herbivore,
+            DietClass::Omnivore,
+            DietClass::Carnivore,
+        ]) {
+            let entry = board.oldest.iter().find(|entry| entry.agent_id == agent_id);
+            assert_eq!(DietClass::from(entry.unwrap().diet), expected);
+        }
+    }
+
+    #[test]
     fn guarded_config_update_rejects_stale_axes_without_overwriting_the_owner() {
         use scriptbots_runtime::{HostRevisions, RejectionReason};
 
