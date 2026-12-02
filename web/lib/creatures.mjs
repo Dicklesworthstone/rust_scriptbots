@@ -101,8 +101,12 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       if (part.mesh) {
         scene.remove(part.mesh);
         part.mesh.dispose();
+        part.mesh.geometry.dispose();
       }
-      part.mesh = new THREE.InstancedMesh(meshes.get(part.meshType), part.material, next * copies);
+      // The renderer retains instance uploads under the source geometry. Give
+      // each allocation its own geometry so retiring it releases those uploads.
+      const geometry = meshes.get(part.meshType).clone();
+      part.mesh = new THREE.InstancedMesh(geometry, part.material, next * copies);
       part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
       part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
