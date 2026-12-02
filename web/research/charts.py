@@ -82,7 +82,7 @@ def axes(xmax, xticks, ymax, ystep, xlabel, ylabel, pct=False, sx=None, sy=None)
 
 
 def ticks_for(xmax):
-    step = {1500: 250, 10000: 2000}.get(xmax, xmax / 4)
+    step = {1500: 250, 10000: 2000, 50000: 10000}.get(xmax, xmax / 4)
     return [i * step for i in range(int(xmax / step) + 1)]
 
 
@@ -112,7 +112,7 @@ def figure(fid, title, note, svg, legend, label, hover, table_html, height=H):
             f'</figure>\n')
 
 
-def lines_chart(fid, title, note, series, xmax, label, ylabel, table_every, refs=()):
+def lines_chart(fid, title, note, series, xmax, label, ylabel, table_every, refs=(), unit="creatures"):
     ymax, ystep = nice(max(max(v for _, v in s["points"]) for s in series) * 1.04)
     sx, sy, parts = axes(xmax, ticks_for(xmax), ymax, ystep, "Tick", ylabel)
     for ref in refs:
@@ -121,7 +121,8 @@ def lines_chart(fid, title, note, series, xmax, label, ylabel, table_every, refs
             parts.append(f'<text class="ref-label" x="{L + 6}" y="{T + 14}">{esc(ref["text"])}</text>')
         if ref["kind"] == "hline" and ref["y"] <= ymax:
             parts.append(f'<line class="ref" x1="{L}" x2="{L + PW}" y1="{sy(ref["y"]):.1f}" y2="{sy(ref["y"]):.1f}"/>')
-            parts.append(f'<text class="ref-label" x="{L + 6}" y="{sy(ref["y"]) - 6:.1f}">{esc(ref["text"])}</text>')
+            dy = 16 if ref.get("below") else -6
+            parts.append(f'<text class="ref-label" x="{L + 6}" y="{sy(ref["y"]) + dy:.1f}">{esc(ref["text"])}</text>')
     ends = []
     for s in series:
         pts = [(sx(x), sy(v)) for x, v in s["points"]]
@@ -130,7 +131,7 @@ def lines_chart(fid, title, note, series, xmax, label, ylabel, table_every, refs
     for s, y in zip(series, place_labels(ends, T + 6, T + PH - 2)):
         parts.append(f'<text class="end {s["cls"]}" x="{L + PW + 8}" y="{y + 4:.1f}">{esc(s["label"])}</text>')
     xs = [x for x, _ in series[0]["points"]]
-    hover = {"x0": L, "w": PW, "xmax": xmax, "y0": T, "h": PH, "ymax": ymax, "xs": xs, "unit": "creatures",
+    hover = {"x0": L, "w": PW, "xmax": xmax, "y0": T, "h": PH, "ymax": ymax, "xs": xs, "unit": unit,
              "series": [{"name": s["label"], "cls": s["cls"], "v": [v for _, v in s["points"]]} for s in series]}
     rows = [[fmt(x)] + [fmt(s["points"][k][1]) for s in series]
             for k, x in enumerate(xs) if x % table_every == 0 or k == len(xs) - 1]
@@ -212,15 +213,49 @@ def render(data):
     load = lambda name: json.loads((data / name).read_text())
     meadow = {seed: load(f"meadow-{seed}.json") for seed in (42, 137, 20260717)}
     ffm = {seed: load(f"ffm-{seed}.json") for seed in (11, 42, 137)}
+    em = {seed: load(f"em-{seed}.json") for seed in (42, 137, 11)}
     figures = {}
 
+    figures["em-population"] = lines_chart(
+        "chart-em", "Evolution Meadow: living creatures over 50,000 ticks",
+        "One run per seed, every 250 ticks. Arrivals keep at least 64 alive and add one creature every 100 ticks. "
+        "The scenario’s own check asks for 64 to 1,024 alive at tick 10,000; the seeds had 73, 71 and 67.",
+        [{"label": f"Seed {seed}", "cls": SEEDS[seed], "points": [(r["tick"], r["population"]) for r in em[seed]["rows"]]}
+         for seed in (42, 137, 11)],
+        50000, "Line chart of Evolution Meadow’s population over 50,000 ticks for seeds 42, 137 and 11. "
+               "All three stay between 64 and 114 creatures.", "Living creatures", 5000,
+        refs=[{"kind": "hline", "y": 64, "text": "Floor of 64", "below": True}])
+
+    def windows(rows, size=5000):
+        by = {r["tick"]: r for r in rows}
+        return [(t, by[t]["births"] - by[t - size]["births"]) for t in range(size, rows[-1]["tick"] + 1, size)]
+
+    figures["em-births"] = lines_chart(
+        "chart-em-births", "Evolution Meadow: births in each 5,000 ticks",
+        "Births counted in consecutive 5,000-tick windows; each point sits at the window’s end. Scheduled "
+        "arrivals add 50 creatures per window, and the floor adds more while the count is below 64.",
+        [{"label": f"Seed {seed}", "cls": SEEDS[seed], "points": windows(em[seed]["rows"])} for seed in (42, 137, 11)],
+        50000, "Line chart of births per 5,000 ticks in Evolution Meadow for seeds 42, 137 and 11. "
+               "Births rise from 9 to 15 in the first window to 64 to 91 in the last.", "Births per 5,000 ticks", 5000,
+        refs=[{"kind": "hline", "y": 50, "text": "Scheduled arrivals"}], unit="births")
+
+    em42 = em[42]["rows"]
+    figures["em-diet"] = share_chart(
+        "chart-em-diet", "Evolution Meadow, seed 42: the diet mix of the living",
+        "The Observatory’s groups: hunters have diet below ⅓, grazers above ⅔. Remember that only diet below "
+        "½ can stab. Shares every 250 ticks; hover or open the table for counts.",
+        [r["tick"] for r in em42],
+        [{"label": name, "cls": cls, "v": [r["diets"][i] for r in em42]} for i, name, cls in DIETS],
+        "Stacked area chart of the diet mix in Evolution Meadow seed 42 over 50,000 ticks. "
+        "Grazers grow from under half to about seven in ten.", 5000)
+
     figures["meadow-population"] = lines_chart(
-        "chart-meadow", "Meadow: living creatures, three declared seeds",
+        "chart-meadow", "Timed Meadow: living creatures, three declared seeds",
         "One run per seed, every 25 ticks. The shaded span is the scenario’s own check, which asks for 10 to 250 "
         "creatures alive at tick 360; with solid bodies the three seeds end tick 360 with 301, 359 and 307.",
         [{"label": f"Seed {seed}", "cls": SEEDS[seed], "points": [(r["tick"], r["population"]) for r in meadow[seed]["rows"]]}
          for seed in (42, 137, 20260717)],
-        1500, "Line chart of Meadow’s population over 1,500 ticks for seeds 42, 137 and 20260717. "
+        1500, "Line chart of Timed Meadow’s population over 1,500 ticks for seeds 42, 137 and 20260717. "
               "All three grow from 64 to about 13,000.", "Living creatures", 100,
         refs=[{"kind": "band", "x": 360, "text": "Check at tick 360"}])
 
@@ -233,16 +268,8 @@ def render(data):
         10000, "Line chart of Food-funded Meadow’s population over 10,000 ticks for seeds 11, 42 and 137. "
                "They end at 8, 80 and 45 creatures.", "Living creatures", 500)
 
-    rows42 = meadow[42]["rows"]
-    figures["meadow-diet"] = share_chart(
-        "chart-diet", "Meadow, seed 42: the diet mix of the living",
-        "The Observatory’s groups: hunters have diet below ⅓, grazers above ⅔. Remember that only diet below "
-        "½ can stab. Shares every 25 ticks; hover or open the table for counts.",
-        [r["tick"] for r in rows42],
-        [{"label": name, "cls": cls, "v": [r["diets"][i] for r in rows42]} for i, name, cls in DIETS],
-        "Stacked area chart of the diet mix in Meadow seed 42 over 1,500 ticks.", 100)
-
-    end_runs = ([{"label": f"Meadow · {seed}", "src": meadow[seed]} for seed in (42, 137, 20260717)]
+    end_runs = ([{"label": f"Evolution · {seed}", "src": em[seed]} for seed in (42, 137, 11)]
+                + [{"label": f"Timed · {seed}", "src": meadow[seed]} for seed in (42, 137, 20260717)]
                 + [{"label": f"Food-funded · {seed}", "src": ffm[seed]} for seed in (11, 42, 137)])
     fam_runs, diet_runs = [], []
     for run in end_runs:
@@ -252,23 +279,23 @@ def render(data):
         diet_runs.append({"label": run["label"], "total_label": total, "counts": [last["diets"][i] for i, _, _ in DIETS]})
     figures["end-families"] = bars_chart(
         "chart-families", "Brain families alive at the end of each run",
-        "Every run starts with 22 MLP, 21 DWRAON and 21 Assembly brains. Meadow runs end at tick 1,500 and "
-        "Food-funded runs at tick 10,000; the number after each bar is how many were alive then.",
-        fam_runs, FAMILIES, "Segmented bar chart of the brain-family mix at the end of six runs.")
+        "Every run starts with 22 MLP, 21 DWRAON and 21 Assembly brains. Evolution runs end at tick 50,000, "
+        "Timed at 1,500 and Food-funded at 10,000; the number after each bar is how many were alive then.",
+        fam_runs, FAMILIES, "Segmented bar chart of the brain-family mix at the end of nine runs.")
     figures["end-diets"] = bars_chart(
         "chart-diets", "Diet groups alive at the end of each run",
-        "The same six runs, sorted into hunters, generalists and grazers.",
-        diet_runs, DIETS, "Segmented bar chart of the diet mix at the end of six runs.")
+        "The same nine runs, sorted into hunters, generalists and grazers.",
+        diet_runs, DIETS, "Segmented bar chart of the diet mix at the end of nine runs.")
 
     figures["cost"] = scatter_chart(
-        "chart-cost", "Cost of a tick as Meadow fills up",
+        "chart-cost", "Cost of a tick as Timed Meadow fills up",
         "Each dot is the mean wall time of 25 consecutive ticks against the living count at their end, every "
         "50 ticks, for the serial browser build on one core.",
         [{"label": f"Seed {seed}", "cls": SEEDS[seed],
           "points": [(r["population"], r["msPerTick"]) for r in meadow[seed]["rows"]
                      if r["msPerTick"] is not None and r["tick"] % 50 == 0]}
          for seed in (42, 137, 20260717)],
-        "Scatter chart of milliseconds per tick against living creatures for three Meadow runs.")
+        "Scatter chart of milliseconds per tick against living creatures for three Timed Meadow runs.")
     return figures
 
 

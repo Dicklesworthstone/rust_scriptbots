@@ -1,9 +1,9 @@
 // Two independent runs of the shipped serial browser simulation from one seed must agree exactly.
 // Usage: node determinism.mjs <assets dir> <ticks>
 // <assets dir> holds meadow.mjs and wasm/scriptbots_web{.js,_bg.wasm} copied from a release.
-// Also reports each declared Meadow seed's population at tick 360, the horizon of the envelope in
-// scenarios/meadow.scenario.toml (10 to 250 alive). The release's meadow.mjs carries only the
-// scenario's config, not its envelope.
+// The runs use Timed Meadow (scenario id "meadow"). Also reports each of its declared seeds'
+// population at tick 360, the horizon of the envelope in scenarios/meadow.scenario.toml (10 to
+// 250 alive). The release's meadow.mjs carries only the scenario's config, not its envelope.
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 const [assets, ticksArg] = process.argv.slice(2);

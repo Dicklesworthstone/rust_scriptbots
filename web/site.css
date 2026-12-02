@@ -477,6 +477,7 @@ html.field-expanded .top { visibility: hidden; }
 .calc thead th:last-child { padding-right: 0; text-align: right; }
 .calc.isa thead th:last-child, .calc.isa td:last-child { text-align: left; }
 .calc.isa tbody th { width: 5.5rem; font: 500 .82rem var(--mono); }
+.calc + .calc { margin-top: 1.4rem; }
 .home .formulas :is(.prose, .ledger, .panel-note, .sec-head, .thesis) code { white-space: normal; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; align-items: start; }
 .trio .panel h4 { margin: 0 0 .7rem; font-size: 1.2rem; font-weight: 750; letter-spacing: -.02em; color: #fff; }

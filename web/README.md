@@ -11,13 +11,15 @@ laid out for the field's own size, framed or full. The
 
 Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
-what each brain family computes), the field guide, the rules (the default,
-Meadow and Food-funded Meadow settings, with the drain, grazing, combat,
+what each brain family computes), the field guide, the rules (the Evolution,
+Timed and Food-funded Meadow settings, with the drain, grazing, combat,
 breeding and food-field formulas and worked examples), results measured in the
-browser build, the method (determinism, the seven scenarios, how the page runs
+browser build, the method (determinism, the eight scenarios, how the page runs
 and what is not yet claimed), the desktop edition and the project's origins.
 Each fact there is taken from the repository README or the code; change the
-page when either changes.
+page when either changes. A release that changes the Rust simulation changes
+the measured runs too: rerun every file in `research/data/` against its serial
+Wasm and update the numbers the Results chapter quotes.
 
 The Results chapter's charts come from `research/`. `measure.mjs` runs a
 release's serial Wasm simulation in Node exactly as the page's worker
@@ -27,8 +29,9 @@ their JSON output is committed in `research/data/`. At build time
 and `build-site.sh` replaces each `<!-- chart: name -->` marker in
 `index.html` with its figure, failing if a marker and a figure do not pair up.
 The site publishes the scripts and data at `/research/`; `research/README.md`
-gives the commands that reproduce each file. New measurements belong in new
-data files with the release they ran against.
+gives the commands that reproduce each file. Each data file records the
+release and Wasm hash it ran against.
+
 Run, Pause, Step, speed and Reset are available in all three views.
 
 - **World.** Drag to orbit about the grabbed point, right-drag to pan, and

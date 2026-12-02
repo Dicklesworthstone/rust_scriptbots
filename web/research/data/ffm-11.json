@@ -1,11 +1,11 @@
 {
- "site": "298c0f4466a6847b2741640183928d78627ba292",
+ "site": "01d9eb4fed0e6b206b7290018a2282c166aac7e2",
  "scenario": "food_funded_meadow_v1",
  "seed": 11,
  "ticks": 10000,
  "every": 100,
- "assets": "https://scriptbots.org/releases/298c0f4466a6847b2741640183928d78627ba292/assets/",
- "wasmSha256": "475ba9c9efdacb1b406fed60ba0de473a5f4ec79d17afea8a18c3586ce95947a",
+ "assets": "https://scriptbots.org/releases/01d9eb4fed0e6b206b7290018a2282c166aac7e2/assets/",
+ "wasmSha256": "6774a652bb197c72d5401b3ef9be6d3c00f377a5dafa28c4c49065be89551bc9",
  "locomotion": "solid",
  "node": "v26.8.1",
  "cpu": "Apple M5 Ultra",
@@ -56,14 +56,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.591
+   "msPerTick": 0.624
   },
   {
    "tick": 200,
    "population": 62,
    "births": 0,
    "deaths": 2,
-   "avgEnergy": 0.4415,
+   "avgEnergy": 0.4407,
    "avgHealth": 0.7636,
    "diets": [
     25,
@@ -77,14 +77,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.308
+   "msPerTick": 0.261
   },
   {
    "tick": 300,
    "population": 58,
    "births": 0,
    "deaths": 6,
-   "avgEnergy": 0.3923,
+   "avgEnergy": 0.3922,
    "avgHealth": 0.7226,
    "diets": [
     24,
@@ -98,14 +98,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.366
+   "msPerTick": 0.277
   },
   {
    "tick": 400,
    "population": 55,
    "births": 0,
    "deaths": 9,
-   "avgEnergy": 0.3419,
+   "avgEnergy": 0.3417,
    "avgHealth": 0.6436,
    "diets": [
     23,
@@ -119,14 +119,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.343
+   "msPerTick": 0.258
   },
   {
    "tick": 500,
    "population": 51,
    "births": 0,
    "deaths": 13,
-   "avgEnergy": 0.3508,
+   "avgEnergy": 0.3506,
    "avgHealth": 0.5932,
    "diets": [
     23,
@@ -140,14 +140,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.314
+   "msPerTick": 0.28
   },
   {
    "tick": 600,
    "population": 43,
    "births": 0,
    "deaths": 21,
-   "avgEnergy": 0.3709,
+   "avgEnergy": 0.3705,
    "avgHealth": 0.5827,
    "diets": [
     21,
@@ -161,14 +161,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.229
+   "msPerTick": 0.188
   },
   {
    "tick": 700,
    "population": 37,
    "births": 0,
    "deaths": 27,
-   "avgEnergy": 0.3748,
+   "avgEnergy": 0.3743,
    "avgHealth": 0.5761,
    "diets": [
     19,
@@ -182,14 +182,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.199
+   "msPerTick": 0.148
   },
   {
    "tick": 800,
    "population": 35,
    "births": 0,
    "deaths": 29,
-   "avgEnergy": 0.3674,
+   "avgEnergy": 0.3669,
    "avgHealth": 0.5283,
    "diets": [
     18,
@@ -203,14 +203,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.15
+   "msPerTick": 0.112
   },
   {
    "tick": 900,
    "population": 31,
    "births": 0,
    "deaths": 33,
-   "avgEnergy": 0.3915,
+   "avgEnergy": 0.3912,
    "avgHealth": 0.5178,
    "diets": [
     16,
@@ -224,14 +224,14 @@
    },
    "maxGeneration": 0,
    "meanGeneration": 0,
-   "msPerTick": 0.155
+   "msPerTick": 0.112
   },
   {
    "tick": 1000,
    "population": 28,
    "births": 1,
    "deaths": 37,
-   "avgEnergy": 0.3974,
+   "avgEnergy": 0.3973,
    "avgHealth": 0.537,
    "diets": [
     15,
@@ -245,14 +245,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.04,
-   "msPerTick": 0.179
+   "msPerTick": 0.187
   },
   {
    "tick": 1100,
    "population": 23,
    "births": 1,
    "deaths": 42,
-   "avgEnergy": 0.4189,
+   "avgEnergy": 0.4187,
    "avgHealth": 0.5876,
    "diets": [
     12,
@@ -266,14 +266,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.04,
-   "msPerTick": 0.094
+   "msPerTick": 0.078
   },
   {
    "tick": 1200,
    "population": 19,
    "births": 1,
    "deaths": 46,
-   "avgEnergy": 0.4538,
+   "avgEnergy": 0.4536,
    "avgHealth": 0.6613,
    "diets": [
     10,
@@ -287,14 +287,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.05,
-   "msPerTick": 0.097
+   "msPerTick": 0.131
   },
   {
    "tick": 1300,
    "population": 17,
    "births": 1,
    "deaths": 48,
-   "avgEnergy": 0.4533,
+   "avgEnergy": 0.4532,
    "avgHealth": 0.6948,
    "diets": [
     9,
@@ -308,14 +308,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.06,
-   "msPerTick": 0.071
+   "msPerTick": 0.06
   },
   {
    "tick": 1400,
    "population": 17,
    "births": 1,
    "deaths": 48,
-   "avgEnergy": 0.4529,
+   "avgEnergy": 0.4528,
    "avgHealth": 0.6563,
    "diets": [
     9,
@@ -329,15 +329,36 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.06,
-   "msPerTick": 0.11
+   "msPerTick": 0.081
   },
   {
    "tick": 1500,
    "population": 16,
    "births": 1,
    "deaths": 49,
-   "avgEnergy": 0.455,
+   "avgEnergy": 0.4549,
    "avgHealth": 0.6605,
+   "diets": [
+    8,
+    5,
+    3
+   ],
+   "families": {
+    "mlp": 2,
+    "dwraon": 11,
+    "assembly": 3
+   },
+   "maxGeneration": 1,
+   "meanGeneration": 0.06,
+   "msPerTick": 0.095
+  },
+  {
+   "tick": 1600,
+   "population": 16,
+   "births": 1,
+   "deaths": 49,
+   "avgEnergy": 0.4569,
+   "avgHealth": 0.624,
    "diets": [
     8,
     5,
@@ -353,32 +374,11 @@
    "msPerTick": 0.061
   },
   {
-   "tick": 1600,
-   "population": 16,
-   "births": 1,
-   "deaths": 49,
-   "avgEnergy": 0.457,
-   "avgHealth": 0.624,
-   "diets": [
-    8,
-    5,
-    3
-   ],
-   "families": {
-    "mlp": 2,
-    "dwraon": 11,
-    "assembly": 3
-   },
-   "maxGeneration": 1,
-   "meanGeneration": 0.06,
-   "msPerTick": 0.126
-  },
-  {
    "tick": 1700,
    "population": 16,
    "births": 1,
    "deaths": 49,
-   "avgEnergy": 0.459,
+   "avgEnergy": 0.4589,
    "avgHealth": 0.5875,
    "diets": [
     8,
@@ -392,14 +392,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.06,
-   "msPerTick": 0.082
+   "msPerTick": 0.078
   },
   {
    "tick": 1800,
    "population": 15,
    "births": 1,
    "deaths": 50,
-   "avgEnergy": 0.4891,
+   "avgEnergy": 0.489,
    "avgHealth": 0.5937,
    "diets": [
     7,
@@ -413,14 +413,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.07,
-   "msPerTick": 0.112
+   "msPerTick": 0.091
   },
   {
    "tick": 1900,
    "population": 15,
    "births": 1,
    "deaths": 50,
-   "avgEnergy": 0.4874,
+   "avgEnergy": 0.4872,
    "avgHealth": 0.5627,
    "diets": [
     7,
@@ -434,14 +434,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.07,
-   "msPerTick": 0.064
+   "msPerTick": 0.073
   },
   {
    "tick": 2000,
    "population": 16,
    "births": 2,
    "deaths": 50,
-   "avgEnergy": 0.4608,
+   "avgEnergy": 0.4607,
    "avgHealth": 0.5585,
    "diets": [
     7,
@@ -455,14 +455,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.053
+   "msPerTick": 0.074
   },
   {
    "tick": 2100,
    "population": 15,
    "births": 2,
    "deaths": 51,
-   "avgEnergy": 0.4996,
+   "avgEnergy": 0.4994,
    "avgHealth": 0.5574,
    "diets": [
     6,
@@ -476,14 +476,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.069
+   "msPerTick": 0.074
   },
   {
    "tick": 2200,
    "population": 15,
    "births": 3,
    "deaths": 52,
-   "avgEnergy": 0.5155,
+   "avgEnergy": 0.5153,
    "avgHealth": 0.5927,
    "diets": [
     6,
@@ -497,14 +497,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.069
+   "msPerTick": 0.056
   },
   {
    "tick": 2300,
    "population": 15,
    "births": 3,
    "deaths": 52,
-   "avgEnergy": 0.5316,
+   "avgEnergy": 0.5315,
    "avgHealth": 0.5638,
    "diets": [
     6,
@@ -518,14 +518,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.054
+   "msPerTick": 0.057
   },
   {
    "tick": 2400,
    "population": 15,
    "births": 3,
    "deaths": 52,
-   "avgEnergy": 0.5478,
+   "avgEnergy": 0.5477,
    "avgHealth": 0.535,
    "diets": [
     6,
@@ -539,14 +539,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.06
+   "msPerTick": 0.07
   },
   {
    "tick": 2500,
    "population": 15,
    "births": 3,
    "deaths": 52,
-   "avgEnergy": 0.564,
+   "avgEnergy": 0.5638,
    "avgHealth": 0.506,
    "diets": [
     6,
@@ -560,14 +560,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.13,
-   "msPerTick": 0.064
+   "msPerTick": 0.058
   },
   {
    "tick": 2600,
    "population": 14,
    "births": 3,
    "deaths": 53,
-   "avgEnergy": 0.6216,
+   "avgEnergy": 0.6214,
    "avgHealth": 0.5135,
    "diets": [
     6,
@@ -581,14 +581,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.14,
-   "msPerTick": 0.078
+   "msPerTick": 0.049
   },
   {
    "tick": 2700,
    "population": 14,
    "births": 3,
    "deaths": 53,
-   "avgEnergy": 0.6357,
+   "avgEnergy": 0.6355,
    "avgHealth": 0.4892,
    "diets": [
     6,
@@ -602,14 +602,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.14,
-   "msPerTick": 0.049
+   "msPerTick": 0.057
   },
   {
    "tick": 2800,
    "population": 14,
    "births": 3,
    "deaths": 53,
-   "avgEnergy": 0.6489,
+   "avgEnergy": 0.6487,
    "avgHealth": 0.4651,
    "diets": [
     6,
@@ -623,14 +623,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.14,
-   "msPerTick": 0.049
+   "msPerTick": 0.064
   },
   {
    "tick": 2900,
    "population": 14,
    "births": 3,
    "deaths": 53,
-   "avgEnergy": 0.6622,
+   "avgEnergy": 0.662,
    "avgHealth": 0.441,
    "diets": [
     6,
@@ -644,14 +644,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.14,
-   "msPerTick": 0.052
+   "msPerTick": 0.049
   },
   {
    "tick": 3000,
    "population": 14,
    "births": 3,
    "deaths": 53,
-   "avgEnergy": 0.6753,
+   "avgEnergy": 0.6751,
    "avgHealth": 0.4166,
    "diets": [
     6,
@@ -665,14 +665,14 @@
    },
    "maxGeneration": 1,
    "meanGeneration": 0.14,
-   "msPerTick": 0.049
+   "msPerTick": 0.048
   },
   {
    "tick": 3100,
    "population": 15,
    "births": 4,
    "deaths": 53,
-   "avgEnergy": 0.643,
+   "avgEnergy": 0.6428,
    "avgHealth": 0.4313,
    "diets": [
     6,
@@ -686,14 +686,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.27,
-   "msPerTick": 0.097
+   "msPerTick": 0.08
   },
   {
    "tick": 3200,
    "population": 15,
    "births": 4,
    "deaths": 53,
-   "avgEnergy": 0.6463,
+   "avgEnergy": 0.6452,
    "avgHealth": 0.4039,
    "diets": [
     6,
@@ -707,14 +707,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.27,
-   "msPerTick": 0.105
+   "msPerTick": 0.072
   },
   {
    "tick": 3300,
    "population": 15,
    "births": 4,
    "deaths": 53,
-   "avgEnergy": 0.6651,
+   "avgEnergy": 0.6585,
    "avgHealth": 0.3756,
    "diets": [
     6,
@@ -728,14 +728,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.27,
-   "msPerTick": 0.081
+   "msPerTick": 0.082
   },
   {
    "tick": 3400,
    "population": 15,
    "births": 4,
    "deaths": 53,
-   "avgEnergy": 0.6767,
+   "avgEnergy": 0.6717,
    "avgHealth": 0.3476,
    "diets": [
     6,
@@ -749,14 +749,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.27,
-   "msPerTick": 0.052
+   "msPerTick": 0.067
   },
   {
    "tick": 3500,
    "population": 15,
    "births": 4,
    "deaths": 53,
-   "avgEnergy": 0.6807,
+   "avgEnergy": 0.6806,
    "avgHealth": 0.3199,
    "diets": [
     6,
@@ -770,14 +770,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.27,
-   "msPerTick": 0.05
+   "msPerTick": 0.067
   },
   {
    "tick": 3600,
    "population": 14,
    "births": 4,
    "deaths": 54,
-   "avgEnergy": 0.5908,
+   "avgEnergy": 0.5906,
    "avgHealth": 0.3144,
    "diets": [
     6,
@@ -791,14 +791,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.29,
-   "msPerTick": 0.05
+   "msPerTick": 0.074
   },
   {
    "tick": 3700,
    "population": 14,
    "births": 4,
    "deaths": 54,
-   "avgEnergy": 0.5951,
+   "avgEnergy": 0.5949,
    "avgHealth": 0.288,
    "diets": [
     6,
@@ -812,14 +812,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.29,
-   "msPerTick": 0.047
+   "msPerTick": 0.063
   },
   {
    "tick": 3800,
    "population": 13,
    "births": 4,
    "deaths": 55,
-   "avgEnergy": 0.6455,
+   "avgEnergy": 0.6453,
    "avgHealth": 0.2826,
    "diets": [
     6,
@@ -833,14 +833,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.31,
-   "msPerTick": 0.063
+   "msPerTick": 0.047
   },
   {
    "tick": 3900,
    "population": 12,
    "births": 4,
    "deaths": 56,
-   "avgEnergy": 0.7043,
+   "avgEnergy": 0.7041,
    "avgHealth": 0.2784,
    "diets": [
     6,
@@ -854,14 +854,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.33,
-   "msPerTick": 0.063
+   "msPerTick": 0.152
   },
   {
    "tick": 4000,
    "population": 13,
    "births": 5,
    "deaths": 56,
-   "avgEnergy": 0.6612,
+   "avgEnergy": 0.6593,
    "avgHealth": 0.3092,
    "diets": [
     6,
@@ -875,14 +875,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.46,
-   "msPerTick": 0.098
+   "msPerTick": 0.046
   },
   {
    "tick": 4100,
    "population": 13,
    "births": 5,
    "deaths": 56,
-   "avgEnergy": 0.6594,
+   "avgEnergy": 0.6569,
    "avgHealth": 0.2834,
    "diets": [
     6,
@@ -896,14 +896,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.46,
-   "msPerTick": 0.094
+   "msPerTick": 0.06
   },
   {
    "tick": 4200,
    "population": 13,
    "births": 6,
    "deaths": 57,
-   "avgEnergy": 0.6641,
+   "avgEnergy": 0.6639,
    "avgHealth": 0.3398,
    "diets": [
     6,
@@ -917,14 +917,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.38,
-   "msPerTick": 0.077
+   "msPerTick": 0.076
   },
   {
    "tick": 4300,
    "population": 13,
    "births": 6,
    "deaths": 57,
-   "avgEnergy": 0.6753,
+   "avgEnergy": 0.6751,
    "avgHealth": 0.3197,
    "diets": [
     6,
@@ -938,14 +938,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.38,
-   "msPerTick": 0.077
+   "msPerTick": 0.054
   },
   {
    "tick": 4400,
    "population": 14,
    "births": 7,
    "deaths": 57,
-   "avgEnergy": 0.6389,
+   "avgEnergy": 0.6387,
    "avgHealth": 0.3492,
    "diets": [
     6,
@@ -959,14 +959,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.5,
-   "msPerTick": 0.057
+   "msPerTick": 0.091
   },
   {
    "tick": 4500,
    "population": 14,
    "births": 7,
    "deaths": 57,
-   "avgEnergy": 0.6533,
+   "avgEnergy": 0.6531,
    "avgHealth": 0.3292,
    "diets": [
     6,
@@ -980,14 +980,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.5,
-   "msPerTick": 0.049
+   "msPerTick": 0.05
   },
   {
    "tick": 4600,
    "population": 14,
    "births": 7,
    "deaths": 57,
-   "avgEnergy": 0.6676,
+   "avgEnergy": 0.6674,
    "avgHealth": 0.3091,
    "diets": [
     6,
@@ -1001,14 +1001,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.5,
-   "msPerTick": 0.079
+   "msPerTick": 0.047
   },
   {
    "tick": 4700,
    "population": 14,
    "births": 7,
    "deaths": 57,
-   "avgEnergy": 0.6792,
+   "avgEnergy": 0.679,
    "avgHealth": 0.2891,
    "diets": [
     6,
@@ -1022,14 +1022,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.5,
-   "msPerTick": 0.066
+   "msPerTick": 0.07
   },
   {
    "tick": 4800,
    "population": 14,
    "births": 7,
    "deaths": 57,
-   "avgEnergy": 0.6894,
+   "avgEnergy": 0.6892,
    "avgHealth": 0.2691,
    "diets": [
     6,
@@ -1043,14 +1043,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.5,
-   "msPerTick": 0.096
+   "msPerTick": 0.067
   },
   {
    "tick": 4900,
    "population": 15,
    "births": 8,
    "deaths": 57,
-   "avgEnergy": 0.6631,
+   "avgEnergy": 0.6629,
    "avgHealth": 0.2959,
    "diets": [
     6,
@@ -1064,14 +1064,14 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.6,
-   "msPerTick": 0.074
+   "msPerTick": 0.054
   },
   {
    "tick": 5000,
    "population": 12,
    "births": 8,
    "deaths": 60,
-   "avgEnergy": 0.8059,
+   "avgEnergy": 0.8057,
    "avgHealth": 0.3409,
    "diets": [
     4,
@@ -1085,7 +1085,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 0.75,
-   "msPerTick": 0.083
+   "msPerTick": 0.086
   },
   {
    "tick": 5100,
@@ -1106,7 +1106,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.053
+   "msPerTick": 0.047
   },
   {
    "tick": 5200,
@@ -1127,7 +1127,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.035
+   "msPerTick": 0.041
   },
   {
    "tick": 5300,
@@ -1169,7 +1169,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.032
+   "msPerTick": 0.046
   },
   {
    "tick": 5500,
@@ -1190,7 +1190,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.032
+   "msPerTick": 0.054
   },
   {
    "tick": 5600,
@@ -1211,7 +1211,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.032
+   "msPerTick": 0.042
   },
   {
    "tick": 5700,
@@ -1232,7 +1232,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.115
+   "msPerTick": 0.052
   },
   {
    "tick": 5800,
@@ -1253,7 +1253,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.106
+   "msPerTick": 0.043
   },
   {
    "tick": 5900,
@@ -1274,7 +1274,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.032
+   "msPerTick": 0.045
   },
   {
    "tick": 6000,
@@ -1295,7 +1295,7 @@
    },
    "maxGeneration": 2,
    "meanGeneration": 1.33,
-   "msPerTick": 0.032
+   "msPerTick": 0.038
   },
   {
    "tick": 6100,
@@ -1316,7 +1316,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 1.83,
-   "msPerTick": 0.059
+   "msPerTick": 0.032
   },
   {
    "tick": 6200,
@@ -1337,7 +1337,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 1.83,
-   "msPerTick": 0.046
+   "msPerTick": 0.032
   },
   {
    "tick": 6300,
@@ -1358,7 +1358,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 1.83,
-   "msPerTick": 0.058
+   "msPerTick": 0.032
   },
   {
    "tick": 6400,
@@ -1379,7 +1379,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 1.83,
-   "msPerTick": 0.035
+   "msPerTick": 0.031
   },
   {
    "tick": 6500,
@@ -1400,7 +1400,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.035
+   "msPerTick": 0.034
   },
   {
    "tick": 6600,
@@ -1421,7 +1421,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.035
+   "msPerTick": 0.044
   },
   {
    "tick": 6700,
@@ -1442,7 +1442,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.034
+   "msPerTick": 0.069
   },
   {
    "tick": 6800,
@@ -1463,7 +1463,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.037
+   "msPerTick": 0.039
   },
   {
    "tick": 6900,
@@ -1484,7 +1484,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.038
+   "msPerTick": 0.036
   },
   {
    "tick": 7000,
@@ -1505,7 +1505,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.037
+   "msPerTick": 0.038
   },
   {
    "tick": 7100,
@@ -1526,7 +1526,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2,
-   "msPerTick": 0.039
+   "msPerTick": 0.036
   },
   {
    "tick": 7200,
@@ -1547,7 +1547,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.039
+   "msPerTick": 0.054
   },
   {
    "tick": 7300,
@@ -1568,7 +1568,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.067
+   "msPerTick": 0.037
   },
   {
    "tick": 7400,
@@ -1589,7 +1589,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.22,
-   "msPerTick": 0.074
+   "msPerTick": 0.057
   },
   {
    "tick": 7500,
@@ -1610,7 +1610,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.22,
-   "msPerTick": 0.04
+   "msPerTick": 0.059
   },
   {
    "tick": 7600,
@@ -1631,7 +1631,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.22,
-   "msPerTick": 0.04
+   "msPerTick": 0.046
   },
   {
    "tick": 7700,
@@ -1652,7 +1652,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.22,
-   "msPerTick": 0.056
+   "msPerTick": 0.04
   },
   {
    "tick": 7800,
@@ -1673,7 +1673,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.067
+   "msPerTick": 0.065
   },
   {
    "tick": 7900,
@@ -1694,7 +1694,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.051
+   "msPerTick": 0.053
   },
   {
    "tick": 8000,
@@ -1715,7 +1715,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.067
+   "msPerTick": 0.037
   },
   {
    "tick": 8100,
@@ -1736,7 +1736,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.052
+   "msPerTick": 0.037
   },
   {
    "tick": 8200,
@@ -1757,7 +1757,7 @@
    },
    "maxGeneration": 3,
    "meanGeneration": 2.25,
-   "msPerTick": 0.061
+   "msPerTick": 0.046
   },
   {
    "tick": 8300,
@@ -1778,7 +1778,7 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.5,
-   "msPerTick": 0.056
+   "msPerTick": 0.066
   },
   {
    "tick": 8400,
@@ -1799,7 +1799,7 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.5,
-   "msPerTick": 0.038
+   "msPerTick": 0.064
   },
   {
    "tick": 8500,
@@ -1820,7 +1820,7 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.5,
-   "msPerTick": 0.037
+   "msPerTick": 0.038
   },
   {
    "tick": 8600,
@@ -1841,14 +1841,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.7,
-   "msPerTick": 0.051
+   "msPerTick": 0.066
   },
   {
    "tick": 8700,
    "population": 10,
    "births": 16,
    "deaths": 70,
-   "avgEnergy": 0.8871,
+   "avgEnergy": 0.8861,
    "avgHealth": 0.5032,
    "diets": [
     0,
@@ -1862,14 +1862,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.7,
-   "msPerTick": 0.057
+   "msPerTick": 0.087
   },
   {
    "tick": 8800,
    "population": 10,
    "births": 16,
    "deaths": 70,
-   "avgEnergy": 0.9451,
+   "avgEnergy": 0.9415,
    "avgHealth": 0.4757,
    "diets": [
     0,
@@ -1883,14 +1883,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.7,
-   "msPerTick": 0.045
+   "msPerTick": 0.052
   },
   {
    "tick": 8900,
    "population": 9,
    "births": 16,
    "deaths": 71,
-   "avgEnergy": 1.1003,
+   "avgEnergy": 1.0937,
    "avgHealth": 0.499,
    "diets": [
     0,
@@ -1904,14 +1904,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.78,
-   "msPerTick": 0.042
+   "msPerTick": 0.041
   },
   {
    "tick": 9000,
    "population": 10,
    "births": 17,
    "deaths": 71,
-   "avgEnergy": 1.0353,
+   "avgEnergy": 1.0269,
    "avgHealth": 0.5224,
    "diets": [
     0,
@@ -1925,14 +1925,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.8,
-   "msPerTick": 0.044
+   "msPerTick": 0.042
   },
   {
    "tick": 9100,
    "population": 10,
    "births": 17,
    "deaths": 71,
-   "avgEnergy": 1.0777,
+   "avgEnergy": 1.0667,
    "avgHealth": 0.4949,
    "diets": [
     0,
@@ -1946,14 +1946,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.8,
-   "msPerTick": 0.042
+   "msPerTick": 0.066
   },
   {
    "tick": 9200,
    "population": 11,
    "births": 18,
    "deaths": 71,
-   "avgEnergy": 1.0252,
+   "avgEnergy": 1.0128,
    "avgHealth": 0.5129,
    "diets": [
     0,
@@ -1967,14 +1967,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 2.91,
-   "msPerTick": 0.074
+   "msPerTick": 0.12
   },
   {
    "tick": 9300,
    "population": 10,
    "births": 18,
    "deaths": 72,
-   "avgEnergy": 1.0391,
+   "avgEnergy": 1.0231,
    "avgHealth": 0.5322,
    "diets": [
     0,
@@ -1988,14 +1988,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 3.1,
-   "msPerTick": 0.083
+   "msPerTick": 0.074
   },
   {
    "tick": 9400,
    "population": 9,
    "births": 18,
    "deaths": 73,
-   "avgEnergy": 0.981,
+   "avgEnergy": 0.9644,
    "avgHealth": 0.5565,
    "diets": [
     0,
@@ -2009,14 +2009,14 @@
    },
    "maxGeneration": 4,
    "meanGeneration": 3.22,
-   "msPerTick": 0.082
+   "msPerTick": 0.07
   },
   {
    "tick": 9500,
    "population": 10,
    "births": 19,
    "deaths": 73,
-   "avgEnergy": 0.9253,
+   "avgEnergy": 0.9144,
    "avgHealth": 0.5695,
    "diets": [
     0,
@@ -2030,14 +2030,14 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.4,
-   "msPerTick": 0.081
+   "msPerTick": 0.045
   },
   {
    "tick": 9600,
    "population": 10,
    "births": 19,
    "deaths": 73,
-   "avgEnergy": 0.9731,
+   "avgEnergy": 0.9663,
    "avgHealth": 0.5324,
    "diets": [
     0,
@@ -2051,14 +2051,14 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.4,
-   "msPerTick": 0.074
+   "msPerTick": 0.044
   },
   {
    "tick": 9700,
    "population": 8,
    "births": 19,
    "deaths": 75,
-   "avgEnergy": 1.0288,
+   "avgEnergy": 1.0239,
    "avgHealth": 0.6417,
    "diets": [
     0,
@@ -2072,14 +2072,14 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.38,
-   "msPerTick": 0.088
+   "msPerTick": 0.049
   },
   {
    "tick": 9800,
    "population": 8,
    "births": 19,
    "deaths": 75,
-   "avgEnergy": 1.0897,
+   "avgEnergy": 1.0848,
    "avgHealth": 0.618,
    "diets": [
     0,
@@ -2093,14 +2093,14 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.38,
-   "msPerTick": 0.061
+   "msPerTick": 0.082
   },
   {
    "tick": 9900,
    "population": 8,
    "births": 19,
    "deaths": 75,
-   "avgEnergy": 1.1446,
+   "avgEnergy": 1.1397,
    "avgHealth": 0.5951,
    "diets": [
     0,
@@ -2114,14 +2114,14 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.38,
-   "msPerTick": 0.069
+   "msPerTick": 0.041
   },
   {
    "tick": 10000,
    "population": 8,
    "births": 19,
    "deaths": 75,
-   "avgEnergy": 1.1921,
+   "avgEnergy": 1.1871,
    "avgHealth": 0.5719,
    "diets": [
     0,
@@ -2135,7 +2135,7 @@
    },
    "maxGeneration": 5,
    "meanGeneration": 3.38,
-   "msPerTick": 0.056
+   "msPerTick": 0.071
   }
  ]
 }
