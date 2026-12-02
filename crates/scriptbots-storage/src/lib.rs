@@ -8036,6 +8036,25 @@ pub struct PersistedAncestryDeath {
     pub cause: DeathCause,
 }
 
+/// Complete retained ancestry inputs for one population in a finished run.
+///
+/// Agent identities and parent edges are local to `island_id`. This ledger never combines
+/// bare agent UIDs across islands. A retained migration involving the selected island is
+/// refused: births and deaths alone cannot establish the fate or ancestry of migrants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistedAncestryLedger {
+    /// Selected run shared by all returned evidence.
+    pub run_id: RunId,
+    /// Selected population shared by all returned agent and parent identities.
+    pub island_id: IslandId,
+    /// Last retained summary or lifecycle tick in this island; zero for an empty ledger.
+    pub latest_tick: u64,
+    /// All retained arrivals, ordered by `(tick, agent_uid)`.
+    pub births: Vec<PersistedAncestryBirth>,
+    /// All retained deaths, ordered by `(tick, agent_uid)`.
+    pub deaths: Vec<PersistedAncestryDeath>,
+}
+
 /// Rebuild an ancestry graph from a run database alone.
 ///
 /// THIS FUNCTION IS THE JUSTIFICATION FOR THE STORAGE LAYER. If a graph rebuilt
@@ -14193,6 +14212,7 @@ impl StorageReader {
         start_tick: u64,
         end_tick: u64,
     ) -> Result<Vec<PersistedAgentObservation>, StorageError> {
+        self.require_island_zero_science("agents.island_scope")?;
         let (start, end) = checked_tick_window("agents.analysis_window", start_tick, end_tick)?;
         let rows = self.finished_connection()?.query_with_params(
             "SELECT tick, agent_uid, velocity_x, velocity_y, herbivore_tendency,
@@ -14621,15 +14641,27 @@ impl StorageReader {
     ///
     /// [`StorageError`] if the connection is unavailable, a row does not decode,
     /// a seeded founder is recorded after tick zero, or an origin carries an
-    /// inconsistent demographic-birth ordinal.
+    /// inconsistent demographic-birth ordinal. This unqualified reader refuses
+    /// foreign-island science and migrations; use [`Self::load_ancestry_ledger`]
+    /// to select a population explicitly in a finished run.
     pub fn load_ancestry_births(&self) -> Result<Vec<PersistedAncestryBirth>, StorageError> {
+        self.read_island_zero_ancestry(
+            "births.island_scope",
+            Self::load_ancestry_births_for_island,
+        )
+    }
+
+    fn load_ancestry_births_for_island(
+        &self,
+        island: IslandId,
+    ) -> Result<Vec<PersistedAncestryBirth>, StorageError> {
         let rows = self.connection()?.query_with_params(
             "SELECT tick, agent_uid, spawn_ordinal, birth_ordinal,
                     parent_a, parent_b, generation, brain_key, is_hybrid, origin
              FROM births
-             WHERE run_id = ?1
+             WHERE run_id = ?1 AND island_id = ?2
              ORDER BY tick ASC, agent_uid ASC",
-            &[sqlite_run_id(self.run_id)],
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
         let mut births = Vec::with_capacity(rows.len());
         for row in rows {
@@ -14679,14 +14711,26 @@ impl StorageReader {
     ///
     /// # Errors
     ///
-    /// [`StorageError`] if the connection is unavailable or a row does not decode.
+    /// [`StorageError`] if the connection is unavailable, a row does not decode,
+    /// foreign-island science is present, or migration makes this bare-UID
+    /// ledger incomplete. Explicit selection uses [`Self::load_ancestry_ledger`].
     pub fn load_ancestry_deaths(&self) -> Result<Vec<PersistedAncestryDeath>, StorageError> {
+        self.read_island_zero_ancestry(
+            "deaths.island_scope",
+            Self::load_ancestry_deaths_for_island,
+        )
+    }
+
+    fn load_ancestry_deaths_for_island(
+        &self,
+        island: IslandId,
+    ) -> Result<Vec<PersistedAncestryDeath>, StorageError> {
         let rows = self.connection()?.query_with_params(
             "SELECT tick, agent_uid, cause
              FROM deaths
-             WHERE run_id = ?1
+             WHERE run_id = ?1 AND island_id = ?2
              ORDER BY tick ASC, agent_uid ASC",
-            &[sqlite_run_id(self.run_id)],
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
         let mut deaths = Vec::with_capacity(rows.len());
         for row in rows {
@@ -14700,6 +14744,209 @@ impl StorageReader {
             });
         }
         Ok(deaths)
+    }
+
+    /// Load a complete ancestry ledger from one explicitly selected finished population.
+    ///
+    /// The finished-reader lease binds membership, migration checks, horizon and both
+    /// lifecycle tables to one immutable database. Omitted selection requires an
+    /// island-zero-only run; explicit selection accepts retained island configuration,
+    /// summary, metric, narrative or lifecycle evidence and rejects an unknown island.
+    /// The horizon includes only this island's summaries and arrivals/deaths, never a
+    /// later tick from a neighboring island. This complete offline read has no row or
+    /// execution-time bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when the reader lacks a finished-run lease, the selected
+    /// scope is unknown or ambiguous, rows are malformed, or a migration involves the
+    /// selected population. Applied migration commands also refuse because their host
+    /// sessions have no retained island attribution. Migratory ancestry needs qualified
+    /// movement evidence; it is not reconstructed by treating departures as deaths or survivors.
+    pub fn load_ancestry_ledger(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<PersistedAncestryLedger, StorageError> {
+        let connection = self.finished_connection()?;
+        let island_id = if let Some(island_id) = island {
+            let evidence = connection.query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM births WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM deaths WHERE run_id = ?1 AND island_id = ?2
+                 LIMIT 1",
+                &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
+            )?;
+            if evidence.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "ancestry_ledger.island_scope",
+                    reason: format!(
+                        "island {} has no retained configuration, summary, metric, narrative or lifecycle evidence in run {}",
+                        island_id.0, self.run_id,
+                    ),
+                });
+            }
+            island_id
+        } else {
+            self.require_island_zero_science("ancestry_ledger.island_scope")?;
+            IslandId(0)
+        };
+        self.require_nonmigrating_ancestry(island_id)?;
+        let births = self.load_ancestry_births_for_island(island_id)?;
+        let deaths = self.load_ancestry_deaths_for_island(island_id)?;
+        let latest_tick = max_tick_for_run_island(connection, self.run_id, island_id)?
+            .into_iter()
+            .chain(births.iter().map(|birth| birth.tick.0))
+            .chain(deaths.iter().map(|death| death.tick.0))
+            .max()
+            .unwrap_or(0);
+        Ok(PersistedAncestryLedger {
+            run_id: self.run_id,
+            island_id,
+            latest_tick,
+            births,
+            deaths,
+        })
+    }
+
+    fn require_nonmigrating_ancestry(&self, island: IslandId) -> Result<(), StorageError> {
+        let migrations = self.connection()?.query_with_params(
+            "SELECT tick FROM migrations
+             WHERE run_id = ?1 AND (island_id_from = ?2 OR island_id_to = ?2)
+             LIMIT 1",
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
+        )?;
+        if !migrations.is_empty() {
+            return Err(StorageError::InvalidData {
+                context: "ancestry_ledger.migrations",
+                reason: format!(
+                    "island {} has retained migration evidence; a birth/death ancestry ledger cannot establish migrant ancestry or survival",
+                    island.0,
+                ),
+            });
+        }
+        self.require_no_applied_migration_commands(island)
+    }
+
+    /// Standalone hosts can journal migration commands without the archipelago
+    /// migrations projection. Host sessions have no retained island attribution,
+    /// so any applied migration in this run prevents a safe population ledger.
+    /// Page identities and bound each payload before decoding; rejected or failed
+    /// commands have no migration effect and do not trigger this refusal.
+    fn require_no_applied_migration_commands(
+        &self,
+        island: IslandId,
+    ) -> Result<(), StorageError> {
+        let connection = self.connection()?;
+        let mut after_session = String::new();
+        let mut after_sequence = String::new();
+        loop {
+            let rows = connection.query_with_params(
+                "SELECT command.host_session_id, command.journal_sequence, command.command_id
+                 FROM host_command_records AS command
+                 JOIN host_command_application_transitions AS terminal
+                   ON terminal.run_id = command.run_id
+                  AND terminal.host_session_id = command.host_session_id
+                  AND terminal.command_id = command.command_id
+                 WHERE command.run_id = ?1
+                   AND terminal.application_state = 'applied'
+                   AND (command.host_session_id > ?2 OR
+                        (command.host_session_id = ?2 AND command.journal_sequence > ?3))
+                 ORDER BY command.host_session_id ASC, command.journal_sequence ASC
+                 LIMIT ?4",
+                &[
+                    sqlite_run_id(self.run_id),
+                    after_session.as_str().into(),
+                    after_sequence.as_str().into(),
+                    checked_i64("ancestry_ledger.command_page", MAX_STORAGE_QUERY_PAGE)?.into(),
+                ],
+            )?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let session: String = decode(&row, 0, "host_command_records.host_session_id")?;
+                let sequence: String = decode(&row, 1, "host_command_records.journal_sequence")?;
+                let command_id: String = decode(&row, 2, "host_command_records.command_id")?;
+                let payloads = connection.query_with_params(
+                    "SELECT command_payload_postcard_hex FROM host_command_records
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND command_id = ?3
+                       AND length(CAST(command_payload_postcard_hex AS BLOB)) <= ?4",
+                    &[
+                        sqlite_run_id(self.run_id),
+                        session.as_str().into(),
+                        command_id.as_str().into(),
+                        checked_i64(
+                            "ancestry_ledger.command_bytes",
+                            MAX_COMMAND_ENVELOPE_BYTES * 2,
+                        )?
+                        .into(),
+                    ],
+                )?;
+                let [payload] = payloads.as_slice() else {
+                    return Err(StorageError::InvalidData {
+                        context: "ancestry_ledger.command_bytes",
+                        reason: "applied command has no single bounded payload".to_owned(),
+                    });
+                };
+                let encoded: String = decode(
+                    payload,
+                    0,
+                    "host_command_records.command_payload_postcard_hex",
+                )?;
+                let command = decode_host_command_postcard_hex(
+                    "host_command_records.command_payload_postcard_hex",
+                    &encoded,
+                )?;
+                if matches!(
+                    command,
+                    scriptbots_runtime::HostCommand::Emigrate { .. }
+                        | scriptbots_runtime::HostCommand::Immigrate { .. }
+                ) {
+                    return Err(StorageError::InvalidData {
+                        context: "ancestry_ledger.migrations",
+                        reason: format!(
+                            "run {} has applied migration command {command_id} in host session {session} without island attribution; ancestry and survival for island {} cannot be established from birth/death rows",
+                            self.run_id, island.0,
+                        ),
+                    });
+                }
+                after_session = session;
+                after_sequence = sequence;
+            }
+        }
+    }
+
+    fn read_island_zero_ancestry<T>(
+        &self,
+        context: &'static str,
+        read: impl FnOnce(&Self, IslandId) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let connection = self.connection()?;
+        // A caller's existing read transaction already binds scope and rows. Never
+        // commit or roll back that caller-owned observation, including on refusal.
+        let owns_transaction = !connection.in_transaction();
+        if owns_transaction {
+            connection.execute("BEGIN DEFERRED")?;
+        }
+        let result = (|| {
+            self.require_island_zero_science(context)?;
+            self.require_nonmigrating_ancestry(IslandId(0))?;
+            let records = read(self, IslandId(0))?;
+            if owns_transaction {
+                connection.execute("COMMIT")?;
+            }
+            Ok(records)
+        })();
+        if owns_transaction
+            && result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused ancestry read");
+        }
+        result
     }
 
     /// Read the exact versioned genome envelope for a specific agent on one island.
@@ -43894,6 +44141,394 @@ mod tests {
         storage.persist_for_island(&real_death, IslandId(0))?;
 
         storage.close()?;
+        Ok(())
+    }
+
+    fn ancestry_island_ledger_fixture()
+    -> Result<(String, RunId, RunId), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-selected-ancestry-ledger")
+            .to_string_lossy()
+            .into_owned();
+        let first_run = RunId::new(501);
+        let other_run = RunId::new(502);
+        let mut storage = Storage::create_new_file_for_run(
+            &path,
+            RunManifestRecord::unattributed(first_run),
+        )?;
+        let mut zero = sample_batch(2, 10.0);
+        zero.births = vec![
+            sample_birth(0, 1, BirthOrigin::Seeded),
+            BirthRecord {
+                parent_a: Some(AgentUid(1)),
+                generation: Generation(1),
+                ..sample_birth(2, 2, BirthOrigin::Born)
+            },
+        ];
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(2, 70.0);
+        seven.births = vec![
+            sample_birth(0, 1, BirthOrigin::Seeded),
+            sample_birth(0, 2, BirthOrigin::Seeded),
+            BirthRecord {
+                parent_a: Some(AgentUid(1)),
+                parent_b: Some(AgentUid(2)),
+                generation: Generation(1),
+                ..sample_birth(2, 3, BirthOrigin::Born)
+            },
+        ];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        let mut zero = sample_batch(5, 15.0);
+        zero.deaths = vec![sample_death(5, 1, DeathCause::Aging)];
+        synchronize_lifecycle_counts(&mut zero);
+        storage.persist_for_island(&zero, IslandId(0))?;
+        let mut seven = sample_batch(90, 79.0);
+        seven.deaths = vec![sample_death(3, 2, DeathCause::Starvation)];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_for_island(&seven, IslandId(7))?;
+        storage.close()?;
+
+        let mut storage = Storage::append_run(
+            &path,
+            RunManifestRecord::unattributed(other_run),
+        )?;
+        let mut other = sample_batch(1_000, 500.0);
+        other.births = vec![sample_birth(1_000, 1, BirthOrigin::Injected)];
+        synchronize_lifecycle_counts(&mut other);
+        storage.persist(&other)?;
+        storage.close()?;
+        Ok((path, first_run, other_run))
+    }
+
+    #[test]
+    fn ancestry_ledger_preserves_population_identity_and_its_observation_horizon()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let mut reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        let zero = reader.load_ancestry_ledger(Some(IslandId(0)))?;
+        let seven = reader.load_ancestry_ledger(Some(IslandId(7)))?;
+        assert_eq!(zero.run_id, first_run);
+        assert_eq!(zero.island_id, IslandId(0));
+        assert_eq!(zero.latest_tick, 5);
+        assert_eq!(zero.births.len(), 2);
+        assert_eq!(zero.births[1].parent_a, Some(AgentUid(1)));
+        assert_eq!(zero.births[1].parent_b, None);
+        assert_eq!(zero.deaths.len(), 1);
+        assert_eq!(zero.deaths[0].agent_uid, AgentUid(1));
+        assert_eq!(zero.deaths[0].cause, DeathCause::Aging);
+        assert_eq!(rebuild_ancestry(&zero.births, &zero.deaths)?.living(), 1);
+        assert_eq!(seven.run_id, first_run);
+        assert_eq!(seven.island_id, IslandId(7));
+        assert_eq!(seven.latest_tick, 90);
+        assert_eq!(seven.births.len(), 3);
+        assert_eq!(seven.births[2].parent_a, Some(AgentUid(1)));
+        assert_eq!(seven.births[2].parent_b, Some(AgentUid(2)));
+        assert_eq!(seven.deaths.len(), 1);
+        assert_eq!(seven.deaths[0].agent_uid, AgentUid(2));
+        assert_eq!(seven.deaths[0].cause, DeathCause::Starvation);
+        assert_eq!(rebuild_ancestry(&seven.births, &seven.deaths)?.living(), 2);
+        assert_eq!(zero.births[0].agent_uid, seven.births[0].agent_uid);
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(0)))?, zero);
+
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(None),
+            "ancestry_ledger.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(99))),
+            "ancestry_ledger.island_scope",
+        );
+        assert_invalid_data_context(reader.load_ancestry_births(), "births.island_scope");
+        assert!(!reader.connection()?.in_transaction());
+        assert_invalid_data_context(reader.load_ancestry_deaths(), "deaths.island_scope");
+        assert!(!reader.connection()?.in_transaction());
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_invalid_data_context(reader.load_ancestry_births(), "births.island_scope");
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        assert_invalid_data_context(
+            reader.load_agent_observations(0, 100),
+            "agents.island_scope",
+        );
+
+        reader.switch_finished_run(other_run)?;
+        let other = reader.load_ancestry_ledger(None)?;
+        assert_eq!(other.run_id, other_run);
+        assert_eq!(other.island_id, IslandId(0));
+        assert_eq!(other.latest_tick, 1_000);
+        assert_eq!(other.births.len(), 1);
+        assert_eq!(other.births[0].tick, Tick(1_000));
+        assert_eq!(other.births[0].origin, BirthOrigin::Injected);
+        assert!(other.deaths.is_empty());
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_eq!(reader.load_ancestry_births()?, other.births);
+        assert_eq!(reader.load_ancestry_deaths()?, other.deaths);
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(7))),
+            "ancestry_ledger.island_scope",
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_requires_finished_authority_and_refuses_selected_migrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let reader = StorageReader::open_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "host_journal_conformance.finished_reader",
+        );
+        reader.close()?;
+
+        // Retained movements elsewhere must not poison this population, but a departure
+        // or an arrival involving it invalidates a birth/death-only survival claim.
+        let connection = Connection::open_existing(&path)?;
+        for (run, from, to, tick) in [
+            (first_run, 7_i64, 9_i64, 91_i64),
+            (other_run, 0, 7, 1_001),
+        ] {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, rule, key_value, rank, agent_uid_to)
+                 VALUES (?1, ?2, 0, ?3, ?4, 1, 'random', 1.0, 0, 4)",
+                &[sqlite_run_id(run), tick.into(), from.into(), to.into()],
+            )?;
+        }
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(0)))?.latest_tick, 5);
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(7))),
+            "ancestry_ledger.migrations",
+        );
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                agent_uid, rule, key_value, rank, agent_uid_to)
+             VALUES (?1, 92, 0, 9, 0, 4, 'random', 1.0, 0, 3)",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "ancestry_ledger.migrations",
+        );
+        reader.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(None),
+            "ancestry_ledger.migrations",
+        );
+        assert_invalid_data_context(reader.load_ancestry_births(), "ancestry_ledger.migrations");
+        assert_invalid_data_context(reader.load_ancestry_deaths(), "ancestry_ledger.migrations");
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_refuses_applied_journal_migrations_without_a_projection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_runtime::{ApplicationState, ControlRevision};
+
+        for (case, should_refuse) in [
+            ("departure", true),
+            ("arrival", true),
+            ("failed-departure", false),
+            ("failed-arrival", false),
+            ("rejected", false),
+        ] {
+            let path = temp_db_path(&format!("ancestry-journal-{case}"))
+                .to_string_lossy()
+                .into_owned();
+            let (mut pipeline, mut core, mut frontend) =
+                fault_test_host(&path, HostSessionId::new(0xa11));
+            let mut next_nanos = 0;
+            let step =
+                submit_fault_command(&mut frontend, &mut core, HostCommand::Step, &mut next_nanos);
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                step.command_id(),
+                &mut next_nanos,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+            assert!(matches!(status.application(), ApplicationState::Applied(_)));
+            let id = core
+                .world()
+                .agents()
+                .iter_handles()
+                .next()
+                .expect("founder survived");
+            let founder = core.world().agent_uid(id).expect("founder has an identity");
+            let command = match case {
+                "arrival" => {
+                    let mut origin = journal_fault_world_with_interval(0);
+                    let id = origin
+                        .agents()
+                        .iter_handles()
+                        .next()
+                        .expect("origin founder");
+                    let uid = origin.agent_uid(id).expect("origin identity");
+                    core.stage_immigrant(origin.emigrate(uid)?)
+                        .expect("destination immigrant slot is empty");
+                    HostCommand::Immigrate {
+                        origin_island: IslandId(7),
+                        origin_uid: uid,
+                    }
+                }
+                "failed-arrival" => HostCommand::Immigrate {
+                    origin_island: IslandId(7),
+                    origin_uid: AgentUid(99),
+                },
+                "failed-departure" => HostCommand::Emigrate {
+                    agent_uid: AgentUid(u64::MAX),
+                },
+                _ => HostCommand::Emigrate { agent_uid: founder },
+            };
+            let submitted = if case == "rejected" {
+                let mut envelope = CommandEnvelope::new(
+                    CommandId::from_client_sequence(0xa11c, 1),
+                    command,
+                );
+                envelope.expected_control_revision = Some(ControlRevision::new(u64::MAX));
+                let submitted = frontend.submit_envelope(envelope);
+                resolve_authority_submission(&mut frontend, &mut core, submitted, &mut next_nanos)
+            } else {
+                submit_fault_command(&mut frontend, &mut core, command, &mut next_nanos)
+            };
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                submitted.command_id(),
+                &mut next_nanos,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+            match case {
+                "failed-departure" | "failed-arrival" => {
+                    assert!(matches!(status.application(), ApplicationState::Failed(_)));
+                }
+                "rejected" => {
+                    assert!(matches!(status.application(), ApplicationState::Rejected(_)));
+                }
+                _ => assert!(matches!(status.application(), ApplicationState::Applied(_))),
+            }
+            assert_eq!(
+                core.world().agent_count(),
+                match case {
+                    "departure" => 0,
+                    "arrival" => 2,
+                    _ => 1,
+                }
+            );
+            drop(frontend);
+            drop(core);
+            pipeline.shutdown()?;
+
+            let reader = StorageReader::open_finished(&path)?;
+            let movements: i64 = reader
+                .connection()?
+                .query_row("SELECT COUNT(*) FROM migrations")?
+                .get_typed(0)?;
+            assert_eq!(movements, 0, "the host journal is the only movement evidence");
+            if should_refuse {
+                assert_invalid_data_context(
+                    reader.load_ancestry_ledger(None),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_ledger(Some(IslandId(0))),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_births(),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_deaths(),
+                    "ancestry_ledger.migrations",
+                );
+            } else {
+                let ledger = reader.load_ancestry_ledger(None)?;
+                assert_eq!(ledger.latest_tick, 1);
+                assert_eq!(ledger.births.len(), 1);
+                assert!(ledger.deaths.is_empty());
+                assert_eq!(reader.load_ancestry_births()?, ledger.births);
+                assert_eq!(reader.load_ancestry_deaths()?, ledger.deaths);
+            }
+            assert!(!reader.connection()?.in_transaction());
+            reader.close()?;
+
+            // Another run sharing the same database must not inherit journal refusals.
+            let other_run = RunId::new(0xa12);
+            let mut storage =
+                Storage::append_run(&path, RunManifestRecord::unattributed(other_run))?;
+            let mut other = sample_batch(2, 1.0);
+            other.births = vec![sample_birth(2, 1, BirthOrigin::Injected)];
+            synchronize_lifecycle_counts(&mut other);
+            storage.persist(&other)?;
+            storage.close()?;
+            let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+            assert_eq!(reader.load_ancestry_ledger(None)?.births.len(), 1);
+            reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_reads_lifecycle_only_islands_and_preserves_typed_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, _) = ancestry_island_ledger_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        // Simulate a retained legacy lifecycle partition without summary/metric rows.
+        connection.execute_with_params(
+            "UPDATE births SET island_id = 8 WHERE run_id = ?1 AND island_id = 7",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.execute_with_params(
+            "UPDATE deaths SET island_id = 8 WHERE run_id = ?1 AND island_id = 7",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        let ledger = reader.load_ancestry_ledger(Some(IslandId(8)))?;
+        assert_eq!(ledger.births.len(), 3);
+        assert_eq!(ledger.deaths.len(), 1);
+        assert_eq!(ledger.latest_tick, 3, "a neighboring summary is not the lifecycle horizon");
+        let empty = reader.load_ancestry_ledger(Some(IslandId(7)))?;
+        assert!(empty.births.is_empty());
+        assert!(empty.deaths.is_empty());
+        assert_eq!(empty.latest_tick, 90);
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "UPDATE births SET generation = 4294967296 WHERE run_id = ?1 AND island_id = 8 AND agent_uid = 3",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.execute_with_params(
+            "UPDATE deaths SET cause = 'not-a-cause' WHERE run_id = ?1 AND island_id = 0",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(8))),
+            "births.generation",
+        );
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "deaths.cause",
+        );
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(7)))?, empty);
+        reader.close()?;
         Ok(())
     }
 
