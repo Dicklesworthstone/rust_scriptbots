@@ -147,7 +147,8 @@ enum Command {
         /// Export format: graphml or edgelist.
         #[arg(long, value_enum, default_value_t = ExportGraphFormat::Graphml)]
         format: ExportGraphFormat,
-        /// Interaction selection/budgets as key=value (same parameters as the report).
+        /// Selection as key=value: `island_id` for lineage/dynasty;
+        /// report selection/budgets for interaction.
         #[arg(long = "params", value_name = "K=V")]
         params: Vec<String>,
         /// Optional destination file path (stdout if omitted).
@@ -560,37 +561,24 @@ fn graph_export_text(
     format: ExportGraphFormat,
     params: &[String],
 ) -> Result<String, AnalyticsError> {
-    if graph != ExportGraphKind::Interaction && !params.is_empty() {
-        return Err(AnalyticsError::BadParam {
-            name: "params".to_owned(),
-            reason: "graph selection parameters apply to interaction exports".to_owned(),
-        });
-    }
+    let params = ReportParams::from_pairs(params.iter().cloned())?;
     match (graph, format) {
-        (ExportGraphKind::Lineage, ExportGraphFormat::Graphml) => {
-            let births = cx.reader.load_ancestry_births()?;
-            let (digraph, _) = scriptbots_analytics::build_lineage_digraph(&births);
-            scriptbots_analytics::export_digraph_graphml(&digraph)
-        }
-        (ExportGraphKind::Lineage, ExportGraphFormat::Edgelist) => {
-            let births = cx.reader.load_ancestry_births()?;
-            let (digraph, _) = scriptbots_analytics::build_lineage_digraph(&births);
-            scriptbots_analytics::export_digraph_edgelist(&digraph)
-        }
-        (ExportGraphKind::Dynasty, ExportGraphFormat::Graphml) => {
-            let births = cx.reader.load_ancestry_births()?;
-            let (digraph, _) = scriptbots_analytics::build_lineage_digraph(&births);
-            let undirected = digraph.to_undirected();
-            scriptbots_analytics::export_graph_graphml(&undirected)
-        }
-        (ExportGraphKind::Dynasty, ExportGraphFormat::Edgelist) => {
-            let births = cx.reader.load_ancestry_births()?;
-            let (digraph, _) = scriptbots_analytics::build_lineage_digraph(&births);
-            let undirected = digraph.to_undirected();
-            scriptbots_analytics::export_graph_edgelist(&undirected)
+        (ExportGraphKind::Lineage | ExportGraphKind::Dynasty, format) => {
+            params.validate_keys(&["island_id"])?;
+            let (ledger, source) = scriptbots_analytics::load_lineage_input(cx, &params)?;
+            let (digraph, _) = scriptbots_analytics::build_lineage_digraph(&ledger.births);
+            let kind = if graph == ExportGraphKind::Lineage {
+                scriptbots_analytics::LineageGraphKind::Lineage
+            } else {
+                scriptbots_analytics::LineageGraphKind::Dynasty
+            };
+            let format = match format {
+                ExportGraphFormat::Graphml => scriptbots_analytics::LineageGraphFormat::GraphMl,
+                ExportGraphFormat::Edgelist => scriptbots_analytics::LineageGraphFormat::EdgeList,
+            };
+            scriptbots_analytics::export_lineage_graph(&digraph, &source, kind, format)
         }
         (ExportGraphKind::Interaction, format) => {
-            let params = ReportParams::from_pairs(params.iter().cloned())?;
             let (interactions, evidence) =
                 scriptbots_analytics::load_interaction_graph_input(cx, &params)?;
             let (digraph, _, _) = scriptbots_analytics::build_interaction_digraph(&interactions)?;

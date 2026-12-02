@@ -1,4 +1,4 @@
-//! Run-scoped lineage fitness, uncertainty, and evolutionary explanations (bd-2z0.11.10).
+//! Island-scoped lineage fitness, uncertainty, and evolutionary explanations (bd-2z0.11.10).
 //!
 //! This module fulfills the completion debt left by bd-2z0.11.1:
 //! - **Reconciliation against persisted storage**: Rebuilds the [`AncestryGraph`] from
@@ -15,8 +15,8 @@
 //!   extinction vs persistence (turnover rate), and Shannon/Simpson diversity of fractional
 //!   pedigree ancestry across the living population. Overlapping descendant coverage remains a
 //!   separate observation; it is not a probability distribution over founders.
-//! - **Deterministic provenance exports**: Versioned schema (`scriptbots.lineage-fitness.v2`),
-//!   database path, latest tick, and deterministic sort orders.
+//! - **Deterministic provenance exports**: Versioned schema (`scriptbots.lineage-fitness.v3`),
+//!   database path, selected run/island, manifest identity, observed horizon, and stable ordering.
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -31,18 +31,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::stats;
 use crate::{
-    AnalyticsError, ReaderCtx, Report, ReportOutput, ReportParams, base_output, log_report_stage,
+    AnalyticsError, LineageSourceV1, ReaderCtx, Report, ReportOutput, ReportParams, base_output,
+    load_lineage_input, log_report_stage, render_lineage_source_md,
 };
 
-/// V2 separates overlapping descendant coverage from fractional pedigree ancestry.
+/// V3 binds every founder UID and lifespan to one selected recorded island.
 ///
-/// Shannon/Simpson diversity and maximum founder dominance use pedigree shares,
-/// not the overlapping coverage fractions used by V1. Maximum generation depth
-/// now follows the longest retained DAG path, independent of traversal order.
-pub const LINEAGE_FITNESS_SCHEMA_VERSION: u32 = 2;
+/// V2's fractional pedigree diversity and longest-path depth semantics remain
+/// unchanged. V3 adds explicit source provenance and uses the selected island's
+/// observation horizon instead of borrowing a later tick from another island.
+pub const LINEAGE_FITNESS_SCHEMA_VERSION: u32 = 3;
 
-/// Stable schema identifier for the lineage fitness report's V2 payload.
-pub const LINEAGE_FITNESS_SCHEMA_ID_V2: &str = "scriptbots.lineage-fitness.v2";
+/// Stable schema identifier for the lineage fitness report's V3 payload.
+pub const LINEAGE_FITNESS_SCHEMA_ID_V3: &str = "scriptbots.lineage-fitness.v3";
 
 const PEDIGREE_DIVERSITY_BASIS: &str = "equal_parent_pedigree_share_v1";
 
@@ -183,9 +184,11 @@ pub struct EvolutionaryChangeExplanation {
 /// Machine-readable payload for `lineage-fitness`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LineageFitnessMachine {
-    /// Schema identifier ([`LINEAGE_FITNESS_SCHEMA_ID_V2`]).
+    /// Schema identifier ([`LINEAGE_FITNESS_SCHEMA_ID_V3`]).
     pub schema: String,
-    /// Latest simulation tick observed in the run database.
+    /// Exact recorded population and observation scope.
+    pub source: LineageSourceV1,
+    /// Latest simulation tick observed on the selected island.
     pub latest_tick: u64,
     /// Full run reconciliation accounting.
     pub reconciliation: LineageRunReconciliation,
@@ -195,7 +198,7 @@ pub struct LineageFitnessMachine {
     pub evolutionary_change: EvolutionaryChangeExplanation,
 }
 
-/// `lineage-fitness`: Reconciled run-scoped founder fitness, right-censored lifespan uncertainty,
+/// `lineage-fitness`: Reconciled island-scoped founder fitness, right-censored lifespan uncertainty,
 /// and evolutionary turnover explanations.
 pub struct LineageFitness;
 
@@ -205,32 +208,36 @@ impl Report for LineageFitness {
     }
 
     fn description(&self) -> &'static str {
-        "Reconciled run-scoped founder fitness, right-censored lifespan uncertainty, and evolutionary explanations"
+        "Island-scoped founder fitness, right-censored lifespans, and evolutionary explanations (optional island_id)"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let read_started = Instant::now();
-        let births = cx.reader.load_ancestry_births()?;
-        let deaths = cx.reader.load_ancestry_deaths()?;
-        let max_tick_opt = cx.reader.max_tick()?;
-        log_report_stage("read", &read_started, births.len() + deaths.len());
-
+        params.validate_keys(&[
+            "island_id",
+            "top_founders",
+            "resamples",
+            "seed",
+            "confidence",
+        ])?;
         let top_founders = params.get_usize("top_founders")?;
         let resamples = params.get_usize("resamples")?.unwrap_or(1000);
         let seed = params.get_u64("seed")?.unwrap_or(0x0114_EA9E);
         let confidence = params.get_f64("confidence")?.unwrap_or(0.95);
+        if !confidence.is_finite() || confidence <= 0.0 || confidence >= 1.0 {
+            return Err(AnalyticsError::BadParam {
+                name: "confidence".to_owned(),
+                reason: "expected a finite value strictly between zero and one".to_owned(),
+            });
+        }
+
+        let read_started = Instant::now();
+        let (ledger, source) = load_lineage_input(cx, params)?;
+        let latest_tick = ledger.latest_tick;
+        let births = ledger.births;
+        let deaths = ledger.deaths;
+        log_report_stage("read", &read_started, births.len() + deaths.len());
 
         let compute_started = Instant::now();
-        let max_observed_tick = births
-            .iter()
-            .map(|b| b.tick.0)
-            .max()
-            .unwrap_or(0)
-            .max(deaths.iter().map(|d| d.tick.0).max().unwrap_or(0));
-        let latest_tick = max_tick_opt
-            .unwrap_or(max_observed_tick)
-            .max(max_observed_tick);
-
         let graph = rebuild_ancestry(&births, &deaths).map_err(AnalyticsError::Ancestry)?;
         let total_arrivals = births.len();
         let total_deaths = deaths.len();
@@ -295,7 +302,7 @@ impl Report for LineageFitness {
 
         let md = render_markdown(
             cx,
-            latest_tick,
+            &source,
             &reconciliation,
             &evolutionary_change,
             &founder_records,
@@ -303,7 +310,8 @@ impl Report for LineageFitness {
         );
 
         let machine = LineageFitnessMachine {
-            schema: LINEAGE_FITNESS_SCHEMA_ID_V2.to_owned(),
+            schema: LINEAGE_FITNESS_SCHEMA_ID_V3.to_owned(),
+            source,
             latest_tick,
             reconciliation,
             founders: founder_records,
@@ -319,6 +327,7 @@ impl Report for LineageFitness {
             md,
         )?;
         output.schema_version = LINEAGE_FITNESS_SCHEMA_VERSION;
+        output.latest_tick = Some(latest_tick);
         log_report_stage("compute_and_render", &compute_started, row_count);
         Ok(output)
     }
@@ -660,7 +669,7 @@ fn compute_evolutionary_turnover(
 
 fn render_markdown(
     cx: &ReaderCtx,
-    latest_tick: u64,
+    source: &LineageSourceV1,
     reconciliation: &LineageRunReconciliation,
     evolutionary_change: &EvolutionaryChangeExplanation,
     founder_records: &[FounderLineageRecord],
@@ -669,7 +678,8 @@ fn render_markdown(
     let mut md = String::new();
     let _ = writeln!(md, "# Lineage Fitness & Evolutionary Report\n");
     let _ = writeln!(md, "- **Database**: `{}`", cx.db_path);
-    let _ = writeln!(md, "- **Latest Tick**: `{latest_tick}`");
+    let _ = writeln!(md, "- **Latest Tick**: `{}`\n", source.latest_tick);
+    md.push_str(&render_lineage_source_md(source));
     let _ = writeln!(
         md,
         "- **Reconciliation**: Arrivals = {} | Deaths = {} | Living = {} (Identity: {})",

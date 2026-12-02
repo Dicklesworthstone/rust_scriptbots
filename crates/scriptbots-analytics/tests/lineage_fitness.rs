@@ -12,13 +12,16 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use scriptbots_analytics::{
-    LINEAGE_FITNESS_SCHEMA_ID_V2, LINEAGE_FITNESS_SCHEMA_VERSION, ReaderCtx, Registry, ReportParams,
+    AnalyticsError, LINEAGE_FITNESS_SCHEMA_ID_V3, LINEAGE_FITNESS_SCHEMA_VERSION, ReaderCtx,
+    Registry, ReportParams,
 };
+use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::{
     AgentUid, BirthOrigin, BirthRecord, DeathCause, DeathRecord, Generation, PersistenceBatch,
     PersistenceEvent, PersistenceEventKind, Position, Tick, TickSummary,
 };
-use scriptbots_storage::Storage;
+use scriptbots_runtime::RunId;
+use scriptbots_storage::{RunManifestRecord, Storage, StorageError};
 
 fn batch(tick: u64, births_count: usize, deaths_count: usize) -> PersistenceBatch {
     let mut events = Vec::new();
@@ -208,6 +211,251 @@ fn assert_near(actual: &serde_json::Value, expected: f64) {
     );
 }
 
+/// Two populations deliberately reuse local UIDs but have different pedigrees and horizons.
+fn island_fixture(dir: &tempfile::TempDir) -> (String, RunId, RunId) {
+    let path = dir
+        .path()
+        .join("island_lineages.sqlite")
+        .display()
+        .to_string();
+    let first_run = RunId::new(101);
+    let second_run = RunId::new(202);
+    let mut storage =
+        Storage::create_new_file_for_run(&path, RunManifestRecord::unattributed(first_run))
+            .expect("create island fixture");
+    let mut founders = batch(0, 0, 0);
+    founders.births = vec![
+        birth_record(0, 1, None, None, 0, BirthOrigin::Seeded),
+        birth_record(0, 2, None, None, 0, BirthOrigin::Seeded),
+    ];
+    founders.summary.agent_count = 2;
+    storage
+        .persist_barrier(&[(IslandId(0), &founders), (IslandId(7), &founders)])
+        .expect("persist founders at one barrier");
+
+    let mut zero_child = batch(2, 1, 0);
+    zero_child
+        .births
+        .push(birth_record(2, 3, Some(1), Some(2), 1, BirthOrigin::Born));
+    zero_child.summary.agent_count = 3;
+    let mut seven_child = batch(2, 1, 0);
+    seven_child
+        .births
+        .push(birth_record(2, 3, Some(2), None, 1, BirthOrigin::Born));
+    seven_child.summary.agent_count = 3;
+    storage
+        .persist_barrier(&[(IslandId(0), &zero_child), (IslandId(7), &seven_child)])
+        .expect("persist distinct pedigrees at one barrier");
+
+    let mut zero_removal = batch(4, 0, 1);
+    zero_removal
+        .deaths
+        .push(death_record(4, 1, 4, DeathCause::Starvation));
+    zero_removal.summary.agent_count = 2;
+    let mut seven_removal = batch(4, 0, 1);
+    seven_removal
+        .deaths
+        .push(death_record(4, 3, 2, DeathCause::Starvation));
+    seven_removal.summary.agent_count = 2;
+    storage
+        .persist_barrier(&[(IslandId(0), &zero_removal), (IslandId(7), &seven_removal)])
+        .expect("persist different deaths at one barrier");
+    let mut grandchild = batch(6, 1, 0);
+    grandchild
+        .births
+        .push(birth_record(6, 4, Some(3), None, 2, BirthOrigin::Born));
+    grandchild.summary.agent_count = 3;
+    storage
+        .persist_for_island(&grandchild, IslandId(0))
+        .expect("persist grandchild");
+    let mut terminal = batch(10, 0, 0);
+    terminal.summary.agent_count = 3;
+    storage
+        .persist_for_island(&terminal, IslandId(0))
+        .expect("finish island zero");
+    terminal.summary.tick = Tick(1000);
+    terminal.summary.agent_count = 2;
+    storage
+        .persist_for_island(&terminal, IslandId(7))
+        .expect("finish island seven");
+    storage.close().expect("finish island run");
+
+    let mut other = Storage::append_run(&path, RunManifestRecord::unattributed(second_run))
+        .expect("append independent run");
+    let mut founder = batch(0, 0, 0);
+    founder
+        .births
+        .push(birth_record(0, 1, None, None, 0, BirthOrigin::Seeded));
+    founder.summary.agent_count = 1;
+    other
+        .persist(&founder)
+        .expect("persist reused UID in another run");
+    let mut late = batch(9000, 0, 0);
+    late.summary.agent_count = 1;
+    other.persist(&late).expect("persist unrelated horizon");
+    other.close().expect("finish independent run");
+    (path, first_run, second_run)
+}
+
+#[test]
+fn island_fitness_preserves_local_pedigree_deaths_and_censoring_horizon() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, first_run, second_run) = island_fixture(&dir);
+    let before = std::fs::read(&path).expect("read original evidence");
+    let cx = ReaderCtx::open_for_run(&path, first_run).expect("finished island run");
+    let registry = Registry::builtin();
+    let run_report = |island| {
+        let params =
+            ReportParams::from_pairs([format!("island_id={island}"), "resamples=50".to_owned()])
+                .expect("scope params");
+        registry
+            .run("lineage-fitness", &cx, &params)
+            .expect("island report")
+    };
+    let zero = run_report(0);
+    let seven = run_report(7);
+    assert_eq!(zero.latest_tick, Some(10));
+    assert_eq!(seven.latest_tick, Some(1000));
+    assert_eq!(zero.machine["latest_tick"], 10);
+    assert_eq!(seven.machine["latest_tick"], 1000);
+    assert_eq!(
+        zero.machine["source"]["schema"],
+        "scriptbots.lineage-source.v1"
+    );
+    assert_eq!(
+        zero.machine["source"]["run_id"],
+        serde_json::to_value(first_run).unwrap()
+    );
+    assert_eq!(zero.machine["source"]["island_id"], 0);
+    assert_eq!(seven.machine["source"]["island_id"], 7);
+    assert_eq!(zero.machine["source"]["explicit_island_selection"], true);
+    assert_eq!(
+        zero.machine["source"]["identity_scope"],
+        "island_local_agent_uid"
+    );
+    assert_eq!(
+        zero.machine["source"]["manifest_digest"],
+        cx.reader.run_manifest().unwrap().manifest_digest().unwrap()
+    );
+    assert_eq!(zero.machine["source"]["birth_rows"], 4);
+    assert_eq!(seven.machine["source"]["birth_rows"], 3);
+    assert_eq!(zero.machine["source"]["death_rows"], 1);
+    assert_eq!(seven.machine["source"]["death_rows"], 1);
+    assert_eq!(zero.machine["reconciliation"]["living_agents"], 3);
+    assert_eq!(seven.machine["reconciliation"]["living_agents"], 2);
+    assert_eq!(
+        zero.machine["reconciliation"]["pedigree_share_reconciled"],
+        true
+    );
+    assert_eq!(
+        seven.machine["reconciliation"]["pedigree_share_reconciled"],
+        true
+    );
+
+    let zero_founders = zero.machine["founders"].as_array().expect("zero founders");
+    let seven_founders = seven.machine["founders"]
+        .as_array()
+        .expect("seven founders");
+    let zero_one = zero_founders
+        .iter()
+        .find(|f| f["founder_uid"] == 1)
+        .unwrap();
+    let zero_two = zero_founders
+        .iter()
+        .find(|f| f["founder_uid"] == 2)
+        .unwrap();
+    let seven_one = seven_founders
+        .iter()
+        .find(|f| f["founder_uid"] == 1)
+        .unwrap();
+    let seven_two = seven_founders
+        .iter()
+        .find(|f| f["founder_uid"] == 2)
+        .unwrap();
+    assert_eq!(zero_one["death_tick"], 4);
+    assert_eq!(zero_one["censored"], false);
+    assert_eq!(zero_one["max_generation_depth"], 2);
+    assert_near(&zero_one["pedigree_share"], 1.0 / 3.0);
+    assert_eq!(zero_two["lifespan_ticks"], 10);
+    assert_eq!(zero_two["censored"], true);
+    assert_near(&zero_two["pedigree_share"], 2.0 / 3.0);
+    assert_eq!(seven_one["death_tick"], serde_json::Value::Null);
+    assert_eq!(seven_one["total_descendants"], 0);
+    assert_eq!(seven_one["lifespan_ticks"], 1000);
+    assert_eq!(seven_two["living_descendants"], 0);
+    assert_eq!(seven_two["max_generation_depth"], 1);
+    assert_eq!(seven_two["descendant_lifespan"]["censored_count"], 0);
+    assert_near(&seven_two["descendant_lifespan"]["mean"], 2.0);
+    for founder in seven_founders {
+        assert_near(&founder["pedigree_share"], 0.5);
+    }
+    assert!(zero.human_md.contains("island **0**"));
+    assert!(seven.human_md.contains("island **7**"));
+    assert!(zero.human_md.contains("latest observed tick **10**"));
+    assert_eq!(
+        run_report(0).machine,
+        zero.machine,
+        "another scope must not mutate the selected reader"
+    );
+    drop(cx);
+
+    let other = ReaderCtx::open_for_run(&path, second_run).expect("independent run");
+    let report = registry
+        .run("lineage-fitness", &other, &ReportParams::default())
+        .expect("single-world run still works");
+    assert_eq!(report.latest_tick, Some(9000));
+    assert_eq!(report.machine["reconciliation"]["total_arrivals"], 1);
+    assert_eq!(report.machine["source"]["explicit_island_selection"], false);
+    drop(other);
+    assert_eq!(std::fs::read(&path).expect("read after reports"), before);
+}
+
+#[test]
+fn island_fitness_refuses_ambiguous_unknown_and_misspelled_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, run, _) = island_fixture(&dir);
+    let cx = ReaderCtx::open_for_run(&path, run).expect("finished reader");
+    let registry = Registry::builtin();
+    for pairs in [
+        vec![],
+        vec!["island_id=404"],
+        vec!["island_id=404", "top_founders=0"],
+    ] {
+        let params = ReportParams::from_pairs(pairs.into_iter().map(str::to_owned)).unwrap();
+        assert!(matches!(
+            registry.run("lineage-fitness", &cx, &params),
+            Err(AnalyticsError::Storage(StorageError::InvalidData {
+                context: "ancestry_ledger.island_scope",
+                ..
+            }))
+        ));
+    }
+    for pair in [
+        "island=0",
+        "island_id=",
+        "island_id=-1",
+        "island_id=+0",
+        "island_id=0.0",
+        "island_id=4294967296",
+        "top_founders=no",
+        "resamples=no",
+        "seed=no",
+        "confidence=NaN",
+        "confidence=inf",
+        "confidence=0",
+        "confidence=1",
+    ] {
+        let params = ReportParams::from_pairs([pair.to_owned()]).unwrap();
+        assert!(
+            matches!(
+                registry.run("lineage-fitness", &cx, &params),
+                Err(AnalyticsError::BadParam { .. })
+            ),
+            "invalid parameter {pair} must be refused before ambiguous input is read"
+        );
+    }
+}
+
 #[test]
 fn registry_exposes_lineage_fitness() {
     let registry = Registry::builtin();
@@ -237,7 +485,7 @@ fn empty_database_reconciles_cleanly() {
     assert_eq!(out.row_count, 0);
 
     let m = &out.machine;
-    assert_eq!(m["schema"], LINEAGE_FITNESS_SCHEMA_ID_V2);
+    assert_eq!(m["schema"], LINEAGE_FITNESS_SCHEMA_ID_V3);
     assert_eq!(m["reconciliation"]["total_arrivals"], 0);
     assert_eq!(m["reconciliation"]["total_deaths"], 0);
     assert_eq!(m["reconciliation"]["living_agents"], 0);
@@ -371,8 +619,8 @@ fn shared_child_has_two_half_pedigrees_without_negative_simpson_diversity() {
         .run("lineage-fitness", &cx, &ReportParams::default())
         .expect("shared-child report");
     let m = &out.machine;
-    assert_eq!(m["schema"], "scriptbots.lineage-fitness.v2");
-    assert_eq!(out.schema_version, 2);
+    assert_eq!(m["schema"], "scriptbots.lineage-fitness.v3");
+    assert_eq!(out.schema_version, 3);
     assert_eq!(m["reconciliation"]["living_agents"], 1);
     assert_eq!(m["reconciliation"]["total_contribution_share"], 2.0);
     assert_eq!(m["reconciliation"]["total_pedigree_share"], 1.0);

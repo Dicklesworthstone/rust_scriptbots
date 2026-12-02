@@ -1980,9 +1980,37 @@ filled from another island.
 
 ```bash
 sb-analyze runs/example.sqlite run lineage-fitness --params top_founders=20 --json lineage.json
+sb-analyze runs/islands.sqlite run lineage-fitness --params island_id=7 --json island-lineage.json
+sb-analyze runs/islands.sqlite run lineage-structure --params island_id=7
+sb-analyze runs/islands.sqlite run dynasty-communities --params island_id=7 --params seed=42
+sb-analyze runs/islands.sqlite export-graph --graph lineage --format graphml --params island_id=7 --out island-lineage.graphml
+sb-analyze runs/islands.sqlite export-graph --graph dynasty --format edgelist --params island_id=7 --out island-dynasty.edgelist
 ```
 
-The version-2 lineage report distinguishes two measurements. `contribution_share`
+The lineage reports and graph exports use one recorded island's complete retained
+arrival/death ledger. Agent UIDs are local to that island: two populations can both
+contain agent 1 without sharing an organism or a founder. Supply `island_id` for an
+archipelago; omission is accepted only for an island-zero-only run. An unknown
+island or misspelled selector is refused. Add `--run-id RUN_ID` to select a run in a
+multi-run database.
+
+JSON and Markdown identify the selected run/island, retained manifest digest,
+arrival/death counts and observation horizon. A later tick on another island does
+not extend a surviving founder's measured lifespan. The fitness report uses schema
+v3; lineage-structure and dynasty-communities use v2. Their underlying genealogy
+and diversity calculations are unchanged. GraphML carries the same provenance
+in graph attributes. Edge lists carry a JSON comment header, including isolated
+node IDs so founders with no edges are not silently lost.
+
+These reports currently refuse recorded migration involving the selected island.
+Applied host-journal migrations also cause refusal because that journal has no
+island attribution. A rejected or failed migration command alone does not count
+as an applied movement. Cross-island migratory ancestry and departure-adjusted
+survival require further analysis support; departures are never invented as
+deaths or treated as continued local survival. These complete offline reads are
+not bounded interactive pages.
+
+The version-3 lineage report distinguishes two measurements. `contribution_share`
 is the fraction of living agents descended from a founder; sexual descendants can
 belong to several founders, so these coverage fractions can sum to more than one.
 `pedigree_share` is the mean fractional recorded ancestry across living agents:

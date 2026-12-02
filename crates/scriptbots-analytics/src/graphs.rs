@@ -43,8 +43,8 @@ use scriptbots_storage::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnalyticsError, ReaderCtx, Report, ReportOutput, ReportParams, base_output, log_report_stage,
-    stats,
+    AnalyticsError, LineageSourceV1, ReaderCtx, Report, ReportOutput, ReportParams, base_output,
+    load_lineage_input, log_report_stage, render_lineage_source_md, stats,
 };
 
 /// Schema identifier for the lineage structure report.
@@ -52,6 +52,15 @@ pub const LINEAGE_STRUCTURE_SCHEMA_ID_V1: &str = "scriptbots.lineage-structure.v
 
 /// Schema identifier for the dynasty communities report.
 pub const DYNASTY_COMMUNITIES_SCHEMA_ID_V1: &str = "scriptbots.dynasty-communities.v1";
+
+/// Attributed, island-scoped lineage structure report schema.
+pub const LINEAGE_STRUCTURE_SCHEMA_ID_V2: &str = "scriptbots.lineage-structure.v2";
+
+/// Attributed, island-scoped dynasty communities report schema.
+pub const DYNASTY_COMMUNITIES_SCHEMA_ID_V2: &str = "scriptbots.dynasty-communities.v2";
+
+/// Envelope version for lineage graph reports carrying an explicit scientific source.
+pub const LINEAGE_GRAPH_REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// Schema identifier for the interaction centrality report.
 pub const INTERACTION_CENTRALITY_SCHEMA_ID_V1: &str = "scriptbots.interaction-centrality.v1";
@@ -650,19 +659,37 @@ impl Report for LineageStructure {
         "Lineage graph structure: founder families, DAG height, degree distributions, and extinction depth"
     }
 
-    fn run(&self, cx: &ReaderCtx, _params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+    fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["island_id"])?;
         let read_start = Instant::now();
-        let births = cx.reader.load_ancestry_births()?;
-        let deaths = cx.reader.load_ancestry_deaths()?;
-        let max_tick = cx.reader.max_tick()?.unwrap_or(0);
-        log_report_stage("read", &read_start, births.len() + deaths.len());
+        let (ledger, source) = load_lineage_input(cx, params)?;
+        log_report_stage(
+            "read",
+            &read_start,
+            ledger.births.len() + ledger.deaths.len(),
+        );
 
-        let (digraph, timings) = build_lineage_digraph(&births);
-        let payload = analyze_lineage_structure(&digraph, &births, &deaths, max_tick, timings);
-        let md = render_lineage_structure_md(&payload);
-        let machine = serde_json::to_value(&payload)?;
+        let (digraph, timings) = build_lineage_digraph(&ledger.births);
+        let payload = analyze_lineage_structure(
+            &digraph,
+            &ledger.births,
+            &ledger.deaths,
+            ledger.latest_tick,
+            timings,
+        );
+        let md = format!(
+            "{}\n{}",
+            render_lineage_structure_md(&payload),
+            render_lineage_source_md(&source),
+        );
+        let mut machine = serde_json::to_value(&payload)?;
+        machine["schema"] = LINEAGE_STRUCTURE_SCHEMA_ID_V2.into();
+        machine["source"] = serde_json::to_value(source)?;
 
-        base_output("lineage-structure", cx, payload.node_count, machine, md)
+        let mut output = base_output("lineage-structure", cx, payload.node_count, machine, md)?;
+        output.schema_version = LINEAGE_GRAPH_REPORT_SCHEMA_VERSION;
+        output.latest_tick = Some(ledger.latest_tick);
+        Ok(output)
     }
 }
 
@@ -1119,18 +1146,38 @@ impl Report for DynastyCommunities {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let read_start = Instant::now();
-        let births = cx.reader.load_ancestry_births()?;
-        let deaths = cx.reader.load_ancestry_deaths()?;
-        let max_tick = cx.reader.max_tick()?.unwrap_or(0);
-        log_report_stage("read", &read_start, births.len() + deaths.len());
-
+        params.validate_keys(&["island_id", "resolution", "seed", "threshold", "max_level"])?;
         let resolution = params.get_f64("resolution")?.unwrap_or(1.0);
         let seed = params.get_u64("seed")?.unwrap_or(0x0114_EA9E);
         let threshold = params.get_f64("threshold")?.unwrap_or(1e-7);
         let max_level = params.get_usize("max_level")?;
+        if !resolution.is_finite() || resolution <= 0.0 {
+            return Err(AnalyticsError::BadParam {
+                name: "resolution".to_owned(),
+                reason: "expected a finite positive resolution".to_owned(),
+            });
+        }
+        if !threshold.is_finite() || threshold < 0.0 {
+            return Err(AnalyticsError::BadParam {
+                name: "threshold".to_owned(),
+                reason: "expected a finite nonnegative threshold".to_owned(),
+            });
+        }
+        if max_level == Some(0) {
+            return Err(AnalyticsError::BadParam {
+                name: "max_level".to_owned(),
+                reason: "expected a positive maximum level".to_owned(),
+            });
+        }
+        let read_start = Instant::now();
+        let (ledger, source) = load_lineage_input(cx, params)?;
+        log_report_stage(
+            "read",
+            &read_start,
+            ledger.births.len() + ledger.deaths.len(),
+        );
 
-        let (digraph, timings_base) = build_lineage_digraph(&births);
+        let (digraph, timings_base) = build_lineage_digraph(&ledger.births);
         let timings = DynastyCommunitiesTimings {
             build_digraph_ms: timings_base.bulk_build_edges_ms + timings_base.format_node_keys_ms,
             to_undirected_ms: 0.0,
@@ -1140,12 +1187,29 @@ impl Report for DynastyCommunities {
         };
 
         let payload = analyze_dynasty_communities(
-            &digraph, &births, &deaths, max_tick, resolution, seed, threshold, max_level, timings,
+            &digraph,
+            &ledger.births,
+            &ledger.deaths,
+            ledger.latest_tick,
+            resolution,
+            seed,
+            threshold,
+            max_level,
+            timings,
         )?;
-        let md = render_dynasty_communities_md(&payload);
-        let machine = serde_json::to_value(&payload)?;
+        let md = format!(
+            "{}\n{}",
+            render_dynasty_communities_md(&payload),
+            render_lineage_source_md(&source),
+        );
+        let mut machine = serde_json::to_value(&payload)?;
+        machine["schema"] = DYNASTY_COMMUNITIES_SCHEMA_ID_V2.into();
+        machine["source"] = serde_json::to_value(source)?;
 
-        base_output("dynasty-communities", cx, payload.node_count, machine, md)
+        let mut output = base_output("dynasty-communities", cx, payload.node_count, machine, md)?;
+        output.schema_version = LINEAGE_GRAPH_REPORT_SCHEMA_VERSION;
+        output.latest_tick = Some(ledger.latest_tick);
+        Ok(output)
     }
 }
 
@@ -1837,6 +1901,73 @@ impl Report for InteractionCentrality {
 // ---------------------------------------------------------------------------
 // 4. GraphML and Edge-List Export Functions
 // ---------------------------------------------------------------------------
+
+/// Ancestry graph interpretation retained alongside an island-scoped export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageGraphKind {
+    /// Directed parent-to-child ancestry.
+    Lineage,
+    /// Undirected ancestry projection used for dynasty community analysis.
+    Dynasty,
+}
+
+/// Export formats carrying the selected lineage source and graph interpretation.
+#[derive(Debug, Clone, Copy)]
+pub enum LineageGraphFormat {
+    /// `GraphML` with graph-level JSON provenance and explicit isolated nodes.
+    GraphMl,
+    /// Edge list with JSON provenance and isolated-node identities in its header.
+    EdgeList,
+}
+
+/// Export an ancestry graph without dropping its run/island identity.
+///
+/// Node labels remain `agent_UID` within the declared source island. The edge-list
+/// header also retains isolated nodes, which ordinary edge rows cannot represent.
+pub fn export_lineage_graph(
+    digraph: &DiGraph,
+    source: &LineageSourceV1,
+    kind: LineageGraphKind,
+    format: LineageGraphFormat,
+) -> Result<String, AnalyticsError> {
+    let undirected = (kind == LineageGraphKind::Dynasty).then(|| digraph.to_undirected());
+    let isolated_node_ids: Vec<_> = digraph
+        .nodes_ordered()
+        .into_iter()
+        .filter(|node| digraph.in_degree(node) == 0 && digraph.out_degree(node) == 0)
+        .collect();
+    let metadata = serde_json::to_string(&serde_json::json!({
+        "schema": "scriptbots.lineage-graph.v1",
+        "graph_kind": kind,
+        "directed": kind == LineageGraphKind::Lineage,
+        "node_count": digraph.node_count(),
+        "edge_count": undirected.as_ref().map_or(digraph.edge_count(), Graph::edge_count),
+        "isolated_node_ids": isolated_node_ids,
+        "source": source,
+    }))?;
+    match format {
+        LineageGraphFormat::GraphMl => {
+            let attrs =
+                AttrMap::from([("scriptbots_lineage_evidence".to_owned(), metadata.into())]);
+            let mut engine = fnx_readwrite::EdgeListEngine::strict();
+            let encoded = match undirected {
+                Some(graph) => engine.write_graphml_with_graph_attrs(&graph, &attrs),
+                None => engine.write_digraph_graphml_with_graph_attrs(digraph, &attrs),
+            };
+            encoded.map_err(|error| AnalyticsError::Graph(error.to_string()))
+        }
+        LineageGraphFormat::EdgeList => {
+            let body = match undirected {
+                Some(graph) => export_graph_edgelist(&graph)?,
+                None => export_digraph_edgelist(digraph)?,
+            };
+            Ok(format!(
+                "# scriptbots.lineage-edgelist.v1 {metadata}\n{body}\n"
+            ))
+        }
+    }
+}
 
 /// Formats that preserve both interaction edge attributes and selection metadata.
 #[derive(Clone, Copy)]

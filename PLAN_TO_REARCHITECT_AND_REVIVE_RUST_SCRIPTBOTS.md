@@ -2,6 +2,32 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Island-scoped lineage analysis and graph exports (2026-12-01):**
+[Source implementation — Codex; contributions to `bd-16g.5` and
+`bd-2z0.11.9`; native qualification remains open]
+
+Ancestry reads now preserve one selected run and island instead of combining bare
+agent UIDs across populations. The complete retained arrival/death ledger carries
+its own observation horizon; legacy readers refuse ambiguous islands. Fitness,
+lineage structure, dynasty communities and GraphML/edge-list exports consume the
+same scope and manifest provenance. Edge-list metadata retains isolated founders.
+The fitness report advances to schema v3 and the two graph reports to v2; the
+existing pedigree weights, depth and community algorithms remain unchanged.
+
+Selected-island migrations are refused because birth/death records cannot prove
+departure-adjusted survival or migratory parentage. Applied host-journal migration
+commands also refuse when the journal cannot attribute an island; unsuccessful
+commands alone do not establish a movement. Regression source covers overlapping
+UIDs with different pedigrees, deaths and horizons, foreign runs, empty/unknown
+scope, typed corruption, actual CLI export provenance and migration guards.
+
+Pinned-nightly parsing, exact source identity and whitespace checks run through
+DSR on immutable snapshots of all seven changed Rust files. These source checks
+do not execute native regressions or close either parent bead. Native dependency
+resolution failed before compilation, and repeated executor loss interrupted
+further qualification. Original native, scientific and full-journey acceptance
+remains open.
+
 **Retained server-step batch recovery (2026-12-01):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,

@@ -34,7 +34,8 @@ use scriptbots_storage::{
     FinishedIslandNarrativeInputs, FinishedRunView, IslandNarrativeInputBindingV1,
     IslandNarrativeInputCursorV1, MetricEndpoint, NarrativeInputBindingV1, NarrativeInputCursorV1,
     NarrativeInputPageV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
-    PersistedAgentObservation, PersistedInteraction, PersistedInteractionCapture, PersistedMetric,
+    PersistedAgentObservation, PersistedAncestryLedger, PersistedInteraction,
+    PersistedInteractionCapture, PersistedMetric,
     PersistedRunEvent, PersistenceBatchId, RunEventBindingV1, RunEventCursorV1, RunEventIdentity,
     RunEventSelection, RunManifestRecord, StorageError, StorageReader,
 };
@@ -105,7 +106,7 @@ pub use narrative_validate::*;
 
 pub use lineage::{
     EvolutionaryChangeExplanation, FounderLineageRecord, GenerationMetricRow,
-    LINEAGE_FITNESS_SCHEMA_ID_V2, LINEAGE_FITNESS_SCHEMA_VERSION, LineageFitness,
+    LINEAGE_FITNESS_SCHEMA_ID_V3, LINEAGE_FITNESS_SCHEMA_VERSION, LineageFitness,
     LineageFitnessMachine, LineageLifespanSummary, LineageRunReconciliation,
 };
 
@@ -1767,6 +1768,75 @@ fn report_island_selection(
                 })
         })
         .transpose()
+}
+
+/// Recorded population and observation horizon used by every lineage report and export.
+///
+/// Agent UIDs are local to one island. This source describes a complete retained
+/// arrival/death ledger for that island, not a union of independent populations
+/// or a reconstructed migratory pedigree. The storage reader refuses migrations
+/// whose departures and cross-island parentage cannot be represented by that ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LineageSourceV1 {
+    /// Versioned provenance contract.
+    pub schema: String,
+    /// Selected recorded run.
+    pub run_id: RunId,
+    /// Island whose local agent identities form this genealogy.
+    pub island_id: u32,
+    /// Whether the caller explicitly supplied an island selector.
+    pub explicit_island_selection: bool,
+    /// Digest of the retained manifest, not a claim of replay verification.
+    pub manifest_digest: String,
+    /// Last observation in the selected island's tick/lifecycle records.
+    pub latest_tick: u64,
+    /// Complete retained arrival count, including seeded and injected founders.
+    pub birth_rows: usize,
+    /// Complete retained death count.
+    pub death_rows: usize,
+    /// Identity namespace used by node keys and founder/agent UIDs.
+    pub identity_scope: String,
+}
+
+/// Load one finished island's complete ancestry and its shared report provenance.
+///
+/// Callers validate their full parameter set before invoking this helper. The
+/// finished reader holds the source lease throughout all manifest and ledger reads.
+pub fn load_lineage_input(
+    cx: &ReaderCtx,
+    params: &ReportParams,
+) -> Result<(PersistedAncestryLedger, LineageSourceV1), AnalyticsError> {
+    let island = report_island_selection(params, "island_id")?;
+    let ledger = cx.reader.load_ancestry_ledger(island)?;
+    let source = LineageSourceV1 {
+        schema: "scriptbots.lineage-source.v1".to_owned(),
+        run_id: ledger.run_id,
+        island_id: ledger.island_id.0,
+        explicit_island_selection: island.is_some(),
+        manifest_digest: cx.reader.run_manifest()?.manifest_digest()?,
+        latest_tick: ledger.latest_tick,
+        birth_rows: ledger.births.len(),
+        death_rows: ledger.deaths.len(),
+        identity_scope: "island_local_agent_uid".to_owned(),
+    };
+    Ok((ledger, source))
+}
+
+/// Explain the common lineage identity and observation scope in a human report.
+#[must_use]
+pub fn render_lineage_source_md(source: &LineageSourceV1) -> String {
+    let selection = if source.explicit_island_selection {
+        "explicitly selected"
+    } else {
+        "verified island-zero run"
+    };
+    format!(
+        "Run `{}`, island **{}** ({selection}). Complete retained ancestry: **{} arrivals**, **{} deaths**; latest observed tick **{}**.\n\n\
+         Agent and founder UIDs belong to this island. Migration involving this island, or applied migration without sufficient island attribution, is refused because this ledger cannot establish cross-island parentage or departure-adjusted survival.\n\n\
+         Recorded manifest digest: `{}`. This identifies the recorded inputs; it does not certify replay equivalence.\n\n",
+        source.run_id, source.island_id, source.birth_rows, source.death_rows,
+        source.latest_tick, source.manifest_digest,
+    )
 }
 
 fn report_metric_page(
