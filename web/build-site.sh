@@ -198,23 +198,33 @@ for page, links in {
 scenarios = {}
 fields = {}
 desktop = pathlib.Path(sys.argv[-1])
+
+
+def pack_desktop_field(stem, *, prewarm=True):
+    if not stem.startswith("field-") or not all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in stem):
+        raise ValueError(f"Invalid desktop field name {stem!r}")
+    key, dimensions = (desktop / f"{stem}.txt").read_text().splitlines()
+    cols, rows, vertices, waterline = dimensions.split()
+    if len(key) != 64 or int(vertices) != (int(cols) + 1) * (int(rows) + 1):
+        raise ValueError(f"Invalid geometry metadata for {stem}")
+    if key in fields:
+        if fields[key]["file"] != stem:
+            raise ValueError(f"Duplicate desktop terrain for {stem}")
+        return
+    fields[key] = {"file": stem, "columns": int(cols), "rows": int(rows),
+                   "waterline": float(waterline), "prewarm": prewarm}
+    packed_path = release / "assets" / "native" / f"{stem}.bin.gz"
+    with (desktop / f"{stem}.bin").open("rb") as source, packed_path.open("xb") as target:
+        with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
+            pack_field(source, packed)
+
+
 for name, label in (("evolution_meadow_v1", "Evolution Meadow"), ("meadow", "Timed Meadow"),
                     ("food_funded_meadow_v1", "Food-funded Meadow")):
     source = pathlib.Path("scenarios", f"{name}.scenario.toml")
     scenario = tomllib.loads(source.read_text())
     scenarios[name] = {"label": label, "seed": scenario["seeds"][0], "config": scenario["config"]}
-    stem = f"field-{scenarios[name]['seed']}"
-    key, dimensions = (desktop / f"{stem}.txt").read_text().splitlines()
-    cols, rows, vertices, waterline = dimensions.split()
-    fields[key] = {"file": stem, "columns": int(cols), "rows": int(rows), "waterline": float(waterline)}
-    if len(key) != 64 or int(vertices) != (int(cols) + 1) * (int(rows) + 1):
-        raise ValueError(f"Invalid geometry metadata for {name}")
-    packed_path = release / "assets" / "native" / f"{stem}.bin.gz"
-    if not packed_path.exists():
-        with (desktop / f"{stem}.bin").open("rb") as source, packed_path.open("xb") as target:
-            with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
-                pack_field(source, packed)
-(release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
+    pack_desktop_field(f"field-{scenario['seeds'][0]}")
 presets_root = pathlib.Path("web/presets")
 presets = json.loads((presets_root / "index.json").read_text())
 preset_output = release / "assets" / "presets"
@@ -228,6 +238,9 @@ for preset in presets:
     if hashlib.sha256(contents).hexdigest() != preset["sha256"]:
         raise ValueError(f"Scientific preset hash mismatch: {name}")
     (preset_output / name).write_bytes(contents)
+    if "desktopField" in preset:
+        pack_desktop_field(preset["desktopField"], prewarm=False)
+(release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
 (preset_output / "catalog.mjs").write_text("export const presets = " + json.dumps(presets, separators=(",", ":")) + ";\n")
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))

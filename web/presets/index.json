@@ -16,5 +16,30 @@
     "name": "Deep Meadow · Generation 20,000",
     "description": "68,083,500 ticks · Seed 137 · 67 living. This open world includes 39 hunters and 16 grazers at the saved boundary.",
     "sha256": "7d3975da5189df4a48d58a02e6047efa81dafed10b6ed61210e920e818e7a6a8"
+  },
+  {
+    "id": "closed-basin-million",
+    "name": "Closed Basin · 1,000,000 ticks",
+    "description": "45 specialist hunters, 108 specialist grazers and 14 generalists. Reproduction was food-funded, with zero immigration since founding.",
+    "prewarm": false,
+    "desktopField": "field-closed-137",
+    "sha256": "df944b9f8f49bd8e7615fc5bf3150e8bf80ed406d319b183214f4bf28faa5334"
+  },
+  {
+    "id": "closed-basin-hunt",
+    "name": "Closed Basin · Two-sided hunt",
+    "description": "Opens paused, following hunter 24,631 at tick 400,574. Advance to ticks 400,594 and 400,602 to see two hunters strike the same grazer from different sides.",
+    "prewarm": false,
+    "desktopField": "field-closed-137",
+    "focusUid": "24631",
+    "sha256": "dee8f426143f154ea0f2c25f52fd3aa3e0bbc7c372557246802bf0480e847fd6"
+  },
+  {
+    "id": "closed-meadow-350k",
+    "name": "Closed Meadow · 350,000 ticks",
+    "description": "A wider field from seed 173. 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks of food-funded reproduction with zero immigration.",
+    "prewarm": false,
+    "desktopField": "field-closed-173",
+    "sha256": "2a50228b15d4a59d0aea8aa4723a1031e3f99c6befba02f891deace2f723eb96"
   }
 ]

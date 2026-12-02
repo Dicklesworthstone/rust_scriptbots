@@ -456,7 +456,7 @@ output += damping × (target − output)</code></pre>
           <div class="split">
             <dl class="ledger">
               <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero.</dd></div>
-              <div><dt>Presets</dt><dd>Explore two populations at 500,000 ticks or open Deep Meadow, an open world that reached generation 20,000 after 68,083,500 ticks. You can also save your paused world by name.</dd></div>
+              <div><dt>Presets</dt><dd>Explore two open populations at 500,000 ticks, Deep Meadow at generation 20,000 after 68,083,500 ticks, or two closed worlds that kept hunters and grazers with no arrivals: Closed Basin at 1,000,000 ticks and Closed Meadow at 350,000. A sixth preset opens paused just before two hunters strike one grazer. You can also save your paused world by name.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
@@ -475,6 +475,134 @@ output += damping × (target − output)</code></pre>
                 <div><dt>Touch</dt><dd>Drag to orbit; two fingers pan and pinch to zoom.</dd></div>
               </dl>
             </div>
+          </div>
+        </section>
+
+        <section class="sec" aria-labelledby="screen-title">
+          <div class="sec-head">
+            <p class="sec-num">03.6 · Reading the screen</p>
+            <h3 id="screen-title">Every readout, numbered.</h3>
+            <p>These are captures of this page’s workbench in the full window, taken by the site’s end-to-end test in Chromium. Each number on a capture matches the note beside it.</p>
+          </div>
+          <div class="shots">
+            <figure class="shot">
+              <div class="shot-scroll"><div class="shot-frame">
+                <img src="./media/workbench-world.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The World view: a hilly meadow with creatures scattered across it, the World panel at top left and the control strip along the bottom.">
+                <svg class="pins" viewBox="0 0 1440 1000" aria-hidden="true">
+                  <g><circle cx="356" cy="54" r="22"/><text x="356" y="54">1</text></g>
+                  <g><circle cx="356" cy="200" r="22"/><text x="356" y="200">2</text></g>
+                  <g><circle cx="356" cy="262" r="22"/><text x="356" y="262">3</text></g>
+                  <g><circle cx="232" cy="329" r="22"/><text x="232" y="329">4</text></g>
+                  <g><circle cx="992" cy="33" r="22"/><text x="992" y="33">5</text></g>
+                  <g><circle cx="160" cy="878" r="22"/><text x="160" y="878">6</text></g>
+                  <g><circle cx="510" cy="878" r="22"/><text x="510" y="878">7</text></g>
+                  <g><circle cx="945" cy="878" r="22"/><text x="945" y="878">8</text></g>
+                  <g><circle cx="1300" cy="878" r="22"/><text x="1300" y="878">9</text></g>
+                  <g><circle cx="1000" cy="686" r="22"/><text x="1000" y="686">10</text></g>
+                </svg>
+              </div></div>
+              <figcaption>
+                <p class="shot-title">World <small>Evolution Meadow, tick 179</small></p>
+                <ol class="shot-key">
+                  <li><b>World panel.</b> What to do next, and the camera controls: drag to orbit, right-drag to pan, scroll to zoom, Ctrl for fine control, Alt-drag to dolly.</li>
+                  <li><b>Population history.</b> The living count in the last 32 frames the view received, scaled to their peak. Hover a bar for its tick.</li>
+                  <li><b>Living diet mix.</b> Hunters, generalists and grazers among the living: diet below ⅓, between, and above ⅔.</li>
+                  <li><b>Follow oldest creature.</b> Puts the camera on the oldest creature alive.</li>
+                  <li><b>Live.</b> The world is simulated in this tab.</li>
+                  <li><b>Status.</b> Running or paused, the scenario and seed, then the tick, living count, births and deaths.</li>
+                  <li><b>Playback.</b> Run or pause, step one tick, set the speed from 0.5× to 4×, reset, or fast-forward.</li>
+                  <li><b>Camera.</b> Overhead, isometric and low views, frame the whole world, or follow the selected creature.</li>
+                  <li><b>Views.</b> World, Observatory and Lab.</li>
+                  <li><b>A creature.</b> Click one to follow it and open its inspector.</li>
+                </ol>
+              </figcaption>
+            </figure>
+            <figure class="shot">
+              <div class="shot-scroll"><div class="shot-frame">
+                <img src="./media/workbench-creature.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The creature inspector beside two creatures on a shore: vitals, sensors, brain outputs and brain state for one selected hunter.">
+                <svg class="pins" viewBox="0 0 1440 1000" aria-hidden="true">
+                  <g><circle cx="516" cy="54" r="22"/><text x="516" y="54">1</text></g>
+                  <g><circle cx="516" cy="132" r="22"/><text x="516" y="132">2</text></g>
+                  <g><circle cx="516" cy="200" r="22"/><text x="516" y="200">3</text></g>
+                  <g><circle cx="516" cy="280" r="22"/><text x="516" y="280">4</text></g>
+                  <g><circle cx="516" cy="334" r="22"/><text x="516" y="334">5</text></g>
+                  <g><circle cx="516" cy="404" r="22"/><text x="516" y="404">6</text></g>
+                  <g><circle cx="516" cy="500" r="22"/><text x="516" y="500">7</text></g>
+                  <g><circle cx="516" cy="608" r="22"/><text x="516" y="608">8</text></g>
+                  <g><circle cx="516" cy="736" r="22"/><text x="516" y="736">9</text></g>
+                  <g><circle cx="516" cy="792" r="22"/><text x="516" y="792">10</text></g>
+                  <g><circle cx="516" cy="842" r="22"/><text x="516" y="842">11</text></g>
+                  <g><circle cx="1000" cy="545" r="22"/><text x="1000" y="545">12</text></g>
+                </svg>
+              </div></div>
+              <figcaption>
+                <p class="shot-title">Creature inspector <small>Deep Meadow, tick 68,083,500</small></p>
+                <ol class="shot-key">
+                  <li><b>Identity.</b> The creature’s stable ID, its diet group, its position and its speed in units per tick.</li>
+                  <li><b>Vitals.</b> Health and reserve, each out of 2, its age in cycles of 100 ticks, and its generation: this hunter is generation 20,000.</li>
+                  <li><b>Owner sample.</b> Read from the world at the tick shown: energy from food this tick, progress saved toward a child, and how many of its two parents are on record.</li>
+                  <li><b>Position and actions.</b> Where it is on the map and which way it faces, then its spike target, boost and give intent.</li>
+                  <li><b>Wheels.</b> The left and right wheel outputs.</li>
+                  <li><b>Eyes.</b> Where each of the four eyes points, how wide it sees, and the color and density in view.</li>
+                  <li><b>Other sensors.</b> Food, sound, smell, health, the two clocks, hearing, blood and temperature, each between 0 and 1.</li>
+                  <li><b>Brain outputs.</b> Body color, spike, boost, call and giving; the wheels are shown above.</li>
+                  <li><b>Brain activity.</b> The brain’s own state this tick: for this DWRAON brain, 200 node values in 48 groups.</li>
+                  <li><b>Diet and temperature.</b> Its inherited diet, from meat to plants, and the temperature it prefers, from cool to warm.</li>
+                  <li><b>Inherited traits.</b> Opens the full list of what it inherited.</li>
+                  <li><b>Selected.</b> The ring marks the creature being inspected and followed.</li>
+                </ol>
+              </figcaption>
+            </figure>
+            <figure class="shot">
+              <div class="shot-scroll"><div class="shot-frame">
+                <img src="./media/workbench-observatory.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The Observatory's Population tab: a table of trait means by generation, and a histogram comparing one generation's spike reach with the rest.">
+                <svg class="pins" viewBox="0 0 1440 1000" aria-hidden="true">
+                  <g><circle cx="742" cy="67" r="22"/><text x="742" y="67">1</text></g>
+                  <g><circle cx="290" cy="88" r="22"/><text x="290" y="88">2</text></g>
+                  <g><circle cx="728" cy="123" r="22"/><text x="728" y="123">3</text></g>
+                  <g><circle cx="462" cy="186" r="22"/><text x="462" y="186">4</text></g>
+                  <g><circle cx="250" cy="384" r="22"/><text x="250" y="384">5</text></g>
+                  <g><circle cx="1404" cy="262" r="22"/><text x="1404" y="262">6</text></g>
+                  <g><circle cx="1234" cy="509" r="22"/><text x="1234" y="509">7</text></g>
+                  <g><circle cx="1404" cy="563" r="22"/><text x="1404" y="563">8</text></g>
+                </svg>
+              </div></div>
+              <figcaption>
+                <p class="shot-title">Observatory <small>Evolution Meadow, tick 308</small></p>
+                <ol class="shot-key">
+                  <li><b>Tabs.</b> Population, Time &amp; place, Lineages and History, and Methods, which explains the statistics.</li>
+                  <li><b>Window.</b> The tick the report describes and how many completed ticks it draws on.</li>
+                  <li><b>Headline.</b> The living count, how many have a reserve of 0.25 or less, and how far diet groups keep to separate districts beyond what shuffled labels give, in bits.</li>
+                  <li><b>Groups.</b> Split the living by diet, generation or age. Each column is one group and its size.</li>
+                  <li><b>A cell.</b> One trait’s mean in one group, beside the whole world’s. Choose a cell to compare its distribution.</li>
+                  <li><b>Distribution.</b> That trait in the chosen group and in everyone else, bin by bin.</li>
+                  <li><b>Follow example.</b> Takes the camera to a living creature from the chosen bin.</li>
+                  <li><b>Scores.</b> The chance a group member ranks above an outsider, ties counting half, so 50% is neutral; and the share the two distributions have in common.</li>
+                </ol>
+              </figcaption>
+            </figure>
+            <figure class="shot">
+              <div class="shot-scroll"><div class="shot-frame">
+                <img src="./media/workbench-lab.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The Lab: panels for a new world, checkpoints, presets, and interventions and comparisons.">
+                <svg class="pins" viewBox="0 0 1440 1000" aria-hidden="true">
+                  <g><circle cx="688" cy="148" r="22"/><text x="688" y="148">1</text></g>
+                  <g><circle cx="1378" cy="148" r="22"/><text x="1378" y="148">2</text></g>
+                  <g><circle cx="688" cy="398" r="22"/><text x="688" y="398">3</text></g>
+                  <g><circle cx="1378" cy="707" r="22"/><text x="1378" y="707">4</text></g>
+                  <g><circle cx="1378" cy="775" r="22"/><text x="1378" y="775">5</text></g>
+                </svg>
+              </div></div>
+              <figcaption>
+                <p class="shot-title">Lab <small>Food-funded Meadow, just opened</small></p>
+                <ol class="shot-key">
+                  <li><b>New world.</b> Choose Evolution, Food-funded or Timed Meadow and start it at tick zero from its first declared seed.</li>
+                  <li><b>Checkpoints.</b> Save or load a browser continuation or a scientific world cut. Files stay on your device.</li>
+                  <li><b>Presets.</b> Open an evolved world, such as Evolved Meadow at tick 500,000, or name the paused world and save it.</li>
+                  <li><b>Status.</b> What the last action did.</li>
+                  <li><b>Interventions and comparisons.</b> Choose an action and its strength, how many ticks to compare, and how many ticks the treatment waits before its action applies. Stage the action for the next tick, or test it against a copy of the paused world: a control and a treatment run side by side.</li>
+                </ol>
+              </figcaption>
+            </figure>
           </div>
         </section>
       </section>
@@ -1018,7 +1146,7 @@ seed 43
           <ul class="limits">
             <li>Parity with the C++ is transcribed, not measured. Locomotion, the 25-input layout, carcass sharing and the temperature formula were copied, but there is no harness that runs the original beside this one.</li>
             <li>Evolution Meadow is open. A floor of 64 and an arrival every 100 ticks keep it populated whatever its lineages do, so the measured runs show births overtaking arrivals, not that the world would survive closed. The project’s longer runs of all three seeds still had hunters and grazers at tick 150,000. Food-funded Meadow is the closed test, and in its 10,000-tick runs the hunters nearly died out.</li>
-            <li>The presets are single runs saved at one tick: two Evolution Meadow worlds at tick 500,000, both with hunters and grazers, and Deep Meadow at tick 68,083,500. They show what those runs held then, not what every run reaches.</li>
+            <li>Each preset records one world at a specific tick. Closed Basin and Closed Meadow sustained hunters and grazers for 1,000,000 and 350,000 ticks respectively, with zero immigration. Other closed runs lost their hunters.</li>
             <li>Timed Meadow is not balanced. Its own check allows 250 creatures at tick 360, but the browser runs had 301 to 359 and passed 3,000 by tick 875. The README reports desktop runs passing 3,000 around tick 1,200; a desktop scenario run starts from a 4 × 4 grid of 16 founders whose bodies overlap, so the two are different worlds.</li>
             <li>A browser comparison describes one control and one treatment on a single seed. Matched-seed desktop studies can add bootstrap intervals and sign-flip p-values. The experiment runner and <code>sb-analyze</code> apply Benjamini–Hochberg across their declared endpoints.</li>
             <li>Checkpoint checksums detect corruption. They are not signatures and say nothing about where a file came from.</li>
@@ -1226,7 +1354,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>What are the presets?</summary>
-            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
+            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Three more are closed worlds, where every birth was paid for with food and no creature has arrived since the founders. Closed Basin reached tick 1,000,000 with 45 specialist hunters, 108 specialist grazers and 14 generalists. Closed Meadow, a wider field from seed 173, has 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks. Closed Basin · Two-sided hunt opens paused at tick 400,574, following hunter 24,631; step to ticks 400,594 and 400,602 to see two hunters strike the same grazer from different sides. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
           </details>
           <details>
             <summary>Can I change the rules?</summary>
@@ -1279,7 +1407,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Cohort</dt><dd>A group of the living that the Observatory compares with the rest, by diet, generation or age.</dd></div>
             <div><dt>Checkpoint</dt><dd>A saved world. A browser continuation (<code>.sbcheckpoint</code>) resumes the page; a scientific world cut (<code>.sbworld</code>) holds every body, genome, food cell and random-stream counter at a completed tick and opens in the desktop app too.</dd></div>
             <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
-            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as the 500,000-tick Evolution Meadow worlds and Deep Meadow, or one you saved by name.</dd></div>
+            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Deep Meadow or the closed, million-tick Closed Basin, or one you saved by name.</dd></div>
             <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick and applied to the whole map: Food bloom, Drought, Close world or Open world.</dd></div>
             <div><dt>Control and treatment</dt><dd>The two arms of a Lab comparison. Both start from the same paused cut and run the same number of ticks; only the treatment gets the intervention.</dd></div>
           </dl>

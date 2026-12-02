@@ -569,6 +569,21 @@ html.field-expanded .top { visibility: hidden; }
 .chart-table tbody th { font-weight: 600; color: #fff; }
 .chart-table td { font: 500 .8rem var(--mono); color: var(--soft); }
 .chart-table .table-scroll { max-height: 22rem; overflow: auto; }
+/* 03.6: annotated captures. Pins live in an SVG in the capture's own pixel space, so they stay on
+   their readouts at any size; the numbered key beside each capture carries the content. */
+.shots { display: grid; gap: 3rem; }
+.shot { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 1.6rem 2.2rem; align-items: start; margin: 0; }
+.shot-frame { position: relative; border: 1px solid var(--hair); border-radius: 1rem; overflow: hidden; background: #050b07; }
+.shot-frame img { display: block; width: 100%; height: auto; }
+.pins { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.pins circle { fill: var(--life); stroke: #04210f; stroke-width: 4; }
+.pins text { fill: #04210f; font: 800 24px var(--sans); text-anchor: middle; dominant-baseline: central; }
+.shot-title { margin: 0 0 .8rem; font-size: 1.15rem; font-weight: 750; color: #fff; }
+.shot-title small { display: block; margin-top: .15rem; font: 500 .72rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+.shot-key { display: grid; gap: .55rem; margin: 0; padding: 0; list-style: none; counter-reset: pin; }
+.shot-key li { position: relative; padding-left: 2.1rem; color: var(--soft); font-size: .92rem; line-height: 1.5; counter-increment: pin; }
+.shot-key li::before { content: counter(pin); position: absolute; left: 0; top: .05rem; display: grid; place-items: center; width: 1.45rem; height: 1.45rem; border-radius: 50%; background: var(--life); color: #04210f; font: 800 .72rem var(--sans); }
+.shot-key b { color: #fff; font-weight: 650; }
 /* 07.4: the workspace map, one row of crate cards per tier, top tier depending on those below. */
 .tiers { display: grid; gap: 1.6rem; }
 .tier h4 { margin: 0 0 .7rem; font: 600 .7rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--life); }
@@ -634,6 +649,7 @@ html.field-expanded .top { visibility: hidden; }
   .specimen-plate { max-width: 52rem; }
   .split { grid-template-columns: minmax(0, 1fr); }
   .phases { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .shot { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
   .chapters a[href="#rules"] { display: none; }
@@ -674,6 +690,9 @@ html.field-expanded .top { visibility: hidden; }
   .phases li { display: grid; grid-template-columns: 2.1rem minmax(0, 1fr); column-gap: .6rem; padding: .85rem .9rem; }
   .phases li::before { grid-row: span 2; margin: .1rem 0 0; }
   .ledger > div, .timeline li { grid-template-columns: minmax(0, 1fr); }
+  /* A capture stays wide enough to read its pins; swipe it sideways. */
+  .shot-scroll { overflow-x: auto; overscroll-behavior-x: contain; border-radius: 1rem; }
+  .shot-frame { width: 40rem; }
   /* Each setting stacks: its name and meaning, then the four values in a labelled row. */
   .params thead { display: none; }
   .params, .params tbody { display: block; }

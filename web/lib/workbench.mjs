@@ -149,6 +149,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   let enabled = false;
   let busy = false;
   let latest;
+  let presetFocus;
   let selected = null;
   let inspectionUid = null;
   let inspectionRevision = 0;
@@ -507,8 +508,10 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     const label = shipped?.name ?? local.name;
     // A built-in buffer stays ready for repeated opens. Transfer its copy.
     const bytes = shipped ? (await fetchPreset(shipped)).slice(0) : local.bytes.buffer;
-    const { value } = await request("restore", { scientific: true, bytes, label }, [bytes], worldId);
-    indicate(label + " opened at tick " + count.format(BigInt(value.tick)) + ".");
+    const restored = await request("restore", { scientific: true, bytes, label }, [bytes], worldId);
+    // The worker replies before it publishes the restored world's first frame.
+    presetFocus = shipped?.focusUid ? { worldId: restored.worldId, uid: shipped.focusUid } : undefined;
+    indicate(label + " opened at tick " + count.format(BigInt(restored.value.tick)) + ".");
     show("world", true);
   }));
   savePreset.addEventListener("click", () => void labAction(async () => {
@@ -554,7 +557,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
 
   return {
     async prewarmPresets() {
-      const results = await Promise.allSettled(presets.map(fetchPreset));
+      const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map(fetchPreset));
       return results.every(({ status }) => status === "fulfilled");
     },
     enable(value) {
@@ -572,6 +575,11 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
         timeline.reset();
       }
       latest = frame;
+      if (presetFocus && frame.world.id >= presetFocus.worldId) {
+        const { worldId, uid } = presetFocus;
+        presetFocus = undefined;
+        if (frame.world.id === worldId) follow(uid);
+      }
       experiments.frame(frame);
       if (active === "lab") observeTimeline(frame);
       updateLab();

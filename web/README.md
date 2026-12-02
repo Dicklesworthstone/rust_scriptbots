@@ -102,6 +102,11 @@ cards in `media/` crop the real `creatures.webp` capture. The site builder
 rewrites their absolute URLs into the release namespace, so a cached social
 preview shows the build that served it.
 
+The four `media/workbench-*.webp` captures in the field guide's "Reading the
+screen" section are `test-live.mjs` screenshots at 1440 × 1000. Their
+numbered pins are placed in the captures' own pixel coordinates, so when the
+workbench layout changes, retake the captures and move the pins with them.
+
 ## Build and verify
 
 Set up an external scratch directory, the locked Cargo dependencies, the
@@ -127,6 +132,14 @@ revision for the Wasm build and the public site.
    ```sh
    cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
      /scratch/native 42,6000,3000,50 11,2000,1000,50
+   mkdir /scratch/closed-native
+   cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
+     /scratch/closed-native 137,800,500,50 173,1200,600,50
+   for seed in 137 173; do
+     for extension in bin txt; do
+       cp "/scratch/closed-native/field-$seed.$extension" "/scratch/native/field-closed-$seed.$extension"
+     done
+   done
    git rev-parse HEAD > /scratch/native/source-revision.txt
    ```
 6. Assemble fresh output with
