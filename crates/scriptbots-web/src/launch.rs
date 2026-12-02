@@ -649,7 +649,10 @@ mod tests {
         }))
         .unwrap();
         let spec = options.into_spec();
-        assert_eq!(spec.default_brain, None, "mixed founders must not select default MLP");
+        assert_eq!(
+            spec.default_brain, None,
+            "mixed founders must not select default MLP"
+        );
         handle(Simulation::new(spec).unwrap())
     }
 
@@ -657,7 +660,7 @@ mod tests {
         {
             let simulation = owner.inner.borrow();
             assert!(simulation.spec.mixed_brains);
-            assert!(simulation.spec.continuation_brains.is_empty());
+            assert_eq!(simulation.spec.continuation_brains, [] as [BrainPreset; 0]);
             assert_eq!(simulation.spec.brain_families(), BrainPreset::ALL);
             assert_eq!(simulation.core.world().agent_count(), population);
             for (index, id) in simulation.core.world().agents().iter_handles().enumerate() {
@@ -740,12 +743,24 @@ mod tests {
     fn browser_mixed_forks_preserve_founders_without_changing_the_live_owner() {
         let original = mixed_launch(7, 79);
         original.tick_snapshot(4).unwrap();
-        let before = original.inner.borrow().core.world().world_digest_v1().unwrap();
+        let before = original
+            .inner
+            .borrow()
+            .core
+            .world()
+            .world_digest_v1()
+            .unwrap();
         let child_link = original
             .fork_patch(&[("food_growth_rate".to_owned(), 0.2)])
             .unwrap();
         assert_eq!(
-            original.inner.borrow().core.world().world_digest_v1().unwrap(),
+            original
+                .inner
+                .borrow()
+                .core
+                .world()
+                .world_digest_v1()
+                .unwrap(),
             before
         );
         let recipe = BrowserLaunch::decode(&child_link).unwrap();
@@ -813,7 +828,10 @@ mod tests {
             (None, SeedStrategy::Wander),
             (None, SeedStrategy::None),
         ] {
-            let launch = fresh(brain, strategy, Some(u64::MAX - 7)).spec.launch.unwrap();
+            let launch = fresh(brain, strategy, Some(u64::MAX - 7))
+                .spec
+                .launch
+                .unwrap();
             let legacy = LegacyLaunchV1 {
                 schema_version: 1,
                 founder_recipe_version: 1,
@@ -829,7 +847,10 @@ mod tests {
             let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
             assert_eq!(serde_json::to_vec(&launch).unwrap(), legacy_bytes);
             let link = encode_payload(&legacy_bytes);
-            assert_eq!(BrowserLaunch::decode(&link).unwrap().encode().unwrap(), link);
+            assert_eq!(
+                BrowserLaunch::decode(&link).unwrap().encode().unwrap(),
+                link
+            );
             let json = String::from_utf8(legacy_bytes).unwrap();
             let explicit_false =
                 json.replacen(",\"build\":", ",\"mixed_brains\":false,\"build\":", 1);

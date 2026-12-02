@@ -12,6 +12,8 @@ vendor/
 !/vendor/
 /vendor/*
 !/vendor/crossterm/
+!/vendor/bevy_render/
+!/vendor/wgpu-hal/
 *.backup
 scriptbots.db.wal
 scriptbots*.db
@@ -33,6 +35,8 @@ crates/scriptbots-render/frames_render_test/*.png
 # Live render probes are evidence, not build output. Without this every probe has to
 # be force-added, which is why some are tracked and some silently are not (bd-abu3).
 !docs/rendering_reference/live_probes/**/*.png
+# The website's icon rasters are published source, rendered from web/brand/icon.svg.
+!web/brand/*.png
 /tmp/
 /logs/
 /artifacts/

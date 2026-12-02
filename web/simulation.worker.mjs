@@ -1,0 +1,200 @@
+import init, {
+  checkpoint_byte_limit, default_config, import_world_checkpoint, init_sim,
+  restore_checkpoint, world_checkpoint_byte_limit,
+} from "./assets/wasm/scriptbots_web.js";
+import { scenarios } from "./assets/meadow.mjs";
+import { captureLocalStudy } from "./lib/local-study.js";
+
+const FRAME_INTERVAL = 50;
+const DRIVE_INTERVAL = 24;
+let sim;
+let started;
+let speed = 0;
+let timer;
+let nextDrive = 0;
+let revision;
+let terrainPublished = false;
+let awaitingAck = false;
+let dirty = true;
+let lastFrame = -Infinity;
+let scenarioId = "meadow";
+let worldId = 0;
+let world;
+
+function elapsed() {
+  return performance.now() - started;
+}
+
+function publish(now) {
+  if (!dirty || awaitingAck || now - lastFrame < FRAME_INTERVAL) return;
+  const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
+  const { snapshot, identity, playback, environment } = frame;
+  dirty = false;
+  if (revision === identity.publicationRevision) return;
+  const terrain = terrainPublished ? null : {
+    width: environment.width,
+    height: environment.height,
+    elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
+    desktopKey: sim.terrainSceneKey(),
+  };
+  postMessage({ type: "frame", snapshot, identity, playback, terrain, world }, terrain ? [terrain.elevations.buffer] : []);
+  terrainPublished = true;
+  revision = identity.publicationRevision;
+  awaitingAck = true;
+  lastFrame = now;
+}
+
+function fail(error) {
+  clearTimeout(timer);
+  postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) });
+}
+
+function pump() {
+  clearTimeout(timer);
+  const now = performance.now();
+  try {
+    if (speed > 0 && now >= nextDrive) {
+      const result = sim.drive(now - started);
+      nextDrive = now + DRIVE_INTERVAL;
+      dirty ||= result.snapshots_published > 0;
+    }
+    publish(now);
+    let wake = speed > 0 ? nextDrive : Infinity;
+    if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + FRAME_INTERVAL);
+    if (Number.isFinite(wake)) timer = setTimeout(pump, Math.max(0, wake - performance.now()));
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function changeSpeed(value) {
+  // Observe current time in the outgoing playback mode before switching.
+  sim.drive(elapsed());
+  sim.setSpeed(value);
+  speed = value;
+  nextDrive = performance.now() + DRIVE_INTERVAL;
+}
+
+function scenarioOwner(id) {
+  if (!Object.hasOwn(scenarios, id)) throw new Error("Choose a supported scenario.");
+  const scenario = scenarios[id];
+  return init_sim({
+    seed: scenario.seed,
+    population: 64,
+    config: { ...default_config(), ...scenario.config },
+    mixed_brains: true,
+    preserve_population_config: true,
+  });
+}
+
+function replaceOwner(next, label, seed, playbackSpeed = 0) {
+  try {
+    next.setSpeed(playbackSpeed);
+  } catch (error) {
+    next.free();
+    throw error;
+  }
+  sim?.free();
+  sim = next;
+  world = { id: ++worldId, label, seed };
+  started = performance.now();
+  nextDrive = started + DRIVE_INTERVAL;
+  speed = playbackSpeed;
+  revision = undefined;
+  terrainPublished = false;
+  dirty = true;
+}
+
+function openScenario(id, playbackSpeed = 0) {
+  const next = scenarioOwner(id);
+  const { label, seed } = scenarios[id];
+  replaceOwner(next, label, seed, playbackSpeed);
+  scenarioId = id;
+}
+
+function handleRequest(data) {
+  switch (data.action) {
+    case "inspect": return sim.inspectAgent(data.uid);
+    case "brain": return sim.inspectBrain(data.uid);
+    case "observatory": return sim.observatory(data.window === 480 ? 480 : 120);
+    case "timeline": return sim.narrativePage(data.after, data.session);
+    case "intervene":
+      dirty = true;
+      return sim.intervene(data.intervention);
+    case "interventionStatus":
+      dirty = true;
+      return sim.interventionStatus(data.commandId, data.session);
+    case "interventionHistory":
+      return sim.interventionHistory(data.sessionId, data.epoch, data.afterSeq, data.limit);
+    case "captureStudy":
+      if (speed !== 0) throw new Error("Pause the world before capturing a comparison.");
+      return captureLocalStudy(sim, data.intervention, data.ticks, checkpoint_byte_limit(), data.delay);
+    case "checkpointLimit": return data.scientific ? world_checkpoint_byte_limit() : checkpoint_byte_limit();
+    case "save": {
+      if (speed !== 0) throw new Error("Pause the world before saving a checkpoint.");
+      const bytes = data.scientific ? sim.worldCheckpoint() : sim.checkpoint();
+      return { bytes, tick: sim.ownerStatus().identity.tick };
+    }
+    case "restore": {
+      const resume = data.scientific ? import_world_checkpoint : restore_checkpoint;
+      replaceOwner(resume(new Uint8Array(data.bytes)), data.scientific ? "Imported world" : "Restored world", null);
+      return { tick: sim.ownerStatus().identity.tick };
+    }
+    case "scenario":
+      openScenario(data.scenario);
+      return null;
+    default: throw new Error("Unknown workbench request.");
+  }
+}
+
+onmessage = ({ data }) => {
+  if (data.type === "request") {
+    try {
+      if (data.worldId !== world.id) throw new Error("This request belongs to a previous world.");
+      const value = handleRequest(data);
+      const transfer = value?.bytes instanceof Uint8Array ? [value.bytes.buffer] : [];
+      postMessage({ type: "reply", id: data.id, value, worldId: world.id }, transfer);
+    } catch (error) {
+      postMessage({ type: "reply", id: data.id, error: error.message || String(error) });
+    }
+    pump();
+    return;
+  }
+  try {
+    if (data.type === "ack") {
+      awaitingAck = false;
+      pump();
+      return;
+    }
+    if (data.type === "speed") changeSpeed(data.value);
+    if (data.type === "step") {
+      changeSpeed(0);
+      sim.tick(1);
+    }
+    if (data.type === "reset") {
+      if (world.seed == null) {
+        openScenario(scenarioId, speed);
+      } else {
+        // The same seed and configuration can reuse the existing terrain.
+        sim.reset(world.seed);
+        sim.setSpeed(speed);
+        world = { ...world, id: ++worldId };
+        started = performance.now();
+        nextDrive = started + DRIVE_INTERVAL;
+        revision = undefined;
+      }
+    }
+    dirty = true;
+    pump();
+  } catch (error) {
+    fail(error);
+  }
+};
+
+async function boot() {
+  await init();
+  openScenario("meadow");
+  pump();
+}
+
+boot().catch(fail);

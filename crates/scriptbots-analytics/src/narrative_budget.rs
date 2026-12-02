@@ -84,26 +84,35 @@ impl NarrativeBudget {
             reason: reason.to_owned(),
         };
         if self.schema_version != 1 || self.expected_ticks == 0 {
-            return Err(invalid("expected schema_version 1 and positive expected_ticks"));
+            return Err(invalid(
+                "expected schema_version 1 and positive expected_ticks",
+            ));
         }
         match &self.rule {
             NarrativeBudgetRule::Quiet if self.expected_ticks < QUIET_TICKS => {
-                return Err(invalid("a quiet budget requires at least 10,000 completed ticks"));
+                return Err(invalid(
+                    "a quiet budget requires at least 10,000 completed ticks",
+                ));
             }
             NarrativeBudgetRule::Curated { expected, .. } => {
                 if expected.is_empty() || expected.len() > MAX_EXPECTATIONS {
                     return Err(invalid("curated budgets require 1..=64 event windows"));
                 }
                 for (index, window) in expected.iter().enumerate() {
-                    if window.first_tick == 0 || window.last_tick < window.first_tick
-                        || window.last_tick > self.expected_ticks || window.min_count == 0
+                    if window.first_tick == 0
+                        || window.last_tick < window.first_tick
+                        || window.last_tick > self.expected_ticks
+                        || window.min_count == 0
                         || window.max_count < window.min_count
                     {
-                        return Err(invalid("event tick bounds or required count range are invalid"));
+                        return Err(invalid(
+                            "event tick bounds or required count range are invalid",
+                        ));
                     }
                     if expected[..index].iter().any(|previous| {
-                        previous.kind == window.kind && previous.first_tick <= window.last_tick
-                            && window.first_tick <= previous.last_tick
+                        previous.kind == window.kind
+                            && previous.first_tick.max(window.first_tick)
+                                <= previous.last_tick.min(window.last_tick)
                     }) {
                         return Err(invalid("windows for the same event kind must be disjoint"));
                     }
@@ -171,7 +180,8 @@ impl<'a> BudgetTally<'a> {
         }
         // The production kernel requires eight retained measurements, an
         // enabled event ring, and a scheduled pass on the absolute tick.
-        if record.event_capacity != 0 && record.narrative_interval != 0
+        if record.event_capacity != 0
+            && record.narrative_interval != 0
             && tick.is_multiple_of(u64::from(record.narrative_interval))
             && tick - oldest >= 7
         {
@@ -201,16 +211,18 @@ impl<'a> BudgetTally<'a> {
         match &self.budget.rule {
             NarrativeBudgetRule::Quiet => {
                 if let [Some(first), Some(second)] = self.previous_events
-                    && tick - first < QUIET_TICKS && m.first_quiet_violation.is_none()
+                    && tick - first < QUIET_TICKS
+                    && m.first_quiet_violation.is_none()
                 {
                     m.first_quiet_violation = Some([first, second, tick]);
                 }
                 self.previous_events = [self.previous_events[1], Some(tick)];
             }
             NarrativeBudgetRule::Curated { expected, .. } => {
-                if let Some(index) = expected.iter().position(|w| {
-                    kind == w.kind && (w.first_tick..=w.last_tick).contains(&tick)
-                }) {
+                if let Some(index) = expected
+                    .iter()
+                    .position(|w| kind == w.kind && (w.first_tick..=w.last_tick).contains(&tick))
+                {
                     m.counts[index] += 1;
                 } else {
                     m.unexpected_events += 1;
@@ -240,11 +252,18 @@ impl<'a> BudgetTally<'a> {
                     failures.push("quiet_rolling_limit_exceeded");
                 }
             }
-            NarrativeBudgetRule::Curated { expected, max_unexpected } => {
+            NarrativeBudgetRule::Curated {
+                expected,
+                max_unexpected,
+            } => {
                 if m.occupied_ticks == 0 {
                     failures.push("world_never_occupied");
                 }
-                if expected.iter().zip(&m.counts).any(|(w, n)| !(w.min_count..=w.max_count).contains(n)) {
+                if expected
+                    .iter()
+                    .zip(&m.counts)
+                    .any(|(w, n)| !(w.min_count..=w.max_count).contains(n))
+                {
                     failures.push("expected_event_count_out_of_range");
                 }
                 if m.unexpected_events > *max_unexpected {
@@ -302,16 +321,24 @@ pub fn verify_narrative_budget<'a>(
     if verification.inputs_replayed != budget.expected_ticks {
         violations.push("unexpected_run_length");
     }
-    if budget.scenario_id.as_ref().is_some_and(|id| manifest.manifest_schema_version == 0 || id != &manifest.scenario_id) {
+    if budget
+        .scenario_id
+        .as_ref()
+        .is_some_and(|id| manifest.manifest_schema_version == 0 || id != &manifest.scenario_id)
+    {
         violations.push("scenario_mismatch");
     }
-    if budget.root_seed.is_some_and(|seed| manifest.manifest_schema_version == 0 || seed != manifest.root_seed) {
+    if budget
+        .root_seed
+        .is_some_and(|seed| manifest.manifest_schema_version == 0 || seed != manifest.root_seed)
+    {
         violations.push("root_seed_mismatch");
     }
     Ok(NarrativeBudgetReport {
         schema_version: 2,
         budget,
-        observed_scenario_id: (manifest.manifest_schema_version != 0).then_some(manifest.scenario_id),
+        observed_scenario_id: (manifest.manifest_schema_version != 0)
+            .then_some(manifest.scenario_id),
         observed_root_seed: (manifest.manifest_schema_version != 0).then_some(manifest.root_seed),
         island_binding,
         verification,
@@ -329,8 +356,12 @@ mod tests {
 
     fn budget(rule: NarrativeBudgetRule) -> NarrativeBudget {
         NarrativeBudget {
-            schema_version: 1, expected_ticks: QUIET_TICKS, scenario_id: None,
-            root_seed: None, island_id: None, rule,
+            schema_version: 1,
+            expected_ticks: QUIET_TICKS,
+            scenario_id: None,
+            root_seed: None,
+            island_id: None,
+            rule,
         }
     }
 
@@ -338,7 +369,10 @@ mod tests {
         NarrativeInputRecordV1 {
             record_schema_version: 1,
             input: NarrativeInputV1::new(Tick(tick), 20, 1.0, 0).unwrap(),
-            config_revision: 0, narrative_interval: interval, history_capacity: 64, event_capacity,
+            config_revision: 0,
+            narrative_interval: interval,
+            history_capacity: 64,
+            event_capacity,
         }
     }
 
@@ -349,22 +383,34 @@ mod tests {
         for tick in 1..=QUIET_TICKS {
             tally.input(input(tick, 16, 1), tick.saturating_sub(63).max(1));
         }
-        assert!(tally.violations().is_empty());
+        assert_eq!(tally.violations(), [] as [&str; 0]);
         assert_eq!(tally.measurements.detector_passes, 625);
         tally.event(EventKind::EnergyRecovery, 1);
         tally.event(EventKind::PopulationBoom, 10_000);
         tally.event(EventKind::Extinction, 10_001);
         assert!(tally.measurements.first_quiet_violation.is_none());
         tally.event(EventKind::EnergyCollapse, 10_001);
-        assert_eq!(tally.measurements.first_quiet_violation, Some([10_000, 10_001, 10_001]));
+        assert_eq!(
+            tally.measurements.first_quiet_violation,
+            Some([10_000, 10_001, 10_001])
+        );
 
-        for (interval, cap, retained, expected) in [(0,1,64,0),(1,0,64,0),(1,1,7,0),(16,1,8,5000)] {
+        for (interval, cap, retained, expected) in
+            [(0, 1, 64, 0), (1, 0, 64, 0), (1, 1, 7, 0), (16, 1, 8, 5000)]
+        {
             let mut incomplete = BudgetTally::new(&spec);
             for tick in 1..=QUIET_TICKS {
-                incomplete.input(input(tick, interval, cap), tick.saturating_sub(retained - 1).max(1));
+                incomplete.input(
+                    input(tick, interval, cap),
+                    tick.saturating_sub(retained - 1).max(1),
+                );
             }
             assert_eq!(incomplete.measurements.covered_ticks, expected);
-            assert!(incomplete.violations().contains(&"incomplete_detector_coverage"));
+            assert!(
+                incomplete
+                    .violations()
+                    .contains(&"incomplete_detector_coverage")
+            );
         }
     }
 
@@ -380,7 +426,11 @@ mod tests {
             for tick in 1..=QUIET_TICKS {
                 let mut record = input(tick, 8, 8);
                 record.history_capacity = u64::try_from(retained).unwrap();
-                let population = if ((tick - 1) / 8).is_multiple_of(2) { 20 } else { 200 };
+                let population = if ((tick - 1) / 8).is_multiple_of(2) {
+                    20
+                } else {
+                    200
+                };
                 record.input = NarrativeInputV1::new(Tick(tick), population, 1.0, 0).unwrap();
                 replay.push(record.input).unwrap();
                 tally.input(record, replay.history().front().unwrap().tick.0);
@@ -388,7 +438,7 @@ mod tests {
                 if retained == 8 {
                     // Each eligible live-kernel window is constant. Only the
                     // missing pairs connect the alternating populations.
-                    assert!(events.is_empty());
+                    assert_eq!(events, [] as [scriptbots_core::narrative::EventRecord; 0]);
                 }
             }
             tally.finish_input_coverage(QUIET_TICKS);
@@ -398,7 +448,10 @@ mod tests {
             if retained == 8 {
                 assert_eq!(m.covered_transitions, 8_750);
                 assert_eq!(m.first_uncovered_transition, Some([8, 9]));
-                assert_eq!(tally.violations(), ["incomplete_detector_transition_coverage"]);
+                assert_eq!(
+                    tally.violations(),
+                    ["incomplete_detector_transition_coverage"]
+                );
             } else {
                 // One shared sample suffices for pair exposure. Longer-window
                 // change detection has its own warmup and materiality criteria.
@@ -432,25 +485,47 @@ mod tests {
     #[test]
     fn curated_counts_exact_kinds_and_inclusive_disjoint_windows() {
         let window = |first_tick, last_tick| EventExpectation {
-            kind: EventKind::PopulationBoom, first_tick, last_tick, min_count: 1, max_count: 2
+            kind: EventKind::PopulationBoom,
+            first_tick,
+            last_tick,
+            min_count: 1,
+            max_count: 2,
         };
         let spec = budget(NarrativeBudgetRule::Curated {
-            expected: vec![window(5, 7), window(9, 15)], max_unexpected: 1,
+            expected: vec![window(5, 7), window(9, 15)],
+            max_unexpected: 1,
         });
         spec.validate().unwrap();
         let mut tally = BudgetTally::new(&spec);
-        for (kind, tick) in [(EventKind::PopulationBoom, 5), (EventKind::PopulationBoom,7),
-                             (EventKind::PopulationBoom,8), (EventKind::PopulationBoom,15),
-                             (EventKind::Extinction,15)] {
-            tally.event(kind,tick);
+        for (kind, tick) in [
+            (EventKind::PopulationBoom, 5),
+            (EventKind::PopulationBoom, 7),
+            (EventKind::PopulationBoom, 8),
+            (EventKind::PopulationBoom, 15),
+            (EventKind::Extinction, 15),
+        ] {
+            tally.event(kind, tick);
         }
-        assert_eq!(tally.measurements.counts, [2,1]);
-        assert_eq!(tally.measurements.unexpected_events,2);
-        assert_eq!(tally.measurements.first_unexpected_tick,Some(8));
-        assert!(tally.violations().contains(&"unexpected_event_limit_exceeded"));
-        assert!(!tally.violations().contains(&"expected_event_count_out_of_range"));
-        assert!(budget(NarrativeBudgetRule::Curated {
-            expected: vec![window(5,10),window(10,15)], max_unexpected:0,
-        }).validate().is_err());
+        assert_eq!(tally.measurements.counts, [2, 1]);
+        assert_eq!(tally.measurements.unexpected_events, 2);
+        assert_eq!(tally.measurements.first_unexpected_tick, Some(8));
+        assert!(
+            tally
+                .violations()
+                .contains(&"unexpected_event_limit_exceeded")
+        );
+        assert!(
+            !tally
+                .violations()
+                .contains(&"expected_event_count_out_of_range")
+        );
+        assert!(
+            budget(NarrativeBudgetRule::Curated {
+                expected: vec![window(5, 10), window(10, 15)],
+                max_unexpected: 0,
+            })
+            .validate()
+            .is_err()
+        );
     }
 }

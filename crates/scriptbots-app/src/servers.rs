@@ -4389,6 +4389,7 @@ async fn post_step_batch(
     path = "/api/control/step-batches/{batch_id}/advance",
     tag = "control",
     params(("batch_id" = String, Path, description = "Exact retained batch identity")),
+    request_body(content = Option<String>, content_type = "text/plain", description = "Leave empty. Only whitespace is accepted."),
     responses(
         (status = 200, description = "Bounded progress and the last attempted constituent; resume only this identity", body = StepBatchDto),
         (status = 400, body = ErrorResponse),
@@ -6090,6 +6091,131 @@ async fn prepare_mcp_server(
 fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> ServerBuilder {
     let mut builder = builder.middleware(StepArgumentsMiddleware);
 
+    let identity = json!({"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"});
+    let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
+    for (name, description, schema, kind) in [
+        (
+            "replay_capabilities",
+            "Read the live owner session, current completed tick and maximum source-to-current replay interval. Use checkpoint_list to find the exact saved checkpoint and replay_review to reconstruct it.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ReplayCapabilities,
+        ),
+        (
+            "replay_review",
+            "Reconstruct an exact tick from an explicitly named checkpoint and verify the selected source. If present=true, queue the reconstructed world for the native Bevy view and poll get_native_view using presentation_request_id. Use set_native_view with page=world to return live. No replay advances or replaces the live owner.",
+            json!({"type":"object","properties": {
+                "checkpoint_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity, "target_tick":identity, "present":{"type":"boolean","default":false}
+            },"required":["checkpoint_id","session_id","target_tick"],"additionalProperties":false}),
+            ControlToolKind::ReplayReview,
+        ),
+        (
+            "artifact_export_destination",
+            "Read the application-configured local export directory and owner session. Discover an artifact and its exact checksums with artifact_get or artifact_list before calling artifact_export.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ArtifactExportDestination,
+        ),
+        (
+            "artifact_export",
+            "Export a retained artifact into a unique capsule beneath the application-configured directory. Echo the discovered directory, session and both catalog checksums. Returns verified file and manifest paths. The request_id is exclusive and a repeat never overwrites a capsule.",
+            json!({"type":"object","properties": {
+                "artifact_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity,"checksum_blake3":digest,"checksum_sha256":digest,
+                "export_directory":{"type":"string","minLength":1,"maxLength":4096},
+                "request_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}
+            },"required":["artifact_id","session_id","checksum_blake3","checksum_sha256","export_directory","request_id"],"additionalProperties":false}),
+            ControlToolKind::ArtifactExport,
+        ),
+        (
+            "get_observatory",
+            "Read the live ecosystem from one publication. Cohorts measure eight living traits by diet, generation and age, with distributions, measured counts, cohort-versus-rest rank and overlap, and stable creature representatives. Analysis includes condition, reserve, spatial and recent-shift comparisons. Atlas provides current habitat profiles. Watch includes retained generation trends, parent and founder lines, anomaly references and current contributors. Never advances the simulation.",
+            json!({"type":"object", "properties":{"window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW,"default":480}},"additionalProperties":false}),
+            ControlToolKind::GetObservatory,
+        ),
+        (
+            "get_native_view",
+            "Read the observed Bevy page, camera, Observatory range, display, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::GetNativeView,
+        ),
+        (
+            "set_native_view",
+            "Navigate the Bevy window or set its camera, overlays, display or audio. There is one pending request slot; poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
+            json!({"type":"object","properties":{
+                "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
+                "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
+                "observatory_mode":{"enum":["cohorts","analysis","lineages","history","evidence"]},
+                "observatory_signal":{"enum":["health","energy"]},
+                "cohort_selection":{"type":"object","additionalProperties":false,
+                    "required":["partition","group","trait_key"],"properties":{
+                        "partition":{"enum":["diet","generation","age"]},
+                        "group":{"type":"integer","minimum":0,"maximum":4},
+                        "trait_key":{"enum":["health","reserve","speed","spike","plant_bias","age","joint_stress","boost"]},
+                        "bin":{"type":"integer","minimum":0,"maximum":11}
+                    }},
+                "preset":{"enum":["overhead","isometric","low"]},
+                "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
+                "distance":{"type":"number","minimum":40,"maximum":6000},
+                "focus":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+                "follow":{"enum":["off","selected","oldest"]},"frame":{"enum":["world","selection"]},
+                "diagnostics":{"type":"boolean"},"settings":{"type":"boolean"},
+                "display":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "quality":{"enum":["potato","low","medium","high","ultra"]},
+                    "palette":{"enum":["natural","deuteranopia","protanopia","tritanopia","high_contrast"]},
+                    "tonemap":{"enum":["aces","agx","tony"]},
+                    "exposure":{"type":"number","minimum":-5,"maximum":5},
+                    "auto_exposure":{"type":"boolean"},"dashboard":{"type":"boolean"}
+                }},
+                "sound":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "enabled":{"type":"boolean"},"master":{"type":"integer","minimum":0,"maximum":10},
+                    "drone":{"type":"integer","minimum":0,"maximum":2},"births":{"type":"integer","minimum":0,"maximum":2},
+                    "deaths":{"type":"integer","minimum":0,"maximum":2},"combat":{"type":"integer","minimum":0,"maximum":2},
+                    "mute_on_background":{"type":"boolean"}
+                }}
+            },"minProperties":1,"additionalProperties":false}),
+            ControlToolKind::SetNativeView,
+        ),
+        (
+            "list_creatures",
+            "List a bounded page of living creatures with stable UIDs, positions, health and energy. For another page, use next_offset and the returned revision, or pause first if the revision keeps changing. Pass uid, session_id and epoch to inspect_creature. Use agent_id for update_selection.",
+            json!({"type":"object", "properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":32},"offset":{"type":"integer","minimum":0},"revision":identity},"additionalProperties":false}),
+            ControlToolKind::ListCreatures,
+        ),
+        (
+            "inspect_creature",
+            "Read a living creature from the scientific owner. Use uid, session_id and epoch from list_creatures. Choose state (default), brain, or genome. Genome offsets select bounded canonical pages. Refresh creature identities after a session or epoch change.",
+            json!({"type":"object", "properties":{"uid":identity,"session_id":identity,"epoch":identity,"view":{"enum":["state","brain","genome"]},"locus_offset":{"type":"integer","minimum":0,"maximum":65536},"delta_offset":{"type":"integer","minimum":0,"maximum":65536}},"required":["uid","session_id","epoch"],"additionalProperties":false}),
+            ControlToolKind::InspectCreature,
+        ),
+        (
+            "get_selection",
+            "Read the current applied world selection. Returns the raw agent IDs and observed publication revision.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::GetSelection,
+        ),
+        (
+            "update_selection",
+            "Replace, add to, or clear world selection. Use raw agent_id values from list_creatures, not stable UIDs. The receipt reports admission; poll get_command_status or read get_selection for the applied state.",
+            json!({"type":"object","properties":{"mode":{"enum":["replace","add","clear"]},"agent_ids":{"type":"array","maxItems":256,"items":identity},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["mode"],"additionalProperties":false}),
+            ControlToolKind::UpdateSelection,
+        ),
+        (
+            "creature_action",
+            "Admit one creature operation on the owner. Spawn takes a diet value from 0 to 1; crossover and adjust_mutation take stable UIDs from list_creatures. Reuse the same idempotency key and payload after an uncertain response. Poll get_command_status for application.",
+            json!({"type":"object","properties":{
+                "action":{"oneOf":[
+                    {"type":"object","properties":{"kind":{"const":"spawn"},"herbivore_tendency":{"type":"number","minimum":0,"maximum":1}},"required":["kind","herbivore_tendency"],"additionalProperties":false},
+                    {"type":"object","properties":{"kind":{"const":"crossover"},"parent_a":identity,"parent_b":identity},"required":["kind","parent_a","parent_b"],"additionalProperties":false},
+                    {"type":"object","properties":{"kind":{"const":"adjust_mutation"},"uid":identity,"delta_primary":{"type":"number"},"delta_secondary":{"type":"number"}},"required":["kind","uid","delta_primary","delta_secondary"],"additionalProperties":false}
+                ]},
+                "idempotency_key":{"type":"string","minLength":1,"maxLength":128}
+            },"required":["action"],"additionalProperties":false}),
+            ControlToolKind::CreatureAction,
+        ),
+    ] {
+        builder = register_tool(builder, name, description, schema, kind, handle.clone());
+    }
+
     builder = register_tool(
         builder,
         "list_presets",
@@ -7277,6 +7403,18 @@ struct McpStepBatchPage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlToolKind {
+    ReplayCapabilities,
+    ReplayReview,
+    ArtifactExportDestination,
+    ArtifactExport,
+    GetObservatory,
+    GetNativeView,
+    SetNativeView,
+    ListCreatures,
+    InspectCreature,
+    GetSelection,
+    UpdateSelection,
+    CreatureAction,
     ListPresets,
     ApplyPreset,
     ListKnobs,
@@ -7326,6 +7464,18 @@ enum ControlToolKind {
 impl ControlToolKind {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "replay_capabilities" => Self::ReplayCapabilities,
+            "replay_review" => Self::ReplayReview,
+            "artifact_export_destination" => Self::ArtifactExportDestination,
+            "artifact_export" => Self::ArtifactExport,
+            "get_observatory" => Self::GetObservatory,
+            "get_native_view" => Self::GetNativeView,
+            "set_native_view" => Self::SetNativeView,
+            "list_creatures" => Self::ListCreatures,
+            "inspect_creature" => Self::InspectCreature,
+            "get_selection" => Self::GetSelection,
+            "update_selection" => Self::UpdateSelection,
+            "creature_action" => Self::CreatureAction,
             "list_presets" => Self::ListPresets,
             "apply_preset" => Self::ApplyPreset,
             "list_knobs" => Self::ListKnobs,
@@ -7392,9 +7542,21 @@ impl ControlToolKind {
             | Self::Intervene
             | Self::GetVersion
             | Self::GetSchema
+            | Self::GetNativeView
+            | Self::SetNativeView
+            | Self::ReplayCapabilities
+            | Self::ArtifactExportDestination
+            | Self::GetSelection
+            | Self::UpdateSelection
+            | Self::CreatureAction
             | Self::ExperimentCancel
             | Self::CheckpointBranchCancel => ControlWorkLane::Command,
             Self::ListPresets
+            | Self::GetObservatory
+            | Self::ReplayReview
+            | Self::ArtifactExport
+            | Self::ListCreatures
+            | Self::InspectCreature
             | Self::ListKnobs
             | Self::GetConfig
             | Self::MapGenerate
@@ -7464,6 +7626,18 @@ impl ToolHandler for ControlTool {
         if matches!(
             self.kind,
             ControlToolKind::Step
+                | ControlToolKind::GetObservatory
+                | ControlToolKind::ReplayCapabilities
+                | ControlToolKind::ReplayReview
+                | ControlToolKind::ArtifactExportDestination
+                | ControlToolKind::ArtifactExport
+                | ControlToolKind::GetNativeView
+                | ControlToolKind::SetNativeView
+                | ControlToolKind::ListCreatures
+                | ControlToolKind::InspectCreature
+                | ControlToolKind::GetSelection
+                | ControlToolKind::UpdateSelection
+                | ControlToolKind::CreatureAction
                 | ControlToolKind::CreateStepBatch
                 | ControlToolKind::AdvanceStepBatch
                 | ControlToolKind::GetStepBatch
@@ -7486,6 +7660,18 @@ impl ToolHandler for ControlTool {
         }
         let arguments = arguments.as_object().cloned().unwrap_or_default();
         match self.kind {
+            ControlToolKind::ReplayCapabilities
+            | ControlToolKind::ReplayReview
+            | ControlToolKind::ArtifactExportDestination
+            | ControlToolKind::ArtifactExport => self.lab_view_tool(Value::Object(arguments)),
+            ControlToolKind::GetObservatory
+            | ControlToolKind::GetNativeView
+            | ControlToolKind::SetNativeView
+            | ControlToolKind::ListCreatures
+            | ControlToolKind::InspectCreature
+            | ControlToolKind::GetSelection
+            | ControlToolKind::UpdateSelection
+            | ControlToolKind::CreatureAction => self.observatory_tool(Value::Object(arguments)),
             ControlToolKind::ListPresets => {
                 let presets: Vec<&'static str> =
                     PresetKind::all().iter().map(|p| p.as_str()).collect();
@@ -8108,6 +8294,494 @@ impl ToolHandler for ControlTool {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayReviewArgs {
+    checkpoint_id: String,
+    session_id: String,
+    target_tick: String,
+    #[serde(default)]
+    present: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactExportArgs {
+    artifact_id: String,
+    session_id: String,
+    checksum_blake3: String,
+    checksum_sha256: String,
+    export_directory: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservatoryArgs {
+    window: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureListArgs {
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+    revision: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum CreatureView {
+    #[default]
+    State,
+    Brain,
+    Genome,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureInspectionArgs {
+    uid: String,
+    session_id: String,
+    epoch: String,
+    #[serde(default)]
+    view: CreatureView,
+    #[serde(default)]
+    locus_offset: usize,
+    #[serde(default)]
+    delta_offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpSelectionArgs {
+    mode: SelectionModeDto,
+    #[serde(default)]
+    agent_ids: Vec<String>,
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureActionArgs {
+    action: CreatureAction,
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CreatureAction {
+    Spawn {
+        herbivore_tendency: f32,
+    },
+    Crossover {
+        parent_a: String,
+        parent_b: String,
+    },
+    AdjustMutation {
+        uid: String,
+        delta_primary: f32,
+        delta_secondary: f32,
+    },
+}
+
+fn invalid_tool_args(message: &str) -> McpError {
+    McpError::new(McpErrorCode::InvalidParams, message)
+}
+
+fn typed_tool_args<T: serde::de::DeserializeOwned>(value: Value) -> McpResult<T> {
+    serde_json::from_value(value).map_err(|error| invalid_tool_args(&error.to_string()))
+}
+
+fn decimal_identity(value: &str) -> McpResult<scriptbots_core::AgentUid> {
+    scriptbots_runtime::inspector::parse_agent_uid(value)
+        .ok_or_else(|| invalid_tool_args("expected a canonical unsigned decimal identity string"))
+}
+
+fn validate_creature_key(key: Option<&str>) -> McpResult<()> {
+    if key.is_some_and(|key| key.trim().is_empty() || key.len() > 128) {
+        return Err(invalid_tool_args(
+            "idempotency_key must contain 1–128 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
+impl ControlTool {
+    fn lab_view_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
+        let handle = self.handle.clone();
+        match self.kind {
+            ControlToolKind::ReplayCapabilities => {
+                require_empty_tool_args(&arguments)?;
+                let live = handle.read_snapshot().map_err(map_control_error)?;
+                make_tool_result(json!({
+                    "session_id": live.session_id.get().to_string(),
+                    "observed_tick": live.world.tick.to_string(),
+                    "max_verification_ticks": crate::control::MAX_EVENT_REVIEW_TICKS.to_string(),
+                }))
+            }
+            ControlToolKind::ReplayReview => {
+                let args: ReplayReviewArgs = typed_tool_args(arguments)?;
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let target = decimal_identity(&args.target_tick)?.get();
+                #[cfg(feature = "bevy_render")]
+                let display = if args.present {
+                    let view = handle
+                        .native_view()
+                        .map_err(map_control_error)?
+                        .ok_or_else(|| {
+                            McpError::new(
+                                McpErrorCode::ToolExecutionError,
+                                "start the Bevy window to present a replay",
+                            )
+                        })?;
+                    let navigation = view.replay_navigation().ok_or_else(|| {
+                        McpError::new(McpErrorCode::ToolExecutionError, "the native view is starting; retry after get_native_view reports available")
+                    })?;
+                    Some((view, navigation))
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "bevy_render"))]
+                if args.present {
+                    return Err(McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "this build has no Bevy window for replay presentation",
+                    ));
+                }
+                let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+                    McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "a checkpoint is being reconstructed; retry when it completes",
+                    )
+                })?;
+                let (checkpoint, review) = run_control_mcp_sync(move || {
+                    let _permit = permit;
+                    handle.replay_canvas_from_checkpoint_bounded(
+                        session,
+                        &args.checkpoint_id,
+                        target,
+                    )
+                })?;
+                if review.snapshot.session_id != session
+                    || review.snapshot.world.tick != target
+                    || review.checkpoint_id != checkpoint.checkpoint_id
+                    || review.base_tick != checkpoint.tick
+                {
+                    return Err(map_control_error(ControlError::Conflict(
+                        "reconstructed replay identity differs from the request".into(),
+                    )));
+                }
+                use scriptbots_runtime::lab_workflows::LabReplayVerification;
+                let verification = match &review.verification {
+                    LabReplayVerification::SavedCut => json!({"kind":"saved_cut"}),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        captured_current_digest,
+                    } => json!({
+                        "kind":"captured_interval", "verified_through_tick":verified_through_tick.to_string(),
+                        "captured_current_digest":captured_current_digest,
+                    }),
+                };
+                #[cfg(feature = "bevy_render")]
+                let request_id = display
+                    .map(|(view, navigation)| {
+                        use scriptbots_runtime::lab_workflows::{
+                            LabReplayReview, LabReplaySummary,
+                        };
+                        view.submit_replay(
+                            LabReplayReview {
+                                summary: LabReplaySummary {
+                                    session_id: session,
+                                    checkpoint: crate::renderer::project_lab_checkpoint(
+                                        checkpoint.clone(),
+                                    ),
+                                    target_tick: target,
+                                    verification: review.verification,
+                                },
+                                snapshot: review.snapshot,
+                            },
+                            navigation,
+                        )
+                        .map_err(|reason| McpError::new(McpErrorCode::ToolExecutionError, reason))
+                    })
+                    .transpose()?;
+                #[cfg(not(feature = "bevy_render"))]
+                let request_id: Option<u64> = None;
+                make_tool_result(json!({
+                    "session_id":session.get().to_string(), "checkpoint":checkpoint,
+                    "target_tick":target.to_string(), "verification":verification,
+                    "presentation_request_id":request_id,
+                }))
+            }
+            ControlToolKind::ArtifactExportDestination => {
+                require_empty_tool_args(&arguments)?;
+                make_tool_result(json!({
+                    "session_id":handle.session_id().get().to_string(),
+                    "export_directory":handle.lab_export_directory().map_err(map_control_error)?,
+                }))
+            }
+            ControlToolKind::ArtifactExport => {
+                let args: ArtifactExportArgs = typed_tool_args(arguments)?;
+                if args.request_id.len() > 128
+                    || !scriptbots_runtime::lab_workflows::artifact_export_request_identity_is_valid(
+                        &args.request_id,
+                    )
+                {
+                    return Err(invalid_tool_args(
+                        "request_id must contain 1–128 ASCII letters, digits, hyphens or underscores",
+                    ));
+                }
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let receipt = run_control_mcp_sync(move || {
+                    let directory = handle.lab_export_directory()?;
+                    if session != handle.session_id() || args.export_directory != directory {
+                        return Err(ControlError::Conflict("owner or configured export directory changed; refresh artifact_export_destination".into()));
+                    }
+                    let observed = handle.get_artifact(&args.artifact_id)?;
+                    if observed.checksum_blake3 != args.checksum_blake3
+                        || observed.checksum_sha256 != args.checksum_sha256
+                    {
+                        return Err(ControlError::Conflict(
+                            "artifact checksums changed; refresh artifact_get".into(),
+                        ));
+                    }
+                    let artifact = crate::renderer::project_lab_artifact(observed);
+                    handle.export_lab_artifact(&args.request_id, session, &artifact, directory)
+                })?;
+                make_tool_result(json!({
+                    "request_id":receipt.request_id, "session_id":receipt.session_id.get().to_string(),
+                    "artifact":receipt.artifact, "export_directory":receipt.export_directory,
+                    "output_path":receipt.output_path, "manifest_path":receipt.manifest_path,
+                }))
+            }
+            _ => Err(McpError::new(
+                McpErrorCode::InternalError,
+                "incorrect Lab tool dispatch",
+            )),
+        }
+    }
+
+    fn observatory_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
+        let handle = self.handle.clone();
+        match self.kind {
+            ControlToolKind::GetNativeView => {
+                require_empty_tool_args(&arguments)?;
+                #[cfg(feature = "bevy_render")]
+                if let Some(view) = handle.native_view().map_err(map_control_error)?
+                    && let Some(state) = view.latest()
+                {
+                    return make_tool_result(json!({"available":true,"state":state}));
+                }
+                make_tool_result(json!({"available":false}))
+            }
+            ControlToolKind::SetNativeView => {
+                #[cfg(feature = "bevy_render")]
+                if let Some(view) = handle.native_view().map_err(map_control_error)? {
+                    let update = typed_tool_args(arguments)?;
+                    let request_id = view.submit(update).map_err(|reason| {
+                        McpError::new(McpErrorCode::ToolExecutionError, reason)
+                    })?;
+                    return make_tool_result(json!({"request_id": request_id, "state":"admitted"}));
+                }
+                Err(McpError::new(
+                    McpErrorCode::ToolExecutionError,
+                    "start the Bevy window to use native view controls",
+                ))
+            }
+            ControlToolKind::GetObservatory => {
+                use scriptbots_runtime::observatory::{MAX_WINDOW, Observatory};
+                let args: ObservatoryArgs = typed_tool_args(arguments)?;
+                let window = args.window.unwrap_or(480);
+                if !(1..=MAX_WINDOW).contains(&window) {
+                    return Err(invalid_tool_args(
+                        "window must be between 1 and 2048 completed ticks",
+                    ));
+                }
+                let snapshot = handle.read_snapshot().map_err(map_control_error)?;
+                make_tool_result(Observatory::read_with_events(
+                    &snapshot,
+                    window,
+                    &handle.event_hub(),
+                ))
+            }
+            ControlToolKind::ListCreatures => {
+                let args: CreatureListArgs = typed_tool_args(arguments)?;
+                let limit = args.limit.unwrap_or(32);
+                if !(1..=100).contains(&limit) || (args.offset > 0 && args.revision.is_none()) {
+                    return Err(invalid_tool_args(
+                        "limit must be 1–100; an offset requires the previous page's revision",
+                    ));
+                }
+                let snapshot = handle.read_snapshot().map_err(map_control_error)?;
+                let revision = snapshot.revision.get();
+                if let Some(expected) = args.revision.as_deref()
+                    && decimal_identity(expected)?.get() != revision
+                {
+                    return Err(map_control_error(ControlError::Conflict(
+                        "creature list revision changed; start again, or pause and page the new revision".into(),
+                    )));
+                }
+                let agents = &snapshot.world.agents;
+                let creatures: Vec<_> = agents
+                    .iter()
+                    .skip(args.offset)
+                    .take(limit)
+                    .map(|agent| {
+                        json!({
+                            "uid":agent.uid.get().to_string(), "agent_id":agent.id.to_string(),
+                            "position":agent.position, "health":agent.health, "energy":agent.energy,
+                            "age":agent.age, "generation":agent.generation.0,
+                            "herbivore_tendency":agent.herbivore_tendency,
+                        })
+                    })
+                    .collect();
+                let next = args.offset.saturating_add(creatures.len());
+                make_tool_result(json!({
+                    "revision":revision.to_string(), "session_id":snapshot.session_id.get().to_string(),
+                    "epoch":snapshot.world.epoch.to_string(), "tick":snapshot.world.tick,
+                    "population":agents.len(), "creatures":creatures,
+                    "next_offset":(next < agents.len()).then_some(next),
+                }))
+            }
+            ControlToolKind::InspectCreature => {
+                let args: CreatureInspectionArgs = typed_tool_args(arguments)?;
+                let uid = decimal_identity(&args.uid)?;
+                let session_id = decimal_identity(&args.session_id)?.get();
+                let epoch = decimal_identity(&args.epoch)?.get();
+                if !matches!(args.view, CreatureView::Genome)
+                    && (args.locus_offset != 0 || args.delta_offset != 0)
+                {
+                    return Err(invalid_tool_args(
+                        "genome pagination applies only to view=genome",
+                    ));
+                }
+                match args.view {
+                    CreatureView::State => {
+                        let detail = run_control_mcp_sync(move || {
+                            handle.inspect_agent(uid, session_id, epoch)
+                        })?;
+                        let detail = detail.ok_or_else(|| {
+                            McpError::new(
+                                McpErrorCode::ToolExecutionError,
+                                "creature is no longer present; call list_creatures",
+                            )
+                        })?;
+                        make_tool_result(detail)
+                    }
+                    CreatureView::Brain => make_tool_result(run_control_mcp_sync(move || {
+                        handle.inspect_brain_activity(uid, session_id, epoch)
+                    })?),
+                    CreatureView::Genome => {
+                        scriptbots_runtime::inspector::validate_genome_page_offsets(
+                            args.locus_offset,
+                            args.delta_offset,
+                        )
+                        .map_err(|_| {
+                            invalid_tool_args(
+                                "genome offsets must be valid canonical locus and difference pages",
+                            )
+                        })?;
+                        make_tool_result(run_control_mcp_sync(move || {
+                            handle.inspect_genome_page(
+                                uid,
+                                session_id,
+                                epoch,
+                                args.locus_offset,
+                                args.delta_offset,
+                            )
+                        })?)
+                    }
+                }
+            }
+            ControlToolKind::GetSelection => {
+                require_empty_tool_args(&arguments)?;
+                let selected = handle.current_selection().map_err(map_control_error)?;
+                make_tool_result(json!({
+                    "revision":selected.revision.to_string(), "selected_count":selected.selected_count,
+                    "selected_agent_ids":selected.selected_agent_ids.iter().map(u64::to_string).collect::<Vec<_>>(),
+                    "last_applied_command":selected.last_applied_command,
+                }))
+            }
+            ControlToolKind::UpdateSelection => {
+                let args: McpSelectionArgs = typed_tool_args(arguments)?;
+                validate_creature_key(args.idempotency_key.as_deref())?;
+                let clears = matches!(args.mode, SelectionModeDto::Clear);
+                if args.agent_ids.len() > 256 || clears != args.agent_ids.is_empty() {
+                    return Err(invalid_tool_args(
+                        "clear takes no agent_ids; replace and add require 1–256 raw agent_ids",
+                    ));
+                }
+                let agent_ids = args
+                    .agent_ids
+                    .iter()
+                    .map(|id| decimal_identity(id).map(scriptbots_core::AgentUid::get))
+                    .collect::<McpResult<_>>()?;
+                let update = SelectionUpdateRequestBody {
+                    mode: args.mode,
+                    agent_ids,
+                    state: None,
+                }
+                .into();
+                make_tool_result(run_control_mcp_sync(move || {
+                    handle.update_selection(update, args.idempotency_key.as_deref())
+                })?)
+            }
+            ControlToolKind::CreatureAction => {
+                use scriptbots_core::ControlCommand;
+                let args: CreatureActionArgs = typed_tool_args(arguments)?;
+                validate_creature_key(args.idempotency_key.as_deref())?;
+                let command = match args.action {
+                    CreatureAction::Spawn { herbivore_tendency } => {
+                        if !(0.0..=1.0).contains(&herbivore_tendency) {
+                            return Err(invalid_tool_args(
+                                "herbivore_tendency must be between 0 and 1",
+                            ));
+                        }
+                        ControlCommand::SpawnAgent { herbivore_tendency }
+                    }
+                    CreatureAction::Crossover { parent_a, parent_b } => {
+                        ControlCommand::SpawnCrossover {
+                            parent_a: decimal_identity(&parent_a)?,
+                            parent_b: decimal_identity(&parent_b)?,
+                        }
+                    }
+                    CreatureAction::AdjustMutation {
+                        uid,
+                        delta_primary,
+                        delta_secondary,
+                    } => ControlCommand::AdjustAgentMutationRates {
+                        agent_uid: decimal_identity(&uid)?,
+                        delta_primary,
+                        delta_secondary,
+                    },
+                };
+                make_tool_result(run_control_mcp_sync(move || {
+                    handle.submit_control_command_with_key(command, args.idempotency_key.as_deref())
+                })?)
+            }
+            _ => Err(McpError::new(
+                McpErrorCode::InternalError,
+                "incorrect tool dispatch",
+            )),
+        }
+    }
+}
+
+fn require_empty_tool_args(arguments: &Value) -> McpResult<()> {
+    if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(invalid_tool_args(
+            "this tool accepts an empty argument object",
+        ));
+    }
+    Ok(())
+}
+
 fn make_tool_result<T>(value: T) -> McpResult<Vec<Content>>
 where
     T: Serialize,
@@ -8229,6 +8903,10 @@ fn map_control_error(err: ControlError) -> McpError {
             crate::narrative_search::NarrativeSearchError::StorageUnavailable(msg) => {
                 McpError::new(McpErrorCode::InternalError, msg)
             }
+            crate::narrative_search::NarrativeSearchError::Storage(
+                error @ (scriptbots_storage::StorageError::RunNotFound(_)
+                | scriptbots_storage::StorageError::RunSelectionRequired),
+            ) => McpError::new(McpErrorCode::InvalidParams, error.to_string()),
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
             }
@@ -14274,14 +14952,15 @@ mod tests {
 
         let mut unkeyed = HeaderMap::new();
         unkeyed.insert("Content-Type", "application/json".parse().unwrap());
-        let refused = post_step(
+        let Err(refused) = post_step(
             State(state),
             unkeyed,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .err()
-        .expect("untracked multi-step submissions must be refused");
+        else {
+            panic!("untracked multi-step submissions must be refused");
+        };
         assert_eq!(refused.status, StatusCode::BAD_REQUEST);
         assert!(refused.message.contains("/api/control/step-batches"));
         assert_eq!(handle.status().unwrap().tick, 1);
@@ -14329,14 +15008,15 @@ mod tests {
         .await
         .unwrap_or_else(|error| panic!("empty-body step refused: {}", error.message));
         host.wait_applied(&single);
-        let refused = post_step(
+        let Err(refused) = post_step(
             State(state),
             headers,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .err()
-        .expect("a multi-step request must retain a batch identity before execution");
+        else {
+            panic!("a multi-step request must retain a batch identity before execution");
+        };
         assert_eq!(refused.status, StatusCode::BAD_REQUEST);
         assert!(refused.message.contains("/api/control/step-batches"));
         assert_eq!(handle.status().unwrap().tick, before.world.tick + 1);
@@ -14747,6 +15427,18 @@ mod tests {
         let registered: BTreeSet<String> =
             server.tools().into_iter().map(|tool| tool.name).collect();
         let expected: BTreeSet<String> = [
+            "replay_capabilities",
+            "replay_review",
+            "artifact_export_destination",
+            "artifact_export",
+            "get_observatory",
+            "get_native_view",
+            "set_native_view",
+            "list_creatures",
+            "inspect_creature",
+            "get_selection",
+            "update_selection",
+            "creature_action",
             "list_presets",
             "apply_preset",
             "list_knobs",
@@ -14757,6 +15449,9 @@ mod tests {
             "pause",
             "resume",
             "step",
+            "create_step_batch",
+            "advance_step_batch",
+            "get_step_batch",
             "set_speed",
             "get_status",
             "shutdown",

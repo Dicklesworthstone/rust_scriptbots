@@ -1,0 +1,676 @@
+import * as THREE from "./assets/engine.mjs";
+import { buildTerrain } from "./lib/terrain.mjs";
+import { meadowCamera } from "./lib/camera.mjs";
+import { creatureLayer } from "./lib/creatures.mjs";
+import { workbench } from "./lib/workbench.mjs";
+import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
+
+const byId = (id) => document.getElementById(id);
+const canvas = byId("scene");
+const viewport = byId("viewport");
+const field = byId("field");
+const message = byId("scene-message");
+const status = byId("status");
+const run = byId("run");
+const speed = byId("speed");
+const specimen = byId("specimen");
+const viewButtons = ["perspective", "iso", "overhead", "frame"];
+const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
+const scene = new THREE.Scene();
+const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
+const projected = new THREE.Vector3();
+const tickFormat = new Intl.NumberFormat();
+const requests = new Map();
+
+let worker;
+let renderer;
+let visualAssets;
+let frameWork;
+let paintChecks = 0;
+let terrain;
+let creatures;
+let cameraControls;
+let worldGroup;
+let desktopKey;
+let latest;
+let pending;
+let nextRequest = 0;
+let selection = null;
+let following = false;
+let ready = false;
+let failed = false;
+let dirty = true;
+let animate = false;
+let layout = false;
+let compileNeeded = false;
+let worldVisible = true;
+let censusAt = -Infinity;
+const populationPulse = [];
+let cssWidth = 0;
+let cssHeight = 0;
+let pixelRatio = 0;
+let viewRevision = 0;
+let submittedViewRevision = 0;
+
+function setStatus(text, tone) {
+  const label = status.lastChild;
+  if (label.textContent !== ` ${text}`) label.textContent = ` ${text}`;
+  status.dataset.tone = tone;
+}
+
+function fail(error) {
+  if (failed) return;
+  failed = true;
+  worker?.terminate();
+  for (const { reject } of requests.values()) reject(error);
+  requests.clear();
+  desk.show("world");
+  desk.enable(false);
+  controls.forEach((control) => { control.disabled = true; });
+  byId("follow-oldest").disabled = true;
+  setStatus("Field unavailable", "error");
+  byId("scene-title").textContent = "Meadow couldn’t start";
+  byId("scene-detail").textContent = error.message || String(error);
+  message.hidden = false;
+  console.error(error);
+}
+
+function request(action, params, transfer = [], worldId = latest?.world.id) {
+  if (failed || !ready) return Promise.reject(new Error("The simulation is not available."));
+  return new Promise((resolve, reject) => {
+    const id = ++nextRequest;
+    requests.set(id, { resolve, reject });
+    try { worker.postMessage({ type: "request", id, action, worldId, ...params }, transfer); }
+    catch (error) {
+      requests.delete(id);
+      reject(error);
+    }
+  });
+}
+
+function configureScene() {
+  scene.background = new THREE.Color("#8ba3af");
+  scene.fog = new THREE.FogExp2("#8ba3af", .0048);
+  const sky = new THREE.HemisphereLight("#cce5f3", "#777c64", 1.32);
+  sun.position.set(-51, 76, 36);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1536, 1536);
+  const shadowCamera = sun.shadow.camera;
+  shadowCamera.left = -96;
+  shadowCamera.right = 96;
+  shadowCamera.top = 69;
+  shadowCamera.bottom = -69;
+  shadowCamera.far = 220;
+  sun.shadow.normalBias = .067;
+  sun.shadow.bias = -.00016;
+  shadowCamera.updateProjectionMatrix();
+  scene.add(sky, sun);
+}
+
+function resized() {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!worldVisible || !width || !height || !cameraControls) return;
+  // Keep the attachment budget bounded even on high-DPI external displays.
+  const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
+  if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
+  cssWidth = width;
+  cssHeight = height;
+  pixelRatio = ratio;
+  renderer.setDrawingBufferSize(width, height, ratio);
+  cameraControls.resize(width / height);
+  layout = dirty = true;
+}
+
+function reportChanges({ identity, snapshot, playback, world }) {
+  field.dataset.tick = identity.tick;
+  field.dataset.world = world.id;
+  byId("field-title").textContent = world.label;
+  byId("seed-label").hidden = world.seed == null;
+  byId("seed").textContent = world.seed ?? "";
+  byId("tick").textContent = tickFormat.format(BigInt(identity.tick));
+  byId("population").textContent = tickFormat.format(snapshot.agents.length);
+  byId("births").textContent = tickFormat.format(snapshot.summary.births);
+  byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
+  run.textContent = playback.paused ? "Run" : "Pause";
+  setStatus(playback.paused ? "Paused" : "Running locally", playback.paused ? "idle" : "live");
+  if (populationPulse.at(-1)?.tick !== identity.tick) {
+    populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
+    if (populationPulse.length > 32) populationPulse.shift();
+  }
+}
+
+function showCreature(agent) {
+  specimen.hidden = !agent;
+  byId("specimen-empty").hidden = Boolean(agent);
+  const follow = byId("follow");
+  follow.disabled = !agent;
+  const state = following ? "Selected" : "Off";
+  byId("follow-label").textContent = ": " + state;
+  follow.setAttribute("aria-label", "Follow: " + state);
+  follow.setAttribute("aria-pressed", String(following));
+  if (!agent) return;
+  byId("creature-title").textContent = `Creature ${agent.uid}`;
+  const diet = agent.herbivoreTendency;
+  byId("diet").textContent = diet > .67 ? "Grazer" : diet < .33 ? "Hunter" : "Generalist";
+  fillMeter("health", agent.health);
+  fillMeter("energy", agent.energy);
+  byId("generation").textContent = agent.generation;
+  byId("age").textContent = tickFormat.format(agent.age);
+  byId("velocity").textContent = Math.hypot(...agent.velocity).toFixed(2);
+  byId("position").textContent = agent.position.map((coordinate) => tickFormat.format(Math.round(coordinate))).join(", ");
+  const mark = byId("map-marker");
+  mark.style.left = (100 * agent.position[0] / latest.snapshot.world.width) + "%";
+  mark.style.top = (100 * agent.position[1] / latest.snapshot.world.height) + "%";
+  mark.style.rotate = agent.heading + "rad";
+}
+
+function showDietMix(now) {
+  if (selection !== null || now - censusAt < 250) return;
+  censusAt = now;
+  const agents = latest.snapshot.agents;
+  const diets = [0, 0, 0];
+  for (const { herbivoreTendency: diet } of agents) {
+    diets[diet < 1 / 3 ? 0 : diet > 2 / 3 ? 2 : 1]++;
+  }
+  const track = document.querySelector(".diet-track");
+  ["diet-hunters", "diet-generalists", "diet-grazers"].forEach((id, index) => {
+    track.children[index].style.flexGrow = diets[index];
+    byId(id).textContent = tickFormat.format(diets[index]);
+  });
+  const pulse = byId("population-pulse");
+  const peak = Math.max(1, ...populationPulse.map(({ living }) => living));
+  while (pulse.children.length < populationPulse.length) pulse.append(document.createElement("span"));
+  while (pulse.children.length > populationPulse.length) pulse.lastChild.remove();
+  populationPulse.forEach(({ tick, living }, index) => {
+    const bar = pulse.children[index];
+    bar.style.height = Math.max(2, 100 * living / peak) + "%";
+    bar.title = "Tick " + tick + " · " + living + " living";
+  });
+  pulse.setAttribute("aria-label", "Living population over " + populationPulse.length + " recent samples. Peak " + peak);
+  byId("follow-oldest").disabled = !ready || !agents.length;
+}
+
+function fillMeter(id, value) {
+  byId(id).value = value;
+  byId(`${id}-value`).textContent = value.toFixed(2);
+}
+
+function expandSpecimen(expanded) {
+  specimen.dataset.expanded = String(expanded);
+  const button = byId("specimen-expand");
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "Less" : "Details";
+}
+
+function select(uid) {
+  cameraControls.stopFollowing();
+  const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
+  const nextSelection = agent?.uid ?? null;
+  if (nextSelection !== selection) expandSpecimen(false);
+  selection = nextSelection;
+  following = Boolean(agent);
+  showCreature(agent);
+  desk.select(selection);
+  if (!agent && latest) {
+    censusAt = -Infinity;
+    showDietMix(performance.now());
+  }
+  dirty = layout = true;
+}
+
+function clearPreset() {
+  for (const id of ["perspective", "iso", "overhead"]) byId(id).setAttribute("aria-pressed", "false");
+}
+
+function stopFollowing() {
+  if (following) {
+    following = false;
+    cameraControls.stopFollowing();
+    showCreature(creatures.pose(selection)?.agent);
+    layout = dirty = true;
+  }
+}
+
+async function accept(frame, now) {
+  const sameWorld = latest?.world.id === frame.world.id;
+  if (latest && !sameWorld) {
+    populationPulse.length = 0;
+    select(null);
+    censusAt = -Infinity;
+  }
+  if (frame.terrain) await mountWorld(frame);
+  latest = frame;
+  if (selection !== null) {
+    const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
+    if (selected) showCreature(selected);
+    else select(null);
+  }
+  if (worldVisible) {
+    applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    showDietMix(now);
+  }
+  reportChanges(frame);
+  desk.frame(frame);
+}
+
+function applyCreatures(now, interpolate) {
+  creatures.setAgents(latest.snapshot.agents, now, interpolate);
+  layout = dirty = true;
+}
+
+function followCreature(pose) {
+  cameraControls.follow(pose.x, pose.y, pose.z);
+  return cameraControls.camera;
+}
+
+function layoutCreatures(now) {
+  const result = creatures.layout(now, selection, cameraControls.camera,
+    following ? followCreature : undefined, canvas.width, canvas.height);
+  animate = result.animating;
+  compileNeeded ||= result.resized;
+  layout = false;
+  dirty = true;
+}
+
+function animateScene(now) {
+  if (failed || frameWork || paintChecks) return;
+  if (!pending && (!worldVisible || !(dirty || layout || animate || compileNeeded))) return;
+  frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
+}
+
+async function updateScene(now) {
+  if (pending) {
+    const frame = pending;
+    pending = null;
+    await accept(frame, now);
+    worker.postMessage({ type: "ack" });
+  }
+  if (!worldVisible) return;
+  if (layout || animate) layoutCreatures(now);
+  if (compileNeeded) {
+    compileNeeded = false;
+    await renderer.compileAsync(scene, cameraControls.camera);
+  }
+  if (dirty && worldVisible) {
+    dirty = false;
+    const camera = cameraControls.camera;
+    const revision = viewRevision;
+    scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
+    await renderer.renderAsync(scene, camera);
+    submittedViewRevision = revision;
+  }
+}
+
+function disposeWorld(group) {
+  const materials = new Set();
+  const geometries = new Set();
+  const textures = new Set();
+  const shared = new Set(visualAssets.creatures.map(({ geometry }) => geometry));
+  group.traverse((object) => {
+    if (!object.isMesh) return;
+    if (object.isInstancedMesh) object.dispose();
+    if (!shared.has(object.geometry)) geometries.add(object.geometry);
+    const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of meshMaterials) {
+      materials.add(material);
+      if (material.map) textures.add(material.map);
+    }
+  });
+  for (const resource of [...geometries, ...materials, ...textures]) resource.dispose();
+}
+
+function drawMinimap() {
+  const map = byId("minimap");
+  const context = map.getContext("2d");
+  const image = context.createImageData(map.width, map.height);
+  const vertexColors = terrain.mesh.geometry.getAttribute("color");
+  const [columns, rows] = terrain.grid ?? [];
+  const tint = new THREE.Color();
+  for (let y = 0; y < map.height; y++) {
+    for (let x = 0; x < map.width; x++) {
+      const u = x / (map.width - 1);
+      const v = y / (map.height - 1);
+      if (terrain.kind === "desktop") {
+        const i = Math.round(v * rows) * (columns + 1) + Math.round(u * columns);
+        tint.fromBufferAttribute(vertexColors, i);
+      } else {
+        const level = terrain.ground((u - .5) * terrain.sizeX, (v - .5) * terrain.sizeZ);
+        tint.set(level <= terrain.waterLevel ? "#416e80" : level > 5 ? "#728052" : "#526e3d");
+      }
+      tint.convertLinearToSRGB();
+      image.data.set([tint.r * 255, tint.g * 255, tint.b * 255, 255], (y * map.width + x) * 4);
+    }
+  }
+  context.putImageData(image, 0, 0);
+}
+
+async function mountWorld(frame) {
+  if (desktopKey && desktopKey === frame.terrain.desktopKey) {
+    creatures.reset();
+    cameraControls.preset("perspective");
+    clearPreset();
+    byId("perspective").setAttribute("aria-pressed", "true");
+    return;
+  }
+  const group = new THREE.Group();
+  terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
+    ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures, undefined, sun);
+  desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
+  field.dataset.terrainSource = terrain.kind ?? "live-grid";
+  drawMinimap();
+  cameraControls?.dispose();
+  if (worldGroup) {
+    await renderer.waitForGPU();
+    scene.remove(worldGroup);
+    disposeWorld(worldGroup);
+  }
+  worldGroup = group;
+  scene.add(worldGroup);
+  cameraControls = meadowCamera(canvas, terrain, {
+    pick(ray, pointer, width, height, camera) {
+      select(creatures.pick(ray, pointer, width, height, camera));
+      if (selection) clearPreset();
+    },
+    clear: () => select(null),
+    moved(pan) {
+      clearPreset();
+      if (pan) stopFollowing();
+      layout = dirty = true;
+    },
+  });
+  cssWidth = 0;
+  resized();
+  cameraControls.preset("perspective");
+  clearPreset();
+  byId("perspective").setAttribute("aria-pressed", "true");
+  compileNeeded = true;
+}
+
+async function start(frame) {
+  if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
+  await accept(frame, performance.now());
+  layoutCreatures(performance.now());
+  compileNeeded = false;
+  await renderer.compileAsync(scene, cameraControls.camera);
+  renderer.render(scene, cameraControls.camera);
+  await renderer.waitForGPU();
+  if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
+  new ResizeObserver(resized).observe(viewport);
+  ready = true;
+  censusAt = -Infinity;
+  showDietMix(performance.now());
+  field.dataset.renderer = renderer.info.f3d.route;
+  message.hidden = true;
+  controls.forEach((control) => { control.disabled = false; });
+  desk.enable(true);
+  worker.postMessage({ type: "ack" });
+  worker.postMessage({ type: "speed", value: Number(speed.value) });
+  await renderer.setAnimationLoop(animateScene);
+}
+
+new ResizeObserver(([size]) => {
+  field.style.setProperty("--dock-reserved", size.target.getBoundingClientRect().height + "px");
+}).observe(document.querySelector(".dock"));
+
+function bindControls() {
+  run.addEventListener("click", () => {
+    worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
+  });
+  byId("step").addEventListener("click", () => worker.postMessage({ type: "step" }));
+  speed.addEventListener("change", () => {
+    if (!latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+  });
+  byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
+  byId("clear").addEventListener("click", () => select(null));
+  byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
+  const cameraMenu = byId("camera-menu");
+  function setCameraMenu(open) {
+    field.dataset.cameraOpen = String(open);
+    cameraMenu.setAttribute("aria-expanded", String(open));
+  }
+  cameraMenu.addEventListener("click", () => setCameraMenu(field.dataset.cameraOpen !== "true"));
+  byId("follow-oldest").addEventListener("click", () => {
+    const oldest = latest.snapshot.agents.reduce((best, agent) =>
+      !best || agent.age > best.age ? agent : best, null);
+    if (!oldest) return;
+    select(oldest.uid);
+    clearPreset();
+  });
+  byId("follow").addEventListener("click", () => {
+    if (following) stopFollowing();
+    else {
+      following = true;
+      clearPreset();
+      showCreature(creatures.pose(selection)?.agent);
+      layout = dirty = true;
+    }
+  });
+  for (const view of viewButtons) {
+    byId(view).addEventListener("click", () => {
+      stopFollowing();
+      clearPreset();
+      if (view !== "frame") byId(view).setAttribute("aria-pressed", "true");
+      cameraControls.preset(view);
+      if (getComputedStyle(cameraMenu).display !== "none") {
+        setCameraMenu(false);
+        cameraMenu.focus({ preventScroll: true });
+      }
+      viewRevision++;
+      layout = dirty = true;
+    });
+  }
+}
+
+// The homepage frames the live field. The full window gives the same field, in the same state, the whole
+// browser; Escape, the button, E or the browser's Back returns it to the page.
+function bindFullWindow() {
+  const button = byId("expand");
+  const label = byId("expand-label");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let expanded = false;
+  let hiddenSiblings = [];
+  let returnFocus = null;
+  let transition = null;
+
+  function apply(value) {
+    field.dataset.expanded = String(value);
+    document.documentElement.classList.toggle("field-expanded", value);
+    label.textContent = value ? "Exit full window" : "Full window";
+    button.title = value ? "Exit full window (Esc)" : "Full window (E)";
+    button.setAttribute("aria-keyshortcuts", value ? "Escape E" : "E");
+    if (value) {
+      for (let node = field; node.parentElement && node !== document.body; node = node.parentElement) {
+        for (const sibling of node.parentElement.children) {
+          if (sibling === node || sibling.inert || sibling.localName === "script") continue;
+          sibling.inert = true;
+          hiddenSiblings.push(sibling);
+        }
+      }
+    } else {
+      for (const sibling of hiddenSiblings) sibling.inert = false;
+      hiddenSiblings = [];
+    }
+  }
+  // The root carries the direction while the transition runs, so CSS shows one snapshot at a time: the two
+  // HUD layouts never cross-fade into a double image.
+  function render(value, after) {
+    const update = () => {
+      apply(value);
+      after?.();
+    };
+    if (!document.startViewTransition || reducedMotion.matches || document.hidden) return update();
+    const root = document.documentElement;
+    root.dataset.fieldTransition = value ? "open" : "close";
+    const current = transition = document.startViewTransition(update);
+    const done = () => {
+      if (transition !== current) return;
+      transition = null;
+      delete root.dataset.fieldTransition;
+    };
+    current.finished.then(done, done);
+  }
+  function open(trigger) {
+    if (expanded) return;
+    expanded = true;
+    returnFocus = trigger;
+    render(true, () => {
+      if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
+    });
+    history.pushState({ ...history.state, scriptbotsFullWindow: true }, "");
+  }
+  function settle() {
+    if (!expanded) return;
+    expanded = false;
+    const focus = returnFocus?.isConnected ? returnFocus : button;
+    returnFocus = null;
+    render(false, () => focus.focus({ preventScroll: true }));
+  }
+  function close() {
+    if (!expanded) return;
+    if (history.state?.scriptbotsFullWindow) history.back();
+    else settle();
+  }
+
+  if (history.state?.scriptbotsFullWindow) history.replaceState({ ...history.state, scriptbotsFullWindow: false }, "");
+  addEventListener("popstate", () => {
+    if (expanded && !history.state?.scriptbotsFullWindow) settle();
+    else if (!expanded && history.state?.scriptbotsFullWindow && getComputedStyle(button).display !== "none") {
+      expanded = true;
+      returnFocus = button;
+      render(true);
+    }
+  });
+  button.addEventListener("click", () => expanded ? close() : open(button));
+  for (const trigger of document.querySelectorAll("[data-expand-field]")) {
+    trigger.addEventListener("click", () => open(trigger));
+  }
+  field.addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() !== "e" || event.repeat || event.defaultPrevented || event.metaKey || event.ctrlKey
+      || event.altKey || event.target.closest("input, select, textarea") || getComputedStyle(button).display === "none") return;
+    event.preventDefault();
+    if (expanded) close();
+    else open(button);
+  });
+  // Capture, so a focused control inside the field cannot swallow it. A focused canvas with a selected
+  // creature keeps its own Escape, which clears the selection first.
+  addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !expanded || (event.target === canvas && selection !== null)
+      || event.target.closest?.("select")) return;
+    event.preventDefault();
+    close();
+  }, true);
+}
+
+async function boot() {
+  if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
+  const Renderer = THREE.createWebGPURendererClass(THREE);
+  renderer = new Renderer({ canvas, antialias: true, alpha: false });
+  renderer.shadowMap.enabled = true;
+  configureScene();
+  const rendererReady = Promise.all([renderer.init(), loadDesktopScene()]).then(([, assets]) => {
+    visualAssets = assets;
+  });
+  worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
+  bindControls();
+  worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
+  worker.addEventListener("message", ({ data }) => {
+    if (data.type === "error") fail(new Error(data.message));
+    if (data.type === "reply") {
+      const entry = requests.get(data.id);
+      requests.delete(data.id);
+      if (data.error) entry?.reject(new Error(data.error));
+      else entry?.resolve(data);
+    }
+    if (data.type !== "frame" || failed) return;
+    if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
+    else pending = data;
+  });
+  await rendererReady;
+}
+
+const desk = workbench({
+  request,
+  changeView(view) {
+    worldVisible = view === "world";
+    field.dataset.panel = view;
+    canvas.tabIndex = worldVisible ? 0 : -1;
+    if (worldVisible && ready && !failed) {
+      resized();
+      applyCreatures(performance.now(), false);
+      showDietMix(performance.now());
+    }
+  },
+  follow(uid) {
+    if (!latest?.snapshot.agents.some((agent) => agent.uid === uid)) {
+      byId("observatory-source").textContent = "Creature " + uid + " is no longer in the living population.";
+      return;
+    }
+    desk.show("world", true);
+    select(uid);
+    clearPreset();
+    viewport.scrollIntoView({ block: "nearest" });
+  },
+  visit(x, y) {
+    desk.show("world", true);
+    select(null);
+    cameraControls.visit(x, y);
+    clearPreset();
+    viewRevision++;
+    viewport.scrollIntoView({ block: "nearest" });
+  },
+});
+
+// Read-only view of the last actual render, used by the browser smoke test.
+export function observeMeadow(probe) {
+  if (!ready || failed) return null;
+  const camera = cameraControls.camera;
+  const { route, presentedRenders, nativeDrawCalls } = renderer.info.f3d;
+  const rect = canvas.getBoundingClientRect();
+  const visible = [];
+  function screenPoint(point) {
+    return {
+      x: rect.left + (point.x + 1) * rect.width / 2,
+      y: rect.top + (1 - point.y) * rect.height / 2,
+      depth: point.z,
+    };
+  }
+  camera.updateMatrixWorld();
+  for (const pose of creatures.poses()) {
+    projected.set(pose.x, pose.y + .2, pose.z).project(camera);
+    if (projected.z >= 0 && projected.z <= 1 && Math.abs(projected.x) < .94 && Math.abs(projected.y) < .94) {
+      visible.push({ uid: pose.agent.uid, ...screenPoint(projected) });
+    }
+  }
+  return {
+    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, visible,
+    projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
+    terrain: [terrain.sizeX, terrain.sizeZ], surface: terrain.kind ?? "live-grid", grid: terrain.grid,
+    waterLevel: terrain.waterLevel, selection, following,
+    position: camera.position.toArray(), rotation: camera.quaternion.toArray(), focus: cameraControls.focus.toArray(),
+    range: camera.position.distanceTo(cameraControls.focus),
+    groundPoint: probe?.pointer && cameraControls.groundPoint(...probe.pointer)?.toArray(),
+    projectedPoint: probe?.world && screenPoint(projected.fromArray(probe.world).project(camera)),
+  };
+}
+
+// The browser replay samples the composited frame after deferred preparation
+// and GPU work complete. Keep the interactive rendering path asynchronous.
+export async function waitForMeadowPaint() {
+  // Start with the most recent animation frame, then hold submissions while
+  // waiting for its exact resource generations and the browser compositor.
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  paintChecks++;
+  try {
+    await frameWork;
+    await renderer.waitForGPU();
+    await renderer.backend.device.queue.onSubmittedWorkDone();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  } finally {
+    paintChecks--;
+  }
+}
+
+bindFullWindow();
+boot().catch(fail);

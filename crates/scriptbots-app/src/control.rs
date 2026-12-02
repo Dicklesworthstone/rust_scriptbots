@@ -5473,6 +5473,9 @@ pub struct ControlHandle {
     database_path: Option<std::path::PathBuf>,
     checkpoint_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
     data_services: std::sync::Arc<DataServices>,
+    lab_export_directory: Arc<Result<String, String>>,
+    #[cfg(feature = "bevy_render")]
+    native_view: Arc<Mutex<Option<scriptbots_bevy::native_view::NativeViewControl>>>,
 }
 
 fn allocate_control_command_namespace() -> u64 {
@@ -5500,7 +5503,38 @@ impl ControlHandle {
             database_path: None,
             checkpoint_writer: None,
             data_services: std::sync::Arc::new(DataServices::default()),
+            lab_export_directory: Arc::new(crate::renderer::configured_lab_export_directory()),
+            #[cfg(feature = "bevy_render")]
+            native_view: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn lab_export_directory(&self) -> Result<&str, ControlError> {
+        self.lab_export_directory
+            .as_ref()
+            .as_deref()
+            .map_err(|error| ControlError::BadRequest(error.clone()))
+    }
+
+    /// Attach or detach the in-process native presentation endpoint.
+    #[cfg(feature = "bevy_render")]
+    pub fn attach_native_view(
+        &self,
+        view: Option<scriptbots_bevy::native_view::NativeViewControl>,
+    ) -> Result<(), ControlError> {
+        *self.native_view.lock().map_err(|_| ControlError::Lock)? = view;
+        Ok(())
+    }
+
+    #[cfg(feature = "bevy_render")]
+    pub(crate) fn native_view(
+        &self,
+    ) -> Result<Option<scriptbots_bevy::native_view::NativeViewControl>, ControlError> {
+        Ok(self
+            .native_view
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .clone())
     }
 
     /// Immutable owner identity, available without requesting or advancing a snapshot.
@@ -5664,6 +5698,18 @@ impl ControlHandle {
                 "/api/narrative/population".into(),
             ],
             mcp_tools: vec![
+                "replay_capabilities".into(),
+                "replay_review".into(),
+                "artifact_export_destination".into(),
+                "artifact_export".into(),
+                "get_observatory".into(),
+                "list_creatures".into(),
+                "inspect_creature".into(),
+                "get_selection".into(),
+                "update_selection".into(),
+                "creature_action".into(),
+                "get_native_view".into(),
+                "set_native_view".into(),
                 "list_presets".into(),
                 "apply_preset".into(),
                 "list_knobs".into(),
@@ -5673,6 +5719,9 @@ impl ControlHandle {
                 "pause".into(),
                 "resume".into(),
                 "step".into(),
+                "create_step_batch".into(),
+                "advance_step_batch".into(),
+                "get_step_batch".into(),
                 "set_speed".into(),
                 "get_status".into(),
                 "shutdown".into(),
@@ -8768,6 +8817,10 @@ impl ControlHandle {
         self.host.snapshot_hub()
     }
 
+    pub(crate) fn event_hub(&self) -> scriptbots_runtime::EventHub {
+        self.host.event_hub()
+    }
+
     /// Retrieve the current configuration snapshot.
     pub fn snapshot(&self) -> Result<ConfigSnapshot, ControlError> {
         let snapshot = self.read_snapshot()?;
@@ -9604,7 +9657,7 @@ impl ControlHandle {
     ///
     /// Keyed retries always reach the authoritative host ledger: the same
     /// envelope reuses its identity, while a changed payload is a typed conflict.
-    fn submit_control_command_with_key(
+    pub(crate) fn submit_control_command_with_key(
         &self,
         cmd: ControlCommand,
         idempotency_key: Option<&str>,
@@ -12239,9 +12292,9 @@ pub(crate) mod tests {
                 variant_id: "mlp".into(),
                 brain_family: "mlp".into(),
                 config_overrides: BTreeMap::from([
-                    ("world_width".into(), json!(100)),
-                    ("world_height".into(), json!(100)),
-                    ("food_cell_size".into(), json!(50)),
+                    ("world_width".into(), serde_json::json!(100)),
+                    ("world_height".into(), serde_json::json!(100)),
+                    ("food_cell_size".into(), serde_json::json!(50)),
                 ]),
                 interventions: Vec::new(),
             }],
@@ -18661,7 +18714,7 @@ pub(crate) mod tests {
                     changed.digests.run_id = run_id.to_string();
                     let mut manifest: Value =
                         serde_json::from_str(&changed.manifest.manifest_json).unwrap();
-                    manifest["run_id"] = json!(run_id);
+                    manifest["run_id"] = serde_json::json!(run_id);
                     changed.manifest.manifest_json = serde_json::to_string(&manifest).unwrap();
                 }
                 "study" => changed.manifest.experiment_id = Some("another-study".to_owned()),

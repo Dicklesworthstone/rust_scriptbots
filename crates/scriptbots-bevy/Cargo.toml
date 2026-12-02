@@ -26,11 +26,16 @@ serde = { workspace = true, features = ["derive"] }
 tracing = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 slotmap = { workspace = true }
+# Read the modifier state on Bevy's existing window-event stream.
+winit = { version = "0.30", default-features = false }
 
 # Direct adapter probing for the capability report; version-locked to bevy's own wgpu
 # line so the probe and the renderer share one wgpu universe (bevy 0.17 uses wgpu 26).
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 wgpu = { version = "26", default-features = false, features = ["metal", "wgsl"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+scriptbots-brain = { path = "../scriptbots-brain", default-features = false, features = ["mlp"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "26", default-features = false, features = ["dx12", "wgsl"] }

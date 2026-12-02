@@ -56,6 +56,7 @@ fn bad(reason: &str) -> AnalyticsError {
 
 impl NarrativeCohort {
     /// Resolve the input database of each replicate using the same paths as verification.
+    #[must_use]
     pub fn database_paths(&self, default_database: &Path, spec_directory: &Path) -> Vec<PathBuf> {
         self.members
             .iter()
@@ -71,18 +72,32 @@ impl NarrativeCohort {
     fn validate(&self) -> Result<(), AnalyticsError> {
         self.budget.validate()?;
         if self.schema_version != 1 || !(3..=MAX_RUNS).contains(&self.members.len()) {
-            return Err(bad("expected schema_version 1 and between 3 and 32 independent runs"));
+            return Err(bad(
+                "expected schema_version 1 and between 3 and 32 independent runs",
+            ));
         }
-        if self.budget.scenario_id.as_ref().is_none_or(|id| id.trim().is_empty())
-            || self.budget.root_seed.is_some() || self.budget.island_id.is_some()
+        if self
+            .budget
+            .scenario_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty())
+            || self.budget.root_seed.is_some()
+            || self.budget.island_id.is_some()
         {
-            return Err(bad("supply one named single-world scenario and declare seeds per member"));
+            return Err(bad(
+                "supply one named single-world scenario and declare seeds per member",
+            ));
         }
         let mut runs = BTreeSet::new();
         let mut seeds = BTreeSet::new();
         for member in &self.members {
-            if member.run_id.get() == 0 || !runs.insert(member.run_id) || !seeds.insert(member.root_seed) {
-                return Err(bad("run IDs must be nonzero; run IDs and root seeds must each be distinct"));
+            if member.run_id.get() == 0
+                || !runs.insert(member.run_id)
+                || !seeds.insert(member.root_seed)
+            {
+                return Err(bad(
+                    "run IDs must be nonzero; run IDs and root seeds must each be distinct",
+                ));
             }
         }
         Ok(())
@@ -99,19 +114,26 @@ fn launch_digest(record: &RunManifestRecord) -> Result<Option<String>, Analytics
     }
     let raw: Value = serde_json::from_str(&record.manifest_json)?;
     let mut config: Value = serde_json::from_str(&record.normalized_config_json)?;
-    let object = config.as_object_mut().ok_or_else(|| bad("expected a normalized configuration object"))?;
+    let object = config
+        .as_object_mut()
+        .ok_or_else(|| bad("expected a normalized configuration object"))?;
     if let Some(seed) = object.remove("rng_seed")
-        && !seed.is_null() && seed.as_u64() != Some(record.root_seed)
+        && !seed.is_null()
+        && seed.as_u64() != Some(record.root_seed)
     {
         return Ok(None);
     }
     let mut protocol = raw["agent_substream_protocol"].clone();
-    let protocol_seed = protocol.as_object_mut().and_then(|fields| fields.remove("root_seed"));
+    let protocol_seed = protocol
+        .as_object_mut()
+        .and_then(|fields| fields.remove("root_seed"));
     if protocol_seed.and_then(|value| value.as_u64()) != Some(record.root_seed) {
         return Ok(None);
     }
     let mut scenario = raw["scenario"].clone();
-    let identity = scenario.as_object_mut().ok_or_else(|| bad("missing scenario identity"))?;
+    let identity = scenario
+        .as_object_mut()
+        .ok_or_else(|| bad("missing scenario identity"))?;
     // A config layer can carry the replicate seed. Compare its fully resolved
     // settings below; each original layer digest stays bound by the run manifest.
     let _ = identity.remove("ordered_config_layer_digests");
@@ -158,10 +180,11 @@ pub struct NarrativeCohortReport<'a> {
     pub members: Vec<CohortResult<'a>>,
 }
 
-/// Qualify a budget against independent saved runs. One lease per input file
-/// stays held until all comparisons complete, including multiple runs in a
-/// shared database. A failed budget never skips a remaining replicate.
-/// This measures finite runs; it does not estimate population-wide efficacy.
+/// Qualify a budget against independent saved runs.
+///
+/// The verifier holds one lease per input file across all comparisons and
+/// checks every replicate, including when runs share a database or a budget fails.
+/// The result describes the finite set of runs examined.
 pub fn verify_cohort<'a>(
     spec: &'a NarrativeCohort,
     default_database: &Path,
@@ -175,7 +198,9 @@ pub fn verify_cohort<'a>(
     }
     let mut readers = BTreeMap::new();
     for (path, run_id) in sources {
-        let text = path.to_str().ok_or_else(|| bad("database paths must be UTF-8"))?;
+        let text = path
+            .to_str()
+            .ok_or_else(|| bad("database paths must be UTF-8"))?;
         readers.insert(path, StorageReader::open_finished_for_run(text, run_id)?);
     }
     let mut members = Vec::with_capacity(spec.members.len());
@@ -183,7 +208,9 @@ pub fn verify_cohort<'a>(
     let mut observed = BTreeSet::new();
     let mut passed = true;
     for (member, path) in spec.members.iter().zip(&paths) {
-        let reader = readers.get_mut(path.as_path()).ok_or_else(|| bad("missing leased database"))?;
+        let reader = readers
+            .get_mut(path.as_path())
+            .ok_or_else(|| bad("missing leased database"))?;
         reader.switch_finished_run(member.run_id)?;
         let manifest = reader.run_manifest()?;
         let digest = launch_digest(&manifest)?;
@@ -229,15 +256,16 @@ mod tests {
                        "rule": {"type":"quiet"}},
             "members": (0..3).map(|i| json!({"run_id": RunId::new(ids[i]), "root_seed": seeds[i]}))
                 .collect::<Vec<_>>()
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
     fn aliases_and_repeated_seeds_do_not_count_as_independent_replicates() {
-        spec([1,2,3], [0,1,u64::MAX]).validate().unwrap();
-        assert!(spec([1,1,3], [0,1,2]).validate().is_err());
-        assert!(spec([1,2,3], [0,0,2]).validate().is_err());
-        let mut short = spec([1,2,3], [0,1,2]);
+        spec([1, 2, 3], [0, 1, u64::MAX]).validate().unwrap();
+        assert!(spec([1, 1, 3], [0, 1, 2]).validate().is_err());
+        assert!(spec([1, 2, 3], [0, 0, 2]).validate().is_err());
+        let mut short = spec([1, 2, 3], [0, 1, 2]);
         short.members.pop();
         assert!(short.validate().is_err());
     }
@@ -260,11 +288,28 @@ mod tests {
 
     #[test]
     fn design_digest_ignores_only_seed_variation_in_config_and_rng_contract() {
-        let first = launch_digest(&launch(1,"meadow","founders")).unwrap().unwrap();
-        assert_eq!(launch_digest(&launch(u64::MAX,"meadow","founders")).unwrap().unwrap(), first);
-        assert_ne!(launch_digest(&launch(2,"desert","founders")).unwrap().unwrap(), first);
-        assert_ne!(launch_digest(&launch(3,"meadow","bottleneck")).unwrap().unwrap(), first);
-        let mut mismatch = launch(4,"meadow","founders");
+        let first = launch_digest(&launch(1, "meadow", "founders"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            launch_digest(&launch(u64::MAX, "meadow", "founders"))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert_ne!(
+            launch_digest(&launch(2, "desert", "founders"))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert_ne!(
+            launch_digest(&launch(3, "meadow", "bottleneck"))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        let mut mismatch = launch(4, "meadow", "founders");
         mismatch.root_seed = 5;
         assert!(launch_digest(&mismatch).unwrap().is_none());
         mismatch.root_seed = 4;

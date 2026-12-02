@@ -4820,6 +4820,14 @@ pub struct IslandNarrativeInputPageV1 {
 /// Storage error wrapper.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    /// A reader requested a run that the database does not contain.
+    #[error("run {0} does not exist")]
+    RunNotFound(RunId),
+
+    /// A reader must choose a run when a database contains more than one.
+    #[error("database contains multiple runs; select one with open_for_run")]
+    RunSelectionRequired,
+
     /// A checkpoint would exceed retention limits; existing checkpoints remain intact.
     #[error(
         "checkpoint retention exhausted for {scope}: retained {count} rows / {bytes} bytes, requested {requested_bytes} bytes, limits {max_count} rows / {max_bytes} bytes; existing checkpoints are preserved"
@@ -6995,15 +7003,21 @@ impl CleanupTask {
         if self.overflow_slot.is_some() {
             return true;
         }
-        if self
-            .accounting
-            .overflow_workers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_CLEANUP_OVERFLOW_WORKERS).then_some(active + 1)
-            })
-            .is_err()
-        {
-            return false;
+        let workers = &self.accounting.overflow_workers;
+        let mut active = workers.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_CLEANUP_OVERFLOW_WORKERS {
+                return false;
+            }
+            match workers.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
         }
         self.overflow_slot = Some(CleanupOverflowSlot {
             accounting: Arc::clone(&self.accounting),
@@ -12098,10 +12112,7 @@ impl StorageReader {
                 &[sqlite_run_id(run_id)],
             )?;
             if rows.is_empty() {
-                return Err(StorageError::InvalidData {
-                    context: "runs.run_id",
-                    reason: format!("run {run_id} does not exist"),
-                });
+                return Err(StorageError::RunNotFound(run_id));
             }
             return Ok(run_id);
         }
@@ -12113,10 +12124,7 @@ impl StorageReader {
                 reason: "database contains no registered runs".to_owned(),
             }),
             [row] => decode_run_id(row, 0, "runs.run_id"),
-            [..] => Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                reason: "database contains multiple runs; select one with open_for_run".to_owned(),
-            }),
+            [..] => Err(StorageError::RunSelectionRequired),
         }
     }
 
@@ -23755,9 +23763,13 @@ impl Storage {
         if !advanced {
             return Ok(());
         }
-        // Read back the committed rows after the write transaction has finished. Both complete
-        // validators share one fresh snapshot, avoiding a committed-state reload per query.
-        // Roll back only this read scope; the journal transition is already committed.
+        static TRACE_READ_CLOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let validation_started = TRACE_READ_CLOSE
+            .get_or_init(|| std::env::var("SCRIPTBOTS_JOURNAL_READ_PROFILE").as_deref() == Ok("1"))
+            .then(std::time::Instant::now);
+        // Both read-only validators share a fresh snapshot after the write commits.
+        // Completing a successful read scope avoids FrankenSQLite's full rollback
+        // reload. A refused validation still rolls back this scope before returning.
         let mut snapshot = self.connection()?.transaction()?;
         let validation = Self::validate_domain_event_projection_for_connection(
             &snapshot,
@@ -23776,7 +23788,24 @@ impl Storage {
                 command,
             )
         });
-        snapshot.rollback()?;
+        let close_started = validation_started.map(|_| std::time::Instant::now());
+        let closed = if validation.is_ok() {
+            snapshot.commit()
+        } else {
+            snapshot.rollback()
+        };
+        if let Some((validation_started, close_started)) = validation_started.zip(close_started) {
+            tracing::info!(
+                batch = batch_id.sequence(),
+                target = target.as_str(),
+                validation_us = close_started.duration_since(validation_started).as_micros() as u64,
+                close_us = close_started.elapsed().as_micros() as u64,
+                validated = validation.is_ok(),
+                closed = closed.is_ok(),
+                "Journal post-commit read scope"
+            );
+        }
+        closed?;
         validation
     }
 
@@ -37020,17 +37049,11 @@ mod tests {
         selected.verify_database_path(&path_string)?;
         assert!(matches!(
             reader.select_finished_run(None),
-            Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                ..
-            })
+            Err(StorageError::RunSelectionRequired)
         ));
         assert!(matches!(
             reader.select_finished_run(Some(RunId::new(999))),
-            Err(StorageError::InvalidData {
-                context: "runs.run_id",
-                ..
-            })
+            Err(StorageError::RunNotFound(id)) if id == RunId::new(999)
         ));
         assert!(matches!(
             Storage::append_run(

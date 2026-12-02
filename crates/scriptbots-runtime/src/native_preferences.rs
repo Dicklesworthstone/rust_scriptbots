@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Directory used for ScriptBots UI preferences, independent of the working directory.
+/// Directory used for `ScriptBots` UI preferences, independent of the working directory.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]

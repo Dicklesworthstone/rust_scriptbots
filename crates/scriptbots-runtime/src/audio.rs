@@ -83,7 +83,8 @@ impl SnapshotAudioProjector {
         self.audible = audible;
 
         SnapshotAudioUpdate {
-            frame: (audible && (rebase || advanced)).then(|| frame_from_snapshot(snapshot, !rebase)),
+            frame: (audible && (rebase || advanced))
+                .then(|| frame_from_snapshot(snapshot, !rebase)),
             reset,
             muted: !audible,
             skipped_ticks,
@@ -130,10 +131,8 @@ fn frame_from_snapshot(snapshot: &RenderSnapshot, include_events: bool) -> Audio
                 && matches!(event.event, WorldVisualEvent::CombatHit { .. })
                 && event.position.x.is_finite()
                 && event.position.y.is_finite()
-                && !frame.add_spike_position(SpatialPosition::new(
-                    event.position.x,
-                    event.position.y,
-                ))
+                && !frame
+                    .add_spike_position(SpatialPosition::new(event.position.x, event.position.y))
             {
                 break;
             }
@@ -207,7 +206,11 @@ mod tests {
         let initial_audio = projector.observe(&initial, true);
         assert!(initial_audio.reset);
         assert_eq!(
-            initial_audio.frame.expect("initial ambience").herbivore_share.to_bits(),
+            initial_audio
+                .frame
+                .expect("initial ambience")
+                .herbivore_share
+                .to_bits(),
             0.0_f32.to_bits(),
             "diet follows the observed configuration threshold"
         );
@@ -219,22 +222,40 @@ mod tests {
         let frame = output.frame.expect("new completed tick");
         let summary = snapshot.completed_summary.as_ref().expect("actual summary");
         assert_eq!(frame.tick, summary.tick.0);
-        assert_eq!(frame.births, u32::try_from(summary.births).expect("small count"));
-        assert_eq!(frame.deaths, u32::try_from(summary.deaths).expect("small count"));
+        assert_eq!(
+            frame.births,
+            u32::try_from(summary.births).expect("small count")
+        );
+        assert_eq!(
+            frame.deaths,
+            u32::try_from(summary.deaths).expect("small count")
+        );
         assert_eq!(frame.spike_hits, summary.spike_hits);
-        assert_eq!(frame.mean_energy.to_bits(), snapshot.world.summary.average_energy.to_bits());
-        assert_eq!(frame.mean_health.to_bits(), snapshot.world.summary.average_health.to_bits());
+        assert_eq!(
+            frame.mean_energy.to_bits(),
+            snapshot.world.summary.average_energy.to_bits()
+        );
+        assert_eq!(
+            frame.mean_health.to_bits(),
+            snapshot.world.summary.average_health.to_bits()
+        );
         assert!(projector.observe(&snapshot, true).frame.is_none());
 
         let mut port = owner.local_port();
-        port.submit(CommandEnvelope::new(CommandId::new(1), HostCommand::SetSpeed(2.0)))
-            .expect("real control admission");
+        port.submit(CommandEnvelope::new(
+            CommandId::new(1),
+            HostCommand::SetSpeed(2.0),
+        ))
+        .expect("real control admission");
         advance(&mut owner, 1);
         let changed = owner.latest_snapshot();
         assert_eq!(changed.world.tick, snapshot.world.tick);
         assert!(changed.revision > snapshot.revision);
         assert!(projector.observe(&changed, true).frame.is_none());
-        assert_eq!(owner.world().world_digest_v1().expect("scientific digest"), digest);
+        assert_eq!(
+            owner.world().world_digest_v1().expect("scientific digest"),
+            digest
+        );
     }
 
     #[test]
@@ -249,10 +270,16 @@ mod tests {
         summary.births = 5;
         summary.deaths = 2;
         summary.spike_hits = 3;
-        let first = projector.observe(&snapshot, true).frame.expect("first events");
+        let first = projector
+            .observe(&snapshot, true)
+            .frame
+            .expect("first events");
         snapshot.world.tick = 2;
         snapshot.completed_summary.as_mut().expect("summary").tick.0 = 2;
-        let second = projector.observe(&snapshot, true).frame.expect("second events");
+        let second = projector
+            .observe(&snapshot, true)
+            .frame
+            .expect("second events");
         assert_eq!((first.births, first.deaths, first.spike_hits), (5, 2, 3));
         assert_eq!((second.births, second.deaths, second.spike_hits), (5, 2, 3));
         snapshot.world.tick = 9;
@@ -338,7 +365,13 @@ mod tests {
         snapshot.playback.speed_multiplier = 1.0;
         let resumed = projector.observe(&snapshot, true);
         assert!(resumed.reset && !resumed.muted);
-        assert_eq!(resumed.frame.expect("ambience after frozen playback").births, 0);
+        assert_eq!(
+            resumed
+                .frame
+                .expect("ambience after frozen playback")
+                .births,
+            0
+        );
         snapshot.health = HostHealth::Blocked(crate::HostBlocker::ScientificFault);
         assert!(projector.observe(&snapshot, true).muted);
         snapshot.health = HostHealth::Faulted(crate::HostFault::Protocol {

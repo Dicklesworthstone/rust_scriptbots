@@ -4,6 +4,14 @@ ScriptBots is a modern Rust reimagining of Andrej Karpathy’s classic agent-bas
 
 The authoritative roadmap is `PLAN_TO_REARCHITECT_AND_REVIVE_RUST_SCRIPTBOTS.md`. The older GPUI port plan is retained as historical design evidence, and a sibling WebAssembly plan lives in `PLAN_TO_CREATE_SIBLING_APP_CRATE_TARGETING_WASM.md`.
 
+### Play Meadow in your browser
+
+[Open ScriptBots](https://scriptbots.org/) to run the Meadow scenario in 3D.
+Orbit, pan, zoom and follow individual creatures. The Rust simulation runs
+locally in WebAssembly and keeps running in the loaded tab after it goes
+offline. The [website source and build instructions](web/README.md) live in
+this repository.
+
 ### First-run Lab guide
 
 The terminal and GPUI open the Lab guide on the first interactive launch with a
@@ -27,6 +35,27 @@ Saving requires a fresh request/result pair; the study must match that saved
 cut and its verified two-arm report. Its outcome describes one seed and does
 not establish a general effect. Full native journey acceptance under
 `bd-2z0.10.4` remains open.
+
+### Native iPhone and iPad build
+
+The iOS app runs the 3D Bevy field, creature inspector and Observatory on
+device in landscape. It uses the Rust simulation with the MLP brain family,
+food-funded reproduction, and an in-memory run. Tap a creature to inspect and follow it. Drag
+with one finger to orbit. Move two fingers together to pan or pinch to zoom.
+
+Build on an Apple Silicon Mac with Xcode and the repository's pinned Rust
+toolchain. Add the Apple targets with `rustup target add aarch64-apple-ios-sim
+aarch64-apple-ios`, then run the packaging script through the local DSR check
+with a fresh output path.
+
+```sh
+bash scripts/build_ios_app.sh simulator /absolute/output/ScriptBots.app
+```
+
+The `simulator` build is signed for local testing. Use `device` for the
+iPhone or iPad binary. Physical device installation requires signing and a
+provisioning profile from your Apple development team. Desktop Lab services,
+network control servers and durable run storage are outside this iOS build.
 
 ### Philosophy & purpose
 - **Why this exists**: ScriptBots is a minimalist artificial life laboratory. By rebuilding the original simulator with rigorously deterministic Rust systems, we can observe, measure, and reproduce emergent behavior at scale—without undefined behavior or global state muddying results.
@@ -793,6 +822,7 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    - `--auto-pause-below COUNT` (or `SCRIPTBOTS_AUTO_PAUSE_BELOW`) pauses when population ≤ COUNT
    - `--auto-pause-age-above AGE` (or `SCRIPTBOTS_AUTO_PAUSE_AGE_ABOVE`) pauses when any agent’s age ≥ AGE
    - `--auto-pause-on-spike` (or `SCRIPTBOTS_AUTO_PAUSE_ON_SPIKE=true`) pauses on first spike hit event
+   - Press **Run** or **Space** to continue through an active automatic pause. The configured rules can pause again after the current conditions clear.
 - `--brain {mixed|mlp|dwraon|assembly|ft|neuro}`: select which brain family(ies) to install for the run (default `mixed`). `mixed` registers MLP, DWRAON, and Assembly unconditionally; it additionally registers Frankentorch `FtBrain` only when the binary is built with `--features brain-ft`, and registers the optional NeuroFlow brain only when built with `--features neuro` (see `SCRIPTBOTS_NEUROFLOW_*` below for runtime toggles). `mlp`, `dwraon`, and `assembly` install only that single family. `neuro` explicitly selects the legacy NeuroFlow runner; registration in `mixed` does not admit it to mixed founding populations. `ft` installs only the Frankentorch family and **fails closed** with a typed error when the `brain-ft` feature is not enabled — it never silently substitutes another family. The flag is an application-layer CLI choice and is NOT a `ScriptBotsConfig` field, so `--config` files and `SCRIPTBOTS_CONFIG_OVERRIDES` cannot override it; precedence is `default → SCRIPTBOTS_BRAIN env var → --brain CLI flag`.
 
 Bevy terrain uses the verified canonical biome atlas for roughness detail in
@@ -3415,14 +3445,120 @@ Both paths can refer to the same database. The output identifies both runs.
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.
 - Override bind address: `SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR=127.0.0.1:9090`.
 - Implemented with `fastmcp-rust`; the server shares the same `ControlHandle` as REST.
+- In the native field, left-drag around the point you grab, right-drag to pan,
+  and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
+  finer movement or Alt while right-dragging to dolly.
+- Open **Observatory** from the native World toolbar or press `O`. **Population**
+  compares living health, reserves, speed, spike reach, plant bias, age, joint
+  stress and boost across diets, generations or age bands. Select a cell
+  to compare its group with the rest of the measured creatures. Both histogram
+  series use the same percentage scale. A bin shows the exact counts and a
+  living representative you can follow. **Time & place** opens six synchronized
+  history tracks and the live habitat atlas. Click a
+  time column to pin its readings, use either arrow to step across buckets,
+  and select **Latest** to return to the live edge. The atlas has crowding,
+  forage, stress, and movement layers. Select a region to compare its diet,
+  health, reserves, food and speed, then use **Visit region** to move the camera.
+  Scroll down to the joint health and energy census and the share of each diet
+  and generation with both low health and low reserves. Choose a
+  diet, pick a bin, and follow the lowest-health creature in that bin. Scroll
+  down for recent shifts, energy distributions by diet, or districts with
+  unusually low reserves. Click a district to visit it. **Lineages** stacks
+  living generation counts through time, shows first-parent founder families and
+  recent reproductive parents, and charts unusually high or low health and
+  energy. Click a living row to open that creature's dashboard in the field.
+  **History** shows the timelines and density map. **Methods** shows the inputs,
+  calculations, and limits behind the analysis.
+  **Back to field** or `Escape` returns to the running scene. Changing the displayed
+  window does not change the underlying simulation.
 - Tools exposed:
   - Configuration: `list_knobs` → array of knob entries; `get_config` → full config snapshot;
     `apply_updates` → accepts `{ updates: [{ path, value }, ...] }`; `apply_patch` → accepts `{ patch: { ... } }`
   - Scenarios: `list_presets` → available scenario presets; `apply_preset` → accepts `{ name }`; `intervene` → scheduled intervention
   - Playback: `pause`, `resume`, `step` (accepts `{ count, idempotency_key }`), `set_speed`, `shutdown`.
     The first four expose optional `idempotency_key` in tool discovery; a keyed step requires `count: 1`.
+    Use `create_step_batch`, `advance_step_batch`, and `get_step_batch` for retained multi-step operations.
   - Observation: `get_status` → current simulation status; `get_command_status` → two-axis status by command ID;
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
+  - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
+    to 480. The same `cohorts` and `analysis` objects feed the native view.
+    Cohort profiles include measured counts, means, bins and decimal creature
+    UIDs for the lowest UID in each occupied bin. Each profile compares its
+    group with all measured creatures outside it using the share of cross-group
+    pairs in a higher bin, with half credit for a tie, and the shared mass of
+    their normalized histograms. Trait scales and profile order are in
+    `cohorts.definitions`. Counts include every eligible living creature in
+    the named publication. The `analysis.condition` census
+    pairs valid 0–2 health and energy readings
+    for the same creature. Quarter-unit bins include their upper endpoints.
+    The report counts health ≤ 0.50 and energy ≤ 0.25 separately and together,
+    and compares the joint count with the count expected if the two cutoff
+    events were independent within the cohort. The Pearson correlation is
+    available with at least three paired readings and variation on both axes.
+    Both summaries describe the published census. The reserve histogram also
+    uses finite values from 0 to 2 and defines low reserve as at most 0.25. It includes the
+    number measured, cohort histograms, estimated nearest-rank quantiles, and
+    Wasserstein-1 distances. With 16 equal bins, rounding changes a quantile by
+    at most 0.0625 energy units and a distance by at most 0.125.
+    The `atlas` aggregates the current snapshot into 50 equal-area regions.
+    Food means use cell centers and a bounded grid of at most 7,200 samples.
+    Effective regions is the reciprocal of the sum of squared population
+    shares. A timeline bucket's other population change is the change in
+    population minus births plus deaths, available with a preceding boundary
+    and contiguous ticks. It can include additions, removals, and other
+    changes outside the reproductive birth and death counts.
+    The district map pools each local share toward the positioned world's rate
+    with four creature-equivalents of weight. Empty districts are left blank.
+    Spatial diet association compares district mutual information to 127 shuffled
+    label assignments over at most 512 creatures selected by stable UID priority.
+    The plot shows the observed score over the 10th–90th shuffled percentiles.
+    Reported shuffle frequencies describe one cut under fixed counts and positions.
+    The time comparison uses adjoining runs of 16–48 contiguous ticks per side
+    plus the preceding population boundary. It measures the share of observed
+    cross-window pairs in which recent values rank higher, splitting ties equally.
+    Both comparisons are descriptive. Repeated or dependent observations carry
+    no sequential significance or causal guarantee.
+    The trend reports its sample counts and missing ticks. Recent signals compare the last 32
+    consecutive samples, flagging a population change of at least three creatures and
+    25%, or at least three deaths in the most recent eight ticks at more than twice
+    the rate in the previous 24 ticks.
+    The `watch` report uses retained typed birth and death records to walk
+    generation counts backward from the current census, reading older retained
+    records from the journal when available. It stops at a gap or unaccounted
+    scientific edit. First-parent coverage counts living creatures with a recorded
+    path to a known founder. It can be partial when older birth records expire.
+    Parent counts are offspring edges, so offspring count for both recorded
+    parents. The anomaly comparison uses one recent
+    eight-tick mean versus up to 24 earlier disjoint eight-tick means. A flag
+    requires leaving the observed range and moving at least 0.02 from its median.
+    The trailing block and current census can move in different directions.
+    Driver rows decompose the current census mean gap from the same reference.
+  - Creatures: `list_creatures` provides `uid`, `agent_id`, `session_id`, and `epoch`.
+    `inspect_creature` uses the stable UID and its source identity to inspect state,
+    brain activity, or a genome page. `update_selection` uses raw agent IDs. Read
+    `get_selection` after the returned command applies. `creature_action` submits
+    spawn, crossover, or mutation-rate adjustments through the owner command bus.
+  - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
+    or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
+    It also controls the Observatory range and the settings and diagnostics panels.
+    Use `observatory_mode` to select `cohorts`, `analysis` (Time & place),
+    `lineages`, `history`, or `evidence` (Methods). Set `cohort_selection`
+    with `partition`, zero-based `group`, `trait_key`, and optional zero-based
+    `bin`. Diet groups are meat, mixed and plant. Generation and age groups
+    are 0, 1, 2–3, 4–7 and 8+. Flags have bins 0 and 1. The other traits have
+    twelve bins. Omitting `bin` clears its selection. Read `state.cohort_selection`
+    to confirm the applied selection.
+    Use `observatory_signal` to switch between `health` and `energy`.
+    Use `display` to set the manual quality tier, accessibility palette, tone curve,
+    exposure compensation, auto exposure or World dashboard visibility. The observed
+    `display.quality_locked` flag identifies a software renderer with a fixed tier.
+    In builds with the `audio` feature, use `sound` to enable sound, set the master
+    (0–10), adjust drone, births, deaths and combat (0–2 each), or change background
+    muting. Read `state.sound` for the applied preferences and output-device status.
+    For example, call with `{ "page": "observatory", "history_window": 120 }` and
+    poll `get_native_view` for the same `request_id` in `state.applied_request` or
+    `state.rejected_request.request_id`.
+    Headless sessions return `available: false` from `get_native_view`.
   - Maps: `map_generate` → procedural sandbox map generation; `map_apply` → apply map artifact to running simulation
   - Experiments: `experiment_create` runs a real matched-seed batch (MLP/DWRAON/Assembly arms × seeds,
     plus FtBrain when built with `brain-ft`) on a
@@ -3443,7 +3579,19 @@ Both paths can refer to the same database. The output identifies both runs.
     also works with the REST download route. Other runs need not be completed or
     healthy, and discovery does not resume or advance any experiment.
   - Checkpoints and artifacts: `checkpoint_create` (captured from the world owner and recorded in the run database
-    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`
+    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`.
+    Call `replay_capabilities` for the live session and verification bound. Call
+    `replay_review` with that session ID, a checkpoint ID from `checkpoint_list`
+    and the exact target tick as a decimal string. Use `present: true` to show the
+    result in the native window and poll for `presentation_request_id` through
+    `get_native_view`. Call `set_native_view` with `page: "world"` to return live.
+    The live owner stays intact throughout review. To export an artifact, combine
+    the session and pinned directory from `artifact_export_destination` with the
+    ID and both checksums from `artifact_get`. Supply a unique `request_id` to
+    `artifact_export`. It returns verified file and manifest paths in that request's
+    capsule beneath `SCRIPTBOTS_EXPORT_DIR` (the `exports` directory
+    under the startup working directory by default). A repeated request cannot
+    overwrite the original capsule.
 Notes: Only HTTP transport is supported here; stdio/SSE are not used.
 
 REST, WebSocket controls and MCP tools share process-wide admission limits:

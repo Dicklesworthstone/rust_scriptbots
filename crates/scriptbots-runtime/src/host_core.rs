@@ -21,10 +21,11 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use scriptbots_core::{
-    ACTIVATION_CAPTURE_BUDGET, AgentDebugInfo, AgentDebugQuery, AgentUid, AppliedInterventionRecord,
-    BrainInspectionClientId, BrainInspectionError, BrainInspectionRequest, BrainInspectionRevision,
-    CharacterizationError, CompletedStepFault, ConfigAuditEntry, ControlCommand, ControlDisposition,
-    DynamicAgentSnapshot, DynamicAgentVisuals, DynamicWorldSnapshot, MigratingAgent, NullPersistence,
+    ACTIVATION_CAPTURE_BUDGET, AgentDebugInfo, AgentDebugQuery, AgentUid,
+    AppliedInterventionRecord, BrainInspectionClientId, BrainInspectionError,
+    BrainInspectionRequest, BrainInspectionRevision, CharacterizationError, CompletedStepFault,
+    ConfigAuditEntry, ControlCommand, ControlDisposition, DynamicAgentSnapshot,
+    DynamicAgentVisuals, DynamicWorldSnapshot, MigratingAgent, NullPersistence,
     PersistenceAdmissionSession, PersistenceBatch, PersistenceCommitAuthority,
     PersistenceSessionError, ScientificStateError, ScriptBotsConfig, SelectionState, Tick,
     TickSummary, WorldDigestV1, WorldState, WorldStepTrace, WorldStepTracer, apply_control_command,
@@ -1067,12 +1068,10 @@ impl HostCheckpointV1 {
             .commands
             .iter()
             .filter_map(|authority| {
-                authority.status.admission_sequence().and_then(|sequence| {
-                    authority
-                        .envelope
-                        .as_ref()
-                        .map(|envelope| (sequence, envelope))
-                })
+                authority
+                    .status
+                    .admission_sequence()
+                    .zip(authority.envelope.as_ref())
             })
             .collect();
         let owner_command_ordinal = state.revisions.scientific.get() - self.tick().0;
@@ -4205,7 +4204,8 @@ impl HostCore {
     }
 
     fn ensure_complete_inspection_boundary(&self) -> Result<(), HostAccessError> {
-        if let Some(error @ ScientificStateError::SenseProvider { .. }) = self.world.scientific_fault()
+        if let Some(error @ ScientificStateError::SenseProvider { .. }) =
+            self.world.scientific_fault()
         {
             return Err(error.clone().into());
         }
@@ -5859,7 +5859,7 @@ impl HostCore {
         }
     }
 
-    fn has_incomplete_scientific_step(&self) -> bool {
+    const fn has_incomplete_scientific_step(&self) -> bool {
         matches!(
             self.world.scientific_fault(),
             Some(ScientificStateError::SenseProvider { .. })
@@ -6181,6 +6181,9 @@ impl HostCore {
             }
             HostCommand::Resume => {
                 self.playback.paused = false;
+                if speed_units(self.playback.speed_multiplier) == 0 {
+                    self.playback.speed_multiplier = 1.0;
+                }
                 self.complete_playback_command(admission, &retry_envelope, next_control)
             }
             HostCommand::SetSpeed(speed) => {
@@ -6279,6 +6282,13 @@ impl HostCore {
         update: &scriptbots_core::SimulationCommand,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
+        if update.paused == Some(false)
+            && !update.step_once
+            && update.speed_multiplier.is_none()
+            && speed_units(self.playback.speed_multiplier) == 0
+        {
+            self.playback.speed_multiplier = 1.0;
+        }
         if let Some(paused) = update.paused {
             self.playback.paused = paused;
         }
@@ -6349,10 +6359,16 @@ impl HostCore {
             || matches!(
                 &envelope.command,
                 HostCommand::Step
-                    | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
-                        step_once: true,
-                        ..
-                    })
+                    | HostCommand::Resume
+                    | HostCommand::UpdateSimulation(
+                        scriptbots_core::SimulationCommand {
+                            paused: Some(false),
+                            ..
+                        } | scriptbots_core::SimulationCommand {
+                            step_once: true,
+                            ..
+                        }
+                    )
                     | HostCommand::UpdateConfig(_)
                     | HostCommand::AdjustAgentMutationRates { .. }
                     | HostCommand::SpawnAgent { .. }
@@ -7066,6 +7082,14 @@ impl HostCore {
 
     fn automatic_step(&mut self) -> Result<ApplyResult, HostAccessError> {
         self.ensure_journal_sequence_available()?;
+        let previous_config = self.revisions.config;
+        let pause_was_active = self.latest_completed_summary.as_ref().is_some_and(|prior| {
+            auto_pause_triggered(&self.world.config().control, prior)
+                && self.events.hot.load().entries.back().is_some_and(|entry| {
+                    entry.event.tick == prior.tick
+                        && entry.event.revisions.config == previous_config
+                })
+        });
         let next_scientific = self
             .revisions
             .scientific
@@ -7102,14 +7126,11 @@ impl HostCore {
         } = outcome;
         self.revisions.scientific = next_scientific;
         self.revisions.config = ConfigRevision::new(config_revision);
-        let control = &self.world.config().control;
-        if (control.auto_pause_on_spike_hit && summary.spike_hits > 0)
-            || control
-                .auto_pause_age_above
-                .is_some_and(|limit| summary.max_age >= limit)
-            || control
-                .auto_pause_population_below
-                .is_some_and(|limit| summary.agent_count <= limit as usize)
+        // Pause on entry into a condition. Run acknowledges the current
+        // episode while the active rules, scientific revision and journal
+        // retain their existing configuration identity.
+        if (!pause_was_active || previous_config != self.revisions.config)
+            && auto_pause_triggered(&self.world.config().control, &summary)
         {
             self.playback.paused = true;
             self.cadence_credit = 0;
@@ -7497,6 +7518,16 @@ fn validate_options(options: HostCoreOptions) -> Result<(), HostCoreBuildError> 
     Ok(())
 }
 
+fn auto_pause_triggered(policy: &scriptbots_core::ControlSettings, summary: &TickSummary) -> bool {
+    (policy.auto_pause_on_spike_hit && summary.spike_hits > 0)
+        || policy
+            .auto_pause_age_above
+            .is_some_and(|limit| summary.max_age >= limit)
+        || policy
+            .auto_pause_population_below
+            .is_some_and(|limit| summary.agent_count <= limit as usize)
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -7536,14 +7567,14 @@ pub(crate) mod fault_retry_fixture {
     use std::sync::Mutex;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Outcome {
+    pub enum Outcome {
         Durable,
         Failed,
         Closed,
     }
 
     #[derive(Default)]
-    pub(crate) struct State {
+    pub struct State {
         attempts: Vec<(u64, Arc<JournalBatch>)>,
         receipts: VecDeque<JournalReceipt>,
         polls: usize,
@@ -7640,7 +7671,7 @@ pub(crate) mod fault_retry_fixture {
         }
     }
 
-    pub(crate) fn host(
+    pub fn host(
         interval: u32,
         outcome: Outcome,
         now: Box<dyn Fn() -> u64>,
@@ -7697,7 +7728,7 @@ pub(crate) mod fault_retry_fixture {
         (core, state)
     }
 
-    pub(crate) fn assert_finished(
+    pub fn assert_finished(
         core: &HostCore,
         state: &State,
         interval: u32,
@@ -8487,12 +8518,9 @@ mod tests {
         let mut configured = options(true);
         configured.archived_command_capacity = 2;
         let mut owner = HostCore::new(HostSessionId::new(0xa6e7), world(0), configured).unwrap();
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         for (id, tendency) in [(1_u128, 0.25), (2, 0.5), (3, 0.75)] {
             settle_continuation_command(
@@ -8597,12 +8625,9 @@ mod tests {
                 .application(),
             ApplicationState::Failed(_)
         ));
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         let before_noop = owner.scientific_digest_v1().unwrap();
         settle_continuation_command(
@@ -9183,7 +9208,7 @@ mod tests {
                 "mutation {mutation} must fail its semantic contract after rehashing"
             );
         }
-        let mut nonfinite = checkpoint.clone();
+        let mut nonfinite = checkpoint;
         nonfinite.state.scientific_commands[0].command = ControlCommand::SpawnAgent {
             herbivore_tendency: f32::NAN,
         };
@@ -9286,10 +9311,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "interdependent checkpoint-continuation test"
-    )]
     fn full_host_checkpoint_continues_nonempty_owner_schedule_counters_and_exact_retries() {
         let declared = [
             scheduled(1, 1, serde_json::json!({"food_max": 0.61})),
@@ -10389,7 +10410,10 @@ mod tests {
             record.tick == Tick(1) && record.cause == scriptbots_core::DeathCause::MapIncompatible
         }));
         assert_eq!(boundary.summary.deaths, 0);
-        assert!(page.events[2].event.boundary.deaths.is_empty());
+        assert_eq!(
+            page.events[2].event.boundary.deaths,
+            [] as [scriptbots_core::DeathRecord; 0]
+        );
         assert_lifecycle_timestamp_refusals(&checkpoint, &page, false);
     }
 
@@ -10521,10 +10545,11 @@ mod tests {
                         closed: true,
                     })
                     .unwrap();
-                core.world.set_sense_provider(Box::new(FailingSenseProvider {
-                    malformed,
-                    calls: Arc::clone(&calls),
-                }));
+                core.world
+                    .set_sense_provider(Box::new(FailingSenseProvider {
+                        malformed,
+                        calls: Arc::clone(&calls),
+                    }));
                 if explicit_step {
                     submit(&mut port, 2, HostCommand::Step);
                 }
@@ -10563,16 +10588,34 @@ mod tests {
                 assert!(snapshot.playback.paused);
                 assert!(Arc::ptr_eq(&snapshot.config, &previous.config));
                 assert!(Arc::ptr_eq(&snapshot.layers.food, &previous.layers.food));
-                assert!(Arc::ptr_eq(&snapshot.layers.terrain, &previous.layers.terrain));
-                assert!(Arc::ptr_eq(&snapshot.agent_visuals, &previous.agent_visuals));
-                assert!(Arc::ptr_eq(&snapshot.agent_selection, &previous.agent_selection));
-                assert!(Arc::ptr_eq(&snapshot.summary_history, &previous.summary_history));
+                assert!(Arc::ptr_eq(
+                    &snapshot.layers.terrain,
+                    &previous.layers.terrain
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_visuals,
+                    &previous.agent_visuals
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_selection,
+                    &previous.agent_selection
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.summary_history,
+                    &previous.summary_history
+                ));
                 assert!(Arc::ptr_eq(
                     &snapshot.applied_interventions,
                     &previous.applied_interventions
                 ));
-                assert!(Arc::ptr_eq(&snapshot.narrative_events, &previous.narrative_events));
-                assert!(Arc::ptr_eq(&snapshot.visual_events, &previous.visual_events));
+                assert!(Arc::ptr_eq(
+                    &snapshot.narrative_events,
+                    &previous.narrative_events
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.visual_events,
+                    &previous.visual_events
+                ));
                 assert_eq!(
                     snapshot.build.newly_allocated_capacity_bytes,
                     snapshot.world.agents.capacity() * size_of::<DynamicAgentSnapshot>()
@@ -10659,17 +10702,21 @@ mod tests {
             assert!(core.inspect_brains(&request).is_ok());
             assert!(core.inspect_brain_activity(uid).is_ok());
             assert!(core.inspect_genome_page(uid, 0, 0).is_ok());
-            assert_eq!(core.debug_agents(AgentDebugQuery::default()).unwrap().len(), 1);
+            assert_eq!(
+                core.debug_agents(AgentDebugQuery::default()).unwrap().len(),
+                1
+            );
 
             core.world
                 .enqueue_intervention(scriptbots_core::Intervention::SetClosedWorld {
                     closed: true,
                 })
                 .unwrap();
-            core.world.set_sense_provider(Box::new(FailingSenseProvider {
-                malformed,
-                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }));
+            core.world
+                .set_sense_provider(Box::new(FailingSenseProvider {
+                    malformed,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }));
             submit(&mut port, 2, HostCommand::Step);
             core.drive(ManualInstant::from_nanos(20)).unwrap();
             let fault = core.world.scientific_fault().cloned().unwrap();
@@ -13730,6 +13777,106 @@ mod tests {
     }
 
     #[test]
+    fn run_advances_past_the_same_trigger_without_changing_configuration() {
+        for resume in [
+            HostCommand::Resume,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                paused: Some(false),
+                speed_multiplier: Some(1.25),
+                step_once: false,
+            }),
+        ] {
+            let mut config = world(0).config().clone();
+            config.control.auto_pause_population_below = Some(0);
+            config.control.auto_pause_age_above = Some(0);
+            config.control.auto_pause_on_spike_hit = true;
+            let world = WorldState::new(config).expect("auto-pause world");
+            let mut core = HostCore::new(HostSessionId::new(94), world, options(false))
+                .expect("auto-pause host");
+            let mut port = core.local_port();
+            core.drive(ManualInstant::from_nanos(0)).expect("epoch");
+            assert_eq!(
+                core.drive(ManualInstant::from_nanos(100))
+                    .unwrap()
+                    .scientific_steps,
+                1
+            );
+            assert!(core.latest_snapshot().playback.paused);
+            submit(&mut port, 1, HostCommand::SetSpeed(0.0));
+            submit(&mut port, 2, resume);
+            core.drive(ManualInstant::from_nanos(200)).expect("Run");
+            assert!(matches!(
+                status(&mut port, 2).application(),
+                ApplicationState::Applied(_)
+            ));
+            let published = core.latest_snapshot();
+            assert!(!published.playback.paused);
+            assert!(published.playback.speed_multiplier >= 1.0);
+            assert_eq!(published.revisions.config, ConfigRevision::new(0));
+            assert!(published.config.control.auto_pause_on_spike_hit);
+            assert_eq!(published.config.control.auto_pause_age_above, Some(0));
+            assert_eq!(
+                published.config.control.auto_pause_population_below,
+                Some(0)
+            );
+            assert!(
+                core.drive(ManualInstant::from_nanos(300))
+                    .unwrap()
+                    .scientific_steps
+                    > 1
+            );
+            assert!(!core.latest_snapshot().playback.paused);
+        }
+    }
+
+    #[test]
+    fn startup_resume_leaves_auto_pause_armed_until_it_triggers() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let world = WorldState::new(config).expect("auto-pause world");
+        let mut core =
+            HostCore::new(HostSessionId::new(95), world, options(true)).expect("auto-pause host");
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0)).expect("start");
+        assert!(!core.latest_snapshot().playback.paused);
+        assert_eq!(
+            core.latest_snapshot()
+                .config
+                .control
+                .auto_pause_population_below,
+            Some(0)
+        );
+        core.drive(ManualInstant::from_nanos(100))
+            .expect("first automatic pause");
+        assert_eq!(core.world_tick(), Tick(1));
+        assert!(core.latest_snapshot().playback.paused);
+    }
+
+    #[test]
+    fn run_reports_a_latched_fault_without_changing_the_paused_world() {
+        let (mut core, mut port) = host(true);
+        core.latched_fault = Some(HostFault::Scientific {
+            tick: Tick(0),
+            code: "test_stop".to_owned(),
+            message: "incomplete scientific step".to_owned(),
+        });
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0))
+            .expect("faulted Run");
+        assert!(matches!(
+            status(&mut port, 1).application(),
+            ApplicationState::Failed(failure) if failure.code == "science_blocked"
+        ));
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(core.world_tick(), Tick(0));
+        assert_eq!(
+            core.latest_snapshot().revisions.config,
+            ConfigRevision::new(0)
+        );
+    }
+
+    #[test]
     fn playback_commands_and_bounded_cadence_use_injected_time_only() {
         let (mut core, mut port) = host(false);
         core.drive(ManualInstant::from_nanos(0))
@@ -15711,7 +15858,10 @@ mod tests {
                                     .iter()
                                     .any(|birth| birth.agent_uid == founder_uid)
                             );
-                            assert!(!persistence.replay_events.is_empty());
+                            assert_ne!(
+                                persistence.replay_events,
+                                [] as [scriptbots_core::ReplayEvent; 0]
+                            );
                         }
                         assert_eq!(
                             core.persistence.has_pending_batch(),

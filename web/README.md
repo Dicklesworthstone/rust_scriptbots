@@ -1,0 +1,119 @@
+# ScriptBots on the web
+
+[Open ScriptBots](https://scriptbots.org/) in a WebGPU-capable browser. The
+live world opens in the homepage hero, beside the introduction on wide screens
+and above it on narrow ones. **Full window** (or E with the world focused)
+gives the same running world the whole browser window; Escape, the same button
+or the browser's Back returns it to the page. The field is a CSS size
+container, so the console, inspector and the Observatory and Lab panels are
+laid out for the field's own size, framed or full. The
+[standalone workbench](https://scriptbots.org/play/) fills the viewport.
+
+Below the hero, six chapters and an FAQ explain the creature (body, the 25
+inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
+brain families), the field guide, the method (determinism, scenarios, how the
+page runs and what is not yet claimed), the desktop edition and the project's
+origins. Each fact there is taken from the repository README or the code;
+change the page when either changes.
+Run, Pause, Step, speed and Reset are available in all three views.
+
+- **World.** Drag to orbit about the grabbed point, right-drag to pan, and
+  scroll to zoom at the pointer. Ctrl slows a drag and Alt-drag dollies
+  the camera. On touch screens, drag, pan with two fingers, or pinch.
+  Click a creature to follow it and read its vitals, nine outputs,
+  25 inputs, inherited traits and available recorded brain activity.
+- **Observatory.** The browser uses the native cohort and ecosystem reports.
+  Compare diet, generation, and age groups against the rest of the roster,
+  inspect a histogram bin and follow a living example. In History, choose
+  120 or 480 completed ticks and pin a chart interval.
+  Visit an atlas region from the crowding, forage, stress or movement
+  layer. Follow a living example from the condition map or lineage and
+  anomaly reports.
+- **Lab.** Start Meadow or Food-funded Meadow. Read the scientific
+  timeline, stage ecological actions at a paused tick, and compare a
+  control and treatment from one saved cut. Comparison arms run in a
+  separate worker and leave the live owner independent. Save and load
+  browser continuations or compatible scientific world cuts using
+  local files.
+
+With the workbench focused outside a form, Space toggles playback, O and L
+open Observatory and Lab, and F toggles follow for a selected creature.
+
+The browser runs the Rust owner in a dedicated Wasm worker. It applies
+`scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
+founders with the scenario's first seed. The worker has at most one unpublished
+frame packet awaiting the viewport's acknowledgement. For the two packaged
+scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
+landscape, grass, water, creature meshes and terrain photo layers. The
+browser selects a baked field only when its original scientific terrain
+matches the live owner's fingerprint. Other imported terrains use the
+live height grid. FrankenThreeD draws the meshes and composes the desktop
+photo layers with its own PBR material and lighting. Creatures and their
+selection marker sample the same triangles used for the field.
+
+Fetching the static files on first launch requires a connection. After Meadow
+opens, the loaded tab can simulate, analyze, stage actions, run comparisons,
+and exchange files offline. Reloading offline depends on the browser cache.
+The site has no API, account, or telemetry service. The desktop edition
+provides native control servers and recorded-run review.
+
+The site icon (`brand/icon.svg`, a ScriptBot with its spike raised) and its
+favicon, Apple touch, PWA and maskable rasters are published at the site root
+with `site.webmanifest`. The Open Graph (1200 × 630) and X (1200 × 600) share
+cards in `media/` crop the real `creatures.webp` capture. The site builder
+rewrites their absolute URLs into the release namespace, so a cached social
+preview shows the build that served it.
+
+## Build and verify
+
+Set up an external scratch directory, the locked Cargo dependencies, the
+`wasm32-unknown-unknown` Rust target, the `wasm-bindgen` CLI version from
+`Cargo.lock`, Bun, and Python 3.11 or newer. Run commands below as DSR quality
+checks with the ScriptBots checkout as the work directory. Use a clean source
+revision for the Wasm build and the public site.
+
+1. Fetch the locked browser dependencies with `cargo fetch --locked --target wasm32-unknown-unknown`.
+2. Build the release with `CARGO_TARGET_DIR=/scratch/target bash web/build-wasm.sh /scratch/wasm`.
+3. Archive the exact FrankenThreeD source with Git.
+   ```sh
+   git -C /path/to/franken_threed -c tar.umask=0002 archive --format=tar \
+     --output=/scratch/franken.tar 5f71c67c5a63e78a576e307dabf0418d8fb5ec01 tools/ingest LICENSE
+   ```
+4. Obtain [Three.js 0.186.0](https://registry.npmjs.org/three/-/three-0.186.0.tgz)
+   as `/scratch/three.tgz`. The site builder verifies both archive digests.
+5. Create an empty `/scratch/native` directory. Export the native scene
+   buffers with the locked desktop toolchain, then record the checkout's
+   exact revision in `/scratch/native/source-revision.txt`. The exporter
+   is CPU-only and does not start Bevy or open a GPU device.
+   ```sh
+   cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
+     /scratch/native 42,6000,3000,50 11,2000,1000,50
+   git rev-parse HEAD > /scratch/native/source-revision.txt
+   ```
+6. Assemble fresh output with
+   `bash web/build-site.sh /scratch/franken.tar /scratch/three.tgz /scratch/wasm /scratch/native /scratch/site`.
+   The published `build.json` identifies the native exporter revision and
+   hashes the compressed meshes, textures, and browser assets.
+7. Run `node web/test-live.mjs /scratch/site /scratch/local-proof` with
+   Playwright available. Set `SCRIPTBOTS_PLAYWRIGHT` to an existing Playwright
+   module path and `SCRIPTBOTS_CHROMIUM` to a Chromium executable if needed.
+   The test drives the real canvas and lab, blocks network access, checks the
+   Observatory against the census, and writes live screenshots to the evidence
+   directory. It accepts an HTTPS URL in place of the local directory.
+
+## Host
+
+The deployment is a Cloudflare Workers Static Assets project. Use the tested
+directory as the explicit Wrangler assets input. Run the dry run, deployment and
+public smoke test through DSR.
+
+The `scriptbots.org` zone redirects HTTP to HTTPS so WebGPU has a secure
+context. The hostname's [Cloudflare configuration rule](https://developers.cloudflare.com/rules/configuration-rules/settings/#disable-real-user-monitoring-rum)
+sets `disable_rum` to `true` to keep default analytics injection out of the
+browser runtime.
+
+```sh
+wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site
+wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site
+node web/test-live.mjs https://scriptbots.org/ /scratch/public-proof
+```

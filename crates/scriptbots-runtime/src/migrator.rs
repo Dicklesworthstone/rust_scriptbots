@@ -25,6 +25,10 @@ pub(crate) enum MigrationProtocol {
 }
 
 impl MigrationProtocol {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde skip_serializing_if requires a borrowed field"
+    )]
     pub(crate) const fn is_legacy(&self) -> bool {
         matches!(self, Self::AbsoluteSharedV1)
     }

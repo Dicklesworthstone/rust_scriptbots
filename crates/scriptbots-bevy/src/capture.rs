@@ -31,7 +31,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::camera::prelude::*;
 use bevy::ecs::system::RunSystemOnce;
-use bevy::math::primitives::{Cone, Rectangle, Sphere, Torus};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{
@@ -1567,6 +1566,8 @@ fn build_capture_app(config: &OffscreenCaptureConfig) -> Result<App> {
 }
 
 fn add_capture_scene_systems(app: &mut App) {
+    crate::terrain_cover::install(app);
+    app.init_resource::<crate::WorldAntialiasing>();
     app.add_systems(
         Update,
         (
@@ -1574,6 +1575,7 @@ fn add_capture_scene_systems(app: &mut App) {
             crate::sync_far_terrain_color,
             crate::apply_daynight_lighting,
             crate::apply_tier_to_fog,
+            crate::apply_world_antialiasing,
             crate::conform_selection_ring,
             // Captures use the snapshot pose directly, but the wheel
             // suspension must still match the interactive scene.
@@ -1838,6 +1840,7 @@ fn configure_session<'a>(
     reset_capture_scene(app.world_mut());
     app.insert_resource(CaptureCorrupt(config.corrupt));
     app.insert_resource(effective.clone());
+    app.insert_resource(crate::WorldAntialiasing::from(&config.render_settings));
     configure_capture_palette(app.world_mut(), &config.render_settings);
     configure_capture_camera_effects(
         app.world_mut(),
@@ -1914,6 +1917,8 @@ fn reset_capture_scene(world: &mut World) {
     }
     *world.resource_mut::<SnapshotState>() = SnapshotState::default();
     *world.resource_mut::<AgentRegistry>() = AgentRegistry::default();
+    crate::terrain_cover::reset(world);
+    crate::water_surface::reset(world);
     if let Some(mut appearance) = world.get_resource_mut::<crate::AppearanceTable>() {
         appearance.reset();
     }
@@ -2034,6 +2039,7 @@ fn setup_capture_rig(
         DirectionalLight {
             illuminance: 9000.0,
             shadows_enabled: true,
+            shadow_normal_bias: crate::CREATURE_SHADOW_NORMAL_BIAS,
             ..default()
         },
         crate::TierDrivenSunLight,
@@ -2053,21 +2059,7 @@ fn setup_capture_resources(
     mut images: ResMut<Assets<Image>>,
     cameras: Query<Entity, With<CaptureCamera>>,
 ) {
-    commands.insert_resource(AgentMeshes {
-        base_radius: 1.0,
-        body: meshes.add(Mesh::from(crate::AGENT_BODY_CAPSULE)),
-        stripe: meshes.add(crate::creature_stripe_mesh()),
-        mouth: meshes.add(crate::creature_mouth_mesh()),
-        wheel: meshes.add(Mesh::from(Torus::new(0.3, 0.6))),
-        joint: meshes.add(crate::creature_joint_mesh()),
-        spike: meshes.add(Mesh::from(Cone {
-            radius: 0.45,
-            height: 1.0,
-        })),
-        sphere: meshes.add(Mesh::from(Sphere::new(0.5))),
-        quad: meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))),
-        ring: meshes.add(crate::selection_ring_mesh()),
-    });
+    commands.insert_resource(AgentMeshes::build(&mut meshes));
     commands.insert_resource(TerrainChunkRegistry {
         chunk_size: crate::TERRAIN_CHUNK_SIZE,
         height_scale: crate::TERRAIN_HEIGHT_SCALE,
@@ -2238,7 +2230,7 @@ mod tests {
         else {
             panic!("selection ring positions missing")
         };
-        assert_eq!(points.len(), 390);
+        assert_eq!(points.len(), 240);
     }
 
     #[test]
@@ -2266,8 +2258,15 @@ mod tests {
             .init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>();
         let mut previous_slot: Option<crate::appearance::AppearanceSlot> = None;
         let mut material = None;
+        let mut selection_material = None;
+        let mut standard_materials = None;
         for _ in 0..3 {
             reset_capture_scene(app.world_mut());
+            assert!(
+                app.world()
+                    .resource::<Assets<StandardMaterial>>()
+                    .is_empty()
+            );
             app.world_mut()
                 .run_system_once(setup_capture_resources)
                 .unwrap();
@@ -2294,11 +2293,14 @@ mod tests {
             }
             previous_slot = Some(appearance.slot);
             material = Some(appearance.material.clone());
+            let marker = record.selection.appearance.as_ref().unwrap();
+            let shared_marker = selection_material.get_or_insert_with(|| marker.material.clone());
+            assert_eq!(marker.material, *shared_marker);
             assert_eq!(
                 app.world()
                     .resource::<Assets<crate::AppearanceMaterial>>()
                     .len(),
-                4
+                5
             );
             assert_eq!(
                 app.world()
@@ -2306,7 +2308,12 @@ mod tests {
                     .len(),
                 1
             );
-            assert_eq!(app.world().resource::<Assets<StandardMaterial>>().len(), 0);
+            let count = app.world().resource::<Assets<StandardMaterial>>().len();
+            assert!(
+                (1..=2).contains(&count),
+                "expected only landscape and vegetation materials"
+            );
+            assert_eq!(count, *standard_materials.get_or_insert(count));
         }
     }
 
@@ -2446,9 +2453,7 @@ mod tests {
             .clone()
             .unwrap();
         snapshot.revision += 1;
-        snapshot
-            .terrain_height
-            .kinds
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)
             .fill(scriptbots_core::TerrainKind::DeepWater);
         snapshot.terrain_height.water_depth.fill(4.0);
         assert_ne!(
@@ -2492,8 +2497,14 @@ mod tests {
     #[test]
     fn capture_scene_runs_wheel_suspension_without_accumulating_travel() {
         let mut app = corruption_app(false);
+        {
+            let mut state = app.world_mut().resource_mut::<SnapshotState>();
+            let terrain = &mut state.latest.as_mut().unwrap().terrain_height;
+            std::sync::Arc::make_mut(&mut terrain.elevation).fill(0.0);
+            terrain.smooth_grid = None;
+        }
         let pose = crate::AgentPoseTarget {
-            translation: Vec3::new(0.0, 10_000.0, 0.0),
+            translation: Vec3::new(0.0, 30.0, 0.0),
             rotation: Quat::IDENTITY,
             tick: 1,
         };
@@ -2534,7 +2545,7 @@ mod tests {
                 .distance((anchor + first.translation) * 0.5)
                 < 0.001
         );
-        assert!((first.translation.y - (-4.6 - 6.5)).abs() < 0.001);
+        assert!((pose.translation.y + first.translation.y - 4.5).abs() < 0.001);
         app.update();
         assert_eq!(*app.world().get::<Transform>(wheel).unwrap(), first);
         assert_eq!(*app.world().get::<Transform>(joint).unwrap(), first_joint);

@@ -870,7 +870,9 @@ fn budget_pressure_drains_one_buffered_batch_without_explicit_flush() {
             ..PayloadBudget::default()
         });
 
-        let first_receipt = pipeline.submit_with_receipt(&first).expect("first admission");
+        let first_receipt = pipeline
+            .submit_with_receipt(&first)
+            .expect("first admission");
         let second_receipt = pipeline
             .submit_with_receipt(&batch(2, 2))
             .expect("second admission");
@@ -904,7 +906,9 @@ fn budget_pressure_drains_one_buffered_batch_without_explicit_flush() {
         // This ordered command observes completed pressure work without performing a
         // flush itself. Without the pressure wakeup, both original batches stay buffered
         // forever below the row thresholds and every exact retry is refused.
-        let after_drain = pipeline.pause_worker_for_test().expect("observe pressure drain");
+        let after_drain = pipeline
+            .pause_worker_for_test()
+            .expect("observe pressure drain");
         assert_eq!(
             pipeline.inflight_bytes(),
             bytes,
@@ -1084,10 +1088,15 @@ fn budget_pressure_drains_narrative_permits_without_explicit_flush() {
     assert_eq!(pipeline.inflight_narrative_bytes(), narrative_bytes);
 
     pause.release();
-    let after_drain = pipeline.pause_worker_for_test().expect("observe pressure drain");
+    let after_drain = pipeline
+        .pause_worker_for_test()
+        .expect("observe pressure drain");
     assert_eq!(pipeline.inflight_bytes(), 0);
     assert_eq!(pipeline.inflight_narrative_bytes(), 0);
-    assert_eq!(pipeline.analytics_provider().snapshot().committed_tick, Some(1));
+    assert_eq!(
+        pipeline.analytics_provider().snapshot().committed_tick,
+        Some(1)
+    );
     after_drain.release();
 
     pipeline

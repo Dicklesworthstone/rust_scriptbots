@@ -48,7 +48,7 @@ use scriptbots_core::{
 use scriptbots_render::{render_png_offscreen, run_demo};
 use scriptbots_runtime::HostPort;
 use scriptbots_runtime::RunId;
-use scriptbots_runtime::channel::ChannelHostOptions;
+use scriptbots_runtime::channel::{ChannelHostOptions, ChannelRunOutcome};
 use scriptbots_runtime::{HostCoreOptions, HostSessionId, PlaybackSnapshot, ScheduledConfigPatch};
 #[cfg(test)]
 use scriptbots_storage::{INTERACTION_REPLAY_SEQ_BASE, NARRATIVE_INPUT_REPLAY_SEQ};
@@ -127,10 +127,36 @@ fn host_observations(result: &Result<HostThreadReceipt>) -> Option<&HostThreadRe
     }
 }
 
+fn staged_interventions_at_stop(receipt: &HostThreadReceipt) -> Option<usize> {
+    if !matches!(
+        receipt.run.outcome,
+        ChannelRunOutcome::Stopped | ChannelRunOutcome::ControllerDisconnected
+    ) {
+        return None;
+    }
+    match receipt.final_digest {
+        Err(scriptbots_core::CharacterizationError::NonQuiescent {
+            pending_deaths: 0,
+            pending_spawns: 0,
+            simulation_commands,
+        }) if simulation_commands != 0 => Some(simulation_commands),
+        _ => None,
+    }
+}
+
 fn report_final_host_digest(result: &Result<HostThreadReceipt>) {
     let Some(receipt) = host_observations(result) else {
         return;
     };
+    if let Some(pending_interventions) = staged_interventions_at_stop(receipt) {
+        info!(
+            target: "scriptbots::science",
+            tick = receipt.snapshot.world.tick,
+            pending_interventions,
+            "Owner stopped with staged interventions and no final scientific digest"
+        );
+        return;
+    }
     match &receipt.final_digest {
         Ok(digest) => info!(
             target: "scriptbots::science",
@@ -1294,9 +1320,16 @@ fn close_runtime_regions(
             });
             let sense_summary = SenseRunSummary::from_host_result(&host_result);
             let finalization = host_result.and_then(|receipt| {
-                receipt
-                    .final_digest
-                    .context("final owner scientific digest unavailable")?;
+                // Ordered shutdown leaves the next tick's interventions
+                // staged in the journal. This includes closing the last UI
+                // controller, which requests the owner's fail-safe shutdown.
+                // No digest exists for that boundary, but storage still
+                // owes the full committed prefix.
+                if staged_interventions_at_stop(&receipt).is_none() {
+                    receipt
+                        .final_digest
+                        .context("final owner scientific digest unavailable")?;
+                }
                 Ok(StorageFinalization {
                     admitted_tail: false,
                     required_tick: receipt.required_persistence_tick,
@@ -5685,14 +5718,22 @@ impl Renderer for BevyRenderer {
             .control_runtime
             .control_handle()
             .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
+        let native_view = scriptbots_bevy::native_view::NativeViewControl::default();
+        lab_control.attach_native_view(Some(native_view.clone()))?;
         let bevy_ctx = BevyRendererContext {
             host: ctx.host,
             command_submit: Arc::clone(&ctx.command_submit),
             control_health: Some(control_health),
-            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(lab_control)),
+            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(
+                lab_control.clone(),
+            )),
             logging: scriptbots_bevy::LoggingOwnership::Host,
         };
-        scriptbots_bevy::run_renderer(bevy_ctx)
+        let result = scriptbots_bevy::run_renderer_with_view_control(bevy_ctx, Some(native_view));
+        let detach_result = lab_control.attach_native_view(None);
+        result?;
+        detach_result?;
+        Ok(())
     }
 }
 
@@ -7483,6 +7524,107 @@ mod tests {
             assert_eq!(watermarks.admitted, watermarks.applied);
             assert_eq!(watermarks.applied, watermarks.durable);
             reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn production_shutdown_keeps_staged_interventions_without_advancing_science() -> Result<()> {
+        use scriptbots_core::interventions::{InterventionCommand, InterventionSurface};
+        use scriptbots_core::{Intervention, Region};
+        use scriptbots_runtime::{ApplicationState, CommandEnvelope, CommandId, HostCommand};
+        use std::time::Duration;
+
+        for (durable, explicit_stop) in [(false, true), (true, false)] {
+            let directory = tempdir()?;
+            let database = directory.path().join("staged.sqlite");
+            let path = database.to_str().expect("temporary UTF-8 path");
+            let pipeline = if durable {
+                StoragePipeline::create_unattributed_file(path)?
+            } else {
+                StoragePipeline::unattributed_memory()?
+            };
+            let (world, persistence) = WorldState::with_persistence(
+                ScriptBotsConfig {
+                    world_width: 64,
+                    world_height: 64,
+                    food_cell_size: 16,
+                    rng_seed: Some(0x513c),
+                    ..ScriptBotsConfig::default()
+                },
+                Box::new(pipeline.sink()),
+            )?;
+            let session = HostSessionId::new(0x513c);
+            let journal = pipeline.journal_port(session, Default::default())?;
+            let host = HostThread::spawn(
+                session,
+                world,
+                persistence,
+                Box::new(journal),
+                HostCoreOptions {
+                    initial_playback: PlaybackSnapshot {
+                        paused: true,
+                        speed_multiplier: 1.0,
+                    },
+                    ..HostCoreOptions::default()
+                },
+                ChannelHostOptions::default(),
+            )?;
+            let mut port = host.port();
+            let intervention = InterventionCommand::new(
+                Intervention::Drought {
+                    region: Region::All,
+                    ticks: 5,
+                    growth_scale: 0.125,
+                },
+                InterventionSurface::Script,
+                "shutdown-regression",
+            );
+            let staged = CommandId::new(1);
+            port.submit(CommandEnvelope::new(
+                staged,
+                HostCommand::Intervention(Box::new(intervention)),
+            ))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = port.command_status(staged)?.expect("staging receipt");
+                match status.application() {
+                    ApplicationState::Applied(boundary) => {
+                        assert_eq!(boundary.tick.0, 0);
+                        break;
+                    }
+                    ApplicationState::Admitted => {
+                        assert!(Instant::now() < deadline, "intervention did not stage");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    terminal => panic!("intervention failed to stage: {terminal:?}"),
+                }
+            }
+            let before = port.snapshot_hub().latest();
+            assert!(before.applied_interventions.is_empty());
+            if explicit_stop {
+                port.submit(CommandEnvelope::new(
+                    CommandId::new(2),
+                    HostCommand::Shutdown,
+                ))?;
+            }
+            drop(port);
+            let teardown = close_runtime_regions(None, host, pipeline, None);
+            assert_eq!(
+                teardown
+                    .sense_summary
+                    .expect("final owner observation")
+                    .tick,
+                0
+            );
+            teardown.finish(Ok(()))?;
+            if durable {
+                let reader = StorageReader::open(path)?;
+                let command = reader.command_journal_record(session, staged)?;
+                assert_eq!(command.terminal_boundary.tick.0, 0);
+                assert!(command.scientific_event_sequence.is_none());
+                reader.close()?;
+            }
         }
         Ok(())
     }
@@ -11221,7 +11363,11 @@ activation = "Sigmoid"
         world.apply_map_artifact(&map)?;
         let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
         seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
-        let agent = world.agents().iter().next().expect("nonempty MLP world").0;
+        let agent = world
+            .agents()
+            .iter_handles()
+            .next()
+            .expect("nonempty MLP world");
         let agent_uid = world.agent_uid(agent).expect("stable founder identity");
         let session = HostSessionId::new(0x6370_7265);
         let journal = pipeline.journal_port(session, Default::default())?;
@@ -11506,7 +11652,7 @@ activation = "Sigmoid"
             WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
         let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
         seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
-        let agent = world.agents().iter().next().expect("seeded agent").0;
+        let agent = world.agents().iter_handles().next().expect("seeded agent");
         let agent_uid = world.agent_uid(agent).expect("stable founder identity");
         let session = HostSessionId::new(0x6361_6465);
         let journal = pipeline.journal_port(session, Default::default())?;

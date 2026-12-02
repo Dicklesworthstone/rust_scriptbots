@@ -483,18 +483,36 @@ fn storage_profile_records_the_science_in_its_scenario_manifest() {
         .env("SCRIPTBOTS_STORAGE_PATH", &database)
         .arg("--scenario")
         .arg(&scenario)
-        .args(["--brain", "mlp", "--profile-storage-steps", "5", "--storage", "file"])
+        .args([
+            "--brain",
+            "mlp",
+            "--profile-storage-steps",
+            "5",
+            "--storage",
+            "file",
+        ])
         .output()
         .expect("run storage profile");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let reader = scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap()).unwrap();
-    assert_eq!(reader.run_manifest().unwrap().scenario_id, "bootstrap-schedule-parity");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reader =
+        scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap()).unwrap();
+    assert_eq!(
+        reader.run_manifest().unwrap().scenario_id,
+        "bootstrap-schedule-parity"
+    );
     let rows = reader.recent_ticks(5).unwrap();
     let (frames, _) = schedule_reference(SchedulePerturbation::None, 4242);
     assert_eq!(rows.len(), frames.len());
     for (row, expected) in rows.iter().zip(frames) {
         assert_eq!(Some(row.tick), expected["tick"].as_u64());
-        assert_eq!(Some(row.average_energy), expected["average_energy"].as_f64());
+        assert_eq!(
+            Some(row.average_energy),
+            expected["average_energy"].as_f64()
+        );
     }
 }
 
@@ -515,7 +533,10 @@ fn direct_profile_modes_stop_at_an_invalid_scheduled_treatment() {
             .expect("run profile with refused intervention");
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{mode}");
-        assert!(message.contains("intervention at tick 2 failed"), "{mode}: {message}");
+        assert!(
+            message.contains("intervention at tick 2 failed"),
+            "{mode}: {message}"
+        );
     }
 }
 
@@ -543,7 +564,13 @@ fn determinism_self_check_uses_the_resolved_world_in_both_processes() {
             .arg("--scenario")
             .arg(&scenario)
             .args([
-                "--set", "world_width=600", "--brain", "mlp", "--det-check", "5", "--rng-seed",
+                "--set",
+                "world_width=600",
+                "--brain",
+                "mlp",
+                "--det-check",
+                "5",
+                "--rng-seed",
             ])
             .arg(seed.to_string())
             .output()
@@ -554,10 +581,19 @@ fn determinism_self_check_uses_the_resolved_world_in_both_processes() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains(&format!("workers 1 vs {workers},")), "{stdout}");
+        assert!(
+            stdout.contains(&format!("workers 1 vs {workers},")),
+            "{stdout}"
+        );
         if workers == 1 {
-            assert!(stdout.contains("Single-worker repeatability check passed"), "{stdout}");
-            assert!(!stdout.contains("Determinism self-check passed"), "{stdout}");
+            assert!(
+                stdout.contains("Single-worker repeatability check passed"),
+                "{stdout}"
+            );
+            assert!(
+                !stdout.contains("Determinism self-check passed"),
+                "{stdout}"
+            );
         }
         assert!(
             stdout.contains(&format!("digest {})", expected[5].overall)),

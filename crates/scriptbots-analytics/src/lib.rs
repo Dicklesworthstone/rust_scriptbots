@@ -646,7 +646,7 @@ pub enum AnalyticsError {
         island: u32,
         /// Typed underlying source or replay failure.
         #[source]
-        source: Box<AnalyticsError>,
+        source: Box<Self>,
     },
 }
 
@@ -4152,7 +4152,7 @@ impl<'a> NarrativeInputPages<'a> {
                 NARRATIVE_RECONSTRUCT_PAGE_SIZE,
                 0,
             )?;
-            self.next_after = page.next_after.clone();
+            self.next_after.clone_from(&page.next_after);
             Ok(page)
         }
     }
@@ -4395,6 +4395,10 @@ fn hash_narrative_value(
     Ok(())
 }
 
+#[expect(
+    clippy::needless_collect,
+    reason = "The ordered union selects the same first differing field regardless of which record owns it."
+)]
 fn narrative_record_difference(
     reconstructed: &EventRecord,
     persisted: &EventRecord,

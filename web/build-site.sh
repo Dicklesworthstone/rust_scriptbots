@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Assemble Cloudflare Static Assets through DSR. Every runtime dependency is local to the output.
+set -euo pipefail
+
+if [[ $# != 5 || "$5" != /* || -e "$5" || -L "$5" ]]; then
+    printf 'Usage: %s FRANKEN_THREED_TAR THREE_TARBALL WASM_DIRECTORY DESKTOP_ASSETS /absolute/fresh/output\n' "$0" >&2
+    exit 64
+fi
+
+franken="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+three="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+wasm="$(cd "$3" && pwd)"
+desktop_assets="$(cd "$4" && pwd)"
+output="$5"
+cd "$(dirname "$0")/.."
+
+franken_revision=5f71c67c5a63e78a576e307dabf0418d8fb5ec01
+franken_integrity=ef6f6aaf48043d108e2a55b88356640ee44e1e3ea6743c628adfc97f7ca6024f
+three_revision=148ef33ecb6d2502ff796d4554abd1549c95d519
+three_integrity=cr/fIM2ddMSVbYVgkfD4jLJv7Fh/8ZTjvo+7gQeSVGUZHxpx9FDwoL5iC7hUz/LiRA8wMbqfnb90xKfm1/HHkQ==
+if [[ "$(openssl dgst -sha256 -r "$franken" | cut -d ' ' -f 1)" != "$franken_integrity" ]]; then
+    printf 'FrankenThreeD source archive integrity mismatch\n' >&2
+    exit 65
+fi
+actual="$(openssl dgst -sha512 -binary "$three" | openssl base64 -A)"
+if [[ "$actual" != "$three_integrity" ]]; then
+    printf 'Three.js r186 tarball integrity mismatch\n' >&2
+    exit 65
+fi
+
+wasm_revision="$(cat "$wasm/source-revision.txt")"
+git cat-file -e "$wasm_revision^{commit}"
+git diff --quiet "$wasm_revision" -- Cargo.toml Cargo.lock crates rust-toolchain.toml .cargo
+native_revision="$(cat "$desktop_assets/source-revision.txt")"
+git cat-file -e "$native_revision^{commit}"
+git diff --quiet "$native_revision" -- Cargo.toml Cargo.lock crates/scriptbots-bevy crates/scriptbots-core crates/scriptbots-render/src/terrain_grass.png crates/scriptbots-render/src/terrain_rock.png crates/scriptbots-render/src/terrain_water.png rust-toolchain.toml .cargo vendor
+site_revision="$(git rev-parse HEAD)"
+work="$(mktemp -d "${output}.inputs.XXXXXX")"
+mkdir "$work/franken" "$work/three"
+tar -xf "$franken" -C "$work/franken"
+tar -xf "$three" -C "$work/three" package/build/three.webgpu.js package/build/three.core.js package/LICENSE
+cat > "$work/engine.mjs" <<'ENGINE'
+export * from "./three/package/build/three.webgpu.js";
+export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer.mjs";
+ENGINE
+
+release="$output/releases/$site_revision"
+mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play"
+cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
+cp web/media/*.webp web/media/*.jpg "$release/media/"
+cp web/brand/* "$output/"
+cp web/fonts/*.woff2 "$release/assets/fonts/"
+cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
+cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
+cp web/lib/*.mjs "$release/lib/"
+cp web/_headers "$output/"
+cp LICENSE "$output/licenses/scriptbots.txt"
+cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
+cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
+cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
+cp "$desktop_assets/"{water,grass,rock}.png "$release/assets/native/"
+gzip -n -c "$desktop_assets/creatures.bin" > "$release/assets/native/creatures.bin.gz"
+bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
+for module in inspector narrative interventions local-study; do
+    bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
+        --outfile "$release/lib/$module.js"
+done
+python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tomllib
+import gzip
+import shutil
+
+out = pathlib.Path(sys.argv[1])
+prefix = f"/releases/{sys.argv[2]}/"
+release = out / prefix.strip("/")
+# Keep every dependency in the same release namespace. During a rollout a
+# cached document must never resolve to another build's Wasm or worker.
+for page, links in {
+    "index.html": {"./site.css": "site.css", "./site.mjs": "site.mjs",
+                   "./style.css": "style.css", "./app.mjs": "app.mjs"},
+    "play/index.html": {"../style.css": "style.css", "../app.mjs": "app.mjs"},
+    "404.html": {"/style.css": "style.css"},
+    "licenses/index.html": {"../style.css": "style.css"},
+}.items():
+    html = (pathlib.Path("web") / page).read_text()
+    for old, new in links.items():
+        source = f'"{old}"'
+        if html.count(source) != 1:
+            raise ValueError(f"{page} must reference {old} exactly once")
+        html = html.replace(source, f'"{prefix}{new}"')
+    # Share cards are release-scoped too, so a social preview never mixes builds.
+    html = html.replace('"https://scriptbots.org/media/', f'"https://scriptbots.org{prefix}media/')
+    if page == "index.html":
+        html = html.replace('"./media/', f'"{prefix}media/').replace('"./assets/', f'"{prefix}assets/')
+        play = pathlib.Path("web/play/index.html").read_text()
+        workbench = play.split("<!-- begin live workbench -->", 1)[1].split("<!-- end live workbench -->", 1)[0]
+        html = html.replace("<!-- live workbench -->", workbench)
+    (out / page).write_text(html)
+scenarios = {}
+fields = {}
+desktop = pathlib.Path(sys.argv[-1])
+for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded Meadow")):
+    source = pathlib.Path("scenarios", f"{name}.scenario.toml")
+    scenario = tomllib.loads(source.read_text())
+    scenarios[name] = {"label": label, "seed": scenario["seeds"][0], "config": scenario["config"]}
+    stem = f"field-{scenarios[name]['seed']}"
+    key, dimensions = (desktop / f"{stem}.txt").read_text().splitlines()
+    cols, rows, vertices, waterline = dimensions.split()
+    fields[key] = {"file": stem, "columns": int(cols), "rows": int(rows), "waterline": float(waterline)}
+    if len(key) != 64 or int(vertices) != (int(cols) + 1) * (int(rows) + 1):
+        raise ValueError(f"Invalid geometry metadata for {name}")
+    with (desktop / f"{stem}.bin").open("rb") as source, (release / "assets" / "native" / f"{stem}.bin.gz").open("xb") as target:
+        with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
+            shutil.copyfileobj(source, packed)
+(release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
+(release / "assets/meadow.mjs").write_text(
+    "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))
+    + ";\nexport const meadow = scenarios.meadow;\n"
+)
+paths = sorted(path for path in out.rglob("*") if path.is_file())
+manifest = dict(zip(("site", "wasm", "desktopAssets", "frankenThreeD", "three"), sys.argv[2:-1], strict=True))
+manifest["sourceTreeClean"] = not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"]).strip()
+manifest["assets"] = {path.relative_to(out).as_posix(): {"bytes": path.stat().st_size, "sha256": hashlib.file_digest(path.open("rb"), "sha256").hexdigest()} for path in paths}
+(out / "build.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY

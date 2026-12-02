@@ -1296,6 +1296,8 @@ struct InitOptions {
     default_brain: Option<BrainPreset>,
     #[serde(default)]
     mixed_brains: bool,
+    /// Opt in to the supplied scenario's scheduled population replenishment.
+    preserve_population_config: bool,
 }
 
 impl Default for InitOptions {
@@ -1310,6 +1312,7 @@ impl Default for InitOptions {
             seed_strategy: None,
             default_brain: None,
             mixed_brains: false,
+            preserve_population_config: false,
         }
     }
 }
@@ -1323,15 +1326,17 @@ impl InitOptions {
         if let Some(height) = self.world_height {
             config.world_height = height;
         }
-        config.population_minimum = 0;
-        config.population_spawn_interval = 0;
+        if !self.preserve_population_config {
+            config.population_minimum = 0;
+            config.population_spawn_interval = 0;
+        }
 
         // Omitting both choices starts an evolvable, checkpointable world.
         // Explicit legacy `wander` and unbound `none` strategies retain their
         // existing meaning for callers and the named native/WASM parity cases.
-        let default_brain = self
-            .default_brain
-            .or((!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp));
+        let default_brain = self.default_brain.or_else(|| {
+            (!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp)
+        });
 
         let mut spec = SimSpec::new(
             config,
@@ -1342,6 +1347,7 @@ impl InitOptions {
             default_brain,
         );
         spec.mixed_brains = self.mixed_brains;
+        spec.preserve_population_config = self.preserve_population_config;
         spec
     }
 }
@@ -1563,6 +1569,62 @@ impl SimHandle {
         Ok(frame)
     }
 
+    /// Read the same live publication without projecting or refreshing environment cells.
+    /// A client that already has its terrain can use this for each animation update.
+    #[wasm_bindgen(js_name = canvasFrame)]
+    pub fn canvas_frame_js(&self) -> Result<JsValue, JsValue> {
+        let publication = self.inner.borrow().core.latest_snapshot();
+        to_value(&BrowserFrame::new(&publication)).map_err(js_error)
+    }
+
+    /// Identify the unedited terrain behind a compatible desktop mesh.
+    #[wasm_bindgen(js_name = terrainSceneKey)]
+    #[must_use]
+    pub fn terrain_scene_key(&self) -> Option<String> {
+        let publication = self.inner.borrow().core.latest_snapshot();
+        if publication.layers.hydrology.is_some() {
+            return None;
+        }
+        let tiles = &publication.layers.terrain;
+        let config = &publication.config;
+        Some(scriptbots_core::visual::terrain_scene_key(
+            publication.visual_seed,
+            [config.world_width, config.world_height],
+            [tiles.width, tiles.height, tiles.cell_size],
+            tiles.tiles.iter().map(|tile| {
+                (
+                    tile.kind,
+                    [
+                        tile.elevation,
+                        tile.moisture,
+                        tile.accent,
+                        tile.fertility_bias,
+                        tile.temperature_bias,
+                    ],
+                )
+            }),
+        ))
+    }
+
+    /// Read the same bounded census and completed-tick analysis as the native Observatory.
+    /// The browser worker requests this independently of presentation frames.
+    #[wasm_bindgen(js_name = observatory)]
+    pub fn observatory_js(&self, window: u32) -> Result<JsValue, JsValue> {
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        let events = simulation.core.event_hub();
+        scriptbots_runtime::observatory::Observatory::read_with_events(
+            &publication,
+            window as usize,
+            &events,
+        )
+        .serialize(
+            &serde_wasm_bindgen::Serializer::json_compatible()
+                .serialize_large_number_types_as_bigints(true),
+        )
+        .map_err(js_error)
+    }
+
     /// Inspect one stable creature UID without advancing science or changing selection state.
     /// The result includes its actual owner/session/epoch/revisions; a missing UID yields null.
     #[wasm_bindgen(js_name = inspectAgent)]
@@ -1644,17 +1706,13 @@ impl SimHandle {
                 });
                 spec.seed_strategy = SeedStrategy::None;
             }
-            "mixed" => {
+            "mixed" | "none" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::None;
             }
             "wander" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::Wander;
-            }
-            "none" => {
-                spec.default_brain = None;
-                spec.seed_strategy = SeedStrategy::None;
             }
             other => return Err(js_error(format!("unknown brain preset: {other}"))),
         }
@@ -2030,6 +2088,15 @@ pub fn default_init_options() -> Result<JsValue, JsValue> {
         ..InitOptions::default()
     })
     .map_err(js_error)
+}
+
+/// Encode the complete default scientific configuration as a plain JavaScript object.
+/// A frontend can layer named scenario values onto it before calling `init_sim`.
+#[wasm_bindgen]
+pub fn default_config() -> Result<JsValue, JsValue> {
+    ScriptBotsConfig::default()
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_error)
 }
 
 /// Decode a postcard world snapshot and expose its JavaScript representation.
@@ -2776,10 +2843,8 @@ mod tests {
             .into_iter()
             .map(|preset| checkpoint_world(Some(preset), SeedStrategy::None))
             .collect();
-        sources.extend([
-            checkpoint_world(None, SeedStrategy::None),
-            mixed_checkpoint_world(&BrainPreset::ALL, 2, false),
-        ]);
+        sources.push(checkpoint_world(None, SeedStrategy::None));
+        sources.push(mixed_checkpoint_world(&BrainPreset::ALL, 2, false));
         for mut original in sources {
             let before = original.core.scientific_digest_v1().unwrap();
             let science = original.world_checkpoint().unwrap();
@@ -3277,7 +3342,10 @@ mod tests {
         assert!(!continued.inner.borrow().spec.mixed_brains);
         continued.register_brain_js("mixed").unwrap();
         assert!(continued.inner.borrow().spec.mixed_brains);
-        assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+        assert_eq!(
+            continued.inner.borrow().spec.continuation_brains,
+            [] as [BrainPreset; 0]
+        );
         assert!(continued.launch_info().shareable);
         continued.inner.borrow_mut().reset(Some(97)).unwrap();
         assert_eq!(continued.launch_info().recipe_version, Some(2));
@@ -3285,7 +3353,10 @@ mod tests {
             continued.register_brain_js("mixed").unwrap();
             continued.register_brain_js(preset).unwrap();
             assert!(!continued.inner.borrow().spec.mixed_brains);
-            assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+            assert_eq!(
+                continued.inner.borrow().spec.continuation_brains,
+                [] as [BrainPreset; 0]
+            );
             assert_eq!(continued.brain_preset_js(), preset);
             assert_eq!(continued.launch_info().recipe_version, Some(1));
         }
@@ -3522,7 +3593,7 @@ mod tests {
         assert!(handle.launch_info().shareable);
         assert!(handle.permalink_string().is_ok());
         let simulation = handle.inner.borrow();
-        assert!(simulation.spec.continuation_brains.is_empty());
+        assert_eq!(simulation.spec.continuation_brains, [] as [BrainPreset; 0]);
         assert_eq!(simulation.core.world_tick().0, 0);
         assert_eq!(simulation.core.world().agent_count(), 4);
         for id in simulation.core.world().agents().iter_handles() {

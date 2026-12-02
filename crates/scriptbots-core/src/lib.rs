@@ -14990,6 +14990,23 @@ pub struct TerrainLayer {
 }
 
 impl TerrainLayer {
+    /// Generate the stock field from a world environment stream.
+    ///
+    /// Advances the environment stream once. A consumer comparing a terrain
+    /// with the original field can use a fresh stream from the same world root.
+    ///
+    /// # Errors
+    /// Returns an error when the requested grid dimensions are invalid.
+    pub fn generate_from_environment(
+        width: u32,
+        height: u32,
+        cell_size: u32,
+        environment: &mut SmallRngStream,
+    ) -> Result<Self, WorldStateError> {
+        let mut terrain_rng = SmallRngStream::seed_from_u64(environment.next_u64());
+        Self::generate(width, height, cell_size, &mut terrain_rng)
+    }
+
     /// Generate a deterministic terrain layer using the supplied RNG.
     // bd-tqpj: bilinear math; fixed-width casts pinned for determinism.
     #[allow(
@@ -22338,9 +22355,9 @@ impl FoodCellProfile {
         reason = "preserve the established food-profile f32 operation order"
     )]
     fn from_fertility(config: &ScriptBotsConfig, fertility: f32) -> Self {
-        let capacity_factor =
-            (config.food_capacity_base + fertility * config.food_capacity_fertility)
-                .clamp(0.05, 1.0);
+        let capacity_factor = (config.food_capacity_base
+            + fertility * config.food_capacity_fertility)
+            .clamp(0.05, 1.0);
         let growth_multiplier = (0.5 + fertility * config.food_growth_fertility).clamp(0.1, 5.0);
         let decay_multiplier = (1.0 + (1.0 - fertility) * config.food_decay_infertility).max(0.0);
         let nutrient_density = (0.3 + fertility * 0.7).clamp(0.0, 1.0);
@@ -22444,10 +22461,8 @@ impl TickCadence {
 
 /// Canonical derived-state lane shared with standalone checkpoint reconstruction guards.
 fn derived_transition_digest_v1(cadence: &TickCadence, profiles: &[FoodCellProfile]) -> String {
-    let mut encoder = CharacterizationEncoderV0::new_with_schema(
-        WORLD_DIGEST_V1_SCHEMA,
-        "derived-transition",
-    );
+    let mut encoder =
+        CharacterizationEncoderV0::new_with_schema(WORLD_DIGEST_V1_SCHEMA, "derived-transition");
     encoder.u32(cadence.aging_interval);
     encoder.u32(cadence.reproduction_interval);
     encoder.f32(cadence.reproduction_chance);
@@ -23463,10 +23478,12 @@ impl WorldState {
         configure_parallelism();
         let (food_w, food_h) = config.food_dimensions()?;
         let mut rng = DomainStreams::from_root_seed(config.resolved_rng_seed());
-        let mut terrain_rng =
-            SmallRngStream::seed_from_u64(rng.stream(RngDomain::Environment).next_u64());
-        let terrain =
-            TerrainLayer::generate(food_w, food_h, config.food_cell_size, &mut terrain_rng)?;
+        let terrain = TerrainLayer::generate_from_environment(
+            food_w,
+            food_h,
+            config.food_cell_size,
+            rng.stream(RngDomain::Environment),
+        )?;
         let food = FoodGrid::new(food_w, food_h, config.initial_food)?;
         let food_profiles = FoodCellProfile::compute(&config, &terrain);
         let index = UniformGridIndex::new(
@@ -26822,10 +26839,14 @@ impl WorldState {
             );
             return Err(error.into());
         }
+        self.validate_archive_spawn(&intervention)?;
+        self.pending_interventions.push(intervention);
+        Ok(())
+    }
+
+    fn validate_archive_spawn(&self, intervention: &Intervention) -> Result<(), WorldStateError> {
         if let Intervention::SpawnFromArchive {
-            ref selector,
-            headroom,
-            ..
+            selector, headroom, ..
         } = intervention
         {
             let Some(archive) = self.archive.as_ref() else {
@@ -26893,7 +26914,6 @@ impl WorldState {
                 }
             }
         }
-        self.pending_interventions.push(intervention);
         Ok(())
     }
 
@@ -27133,14 +27153,11 @@ impl WorldState {
                                     },
                                 )
                             })?;
-                        adapter.validate_genome(&entry.genome).map_err(|error| {
-                            BrainSpawnError::new(family_id.to_string(), error)
-                        })?;
+                        adapter
+                            .validate_genome(&entry.genome)
+                            .map_err(|error| BrainSpawnError::new(family_id.to_string(), error))?;
                         let family_kind = self.brain_registry.kind(key).ok_or_else(|| {
-                            BrainSpawnError::new(
-                                kind,
-                                InterventionError::UnknownBrainKey { key },
-                            )
+                            BrainSpawnError::new(kind, InterventionError::UnknownBrainKey { key })
                         })?;
                         let position = Self::sample_position_in_region(
                             *region,
@@ -27153,9 +27170,8 @@ impl WorldState {
                             herbivore_tendency.unwrap_or(0.5),
                             family_kind,
                             |rng| {
-                                let state = adapter
-                                    .initial_state(&entry.genome, rng)
-                                    .map_err(|error| {
+                                let state =
+                                    adapter.initial_state(&entry.genome, rng).map_err(|error| {
                                         BrainSpawnError::new(family_kind.to_owned(), error)
                                     })?;
                                 Self::instantiate_protocol_binding(
@@ -32166,8 +32182,7 @@ impl WorldState {
         effects_encoder.postcard("active effects", &self.active_effects)?;
         let effects = effects_encoder.finish();
 
-        let derived_transition =
-            derived_transition_digest_v1(&self.cadence, &self.food_profiles);
+        let derived_transition = derived_transition_digest_v1(&self.cadence, &self.food_profiles);
 
         let mut origins_encoder =
             CharacterizationEncoderV0::new_with_schema(WORLD_DIGEST_V1_SCHEMA, "origins");
@@ -32596,11 +32611,11 @@ impl WorldState {
         // The profile owns effective fertility, including explicit per-cell paint. Ordinary
         // controls and changes to capacity/growth/decay coefficients must not erase it. A
         // deliberate change to the fertility formula itself regenerates fertility from terrain.
-        let fertility_formula_changed =
-            new_config.food_fertility_base != self.config.food_fertility_base
-                || new_config.food_moisture_weight != self.config.food_moisture_weight
-                || new_config.food_elevation_weight != self.config.food_elevation_weight
-                || new_config.food_slope_weight != self.config.food_slope_weight;
+        let fertility_formula_changed = new_config.food_fertility_base
+            != self.config.food_fertility_base
+            || new_config.food_moisture_weight != self.config.food_moisture_weight
+            || new_config.food_elevation_weight != self.config.food_elevation_weight
+            || new_config.food_slope_weight != self.config.food_slope_weight;
         let capacity_changed = new_config.food_max != self.config.food_max
             || new_config.food_capacity_base != self.config.food_capacity_base
             || new_config.food_capacity_fertility != self.config.food_capacity_fertility;
@@ -40145,7 +40160,10 @@ mod tests {
         config.history_capacity += 1;
         config.food_growth_rate = 0.0625;
         world.apply_config_update(config.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&world.food_profiles).unwrap(), profiles);
+        assert_eq!(
+            serde_json::to_value(&world.food_profiles).unwrap(),
+            profiles
+        );
 
         config.food_max = 16.0;
         config.food_growth_fertility = 4.0;
@@ -40171,7 +40189,9 @@ mod tests {
     #[test]
     fn fertility_paint_requires_full_checkpoint_and_continues_after_round_trip() {
         let mut original = fertility_paint_world();
-        let plain = original.checkpoint_v1().expect("ordinary standalone capture");
+        let plain = original
+            .checkpoint_v1()
+            .expect("ordinary standalone capture");
         let restored_plain =
             WorldState::restore_checkpoint_v1(&plain, BrainRegistry::default()).unwrap();
         assert_eq!(
@@ -40220,12 +40240,9 @@ mod tests {
         ));
         let companion: WorldHostCheckpointV1 =
             serde_json::from_slice(&serde_json::to_vec(&companion).unwrap()).unwrap();
-        let mut restored = WorldState::restore_host_checkpoint_v1(
-            &science,
-            &companion,
-            BrainRegistry::default(),
-        )
-        .unwrap();
+        let mut restored =
+            WorldState::restore_host_checkpoint_v1(&science, &companion, BrainRegistry::default())
+                .unwrap();
         assert_eq!(restored.world_digest_v1().unwrap(), before);
 
         let mut config = original.config().clone();
@@ -40302,7 +40319,8 @@ mod tests {
         for slot in 0..2 {
             insert_cohort_archive_entry(&mut world, genome.clone(), slot);
         }
-        world.step_outcome().expect("advance past bootstrap");
+        let completion = world.step_outcome().expect("advance past bootstrap");
+        assert!(completion.fault.is_none());
         world
             .try_inject_agent(AgentData::default())
             .expect("existing arrival and visual event");
@@ -40310,11 +40328,7 @@ mod tests {
         (world, key)
     }
 
-    fn insert_cohort_archive_entry(
-        world: &mut WorldState,
-        genome: BrainGenomeEnvelope,
-        slot: u16,
-    ) {
+    fn insert_cohort_archive_entry(world: &mut WorldState, genome: BrainGenomeEnvelope, slot: u16) {
         world
             .archive_mut()
             .expect("archive enabled")
@@ -40423,8 +40437,9 @@ mod tests {
                 remaining.store(2, AtomicUsizeOrdering::Relaxed);
                 let before = cohort_intervention_state(&world);
                 for _ in 0..2 {
-                    let WorldStepError::BrainSpawn(error) =
-                        world.step_outcome().expect_err("reject failed construction")
+                    let WorldStepError::BrainSpawn(error) = world
+                        .step_outcome()
+                        .expect_err("reject failed construction")
                     else {
                         panic!("construction failure must retain its typed brain cause");
                     };
@@ -40442,16 +40457,24 @@ mod tests {
                 // This is a preflight refusal, so the same queued request can succeed
                 // after the external factory recovers, without leaked IDs or bodies.
                 remaining.store(usize::MAX, AtomicUsizeOrdering::Relaxed);
-                world.step_outcome().expect("retry after factory recovery");
+                let completion = world.step_outcome().expect("retry after factory recovery");
+                assert!(completion.fault.is_none());
                 assert_eq!(world.agent_count(), existing.len() + 3);
-                assert!(world.pending_interventions.is_empty());
-                for id in world.agents.iter_handles().filter(|id| !existing.contains(id)) {
+                assert_eq!(world.pending_interventions, [] as [Intervention; 0]);
+                for id in world
+                    .agents
+                    .iter_handles()
+                    .filter(|id| !existing.contains(id))
+                {
                     assert!(world.agent_brain_genome(id).is_some());
                     assert!(world.agent_runtime(id).unwrap().brain.is_bound());
                 }
                 assert_eq!(world.applied_interventions.len(), 3);
                 assert_eq!(world.resource_ledger().completed_ticks, 1);
-                assert_eq!(world.resource_ledger().latest.as_ref().unwrap().tick, Tick(2));
+                assert_eq!(
+                    world.resource_ledger().latest.as_ref().unwrap().tick,
+                    Tick(2)
+                );
             }
         }
     }
@@ -40576,7 +40599,10 @@ mod tests {
             .unwrap();
         assert!(world.brain_registry.unregister(key));
         let before = cohort_intervention_state(&world);
-        assert!(matches!(world.step_outcome(), Err(WorldStepError::BrainSpawn(_))));
+        assert!(matches!(
+            world.step_outcome(),
+            Err(WorldStepError::BrainSpawn(_))
+        ));
         assert_eq!(cohort_intervention_state(&world), before);
     }
 
@@ -40594,7 +40620,9 @@ mod tests {
             config.persistence_interval = 1;
             world.apply_config_update(config).unwrap();
             let mut session = world.bind_persistence(Box::new(NullPersistence)).unwrap();
-            session.step(&mut world).expect("admit a completed boundary");
+            session
+                .step(&mut world)
+                .expect("admit a completed boundary");
             let tick = world.tick();
             assert_eq!(
                 world.persistence_boundary,
@@ -40637,7 +40665,10 @@ mod tests {
                 .enqueue_intervention(cohort_intervention_command(key, false))
                 .unwrap();
             let before = cohort_intervention_state(&world);
-            assert!(matches!(world.step_outcome(), Err(WorldStepError::BrainSpawn(_))));
+            assert!(matches!(
+                world.step_outcome(),
+                Err(WorldStepError::BrainSpawn(_))
+            ));
             assert_eq!(cohort_intervention_state(&world), before);
         }
     }
@@ -40741,12 +40772,11 @@ mod tests {
     #[test]
     fn cohort_intervention_success_preserves_mixed_queue_science_and_continuation() {
         let constructions = Arc::new(AtomicUsize::new(0));
-        let (mut actual, key) =
-            cohort_intervention_world(FixtureBrainFamily::with_behavior_probe(
-                "cohort-atomicity",
-                0,
-                Arc::clone(&constructions),
-            ));
+        let (mut actual, key) = cohort_intervention_world(FixtureBrainFamily::with_behavior_probe(
+            "cohort-atomicity",
+            0,
+            Arc::clone(&constructions),
+        ));
         let (mut reference, reference_key) =
             cohort_intervention_world(FixtureBrainFamily::new("cohort-atomicity"));
         assert_eq!(key, reference_key);
@@ -40793,7 +40823,10 @@ mod tests {
             reference_rejected.add_assign(apply_cohort_reference(&mut reference, command));
         }
         assert_eq!(actual_rejected, reference_rejected);
-        assert_eq!(cohort_intervention_state(&actual), cohort_intervention_state(&reference));
+        assert_eq!(
+            cohort_intervention_state(&actual),
+            cohort_intervention_state(&reference)
+        );
         assert_eq!(actual.agent_count(), 6);
         assert_eq!(actual.pending_genomes.len(), 5);
         assert!(
@@ -40805,9 +40838,14 @@ mod tests {
         let healths = actual.agents.columns().health();
         assert_eq!(healths[1], AgentData::default().health - 0.25);
         assert_eq!(healths[3], AgentData::default().health);
-        actual.step_outcome().expect("prepared continuation");
-        reference.step_outcome().expect("reference continuation");
-        assert_eq!(cohort_intervention_state(&actual), cohort_intervention_state(&reference));
+        let prepared_step = actual.step_outcome().expect("prepared continuation");
+        let reference_step = reference.step_outcome().expect("reference continuation");
+        assert!(prepared_step.fault.is_none());
+        assert!(reference_step.fault.is_none());
+        assert_eq!(
+            cohort_intervention_state(&actual),
+            cohort_intervention_state(&reference)
+        );
     }
 
     /// A predator injection must actually produce predators.
@@ -41725,7 +41763,7 @@ mod tests {
                 assert_ne!(world.food.cells(), food_before.as_slice());
                 assert!(world.history.is_empty());
                 assert_eq!(world.replay_events, replay_before);
-                assert!(world.latest_realized_hearing_observations().is_empty());
+                assert_eq!(world.latest_realized_hearing_observations(), []);
                 assert!(!session.has_pending_batch());
                 assert_eq!(session.last_admitted_tick(), None);
                 assert!(logs.lock().unwrap().is_empty());
@@ -42434,10 +42472,17 @@ mod tests {
                 ..AgentData::default()
             })
             .expect("founder");
-        assert!(world.bind_agent_brain(founder, brain).expect("founder brain"));
+        assert!(
+            world
+                .bind_agent_brain(founder, brain)
+                .expect("founder brain")
+        );
         world.step().expect("founder first tick");
         world.step().expect("silent source boundary");
-        assert_eq!(world.communication_emitted_history.back().copied(), Some(0.0));
+        assert_eq!(
+            world.communication_emitted_history.back().copied(),
+            Some(0.0)
+        );
 
         let arrival = world
             .try_inject_agent(AgentData {
@@ -42445,9 +42490,15 @@ mod tests {
                 ..AgentData::default()
             })
             .expect("post-bootstrap arrival");
-        assert!(world.bind_agent_brain(arrival, brain).expect("arrival brain"));
+        assert!(
+            world
+                .bind_agent_brain(arrival, brain)
+                .expect("arrival brain")
+        );
         let founder_uid = world.agent_uid(founder).expect("founder identity");
-        world.step().expect("arrival heard before its first actuation");
+        world
+            .step()
+            .expect("arrival heard before its first actuation");
 
         assert_eq!(
             world.communication_emitted_history.back().copied(),
@@ -42459,16 +42510,25 @@ mod tests {
             .iter()
             .find(|observation| observation.receiver_uid == founder_uid)
             .expect("founder hearing");
-        assert_eq!((heard.source_tick, heard.observation_tick), (Tick(2), Tick(3)));
+        assert_eq!(
+            (heard.source_tick, heard.observation_tick),
+            (Tick(2), Tick(3))
+        );
         assert!(heard.hearing > 0.0);
 
         assert!(world.remove_agent(founder).is_some());
         assert!(world.remove_agent(arrival).is_some());
         world.step().expect("empty observed tick");
-        assert!(world.latest_realized_hearing_observations().is_empty());
+        assert_eq!(world.latest_realized_hearing_observations(), []);
         assert!(world.work_sound_emitters.iter().any(|value| *value > 0.0));
-        assert_eq!(world.communication_emitted_history.back().copied(), Some(0.0));
-        assert_eq!(world.communication_realized_history.back().copied(), Some(0.0));
+        assert_eq!(
+            world.communication_emitted_history.back().copied(),
+            Some(0.0)
+        );
+        assert_eq!(
+            world.communication_realized_history.back().copied(),
+            Some(0.0)
+        );
     }
 
     #[test]
@@ -42779,9 +42839,12 @@ mod tests {
             let domains = world.random_streams_checkpoint();
             let tick = world.tick();
             let expected_seed =
-                requested_seed.unwrap_or(world.rng.root_seed() ^ 0x5C8A_3B1E_C044_5EED);
+                requested_seed.unwrap_or_else(|| world.rng.root_seed() ^ 0x5C8A_3B1E_C044_5EED);
             let expected = SmallRngStream::seed_from_u64(expected_seed).checkpoint();
-            assert_ne!(before, expected, "this case must distinguish reseeding from retention");
+            assert_ne!(
+                before, expected,
+                "this case must distinguish reseeding from retention"
+            );
 
             let mut config = world.config().clone();
             config.communication_scramble_seed = requested_seed;
@@ -42810,7 +42873,10 @@ mod tests {
         world.step().unwrap();
         let effective_seed = world.rng.root_seed() ^ 0x5C8A_3B1E_C044_5EED;
         let consumed = world.communication_scramble_stream().unwrap().checkpoint();
-        assert_ne!(consumed, SmallRngStream::seed_from_u64(effective_seed).checkpoint());
+        assert_ne!(
+            consumed,
+            SmallRngStream::seed_from_u64(effective_seed).checkpoint()
+        );
         let domains = world.random_streams_checkpoint();
 
         for requested_seed in [None, Some(effective_seed), None] {
@@ -48379,6 +48445,68 @@ mod tests {
             [Some(primary_hash), None]
         );
         assert_eq!(genome.provenance().derivation, BrainGenomeDerivation::Clone);
+
+        let bytes = world.checkpoint_v1().unwrap().encode().unwrap();
+        let checkpoint = WorldCheckpointV1::decode(&bytes).unwrap();
+        let mut registry = BrainRegistry::new();
+        for (family, key) in [("body-primary", primary_key), ("body-other", other_key)] {
+            assert_eq!(
+                registry
+                    .register_family(family, Box::new(FixtureBrainFamily::new(family)))
+                    .unwrap(),
+                key
+            );
+        }
+        let mut restored = WorldState::restore_checkpoint_v1(&checkpoint, registry).unwrap();
+        assert_eq!(restored.checkpoint_v1().unwrap().encode().unwrap(), bytes);
+        for owner in [&mut world, &mut restored] {
+            assert!(owner.step_outcome().unwrap().fault.is_none());
+        }
+        assert_eq!(
+            restored.checkpoint_v1().unwrap().encode().unwrap(),
+            world.checkpoint_v1().unwrap().encode().unwrap(),
+        );
+
+        let restored_child = agent_id_for_uid(&restored, record.agent_uid);
+        let other_hash = world.agent_brain_genome(other).unwrap().material_hash();
+        let child_provenance = restored
+            .agent_brain_genome(restored_child)
+            .unwrap()
+            .provenance()
+            .clone();
+        for (lineage, provenance) in [
+            (
+                [Some(primary_uid), Some(other_uid)],
+                BrainProvenance {
+                    parents: [Some(other_uid), None],
+                    ..child_provenance.clone()
+                },
+            ),
+            (
+                [Some(primary_uid), None],
+                BrainProvenance {
+                    parents: [Some(primary_uid), Some(other_uid)],
+                    parent_genome_hashes: [Some(primary_hash), Some(other_hash)],
+                    derivation: BrainGenomeDerivation::Crossover,
+                    ..child_provenance
+                },
+            ),
+        ] {
+            let runtime = restored.agent_runtime_mut(restored_child).unwrap();
+            runtime.lineage = lineage;
+            let BrainBinding::Protocol { genome, .. } = &mut runtime.brain else {
+                panic!("the restored child must retain its protocol brain");
+            };
+            genome.provenance = provenance;
+            assert!(
+                matches!(
+                    restored.checkpoint_v1(),
+                    Err(WorldCheckpointError::Contract { path, .. })
+                        if path.ends_with(".brain.genome.provenance.parents")
+                ),
+                "a recorded parent in the wrong runtime lineage slot must fail capture"
+            );
+        }
     }
 
     #[test]
@@ -50111,9 +50239,10 @@ mod tests {
             session.acknowledge_committed(&mut world, &batch, &authority),
             Err(PersistenceSessionError::MissingPendingBatch { tick: Tick(1) })
         );
-        session
+        let completion = session
             .step_outcome(&mut world)
             .expect("next science boundary");
+        assert!(completion.fault.is_none());
         assert_eq!(world.tick(), Tick(2));
     }
 

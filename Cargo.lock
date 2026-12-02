@@ -2076,8 +2076,6 @@ dependencies = [
 [[package]]
 name = "bevy_render"
 version = "0.17.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44117cbc9448b5a3118eb9c65bd9ec4c574be996148793be2443257daae6eb05"
 dependencies = [
  "async-channel",
  "bevy_app",
@@ -11220,6 +11218,7 @@ dependencies = [
  "blake3",
  "image",
  "naga 26.0.0",
+ "scriptbots-brain",
  "scriptbots-core",
  "scriptbots-runtime",
  "serde",
@@ -11227,6 +11226,7 @@ dependencies = [
  "slotmap",
  "tracing",
  "wgpu 26.0.1",
+ "winit",
 ]
 
 [[package]]
@@ -14510,8 +14510,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "26.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8d0e67224cc7305b3b4eb2cc57ca4c4c3afc665c1d1bee162ea806e19c47bdd"
 dependencies = [
  "android_system_properties",
  "arrayvec",
