@@ -10,5 +10,11 @@
     "name": "Evolved Meadow · Seed 137",
     "description": "500,000 ticks · Generation 84 · 68 living. The cut contains 26 hunters and 23 grazers.",
     "sha256": "157db1cf4779979ad19646f38d61e87318e3b53913d0258c559a075aa9afe91a"
+  },
+  {
+    "id": "deep-meadow-137",
+    "name": "Deep Meadow · Generation 20,000",
+    "description": "68,083,500 ticks · Seed 137 · 67 living. This open world includes 39 hunters and 16 grazers at the saved boundary.",
+    "sha256": "7d3975da5189df4a48d58a02e6047efa81dafed10b6ed61210e920e818e7a6a8"
   }
 ]

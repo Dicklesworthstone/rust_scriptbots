@@ -49,6 +49,10 @@ export function observatory({ follow, visit }) {
   const condition = byId("condition-cells");
   const generationBar = byId("generations");
   const generationLegend = byId("generation-legend");
+  const generationHistory = byId("generation-history");
+  const generationRange = byId("generation-range");
+  const followGeneration = byId("follow-generation");
+  const lineageCoverage = byId("lineage-coverage");
   const founders = byId("lineages");
   const signals = byId("anomaly-signals");
   const cohortTable = byId("cohort-table");
@@ -353,7 +357,35 @@ export function observatory({ follow, visit }) {
       + (expected == null ? "." : " · " + measure(expected) + " expected if independent.");
   }
 
-  function showLineages() {
+  function showGenerationHistory(cuts) {
+    const visible = cuts.length > 1;
+    generationHistory.hidden = generationRange.hidden = !visible;
+    if (!visible) return;
+    const totals = cuts.map(({ living }) => living.reduce((sum, n) => sum + Number(n), 0));
+    const ceiling = Math.max(1, ...totals);
+    while (generationHistory.children.length > cuts.length) generationHistory.lastChild.remove();
+    for (const [index, cut] of cuts.entries()) {
+      let column = generationHistory.children[index];
+      if (!column) {
+        column = document.createElement("div");
+        for (const color of colors) {
+          const segment = document.createElement("span");
+          segment.style.setProperty("--key", color);
+          column.append(segment);
+        }
+        generationHistory.append(column);
+      }
+      column.title = "Tick " + count.format(cut.tick) + " · " + count.format(totals[index]) + " living";
+      cut.living.forEach((living, band) => {
+        column.children[band].style.height = (100 * Number(living) / ceiling) + "%";
+      });
+    }
+    const ticks = range(cuts[0].tick, cuts.at(-1).tick);
+    generationRange.textContent = "Ticks " + ticks + " · " + count.format(Math.max(...totals)) + " peak living";
+    generationHistory.setAttribute("aria-label", "Living generation counts at sampled ticks " + ticks);
+  }
+
+  function showLineages(deepest) {
     generationBar.hidden = generationLegend.hidden = Number(report.population) === 0;
     if (!generationBar.children.length) {
       for (const color of colors) {
@@ -365,19 +397,28 @@ export function observatory({ follow, visit }) {
         generationLegend.append(label);
       }
     }
+    const cuts = report.watch.generation_history;
     report.generations.forEach((living, index) => {
       const segment = generationBar.children[index];
       const label = generationLegend.children[index];
-      segment.hidden = label.hidden = Number(living) === 0;
+      segment.hidden = Number(living) === 0;
+      label.hidden = segment.hidden && !cuts.some((cut) => Number(cut.living[index]) > 0);
       segment.style.flexGrow = String(living);
       label.textContent = "Gen " + generations[index] + " · " + count.format(living);
     });
+    showGenerationHistory(cuts);
+    followGeneration.hidden = !deepest;
+    followGeneration.dataset.uid = deepest?.uid ?? "";
+    if (deepest) followGeneration.textContent = "Follow generation " + count.format(deepest.generation);
+    lineageCoverage.textContent = Number(report.population)
+      ? "First-parent roots traced for " + count.format(report.watch.traced) + " of " + count.format(report.population)
+      : "No living creatures";
     const rows = report.watch.founders.filter((founder) => founder.descendants > 0).map((founder) => [
       "Founder " + founder.uid + " · " + count.format(founder.descendants)
       + (Number(founder.descendants) === 1 ? " living descendant" : " living descendants"),
       founder.example.uid,
     ]);
-    showRows(founders, rows.length ? rows : [["No descendant lineages observed in retained history.", null]]);
+    showRows(founders, rows.length || !deepest ? rows : [["Earlier birth records are needed to trace these descendants.", null]]);
     const alerts = report.watch.signals.map((signal) => [
       (signal.metric === "energy" ? "Reserve" : "Health") + " · " + signal.status.replaceAll("_", " ")
       + " recent range · " + measure(signal.recent) + " vs " + measure(signal.reference_median)
@@ -387,7 +428,7 @@ export function observatory({ follow, visit }) {
     showRows(signals, alerts.length ? alerts : [["Collect more completed ticks to compare eight-tick blocks.", null]]);
   }
 
-  function render(next) {
+  function render(next, deepest) {
     report = next;
     byId("observatory-source").textContent = "Tick " + count.format(report.tick) + " · "
       + count.format(report.history_samples) + " completed ticks in view"
@@ -406,7 +447,7 @@ export function observatory({ follow, visit }) {
     drawTrend();
     showAtlas();
     showCondition();
-    showLineages();
+    showLineages(deepest);
     showCohorts();
   }
 
@@ -439,6 +480,9 @@ export function observatory({ follow, visit }) {
   });
   byId("cohort-follow").addEventListener("click", (event) => {
     if (event.currentTarget.dataset.uid) follow(event.currentTarget.dataset.uid);
+  });
+  followGeneration.addEventListener("click", () => {
+    if (followGeneration.dataset.uid) follow(followGeneration.dataset.uid);
   });
 
   cursor.addEventListener("input", () => {
@@ -486,6 +530,9 @@ export function observatory({ follow, visit }) {
       founders.replaceChildren();
       signals.replaceChildren();
       generationBar.hidden = generationLegend.hidden = true;
+      generationHistory.hidden = generationRange.hidden = followGeneration.hidden = true;
+      followGeneration.dataset.uid = "";
+      lineageCoverage.textContent = "";
       atlasTiles = conditionTiles = [];
       cohortTable.replaceChildren();
       delete cohortTable.dataset.partition;

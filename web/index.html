@@ -441,7 +441,7 @@ output += damping × (target − output)</code></pre>
             <div><dt>Population history</dt><dd>The living count, births and deaths over the last 120 or 256 completed ticks; 256 is as much history as the browser keeps. Pin a moment to read it.</dd></div>
             <div><dt>Habitat atlas</dt><dd>The map in 50 regions, 10 by 5, shaded by crowding, forage, stress or movement. Visit a region to fly the camera there.</dd></div>
             <div><dt>Health × reserve</dt><dd>An 8 × 8 grid of health against energy reserve in quarter-unit steps: how many of the living fall in each cell, how many would if the two were unrelated, and how many are low on both (health 0.5 or less, reserve 0.25 or less).</dd></div>
-            <div><dt>Living lineages</dt><dd>The four largest founder families, traced through first parents, and how many living descendants each has.</dd></div>
+            <div><dt>Living lineages</dt><dd>Follow the deepest living descendant, see how generations change across recent ticks and inspect founder families that can still be traced through retained birth records.</dd></div>
             <div><dt>Anomaly signals</dt><dd>Flags when mean health or reserve in the newest eight-tick block leaves the range of up to 24 earlier blocks, and points to the living creatures furthest from the reference.</dd></div>
             <div><dt>Diet clustering</dt><dd>Whether hunters, generalists and grazers live in different districts more than chance would put them: the mutual information between diet and a 4 × 3 grid of districts, from up to 512 creatures, minus the median of 127 shuffles that keep group sizes and positions. Descriptive, not a significance test.</dd></div>
           </dl>
@@ -456,7 +456,7 @@ output += damping × (target − output)</code></pre>
           <div class="split">
             <dl class="ledger">
               <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero.</dd></div>
-              <div><dt>Presets</dt><dd>Open a population evolved for 500,000 ticks or save your paused world by name.</dd></div>
+              <div><dt>Presets</dt><dd>Explore two populations at 500,000 ticks or open Deep Meadow, an open world that reached generation 20,000 after 68,083,500 ticks. You can also save your paused world by name.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>

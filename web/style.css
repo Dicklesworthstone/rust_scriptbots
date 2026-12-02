@@ -321,6 +321,11 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .generation-mix { display: flex; min-height: 9px; gap: 2px; overflow: hidden; border-radius: 4px; }
 .generation-mix span { background: var(--key); }
 .generation-legend { margin: 8px 0 10px; }
+.generation-history { display: flex; gap: 2px; height: 76px; border-bottom: 1px solid var(--line); }
+.generation-history > div { display: flex; flex: 1; flex-direction: column-reverse; min-width: 0; }
+.generation-history span { flex: 0 0 auto; background: var(--key); }
+#follow-generation { margin: 8px 0; }
+#lineage-coverage { margin: 6px 0; }
 .observations { padding: 0; margin: 0; list-style: none; }
 .observations > li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; padding: 7px 0; border-top: 1px solid var(--line); font-size: .83rem; }
 .methods { max-width: 65rem; }

@@ -480,6 +480,19 @@ try {
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "500001");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:deep-meadow-137");
+  await page.getByRole("button", { name: "Open preset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "68083500"
+    && document.getElementById("population").textContent === "67");
+  await page.getByRole("tab", { name: "Observatory", exact: true }).click();
+  await page.getByRole("button", { name: "Lineages", exact: true }).click();
+  await page.getByRole("button", { name: "Follow generation 20,000", exact: true }).waitFor();
+  await save("workbench-deep-lineage.png");
+  await page.getByRole("button", { name: "Follow generation 20,000", exact: true }).click();
+  await waitRead(() => document.getElementById("generation").textContent === "20000");
+  assert.equal(await tick(), 68083500n, "Following the deepest descendant advanced scientific time");
+  await save("workbench-deep-creature.png");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow");

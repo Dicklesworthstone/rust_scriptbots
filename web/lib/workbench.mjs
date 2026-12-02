@@ -337,7 +337,9 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
       const { value, worldId } = await request(read.action, read.params);
       if (worldId !== frame.world.id || observation()?.scope !== read.scope) return;
       if (read.action === "observatory") {
-        dashboard.render(value);
+        const deepest = latest.snapshot.agents.reduce((best, agent) =>
+          agent.generation > (best?.generation ?? 0) ? agent : best, null);
+        dashboard.render(value, deepest);
         byId("observatory-source").dataset.tick = String(value.tick);
         byId("observatory-source").dataset.window = String(read.params.window);
       } else {
