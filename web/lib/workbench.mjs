@@ -122,6 +122,8 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   let busy = false;
   let latest;
   let selected = null;
+  let inspectionUid = null;
+  let inspectionRevision = 0;
   let windowSize = 120;
   let pending = false;
   let sampled = "";
@@ -278,7 +280,9 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   function observation() {
     if (!enabled || !latest || document.hidden) return null;
     if (active === "observatory") return { action: "observatory", params: { window: windowSize }, scope: active + "/" + latest.world.id + "/" + windowSize };
-    if (active === "world" && selected) return { action: "inspect", params: { uid: selected }, scope: active + "/" + latest.world.id + "/" + selected };
+    if (active === "world" && inspectionUid !== null) {
+      return { action: "inspect", params: { uid: inspectionUid }, scope: active + "/" + latest.world.id + "/" + inspectionRevision };
+    }
     return null;
   }
 
@@ -468,10 +472,20 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
       updateLab();
       void refresh();
     },
-    select(uid) {
-      if (uid === selected) return;
+    setSpecimen(uid, detailsVisible) {
       selected = uid;
-      clearInspection();
+      const nextInspectionUid = detailsVisible ? uid : null;
+      if (nextInspectionUid === inspectionUid) return;
+      inspectionUid = nextInspectionUid;
+      // Reopening the same selection needs a fresh read even at the same publication.
+      inspectionRevision++;
+      if (inspectionUid !== null) clearInspection();
+      if (active !== "world") return;
+      if (inspectionUid === null) {
+        clearTimeout(sampleTimer);
+        sampleTimer = undefined;
+        return;
+      }
       void refresh(true);
     },
   };

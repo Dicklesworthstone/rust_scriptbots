@@ -14,6 +14,7 @@ const status = byId("status");
 const run = byId("run");
 const speed = byId("speed");
 const specimen = byId("specimen");
+const compactSpecimen = matchMedia("(max-width: 620px)"); // Matches the specimen breakpoint in style.css.
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
@@ -195,22 +196,27 @@ function fillMeter(id, value) {
   byId(`${id}-value`).textContent = value.toFixed(2);
 }
 
+function syncSpecimen() {
+  desk.setSpecimen(selection, !compactSpecimen.matches || specimen.dataset.expanded === "true");
+}
+
 function expandSpecimen(expanded) {
   specimen.dataset.expanded = String(expanded);
   const button = byId("specimen-expand");
   button.setAttribute("aria-expanded", String(expanded));
   button.textContent = expanded ? "Less" : "Details";
+  syncSpecimen();
 }
 
 function select(uid) {
   cameraControls.stopFollowing();
   const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
   const nextSelection = agent?.uid ?? null;
-  if (nextSelection !== selection) expandSpecimen(false);
+  const changed = nextSelection !== selection;
   selection = nextSelection;
   following = Boolean(agent);
   showCreature(agent);
-  desk.select(selection);
+  if (changed) expandSpecimen(false);
   if (!agent && latest) {
     censusAt = -Infinity;
     showDietMix(performance.now());
@@ -426,6 +432,7 @@ function bindControls() {
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
+  compactSpecimen.addEventListener("change", syncSpecimen);
   const cameraMenu = byId("camera-menu");
   function setCameraMenu(open) {
     field.dataset.cameraOpen = String(open);
