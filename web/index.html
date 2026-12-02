@@ -3,268 +3,95 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="An artificial life lab that runs in your browser. Follow creatures in 3D, measure population changes, and save an evolved world.">
-  <meta name="theme-color" content="#080f0d">
-  <meta property="og:title" content="ScriptBots · An artificial life lab">
-  <meta property="og:description" content="Explore a living field, read its ecosystem, and save a world as it evolves.">
+  <meta name="theme-color" content="#070e0b">
+  <meta name="description" content="Run an evolving world in your browser. Follow creatures with heritable brains, trace population changes, and compare ecological experiments.">
+  <meta property="og:title" content="ScriptBots · An artificial life field lab">
+  <meta property="og:description" content="Follow a creature, read the population, or intervene in an evolving world.">
   <meta property="og:type" content="website">
   <link rel="canonical" href="https://scriptbots.org/">
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="./style.css">
-  <title>ScriptBots · An artificial life lab</title>
+  <link rel="stylesheet" href="./site.css">
+  <title>ScriptBots · An artificial life field lab</title>
 </head>
 <body>
-  <a class="skip" href="#field">Skip to the simulation</a>
+  <a class="skip" href="#world">Skip to the field guide</a>
   <header class="mast wrap">
-    <a class="wordmark" href="./" aria-label="ScriptBots home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>ScriptBots</a>
-    <nav class="site-nav" aria-label="Site">
-      <a href="#field">Explore</a>
+    <a class="wordmark" href="./" aria-label="ScriptBots home"><span class="emblem" aria-hidden="true"></span>ScriptBots</a>
+    <nav aria-label="Site">
+      <a href="#world">The world</a>
       <a href="#guide">Field guide</a>
       <a href="#desktop">Desktop</a>
-      <a class="source" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub <span aria-hidden="true">↗</span></a>
+      <a class="repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub ↗</a>
     </nav>
   </header>
-  <main class="wrap">
-    <div class="showcase">
-      <section class="intro" aria-labelledby="title">
-        <div>
-          <p class="eyebrow">Artificial life in your browser</p>
-          <h1 id="title">Life, <span>in motion.</span></h1>
-        </div>
-        <p class="summary">Each creature has a heritable brain. Follow one as it forages, look for patterns across the population, or save the world at a moment worth keeping.</p>
-      </section>
-
-      <section class="field" id="field" aria-labelledby="field-title" tabindex="-1">
-        <div class="field-header">
-          <div class="field-name"><h2 id="field-title">Meadow</h2><span id="seed-label">Seed <span id="seed">42</span></span></div>
-          <span class="state" id="status" role="status"><i aria-hidden="true"></i> Opening world…</span>
-        </div>
-        <div class="tabs" role="tablist" aria-label="Simulation views">
-          <button type="button" id="world-tab" role="tab" aria-selected="true" aria-controls="world-panel" data-view="world">World</button>
-          <button type="button" id="observatory-tab" role="tab" aria-selected="false" aria-controls="observatory-panel" data-view="observatory" tabindex="-1" disabled>Observatory</button>
-          <button type="button" id="lab-tab" role="tab" aria-selected="false" aria-controls="lab-panel" data-view="lab" tabindex="-1" disabled>Lab</button>
-        </div>
-        <div class="dock">
-          <div class="playback" aria-label="Simulation controls">
-            <button type="button" id="run" class="run" title="Space" disabled>Run</button>
-            <button type="button" id="step" disabled>Step</button>
-            <label class="speed"><span class="sr-only">Simulation speed</span><select id="speed" disabled><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-            <button id="reset" type="button" title="Restart the current scenario" disabled>Reset</button>
+  <main>
+    <div class="hero-wrap">
+      <section class="hero wrap" id="world" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Artificial life field lab</p>
+          <h1 id="hero-title">Run an <strong>evolving world.</strong></h1>
+          <p class="lede">Each creature has a brain it can pass on. Watch how it feeds and moves, then see which traits spread when you change the conditions.</p>
+          <div class="actions">
+            <a class="action primary" id="launch-world" href="./play/">Open the live world <span aria-hidden="true">↗</span></a>
+            <a class="action" href="#guide">Explore the field guide</a>
           </div>
-          <dl class="telemetry" aria-label="Latest completed tick">
-            <div><dt>Tick</dt><dd id="tick">—</dd></div>
-            <div><dt>Living</dt><dd id="population">—</dd></div>
-            <div><dt>Births</dt><dd id="births">—</dd></div>
-            <div><dt>Deaths</dt><dd id="deaths">—</dd></div>
-          </dl>
+          <p class="platform-note">Runs on your device in a WebGPU browser. Keep playing offline after the world opens.</p>
         </div>
-
-        <div id="world-panel" role="tabpanel" aria-labelledby="world-tab">
-          <div class="world-layout">
-            <div class="viewport" id="viewport">
-              <canvas id="scene" tabindex="0" aria-label="Meadow 3D view. Drag to orbit, right drag to pan, scroll to zoom, or use arrow keys and plus or minus."></canvas>
-              <div class="scene-message" id="scene-message">
-                <p id="scene-title">Opening the field</p>
-                <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
-              </div>
-              <div class="view-tools" aria-label="Camera controls">
-                <button id="perspective" type="button" aria-pressed="true" disabled>Perspective</button>
-                <button id="iso" type="button" aria-pressed="false" disabled>Isometric</button>
-                <button id="overhead" type="button" aria-pressed="false" disabled>Overhead</button>
-                <button id="frame" type="button" disabled>Frame world</button>
-              </div>
-              <div class="view-corners" aria-hidden="true"></div>
-            </div>
-            <div class="selection-rail">
-              <aside class="specimen-placeholder" id="specimen-empty">
-                <h3>Creature inspector</h3>
-                <p>Select a creature in the field to follow it and see the signals its brain reads and sends.</p>
-                <button id="follow-oldest" class="secondary-action" type="button" disabled>Follow oldest creature</button>
-                <div class="diet-census">
-                  <h4>Living diet mix</h4>
-                  <div class="diet-track" aria-hidden="true"><span></span><span></span><span></span></div>
-                  <dl>
-                    <div><dt>Hunters</dt><dd id="diet-hunters">—</dd></div>
-                    <div><dt>Generalists</dt><dd id="diet-generalists">—</dd></div>
-                    <div><dt>Grazers</dt><dd id="diet-grazers">—</dd></div>
-                  </dl>
-                </div>
-                <a href="#guide">Camera and keyboard controls <span aria-hidden="true">↓</span></a>
-              </aside>
-              <aside class="specimen" id="specimen" aria-labelledby="creature-title" hidden>
-                <div class="specimen-header">
-                  <div><span id="diet" class="eyebrow"></span><h3 id="creature-title">Creature</h3></div>
-                  <button id="clear" class="icon-button" type="button" aria-label="Clear creature selection">×</button>
-                </div>
-                <div class="measure"><label for="health">Health</label><meter id="health" min="0" max="2" value="0"></meter><output id="health-value" aria-live="off">—</output></div>
-                <div class="measure"><label for="energy">Reserve</label><meter id="energy" min="0" max="2" value="0"></meter><output id="energy-value" aria-live="off">—</output></div>
-                <dl class="specimen-vitals"><div><dt>Generation</dt><dd id="generation">—</dd></div><div><dt>Age</dt><dd id="age">—</dd></div><div><dt>Speed / tick</dt><dd id="velocity">—</dd></div></dl>
-                <div class="sample-heading"><h4>Brain outputs</h4><span id="specimen-sample">Reading…</span></div>
-                <p id="brain-model" class="quiet"></p>
-                <div id="actuators" class="signals" aria-label="Brain outputs"></div>
-                <details id="sensor-details">
-                  <summary>Inputs and inherited traits</summary>
-                  <div id="sensors" class="signals" aria-label="Recorded sensor inputs"></div>
-                  <dl id="inherited-traits" class="ruled-data"></dl>
-                  <button id="read-brain" type="button">Read brain activity</button>
-                  <div id="brain-activity" class="brain-activity"></div>
-                </details>
-                <button id="follow" class="secondary-action" type="button" aria-pressed="true">Following</button>
-              </aside>
-            </div>
+        <figure class="specimen-plate" aria-label="ScriptBots field captures">
+          <div class="lens-bar" role="group" aria-label="Choose a field capture">
+            <button type="button" aria-pressed="true" data-lens data-image="./media/field.webp" data-position="50% 48%" data-alt="ScriptBots roaming grassy hills between shallow pools" data-note="The field, with shallow pools and grass over the same terrain the creatures navigate.">The field</button>
+            <button type="button" aria-pressed="false" data-lens data-image="./media/creatures.webp" data-position="49% 49%" data-alt="Close view of blue and violet ScriptBots with wheels, eyes and spikes" data-note="A close look at the two wheels, four eyes, and extendable spike.">Creatures</button>
+            <button type="button" aria-pressed="false" data-lens data-image="./media/observatory.webp" data-position="50% 26%" data-alt="ScriptBots Observatory showing a health and energy comparison" data-note="The Observatory connects measurements of the whole population to specific living creatures.">Observatory</button>
           </div>
-          <div class="field-footer">
-            <p class="desktop-help">Drag to orbit · Right-drag to pan · Scroll to zoom · Click to follow · Ctrl for precision · Alt-drag to dolly</p>
-            <p class="touch-help">Drag to orbit · Two fingers to pan and zoom · Tap a creature to follow</p>
-            <span>FrankenThreeD · WebGPU</span>
+          <div class="plate">
+            <img id="plate-image" src="./media/field.webp" alt="ScriptBots roaming grassy hills between shallow pools" width="1280" height="720" fetchpriority="high">
+            <div class="plate-top"><span class="frame-index">Simulation capture</span><span id="plate-view" class="plate-view">The field</span></div>
+            <div class="plate-bottom"><span class="frame-index">ScriptBots</span><a href="./play/">Enter the world ↗</a></div>
           </div>
-        </div>
-
-        <div id="observatory-panel" class="work-panel" role="tabpanel" aria-labelledby="observatory-tab" hidden>
-          <header class="work-heading">
-            <div><h3>Observatory</h3><p id="observatory-source" class="subtle">Reading the live population…</p></div>
-            <div class="segments" role="group" aria-label="History window">
-              <button type="button" data-window="120" aria-pressed="true">120 ticks</button>
-              <button type="button" data-window="480" aria-pressed="false">480 ticks</button>
-            </div>
-          </header>
-          <dl class="census" aria-label="Population census">
-            <div><dt>Living creatures</dt><dd id="obs-living">—</dd></div>
-            <div><dt>Low reserve</dt><dd id="obs-reserve">—</dd></div>
-            <div><dt>Mean health</dt><dd id="obs-health">—</dd></div>
-            <div><dt>Effective regions</dt><dd id="obs-regions">—</dd></div>
-          </dl>
-          <div class="observatory-grid">
-            <section class="instrument" aria-labelledby="history-title">
-              <div class="instrument-heading"><h4 id="history-title">Population history</h4><button id="trend-latest" type="button">Latest</button></div>
-              <div class="chart-legend"><span class="legend-life">Living</span><span class="legend-birth">Births</span><span class="legend-death">Deaths</span></div>
-              <div class="trend-plot"><canvas id="trend" aria-label="Population line and births and deaths per completed tick interval"></canvas></div>
-              <label class="sr-only" for="trend-cursor">Inspect historical interval</label><input type="range" id="trend-cursor" min="0" max="0" value="0" disabled>
-              <p id="trend-reading" class="subtle">Run the world to collect history.</p>
-            </section>
-            <section class="instrument" aria-labelledby="atlas-title">
-              <div class="instrument-heading"><h4 id="atlas-title">Habitat atlas</h4></div>
-              <div class="segments atlas-metrics" role="group" aria-label="Atlas layer">
-                <button type="button" data-atlas="population" aria-pressed="true">Crowding</button>
-                <button type="button" data-atlas="food" aria-pressed="false">Forage</button>
-                <button type="button" data-atlas="stress" aria-pressed="false">Stress</button>
-                <button type="button" data-atlas="speed" aria-pressed="false">Movement</button>
-              </div>
-              <div id="atlas-cells" class="atlas-cells" role="group" aria-label="World regions"></div>
-              <div class="atlas-detail"><p id="atlas-reading" class="subtle">Select a region to inspect it.</p><button type="button" id="visit-region" disabled>Visit region</button></div>
-            </section>
-            <section class="instrument" aria-labelledby="condition-title">
-              <div class="instrument-heading"><h4 id="condition-title">Health × reserve</h4></div>
-              <p class="subtle">Higher health ↑ · More reserve →</p>
-              <div id="condition-cells" class="condition-cells" role="group" aria-label="Health and reserve bins"></div>
-              <p id="condition-reading" class="subtle"></p>
-            </section>
-            <section class="instrument" aria-labelledby="lineage-title">
-              <div class="instrument-heading"><h4 id="lineage-title">Living lineages</h4></div>
-              <div id="generations" class="generation-mix" aria-hidden="true" hidden></div>
-              <div id="generation-legend" class="chart-legend generation-legend" role="group" aria-label="Living creatures by generation" hidden></div>
-              <ul id="lineages" class="observations"></ul>
-              <h4 class="signal-heading">Anomaly signals</h4>
-              <ul id="anomaly-signals" class="observations"></ul>
-            </section>
-          </div>
-        </div>
-
-        <div id="lab-panel" class="work-panel" role="tabpanel" aria-labelledby="lab-tab" hidden>
-          <header class="work-heading"><div><h3>Lab</h3><p class="subtle">Start a scenario or return to a saved moment.</p></div></header>
-          <div class="lab-grid">
-            <section class="instrument" aria-labelledby="scenario-title">
-              <div class="instrument-heading"><h4 id="scenario-title">New world</h4></div>
-              <label for="scenario">Scenario</label>
-              <select id="scenario"><option value="meadow">Meadow</option><option value="food_funded_meadow_v1">Food-funded Meadow</option></select>
-              <p id="scenario-description" class="subtle">An open world with replenishing food and a growing population.</p>
-              <button type="button" id="start-scenario" class="secondary-action" disabled>Start scenario</button>
-            </section>
-            <section class="instrument" aria-labelledby="checkpoint-title">
-              <div class="instrument-heading"><h4 id="checkpoint-title">Checkpoints</h4></div>
-              <p class="subtle">Save a continuation with its history or exchange a scientific world cut with the desktop app.</p>
-              <label for="checkpoint-format">File format</label>
-              <select id="checkpoint-format"><option value="owner">Browser continuation</option><option value="science">Scientific world cut</option></select>
-              <div class="inline-actions">
-                <button id="save-checkpoint" type="button" disabled>Save checkpoint</button>
-                <button id="load-checkpoint" type="button" disabled>Load checkpoint</button>
-              </div>
-              <input id="checkpoint-file" type="file" hidden>
-              <p id="checkpoint-hint" class="subtle">Pause the world to save its current tick.</p>
-            </section>
-          </div>
-          <p id="lab-receipt" class="lab-receipt" role="status" hidden></p>
-          <section class="instrument event-history" aria-labelledby="intervention-title">
-            <div class="instrument-heading"><h4 id="intervention-title">Interventions and comparisons</h4></div>
-            <p class="subtle">Stage a change for the next tick, or test it against a copy of the current world.</p>
-            <form id="experiment-form" class="experiment-form">
-              <label>Action<select id="intervention-kind">
-                <option value="bloom">Food bloom</option>
-                <option value="drought">Drought</option>
-                <option value="close">Close world</option>
-                <option value="open">Open world</option>
-              </select></label>
-              <label id="strength-field"><span id="strength-label">Food per cell</span><input id="effect-strength" type="number" min="0" max="1" step="0.01" value="0.2" required></label>
-              <label id="duration-field" hidden>Duration in ticks<input id="effect-duration" type="number" min="1" max="10000" value="60" required></label>
-              <label>Comparison ticks<input id="study-ticks" type="number" min="1" max="512" value="96" required></label>
-              <label>Treatment delay<input id="study-delay" type="number" min="0" max="95" value="0" required></label>
-              <div class="inline-actions">
-                <button id="stage-intervention" type="button" disabled>Stage action</button>
-                <button id="retry-intervention" type="button" hidden>Retry action</button>
-                <button id="run-study" class="secondary-action" type="button" disabled>Run comparison</button>
-              </div>
-            </form>
-            <p id="intervention-receipt" class="subtle" role="status"></p>
-            <p id="intervention-effect" class="subtle"></p>
-            <div id="study-result" class="study-result" hidden>
-              <p id="study-source" class="subtle"></p>
-              <table>
-                <caption class="sr-only">Measurements from both comparison arms at the selected tick</caption>
-                <thead><tr><th scope="col">Measure</th><th scope="col">Control</th><th scope="col">Treatment</th><th scope="col">Change</th></tr></thead>
-                <tbody id="study-measures"></tbody>
-              </table>
-              <label for="study-cursor">Comparison interval</label><input id="study-cursor" type="range" min="0" max="0" value="0">
-            </div>
-            <p id="study-status" class="subtle" role="status"></p>
-          </section>
-          <section class="instrument event-history" aria-labelledby="timeline-title">
-            <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>
-            <p id="timeline-source" class="subtle"></p>
-            <ol id="timeline" class="observations"></ol>
-          </section>
-        </div>
+          <figcaption id="plate-note" aria-live="polite">The field, with shallow pools and grass over the same terrain the creatures navigate.</figcaption>
+        </figure>
       </section>
     </div>
-
-    <section class="guide" id="guide" aria-labelledby="guide-title">
-      <div>
-        <h2 id="guide-title">Follow the evidence.</h2>
-        <p class="summary">The world runs on your device. Once it has opened, you can explore, analyze, and save it without a connection.</p>
-      </div>
-      <dl class="guide-list">
-        <div><dt>World</dt><dd>Click a creature to follow it. Drag to orbit a point, right-drag to pan, and use the wheel or a pinch to zoom.</dd></div>
-        <div><dt>Observatory</dt><dd>Compare completed ticks and visit a region or the creatures behind a change.</dd></div>
-        <div><dt>Keyboard</dt><dd><kbd>Space</kbd> runs or pauses. <kbd>O</kbd> opens Observatory, <kbd>L</kbd> opens Lab, and <kbd>F</kbd> toggles follow.</dd></div>
+    <div class="wrap">
+      <dl class="specification" aria-label="Simulation details">
+        <div><dt>Creature</dt><dd>Heritable neural controller</dd></div>
+        <div><dt>Environment</dt><dd>Shared food and terrain</dd></div>
+        <div><dt>Experiments</dt><dd>Local checkpoints and paired trials</dd></div>
       </dl>
-    </section>
-
-    <section class="desktop" id="desktop" aria-labelledby="desktop-title">
-      <div>
-        <h2 id="desktop-title">ScriptBots on desktop</h2>
-        <p>Run larger experiments, connect automation over MCP, and review recorded runs in the native app.</p>
-      </div>
-      <div class="platforms">
-        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal"><span>macOS</span><span>Build instructions ↗</span></a>
-        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl"><span>Linux</span><span>Build instructions ↗</span></a>
-        <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12"><span>Windows</span><span>Build instructions ↗</span></a>
-        <a class="release" href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">View the latest desktop release ↗</a>
-      </div>
-    </section>
+      <section class="chapter" id="guide" aria-labelledby="guide-title">
+        <p class="eyebrow">Field guide</p>
+        <h2 id="guide-title">Follow one. Then look at the whole world.</h2>
+        <div class="chapter-grid">
+          <figure class="chapter-picture"><img src="./media/creatures.webp" alt="The eye, wheel and spike geometry of ScriptBots on grassy terrain" width="1280" height="720" loading="lazy"></figure>
+          <div>
+            <ol class="chapter-list">
+              <li><h3>Follow a creature</h3><p>Click it to move in close and see its senses, wheel requests, health, reserves and inherited traits.</p></li>
+              <li><h3>Compare living cohorts</h3><p>In Observatory, choose a generation, diet or age group. See where its traits differ from the rest of the world and follow a creature from a histogram bin.</p></li>
+              <li><h3>Change one condition</h3><p>In Lab, try a food bloom or a drought against a copy of the same world. Inspect both trajectories and bring the live world back from a checkpoint.</p></li>
+            </ol>
+            <a class="chapter-link" href="./play/">Try it in the live world ↗</a>
+          </div>
+        </div>
+      </section>
+      <section class="desktop" id="desktop" aria-labelledby="desktop-title">
+        <div>
+          <p class="eyebrow">Desktop edition</p>
+          <h2 id="desktop-title">Take the lab further.</h2>
+          <p>Review recorded runs, connect agents over MCP, and run larger experiments in the native application.</p>
+        </div>
+        <nav aria-label="Desktop downloads and build instructions">
+          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#macos--bevy-renderer-metal">macOS</a>
+          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#linux--bevy-renderer-vulkangl">Linux</a>
+          <a href="https://github.com/Dicklesworthstone/rust_scriptbots#windows--bevy-renderer-vulkand3d12">Windows</a>
+          <a href="https://github.com/Dicklesworthstone/rust_scriptbots/releases/latest">Latest desktop release ↗</a>
+        </nav>
+      </section>
+    </div>
   </main>
-  <footer class="wrap">
-    <span>ScriptBots · An open artificial life project</span>
+  <footer class="site-footer wrap">
+    <span>ScriptBots · Open-source artificial life</span>
     <a href="./licenses/">Licenses and credits</a>
   </footer>
-  <script type="module" src="./app.mjs"></script>
+  <script type="module" src="./site.mjs"></script>
 </body>
 </html>

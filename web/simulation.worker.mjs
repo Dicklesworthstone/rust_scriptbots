@@ -35,6 +35,7 @@ function publish(now) {
     width: environment.width,
     height: environment.height,
     elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
+    desktopKey: sim.terrainSceneKey(),
   };
   postMessage({ type: "frame", snapshot, identity, playback, terrain, world }, terrain ? [terrain.elevations.buffer] : []);
   terrainPublished = true;

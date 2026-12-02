@@ -14,6 +14,7 @@ const mime = {
   ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8",
+  ".png": "image/png", ".webp": "image/webp",
 };
 
 async function serve(directory) {
@@ -75,7 +76,7 @@ async function showView(name) {
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
 
 async function save(name, selector) {
-  if (name !== "failure.png") {
+  if (entry && name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
   }
   const surface = selector ? page.locator(selector) : page;
@@ -96,7 +97,9 @@ async function followVisibleCreature(rect) {
   const candidates = (await observe()).visible
     .filter((point) => point.y > rect.y + 88 && point.y < rect.y + rect.height - 30)
     .sort((a, b) => a.depth - b.depth);
-  for (const point of candidates.slice(0, 8)) {
+  const available = await page.evaluate((points) => points.filter(({ x, y }) =>
+    document.elementFromPoint(x, y)?.id === "scene"), candidates);
+  for (const point of available.slice(0, 12)) {
     await page.mouse.click(point.x, point.y);
     const state = await observe();
     if (state.following) return state;
@@ -119,6 +122,28 @@ try {
   context.on("request", (request) => requests.add(request.url()));
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  await save("scriptbots-site-desktop.png");
+  await page.getByRole("button", { name: "Creatures", exact: true }).click();
+  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/creatures.webp"));
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  assert.equal(await page.getByRole("button", { name: "Creatures", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "The field", exact: true }).click();
+  await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/field.webp"));
+  await page.locator("#plate-image").evaluate((image) => image.decode());
+  await page.setViewportSize({ width: 390, height: 844 });
+  const layout = await page.evaluate(() => ({
+    width: document.documentElement.scrollWidth,
+    hero: document.querySelector(".plate").getBoundingClientRect().top,
+    title: document.querySelector("h1").getBoundingClientRect().top,
+  }));
+  assert.equal(layout.width, 390, "The homepage overflows on a phone");
+  assert(layout.hero < layout.title, "The specimen needs to be first on a phone");
+  assert(![...requests].some((request) => request.endsWith(".wasm")), "The field guide started the simulation");
+  await save("scriptbots-site-mobile.png");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole("link", { name: "Open the live world" }).click();
+  await page.waitForURL(new URL("play/", url).href);
   entry = await page.locator("script[type=module][src]").getAttribute("src");
   assert.match(entry, /^\/releases\/[a-f0-9]{40}\/app\.mjs$/);
   await waitRead(() => {
@@ -132,6 +157,10 @@ try {
   assert.equal(initial.projection, "perspective");
   assert(initial.presentedRenders > 0 && initial.nativeDrawCalls > 0);
   assert(initial.terrain.every((size) => size > 60));
+  assert.equal(initial.surface, "desktop", "Meadow did not select the native terrain matching its actual tiles");
+  assert.deepEqual(initial.grid, [480, 240], "Meadow height geometry differs from the desktop mesh");
+  const canvasArea = await page.locator("#scene").boundingBox();
+  assert.deepEqual([canvasArea.width, canvasArea.height], [1440, 1000], "The field must occupy the browser viewport");
   assert(Number(await page.locator("#population").innerText()) >= 10);
   await save("meadow-live.png");
   console.log(`Live scene: ${browser.version()}, ${initial.route}, tick ${initial.tick}, ${initial.nativeDrawCalls} native draw calls`);
@@ -181,22 +210,28 @@ try {
   const spans = iso.position.map((coordinate, axis) => Math.abs(coordinate - iso.focus[axis]));
   assert(Math.max(...spans) - Math.min(...spans) < .0001, "Isometric view lacks equal axis angles");
   await save("meadow-isometric.png");
-  await showView("Perspective");
   let foundWater = false;
-  for (const [x, y] of [[.24, .22], [.13, .33], [.9, .35], [.88, .64], [.6, .14]]) {
-    const water = (await observe({ pointer: [rect.x + rect.width * x, rect.y + rect.height * y] })).groundPoint;
-    if (water && Math.abs(water[1] - .037) < .001) {
-      foundWater = true;
-      break;
+  await showView("Overhead");
+  for (const x of [.21, .29, .38, .51, .67, .77, .82]) {
+    for (const y of [.20, .35, .51, .66, .78]) {
+      const water = (await observe({ pointer: [rect.x + rect.width * x, rect.y + rect.height * y] })).groundPoint;
+      if (water && Math.abs(water[1] - initial.waterLevel) < .022) {
+        foundWater = true;
+        break;
+      }
     }
+    if (foundWater) break;
   }
-  assert(foundWater, "The ocean is not a usable orbit pivot");
+  assert(foundWater, "The desktop water geometry is not a usable orbit pivot");
+  await showView("Low");
   console.log("Pause, single-step, orbit, right-drag, wheel, Alt, Ctrl and camera presets passed");
 
   const selected = await followVisibleCreature(rect);
   await page.getByRole("heading", { name: `Creature ${selected.selection}`, exact: true }).waitFor();
   assert.equal(await page.locator("#follow").getAttribute("aria-pressed"), "true");
   await waitRead(() => document.querySelectorAll("#actuators .signal").length === 9);
+  assert.equal(await page.locator("#eye-grid > div").count(), 4);
+  assert.equal(await page.locator("#wheel-requests .signal").count(), 2);
   await page.locator("#sensor-details summary").click();
   await waitRead(() => document.querySelectorAll("#sensors .signal").length === 25);
   await page.getByRole("button", { name: "Read brain activity" }).click();
@@ -246,31 +281,56 @@ try {
   await page.getByRole("tabpanel", { name: "Observatory" }).waitFor();
   await waitRead((tick) => document.getElementById("observatory-source").dataset.tick === tick, String(offlineStep));
   assert.equal(await page.locator("#obs-living").textContent(), await page.locator("#population").textContent());
+  assert.equal(await page.locator("#cohort-table tbody tr").count(), 8);
+  await page.getByRole("button", { name: "Diet", exact: true }).click();
+  assert.equal(await page.locator("#cohort-table thead th").count(), 5);
+  await page.getByRole("button", { name: "Generation", exact: true }).click();
+  assert.equal(await page.locator("#cohort-table thead th").count(), 7);
+  await page.getByRole("button", { name: /^Spike reach, 0,/ }).click();
+  await waitRead(() => document.getElementById("cohort-detail-title").textContent === "Generation 0 · Spike reach");
+  assert.equal(await page.locator("#cohort-histogram button").count(), 12);
+  await page.locator("#cohort-histogram button:enabled").first().click();
+  await save("workbench-observatory.png");
+  if (await page.locator("#cohort-follow").isDisabled()) {
+    for (const bin of await page.locator("#cohort-histogram button:enabled").all()) {
+      await bin.click();
+      if (await page.locator("#cohort-follow").isEnabled()) break;
+    }
+  }
+  await page.getByRole("button", { name: "Follow example", exact: true }).click();
+  await page.getByRole("tabpanel", { name: "World" }).waitFor();
+  assert.equal((await observe()).following, true, "Cohort drilldown did not return to a living creature");
+  assert.equal(await tick(), offlineStep, "A cohort drilldown advanced the live simulation");
+  await page.getByRole("tab", { name: "Observatory", exact: true }).click();
+  await page.getByRole("button", { name: "Time & place", exact: true }).click();
   assert.equal(await page.locator("#atlas-cells button").count(), 50);
   assert.equal(await page.locator("#condition-cells button").count(), 64);
   const atlasTotal = await page.locator("#atlas-cells button").evaluateAll((cells) =>
     cells.reduce((sum, cell) => sum + Number(cell.textContent || 0), 0));
   assert.equal(String(atlasTotal), await page.locator("#population").textContent(), "Atlas counts should account for the living census");
+  await page.getByRole("button", { name: "Lineages", exact: true }).click();
   const generationLabels = await page.locator("#generation-legend span:visible").allTextContents();
   assert(generationLabels.every((label) => /^Gen .+ · \d+$/.test(label)), "Generation legend needs readable counts");
   assert.equal(generationLabels.reduce((sum, label) => sum + Number(label.split(" · ")[1]), 0), atlasTotal,
     "Generation legend should account for the living census");
+  await page.getByRole("button", { name: "History", exact: true }).click();
   await page.getByRole("button", { name: "480 ticks" }).click();
   await waitRead(() => document.getElementById("observatory-source").dataset.window === "480");
   await page.locator("#trend-cursor").focus();
   await page.keyboard.press("Home");
   await page.getByRole("button", { name: "Latest", exact: true }).click();
+  await page.getByRole("button", { name: "Time & place", exact: true }).click();
   for (const name of ["Forage", "Stress", "Movement"]) await page.getByRole("button", { name, exact: true }).click();
   await page.getByRole("button", { name: "Crowding", exact: true }).click();
   await page.locator("#atlas-cells button").nth(14).click();
   await page.locator("#field").scrollIntoViewIfNeeded();
-  await save("workbench-observatory.png");
+  await save("workbench-atlas.png");
   await page.getByRole("button", { name: "Visit region" }).click();
   await page.getByRole("tabpanel", { name: "World" }).waitFor();
   const visited = await observe();
   assert.equal(visited.following, false);
   assert(Math.abs(visited.focus[0] + visited.terrain[0] * .05) < .001);
-  assert(Math.abs(visited.focus[2] + visited.terrain[1] * .2) < .001);
+  assert(Math.abs(visited.focus[2] - visited.terrain[1] * .2) < .001);
   await page.getByRole("tab", { name: "Observatory" }).click();
   await page.locator("#condition-cells button:enabled").first().click();
   await page.getByRole("tabpanel", { name: "World" }).waitFor();
@@ -337,6 +397,7 @@ try {
   await page.getByRole("tab", { name: "World", exact: true }).click();
   await showView("Isometric");
   assert((await observe()).terrain[0] < initial.terrain[0], "Scenario used the old scene dimensions");
+  assert.equal((await observe()).surface, "desktop", "Food-funded Meadow did not use its own source-matched desktop map");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Scenario", { exact: true }).selectOption("meadow");
   await page.getByRole("button", { name: "Start scenario" }).click();
@@ -356,15 +417,15 @@ try {
   }, { entry, range: wideMap.range });
   const touch = await context.newCDPSession(page);
   await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
-  await showView("Perspective");
+  await showView("Low");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, "Narrow page horizontally overflows");
   await save("meadow-narrow.png");
   const narrowRect = await page.locator("#scene").boundingBox();
   await followVisibleCreature(narrowRect);
   const narrowPanel = await page.locator("#specimen").boundingBox();
-  assert(narrowPanel && narrowPanel.y >= narrowRect.y + narrowRect.height, "The mobile inspector covers the playing field");
+  assert(narrowPanel && narrowPanel.y > narrowRect.height * .40, "The mobile sheet leaves too little field visible");
   const midX = narrowRect.x + narrowRect.width / 2;
-  const midY = narrowRect.y + narrowRect.height * .57;
+  const midY = narrowRect.y + narrowRect.height * .31;
   const touchPoints = (radius) => [
     { x: midX - radius, y: midY, id: 1 }, { x: midX + radius, y: midY, id: 2 },
   ];
@@ -401,6 +462,7 @@ try {
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
+    terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),
     atlasTotal, studyEndpoint, screenshots, requests: [...requests] };

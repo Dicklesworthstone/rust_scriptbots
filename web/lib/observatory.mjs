@@ -4,6 +4,10 @@ const decimal = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, max
 const pct = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 0 });
 const generations = ["0", "1", "2–3", "4–7", "8+"];
 const colors = ["#7ce4a0", "#7edcd8", "#bcdf90", "#f2c483", "#d8afe7"];
+const traitNames = {
+  health: "Health", reserve: "Reserve", speed: "Speed", spike: "Spike reach",
+  plant_bias: "Plant bias", age: "Age", joint_stress: "Both low", boost: "Boosting",
+};
 const byId = (id) => document.getElementById(id);
 const measure = (value) => value == null ? "—" : decimal.format(value);
 const range = (first, last) => first === last ? count.format(first) : count.format(first) + "–" + count.format(last);
@@ -47,12 +51,137 @@ export function observatory({ follow, visit }) {
   const generationLegend = byId("generation-legend");
   const founders = byId("lineages");
   const signals = byId("anomaly-signals");
+  const cohortTable = byId("cohort-table");
+  const histogram = byId("cohort-histogram");
   let report;
   let pinnedTick = null;
   let region = null;
   let layer = "population";
   let atlasTiles = [];
   let conditionTiles = [];
+  let partition = "generations";
+  let cohort = { group: 0, trait: 1, bin: null };
+
+  function cohortMean(profile, scale) {
+    if (profile.mean == null) return "—";
+    return scale.kind === "flag" ? pct.format(profile.mean) : measure(profile.mean);
+  }
+
+  function buildCohortTable(labels, definitions) {
+    const head = cohortTable.createTHead().insertRow();
+    for (const title of ["Trait means", "World", ...labels]) {
+      const label = document.createElement("th");
+      label.scope = "col";
+      label.textContent = title;
+      head.append(label);
+    }
+    const body = cohortTable.createTBody();
+    definitions.forEach((definition, trait) => {
+      const row = body.insertRow();
+      const label = document.createElement("th");
+      label.scope = "row";
+      label.textContent = traitNames[definition.trait_key];
+      row.append(label);
+      row.insertCell();
+      labels.forEach((_, group) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.group = group;
+        button.dataset.trait = trait;
+        button.append(document.createElement("span"), document.createElement("i"));
+        row.insertCell().append(button);
+      });
+    });
+  }
+
+  function showCohorts() {
+    if (!report) return;
+    const { definitions, world } = report.cohorts;
+    const groups = report.cohorts[partition];
+    const labels = partition === "diets" ? ["Hunters", "Generalists", "Grazers"] : generations;
+    if (cohortTable.dataset.partition !== partition) {
+      cohortTable.replaceChildren();
+      buildCohortTable(labels, definitions);
+      cohortTable.dataset.partition = partition;
+    }
+    if (!groups[cohort.group]?.profiles[cohort.trait]?.measured) {
+      const group = groups.findIndex((item) => item.profiles[cohort.trait]?.measured > 0);
+      if (group >= 0) cohort = { ...cohort, group, bin: null };
+    }
+    const body = cohortTable.tBodies[0];
+    groups.forEach((group, index) => {
+      cohortTable.tHead.rows[0].cells[index + 2].textContent = labels[index] + " · " + count.format(group.population);
+    });
+    definitions.forEach(({ trait_key: key, scale }, trait) => {
+      const row = body.rows[trait];
+      row.cells[1].textContent = cohortMean(world.profiles[trait], scale);
+      groups.forEach((item, group) => {
+        const profile = item.profiles[trait];
+        const button = row.cells[group + 2].firstChild;
+        const value = cohortMean(profile, scale);
+        const rank = profile.contrast?.binned_superiority;
+        button.firstChild.textContent = value;
+        button.disabled = !profile.measured;
+        button.setAttribute("aria-pressed", String(cohort.group === group && cohort.trait === trait && !button.disabled));
+        button.setAttribute("aria-label", traitNames[key] + ", " + labels[group] + ", " + value);
+        button.lastChild.style.setProperty("--width", (rank == null ? 0 : Math.abs(rank - .5) * 180) + "%");
+        button.lastChild.dataset.rank = rank < .5 ? "lower" : "higher";
+      });
+    });
+    showContrast(groups[cohort.group].profiles[cohort.trait], world.profiles[cohort.trait], definitions[cohort.trait], labels[cohort.group]);
+  }
+
+  function showContrast(profile, whole, definition, label) {
+    const { scale, trait_key } = definition;
+    const contrast = profile.contrast;
+    const outside = Number(contrast?.outside_measured ?? 0);
+    const group = (partition === "generations" ? "Generation " : partition === "ages" ? "Age " : "") + label;
+    byId("cohort-detail-title").textContent = group + " · " + traitNames[trait_key];
+    byId("cohort-coverage").textContent = count.format(profile.measured) + " measured in group · " + count.format(outside) + " in rest";
+    byId("cohort-values").textContent = group + " " + cohortMean(profile, scale) + "   ·   Rest "
+      + cohortMean({ mean: contrast?.outside_mean }, scale);
+    const bins = profile.bins.slice(0, scale.kind === "flag" ? 2 : profile.bins.length).map((bin, index) => ({
+      inside: Number(bin.count), outside: Number(whole.bins[index].count) - Number(bin.count),
+      uid: bin.representative_uid,
+    }));
+    const inShare = (bin) => profile.measured ? bin.inside / Number(profile.measured) : 0;
+    const outShare = (bin) => outside ? bin.outside / outside : 0;
+    const top = Math.max(.01, ...bins.flatMap((bin) => [inShare(bin), outShare(bin)]));
+    if (histogram.children.length !== bins.length) {
+      histogram.replaceChildren();
+      for (const button of makeTiles(histogram, bins.length)) button.append(document.createElement("i"), document.createElement("i"));
+    }
+    const interval = (index) => {
+      if (scale.kind === "flag") return index ? "Yes" : "No";
+      if (scale.kind === "age_cycles") return index === bins.length - 1 ? index + "+" : String(index);
+      const width = scale.kind === "bounded" ? scale.max / bins.length : scale.width;
+      const start = decimal.format(index * width);
+      return index === bins.length - 1 && scale.kind === "open_tail" ? start + "+"
+        : start + "–" + decimal.format((index + 1) * width);
+    };
+    histogram.style.setProperty("--bins", bins.length);
+    bins.forEach((bin, index) => {
+      const button = histogram.children[index];
+      button.disabled = bin.inside + bin.outside === 0;
+      button.setAttribute("aria-pressed", String(cohort.bin === index));
+      button.setAttribute("aria-label", interval(index) + " · " + bin.inside + " in group · " + bin.outside + " in rest");
+      button.firstChild.style.height = (100 * inShare(bin) / top) + "%";
+      button.lastChild.style.height = (100 * outShare(bin) / top) + "%";
+    });
+    byId("cohort-tail").textContent = scale.kind === "bounded" ? scale.max : interval(bins.length - 1);
+    const selected = bins[cohort.bin];
+    const followExample = byId("cohort-follow");
+    followExample.dataset.uid = selected?.uid ?? "";
+    followExample.disabled = !selected?.uid;
+    byId("cohort-reading").textContent = selected ? interval(cohort.bin) + " · " + selected.inside + " in group · "
+      + selected.outside + " in rest" : "Choose a bin to inspect its counts.";
+    const rank = contrast?.binned_superiority;
+    const overlap = contrast?.overlap;
+    byId("cohort-rank-label").textContent = "Higher-bin score " + (rank == null ? "—" : pct.format(rank)) + " · 50% is neutral";
+    byId("cohort-rank").value = rank ?? 0;
+    byId("cohort-overlap-label").textContent = "Distribution overlap " + (overlap == null ? "—" : pct.format(overlap));
+    byId("cohort-overlap").value = overlap ?? 0;
+  }
 
   function drawTrend() {
     if (!report) return;
@@ -264,16 +393,52 @@ export function observatory({ follow, visit }) {
       + (report.missing_ticks > 0 ? " · " + count.format(report.missing_ticks) + " missing" : "");
     byId("obs-living").textContent = count.format(report.population);
     const reserves = report.analysis.reserves;
-    byId("obs-reserve").textContent = reserves.count ? pct.format(Number(reserves.low) / Number(reserves.count)) : "—";
+    byId("obs-reserve").textContent = reserves.count ? count.format(reserves.low) + " / " + count.format(reserves.count)
+      + " · " + pct.format(Number(reserves.low) / Number(reserves.count)) : "—";
     byId("obs-reserve").title = count.format(reserves.low) + " of " + count.format(reserves.count)
       + " at or below " + measure(report.analysis.low_reserve_threshold);
-    byId("obs-health").textContent = measure(report.mean_health);
-    byId("obs-regions").textContent = measure(report.atlas.effective_regions);
+    const cluster = report.analysis.spatial_diet;
+    const excess = cluster && cluster.observed_bits - cluster.shuffled_median_bits;
+    byId("obs-separation").textContent = excess == null ? "—" : (excess >= 0 ? "+" : "") + measure(excess) + " bits";
+    byId("obs-health").textContent = "Mean health " + measure(report.mean_health);
+    byId("obs-regions").textContent = "Effective occupied regions " + measure(report.atlas.effective_regions);
     drawTrend();
     showAtlas();
     showCondition();
     showLineages();
+    showCohorts();
   }
+
+  const sections = [...document.querySelectorAll("[data-observatory]")];
+  const panes = [...document.querySelectorAll("[data-observatory-pane]")];
+  sections.forEach((button) => button.addEventListener("click", () => {
+    sections.forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
+    panes.forEach((pane) => { pane.hidden = pane.dataset.observatoryPane !== button.dataset.observatory; });
+    byId("observatory-panel").scrollTop = 0;
+    if (button.dataset.observatory === "history") drawTrend();
+  }));
+  const partitions = [...document.querySelectorAll("[data-cohort]")];
+  partitions.forEach((button) => button.addEventListener("click", () => {
+    partition = button.dataset.cohort;
+    partitions.forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
+    cohort = { ...cohort, group: 0, bin: null };
+    showCohorts();
+  }));
+  cohortTable.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-trait]");
+    if (!button) return;
+    cohort = { group: Number(button.dataset.group), trait: Number(button.dataset.trait), bin: null };
+    showCohorts();
+  });
+  histogram.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-index]");
+    if (!button) return;
+    cohort.bin = Number(button.dataset.index);
+    showCohorts();
+  });
+  byId("cohort-follow").addEventListener("click", (event) => {
+    if (event.currentTarget.dataset.uid) follow(event.currentTarget.dataset.uid);
+  });
 
   cursor.addEventListener("input", () => {
     pinnedTick = report?.trend[Number(cursor.value)]?.last_tick ?? null;
@@ -321,6 +486,14 @@ export function observatory({ follow, visit }) {
       signals.replaceChildren();
       generationBar.hidden = generationLegend.hidden = true;
       atlasTiles = conditionTiles = [];
+      cohortTable.replaceChildren();
+      delete cohortTable.dataset.partition;
+      histogram.replaceChildren();
+      cohort = { group: 0, trait: 1, bin: null };
+      byId("cohort-detail-title").textContent = "Cohort comparison";
+      byId("cohort-coverage").textContent = byId("cohort-values").textContent = "";
+      byId("cohort-follow").disabled = true;
+      delete byId("cohort-follow").dataset.uid;
       byId("visit-region").disabled = byId("trend-latest").disabled = cursor.disabled = true;
       plot.parentElement.hidden = cursor.hidden = true;
       plot.getContext("2d").clearRect(0, 0, plot.width, plot.height);
@@ -331,7 +504,7 @@ export function observatory({ follow, visit }) {
       byId("trend-reading").textContent = "Run the world to collect completed ticks.";
       byId("atlas-reading").textContent = "Select a region to inspect it.";
       byId("condition-reading").textContent = "";
-      for (const id of ["obs-living", "obs-reserve", "obs-health", "obs-regions"]) byId(id).textContent = "—";
+      for (const id of ["obs-living", "obs-reserve", "obs-separation", "obs-health", "obs-regions"]) byId(id).textContent = "—";
     },
   };
 }

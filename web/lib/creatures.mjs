@@ -1,46 +1,57 @@
 import * as THREE from "../assets/engine.mjs";
+import { WORLD_SCALE } from "./native-scene.mjs";
 
 const TURN = 2 * Math.PI;
 const closestDelta = (from, to, period) => (((to - from + period / 2) % period + period) % period) - period / 2;
 const wrap = (value, period) => ((value + period / 2) % period + period) % period - period / 2;
 const UP = new THREE.Vector3(0, 1, 0);
-const WHEEL_RADIUS = .235;
-const WHEEL_DEPTH = .18;
-const WHEEL_HUBS = [[-.48, -.41], [-.48, .42], [.48, -.41], [.48, .42]];
-const TIRE_CONTACTS = [-1, 1].flatMap((edge) =>
-  [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
-    new THREE.Vector3(edge * WHEEL_DEPTH / 2, -WHEEL_RADIUS * Math.cos(angle), WHEEL_RADIUS * Math.sin(angle))));
+const BODY_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+const SPIKE_TURN = BODY_TURN.clone().invert();
+const AXLE_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+const EAR_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), .38);
 
-export function creatureLayer(scene, terrain) {
+export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
+  const radius = radiusInWorld * WORLD_SCALE;
+  const meshes = new Map(assets.map(({ type, geometry }) => [type, geometry]));
+  const material = (color, roughness, vertexColors = false) =>
+    new THREE.MeshStandardMaterial({ color, roughness, vertexColors });
   const parts = [
-    { geometry: new THREE.SphereGeometry(1, 13, 8), material: new THREE.MeshStandardMaterial({ roughness: .56 }), colored: true },
-    { geometry: new THREE.SphereGeometry(1, 11, 7), material: new THREE.MeshStandardMaterial({ color: "#263331", roughness: .84 }) },
-    { geometry: new THREE.CylinderGeometry(1, 1, 1, 11).rotateZ(Math.PI / 2), material: new THREE.MeshStandardMaterial({ color: "#303831", roughness: .91 }), copies: 4 },
-    { geometry: new THREE.SphereGeometry(1, 8, 5), material: new THREE.MeshBasicMaterial({ color: "#fff2b1" }), copies: 2 },
-    { geometry: new THREE.ConeGeometry(1, 1, 7).rotateX(Math.PI / 2), material: new THREE.MeshStandardMaterial({ color: "#d2bd91", roughness: .65 }) },
+    { meshType: 0, material: material("#ffffff", .31, true), colored: true },
+    { meshType: 1, material: material("#ffffff", .38), colored: true },
+    { meshType: 2, material: material("#243629", .73) },
+    { meshType: 3, material: material("#182334", .81, true), copies: 2 },
+    { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
+    { meshType: 5, material: material("#e7bed5", .48) },
+    { meshType: 6, material: material("#d8edf5", .35), copies: 4 },
+    { meshType: 6, material: material("#18202a", .47), copies: 4 },
+    { meshType: 6, material: material("#3e7485", .46), copies: 2 },
+    { meshType: 6, material: material("#60b5a4", .53) },
   ];
-  const ringSegments = 64;
-  const ringGeometry = new THREE.BufferGeometry();
-  const ringPositions = new THREE.BufferAttribute(new Float32Array((ringSegments + 1) * 6), 3);
+  const ringTemplate = meshes.get(7);
+  const rim = ringTemplate.getAttribute("position");
+  const ringGeometry = ringTemplate.clone();
+  const ringPositions = ringGeometry.getAttribute("position");
   ringPositions.setUsage(THREE.DynamicDrawUsage);
-  const indices = [];
-  for (let i = 0; i < ringSegments * 2; i += 2) indices.push(i, i + 1, i + 2, i + 1, i + 3, i + 2);
-  ringGeometry.setIndex(indices);
-  ringGeometry.setAttribute("position", ringPositions);
-  const ring = new THREE.Mesh(ringGeometry, new THREE.MeshBasicMaterial({ color: "#ffdd72", side: THREE.DoubleSide }));
+  const ring = new THREE.Mesh(ringGeometry, new THREE.MeshBasicMaterial({
+    color: "#a7d5dc", vertexColors: true, side: THREE.DoubleSide,
+  }));
   ring.frustumCulled = false;
   ring.visible = false;
   scene.add(ring);
 
   const object = new THREE.Object3D();
+  const rootRotation = new THREE.Quaternion();
   const center = new THREE.Vector3();
   const contact = new THREE.Vector3();
   const hub = new THREE.Vector3();
   const normal = new THREE.Vector3();
   const slope = new THREE.Quaternion();
   const color = new THREE.Color();
-  const warm = new THREE.Color("#e3ac66");
-  const cool = new THREE.Color("#6bbad2");
+  const warm = new THREE.Color("#a8666a");
+  const cool = new THREE.Color("#468ea5");
+  const stripeLight = new THREE.Color("#dfedee");
+  const tirePoints = [-1, 1].flatMap((side) => [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
+    new THREE.Vector3(.45 * Math.sin(angle), -.45 * Math.cos(angle), side * .084).multiplyScalar(radius)));
   let capacity = 0;
   let entries = [];
   let receivedAt = 0;
@@ -56,11 +67,11 @@ export function creatureLayer(scene, terrain) {
         scene.remove(part.mesh);
         part.mesh.dispose();
       }
-      part.mesh = new THREE.InstancedMesh(part.geometry, part.material, capacity * (part.copies ?? 1));
+      part.mesh = new THREE.InstancedMesh(meshes.get(part.meshType), part.material, capacity * (part.copies ?? 1));
       part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
       part.mesh.count = 0;
-      part.mesh.castShadow = part.colored === true;
+      part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
       scene.add(part.mesh);
     }
     return true;
@@ -81,43 +92,41 @@ export function creatureLayer(scene, terrain) {
     return resized;
   }
 
-  function place(part, index, side, altitude, forward, sx, sy, sz, lift = 0) {
-    object.position.set(side, altitude, forward).applyQuaternion(object.quaternion).add(center);
+  function place(part, index, forward, altitude, side, sx, sy, sz, rotation, lift = 0) {
+    object.position.set(forward, altitude, side).multiplyScalar(radius).applyQuaternion(rootRotation).add(center);
     object.position.y += lift;
-    object.scale.set(sx, sy, sz);
+    object.quaternion.copy(rootRotation);
+    if (rotation) object.quaternion.multiply(rotation);
+    object.scale.set(sx, sy, sz).multiplyScalar(radius);
     object.updateMatrix();
     part.mesh.setMatrixAt(index, object.matrix);
   }
 
-  function placeWheels(wheel, index) {
-    let chassisLift = 0;
-    for (const [tire, [side, forward]] of WHEEL_HUBS.entries()) {
-      hub.set(side, WHEEL_RADIUS, forward).applyQuaternion(object.quaternion).add(center);
+  function placeWheels(wheel, joint, index) {
+    for (const [tire, sign] of [-1, 1].entries()) {
+      const side = sign * .9856;
+      hub.set(0, -.46, side).multiplyScalar(radius).applyQuaternion(rootRotation).add(center);
       let lift = -Infinity;
-      for (const point of TIRE_CONTACTS) {
-        contact.copy(point).applyQuaternion(object.quaternion).add(hub);
+      for (const point of tirePoints) {
+        contact.copy(point).applyQuaternion(rootRotation).add(hub);
         lift = Math.max(lift, terrain.surface(contact.x, contact.z) - contact.y);
       }
       // Travel on each hub follows local undulations while the chassis keeps
       // its contour-aligned orientation across the four contacts.
-      lift = Math.max(-.12, lift) + .007;
-      place(wheel, index * 4 + tire, side, WHEEL_RADIUS, forward, WHEEL_DEPTH, WHEEL_RADIUS, WHEEL_RADIUS, lift);
-      chassisLift = Math.max(chassisLift, lift - .045);
+      lift = Math.max(-radius * .24, lift) + radius * .018;
+      place(wheel, index * 2 + tire, 0, -.46, side, .75, .4, .75, AXLE_TURN, lift);
+      place(joint, index * 2 + tire, 0, -.46, sign * 1.055, .35, .35, .35, null, lift);
+      joint.mesh.setColorAt(index * 2 + tire, color);
     }
-    return chassisLift;
   }
 
   function markSelection(pose) {
     ring.visible = !!pose;
     if (!pose) return;
-    for (let i = 0; i <= ringSegments; i++) {
-      const angle = TURN * i / ringSegments;
-      for (let edge = 0; edge < 2; edge++) {
-        const radius = edge ? 1.19 : 1.105;
-        const x = pose.x + Math.cos(angle) * radius;
-        const z = pose.z + Math.sin(angle) * radius;
-        ringPositions.setXYZ(i * 2 + edge, x, terrain.surface(x, z) + .052, z);
-      }
+    for (let i = 0; i < rim.count; i++) {
+      const x = pose.x + rim.getX(i) * radius * 1.65;
+      const z = pose.z + rim.getZ(i) * radius * 1.65;
+      ringPositions.setXYZ(i, x, terrain.surface(x, z) + .014, z);
     }
     ringPositions.needsUpdate = true;
   }
@@ -125,8 +134,7 @@ export function creatureLayer(scene, terrain) {
   function layout(now, selectedUid) {
     const t = interpolation ? Math.min(1, (now - receivedAt) / interpolation) : 1;
     const poses = new Map();
-    const [shell, chassis, wheel, eye, spike] = parts;
-    let spikes = 0;
+    const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose] = parts;
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index];
       const { agent, startX, startZ, startHeading } = entry;
@@ -135,32 +143,40 @@ export function creatureLayer(scene, terrain) {
       const heading = startHeading + closestDelta(startHeading, entry.heading, TURN) * t;
       const ground = terrain.surface(x, z);
       normal.set(
-        terrain.surface(x - .42, z) - terrain.surface(x + .42, z), .84,
-        terrain.surface(x, z - .42) - terrain.surface(x, z + .42),
+        terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
+        terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
       ).normalize();
       slope.setFromUnitVectors(UP, normal);
-      object.quaternion.setFromAxisAngle(UP, Math.PI / 2 - heading).premultiply(slope);
-      center.set(x, ground, z);
-      const lift = placeWheels(wheel, index);
-      center.y += lift;
-      place(shell, index, 0, .58, -.09, .53, .33, .71);
-      const intensity = agent.boost ? .35 : .15;
-      color.setRGB(...agent.color).multiplyScalar(.66).lerp(agent.herbivoreTendency >= .5 ? cool : warm, intensity);
+      rootRotation.setFromAxisAngle(UP, terrain.kind === "desktop" ? heading : -heading).premultiply(slope);
+      center.set(x, ground + radius * .93, z);
+      color.setRGB(...agent.color, THREE.SRGBColorSpace)
+        .lerp(agent.herbivoreTendency >= .5 ? cool : warm, .60);
+      placeWheels(wheel, joint, index);
+      place(shell, index, 0, 0, 0, 1.76, 2.35 / 2.6, 1.76, BODY_TURN);
       shell.mesh.setColorAt(index, color);
-      place(chassis, index, 0, .35, .08, .46, .19, .78);
-      place(eye, index * 2, -.19, .57, .59, .094, .094, .118);
-      place(eye, index * 2 + 1, .19, .57, .59, .094, .094, .118);
-      const length = Math.min(1, Math.max(0, agent.spikeLength)) * .75;
-      if (length > .1) place(spike, spikes++, 0, .385, .60 + length / 2, .09, .09, length);
-      poses.set(agent.uid, { x, y: center.y + .54, z, heading, agent });
+      place(stripe, index, 0, 0, 0, 1, 1, 1);
+      stripe.mesh.setColorAt(index, color.lerp(stripeLight, .64));
+      place(mouth, index, 0, 0, 0, 1, 1, 1);
+      place(nose, index, 1.15, .24, 0, .30, .30, .30);
+      const length = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
+      place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
+      for (const [sideIndex, side] of [-1, 1].entries()) {
+        place(ear, index * 2 + sideIndex, -.12, .58, side * .686, .35, .69, .27, EAR_TURN);
+      }
+      for (let socket = 0; socket < 4; socket++) {
+        const [forward, up] = socket < 2 ? [.95, .73] : [.55, .85];
+        const side = socket % 2 ? -.23 : .23;
+        place(eye, index * 4 + socket, forward, up, side, .18, .18, .18);
+        place(pupil, index * 4 + socket, forward + .041, up + .065, side, .08, .08, .08);
+      }
+      poses.set(agent.uid, { x, y: center.y, z, heading, agent });
     }
 
-    shell.mesh.count = chassis.mesh.count = entries.length;
-    wheel.mesh.count = entries.length * 4;
-    eye.mesh.count = entries.length * 2;
-    spike.mesh.count = spikes;
-    for (const { mesh } of parts) if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
-    if (shell.mesh.instanceColor) shell.mesh.instanceColor.needsUpdate = true;
+    for (const { mesh, copies, colored } of parts) {
+      mesh.count = entries.length * (copies ?? 1);
+      if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
+      if (colored && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
     lastPoses = poses;
     laidOut = true;
     markSelection(lastPoses.get(selectedUid));

@@ -1,0 +1,150 @@
+import * as THREE from "../assets/engine.mjs";
+import { fields } from "../assets/native-fields.mjs";
+
+export const WORLD_SCALE = 1 / 44;
+const asset = (file) => new URL("../assets/native/" + file, import.meta.url);
+
+async function meshBuffer(name) {
+  const response = await fetch(asset(name + ".bin.gz"));
+  if (!response.ok) throw new Error("Could not load the desktop " + name + " geometry.");
+  return response.blob();
+}
+
+async function unpack(blob) {
+  const buffer = await new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  const header = new DataView(buffer);
+  if (header.getUint32(0, false) !== 0x53424d31) throw new Error("Unrecognized desktop geometry.");
+  const meshes = [];
+  let offset = 4;
+  const attributes = [["color", 4], ["uv", 2], ["uv1", 2]];
+  while (offset < buffer.byteLength) {
+    const type = header.getUint32(offset, true);
+    const vertices = header.getUint32(offset + 4, true);
+    const indices = header.getUint32(offset + 8, true);
+    const flags = header.getUint32(offset + 12, true);
+    offset += 16;
+    const geometry = new THREE.BufferGeometry();
+    const attribute = (name, size) => {
+      const values = new Float32Array(buffer, offset, vertices * size);
+      offset += values.byteLength;
+      geometry.setAttribute(name, new THREE.BufferAttribute(values, size));
+    };
+    attribute("position", 3);
+    attribute("normal", 3);
+    attributes.forEach(([name, size], bit) => {
+      if (flags & (1 << bit)) attribute(name, size);
+    });
+    if (indices) {
+      const values = new Uint32Array(buffer, offset, indices);
+      offset += values.byteLength;
+      geometry.setIndex(new THREE.BufferAttribute(values, 1));
+    }
+    meshes.push({ type, geometry });
+  }
+  return meshes;
+}
+
+export async function loadDesktopScene() {
+  const loader = new THREE.TextureLoader();
+  const loadPhoto = async (name) => {
+    const photo = await loader.loadAsync(asset(name + ".png").href);
+    photo.colorSpace = THREE.SRGBColorSpace;
+    photo.wrapS = photo.wrapT = THREE.MirroredRepeatWrapping;
+    photo.anisotropy = 8;
+    return photo;
+  };
+  const [creatures, photos, maps] = await Promise.all([
+    meshBuffer("creatures").then(unpack),
+    Promise.all(["water", "grass", "rock"].map(loadPhoto)),
+    Promise.all(Object.entries(fields).map(async ([key, field]) => [
+      key, { ...field, blob: await meshBuffer(field.file) },
+    ])),
+  ]);
+  return { creatures, photos, fields: new Map(maps) };
+}
+
+function landMaterial(photos) {
+  const { texture, uv, vertexColor, vec3, dot, max, mix, sqrt, float } = THREE.TSL;
+  const weights = uv(1).clamp(0, 1);
+  const rock = max(float(0), float(1).sub(weights.x).sub(weights.y));
+  const total = max(float(.00001), weights.x.add(weights.y).add(rock));
+  const shares = vec3(weights.x, weights.y, rock).div(total);
+  const [water, grass, stone] = photos.map((photo) => texture(photo, uv()));
+  const luma = vec3(.2126, .7152, .0722);
+  // The desktop PBR shader blends three mirrored photo layers over the
+  // authoritative vertex tint. Recreate its surface inputs in the node API.
+  const waterDetail = vec3(dot(water.rgb, luma).sub(.19).mul(5).add(1).clamp(.7, 1.3));
+  const photo = waterDetail.mul(shares.x).add(grass.rgb.mul(shares.y)).add(stone.rgb.mul(shares.z));
+  const detail = mix(photo, sqrt(max(photo, vec3(0))), .6);
+  const tint = vertexColor().rgb;
+  const land = float(1).sub(shares.x);
+  const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17));
+  const material = new THREE.MeshStandardNodeMaterial({ roughness: .75, metalness: 0 });
+  material.colorNode = base.mul(shares.z.mul(1.2).add(1)).mul(detail);
+  material.roughnessNode = dot(shares, vec3(.62, .78, .64));
+  material.emissiveNode = base.mul(dot(shares, vec3(.19, .25, .19)))
+    .add(sqrt(max(base, vec3(0))).mul(vec3(.067, .050, .030)).mul(land));
+  return material;
+}
+
+export async function desktopTerrain(scene, visual, key, world) {
+  const field = visual.fields.get(key);
+  if (!field) return null;
+  const meshes = await unpack(field.blob);
+  const land = landMaterial(visual.photos);
+  const grass = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: .97 });
+  const water = new THREE.MeshPhysicalMaterial({
+    vertexColors: true, roughness: .46, transparent: true, depthWrite: false,
+  });
+  const materials = [land, land, grass, water];
+  const surfaces = [];
+  let mesh;
+  let waterMesh;
+  for (const { type, geometry } of meshes) {
+    if (!materials[type]) throw new Error("Unexpected desktop field layer.");
+    geometry.scale(WORLD_SCALE, WORLD_SCALE, WORLD_SCALE);
+    const layer = new THREE.Mesh(geometry, materials[type]);
+    layer.receiveShadow = true;
+    if (type < 2) surfaces.push(layer);
+    if (type === 0) mesh = layer;
+    if (type === 3) {
+      waterMesh = layer;
+      layer.renderOrder = 2;
+    }
+    scene.add(layer);
+  }
+  const { columns, rows } = field;
+  const points = mesh?.geometry.getAttribute("position");
+  if (!points || points.count !== (columns + 1) * (rows + 1)) throw new Error("Invalid desktop height grid.");
+  const sizeX = world.width * WORLD_SCALE;
+  const sizeZ = world.height * WORLD_SCALE;
+  const waterLevel = field.waterline * WORLD_SCALE;
+  const outerRay = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
+  const outer = surfaces[1];
+  function ground(x, z) {
+    if (outer && (Math.abs(x) > sizeX / 2 || Math.abs(z) > sizeZ / 2)) {
+      outerRay.ray.origin.set(x, 400, z);
+      const hit = outerRay.intersectObject(outer, false)[0];
+      if (hit) return hit.point.y;
+    }
+    const u = THREE.MathUtils.clamp((x / sizeX + .5) * columns, 0, columns);
+    const v = THREE.MathUtils.clamp((.5 - z / sizeZ) * rows, 0, rows);
+    const i = Math.min(columns - 1, Math.floor(u));
+    const j = Math.min(rows - 1, Math.floor(v));
+    const dx = u - i;
+    const dz = v - j;
+    const index = j * (columns + 1) + i;
+    const a = points.getY(index);
+    const b = points.getY(index + 1);
+    const c = points.getY(index + columns + 1);
+    const d = points.getY(index + columns + 2);
+    return dx + dz <= 1 ? a * (1 - dx - dz) + b * dx + c * dz
+      : d * (dx + dz - 1) + b * (1 - dz) + c * (1 - dx);
+  }
+  return {
+    kind: "desktop", mesh, waterMesh, occluders: surfaces, sizeX, sizeZ, ground, waterLevel,
+    grid: [columns, rows],
+    surface(x, z) { return Math.max(ground(x, z), waterLevel); },
+    point([x, y]) { return [x * WORLD_SCALE - sizeX / 2, sizeZ / 2 - y * WORLD_SCALE]; },
+  };
+}

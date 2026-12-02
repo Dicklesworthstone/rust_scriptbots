@@ -3,6 +3,7 @@ import { buildTerrain } from "./lib/terrain.mjs";
 import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
+import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scene");
@@ -22,6 +23,8 @@ const requests = new Map();
 
 let worker;
 let renderer;
+let visualAssets;
+let preparing = false;
 let terrain;
 let creatures;
 let cameraControls;
@@ -40,6 +43,7 @@ let compiling = false;
 let compileNeeded = false;
 let worldVisible = true;
 let censusAt = -Infinity;
+const populationPulse = [];
 let cssWidth = 0;
 let cssHeight = 0;
 let pixelRatio = 0;
@@ -83,10 +87,10 @@ function request(action, params, transfer = [], worldId = latest?.world.id) {
 }
 
 function configureScene() {
-  scene.background = new THREE.Color("#a9c4c5");
-  scene.fog = new THREE.FogExp2("#a9c4c5", .0038);
-  const sky = new THREE.HemisphereLight("#e5f0f3", "#8b8469", 1.34);
-  const sun = new THREE.DirectionalLight("#fff0cf", 2.42);
+  scene.background = new THREE.Color("#8ba3af");
+  scene.fog = new THREE.FogExp2("#8ba3af", .0048);
+  const sky = new THREE.HemisphereLight("#cce5f3", "#777c64", 1.32);
+  const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
   sun.position.set(-51, 76, 36);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1536, 1536);
@@ -105,7 +109,7 @@ function configureScene() {
 function resized() {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  if (!width || !height || !cameraControls) return;
+  if (!worldVisible || !width || !height || !cameraControls) return;
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
@@ -129,11 +133,19 @@ function reportChanges({ identity, snapshot, playback, world }) {
   byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
   run.textContent = playback.paused ? "Run" : "Pause";
   setStatus(playback.paused ? "Paused" : "Running locally", playback.paused ? "idle" : "live");
+  if (populationPulse.at(-1)?.tick !== identity.tick) {
+    populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
+    if (populationPulse.length > 32) populationPulse.shift();
+  }
 }
 
 function showCreature(agent) {
   specimen.hidden = !agent;
   byId("specimen-empty").hidden = Boolean(agent);
+  const follow = byId("follow");
+  follow.disabled = !agent;
+  follow.textContent = following ? "Follow: Selected" : "Follow: Off";
+  follow.setAttribute("aria-pressed", String(following));
   if (!agent) return;
   byId("creature-title").textContent = `Creature ${agent.uid}`;
   const diet = agent.herbivoreTendency;
@@ -143,8 +155,11 @@ function showCreature(agent) {
   byId("generation").textContent = agent.generation;
   byId("age").textContent = tickFormat.format(agent.age);
   byId("velocity").textContent = Math.hypot(...agent.velocity).toFixed(2);
-  byId("follow").textContent = following ? "Following" : "Follow creature";
-  byId("follow").setAttribute("aria-pressed", String(following));
+  byId("position").textContent = agent.position.map((coordinate) => tickFormat.format(Math.round(coordinate))).join(", ");
+  const mark = byId("map-marker");
+  mark.style.left = (100 * agent.position[0] / latest.snapshot.world.width) + "%";
+  mark.style.top = (100 * agent.position[1] / latest.snapshot.world.height) + "%";
+  mark.style.rotate = agent.heading + "rad";
 }
 
 function showDietMix(now) {
@@ -160,6 +175,16 @@ function showDietMix(now) {
     track.children[index].style.flexGrow = diets[index];
     byId(id).textContent = tickFormat.format(diets[index]);
   });
+  const pulse = byId("population-pulse");
+  const peak = Math.max(1, ...populationPulse.map(({ living }) => living));
+  while (pulse.children.length < populationPulse.length) pulse.append(document.createElement("span"));
+  while (pulse.children.length > populationPulse.length) pulse.lastChild.remove();
+  populationPulse.forEach(({ tick, living }, index) => {
+    const bar = pulse.children[index];
+    bar.style.height = Math.max(2, 100 * living / peak) + "%";
+    bar.title = "Tick " + tick + " · " + living + " living";
+  });
+  pulse.setAttribute("aria-label", "Living population over " + populationPulse.length + " recent samples. Peak " + peak);
   byId("follow-oldest").disabled = !ready || !agents.length;
 }
 
@@ -194,13 +219,14 @@ function stopFollowing() {
   }
 }
 
-function accept(frame, now) {
+async function accept(frame, now) {
   const sameWorld = latest?.world.id === frame.world.id;
   if (latest && !sameWorld) {
+    populationPulse.length = 0;
     select(null);
     censusAt = -Infinity;
   }
-  if (frame.terrain) mountWorld(frame);
+  if (frame.terrain) await mountWorld(frame);
   latest = frame;
   if (selection !== null) {
     const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
@@ -221,10 +247,12 @@ function applyCreatures(now, interpolate) {
 }
 
 async function animateScene(now = performance.now()) {
-  if (failed || compiling) return;
+  if (failed || compiling || preparing) return;
   try {
     if (pending) {
-      accept(pending, now);
+      preparing = true;
+      try { await accept(pending, now); }
+      finally { preparing = false; }
       pending = null;
       worker.postMessage({ type: "ack" });
     }
@@ -245,7 +273,7 @@ async function animateScene(now = performance.now()) {
     if (dirty && worldVisible) {
       dirty = false;
       const camera = cameraControls.camera;
-      scene.fog.density = camera.isOrthographicCamera ? .0012 : .0038;
+      scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
       renderer.render(scene, camera);
       submittedViewRevision = viewRevision;
     }
@@ -258,10 +286,11 @@ function disposeWorld(group) {
   const materials = new Set();
   const geometries = new Set();
   const textures = new Set();
+  const shared = new Set(visualAssets.creatures.map(({ geometry }) => geometry));
   group.traverse((object) => {
     if (!object.isMesh) return;
     if (object.isInstancedMesh) object.dispose();
-    geometries.add(object.geometry);
+    if (!shared.has(object.geometry)) geometries.add(object.geometry);
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
     for (const material of meshMaterials) {
       materials.add(material);
@@ -271,10 +300,38 @@ function disposeWorld(group) {
   for (const resource of [...geometries, ...materials, ...textures]) resource.dispose();
 }
 
-function mountWorld(frame) {
+function drawMinimap() {
+  const map = byId("minimap");
+  const context = map.getContext("2d");
+  const image = context.createImageData(map.width, map.height);
+  const vertexColors = terrain.mesh.geometry.getAttribute("color");
+  const [columns, rows] = terrain.grid ?? [];
+  const tint = new THREE.Color();
+  for (let y = 0; y < map.height; y++) {
+    for (let x = 0; x < map.width; x++) {
+      const u = x / (map.width - 1);
+      const v = y / (map.height - 1);
+      if (terrain.kind === "desktop") {
+        const i = Math.round(v * rows) * (columns + 1) + Math.round(u * columns);
+        tint.fromBufferAttribute(vertexColors, i);
+      } else {
+        const level = terrain.ground((u - .5) * terrain.sizeX, (v - .5) * terrain.sizeZ);
+        tint.set(level <= terrain.waterLevel ? "#416e80" : level > 5 ? "#728052" : "#526e3d");
+      }
+      tint.convertLinearToSRGB();
+      image.data.set([tint.r * 255, tint.g * 255, tint.b * 255, 255], (y * map.width + x) * 4);
+    }
+  }
+  context.putImageData(image, 0, 0);
+}
+
+async function mountWorld(frame) {
   const group = new THREE.Group();
-  terrain = buildTerrain(group, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(group, terrain);
+  terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
+    ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures);
+  field.dataset.terrainSource = terrain.kind ?? "live-grid";
+  drawMinimap();
   cameraControls?.dispose();
   if (worldGroup) {
     scene.remove(worldGroup);
@@ -304,7 +361,7 @@ function mountWorld(frame) {
 
 async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
-  accept(frame, performance.now());
+  await accept(frame, performance.now());
   creatures.layout(performance.now(), null);
   layout = false;
   compileNeeded = false;
@@ -324,6 +381,10 @@ async function start(frame) {
   worker.postMessage({ type: "speed", value: Number(speed.value) });
   await renderer.setAnimationLoop(animateScene);
 }
+
+new ResizeObserver(([size]) => {
+  field.style.setProperty("--dock-reserved", size.target.getBoundingClientRect().height + "px");
+}).observe(document.querySelector(".dock"));
 
 function bindControls() {
   run.addEventListener("click", () => {
@@ -369,7 +430,9 @@ async function boot() {
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
   configureScene();
-  const rendererReady = renderer.init();
+  const rendererReady = Promise.all([renderer.init(), loadDesktopScene()]).then(([, assets]) => {
+    visualAssets = assets;
+  });
   worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
   bindControls();
   worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
@@ -392,6 +455,8 @@ const desk = workbench({
   request,
   changeView(view) {
     worldVisible = view === "world";
+    field.dataset.panel = view;
+    canvas.tabIndex = worldVisible ? 0 : -1;
     if (worldVisible && ready && !failed) {
       resized();
       applyCreatures(performance.now(), false);
@@ -442,7 +507,8 @@ export function observeMeadow(probe) {
   return {
     route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, visible,
     projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
-    terrain: [terrain.sizeX, terrain.sizeZ], selection, following,
+    terrain: [terrain.sizeX, terrain.sizeZ], surface: terrain.kind ?? "live-grid", grid: terrain.grid,
+    waterLevel: terrain.waterLevel, selection, following,
     position: camera.position.toArray(), rotation: camera.quaternion.toArray(), focus: cameraControls.focus.toArray(),
     range: camera.position.distanceTo(cameraControls.focus),
     groundPoint: probe?.pointer && cameraControls.groundPoint(...probe.pointer)?.toArray(),

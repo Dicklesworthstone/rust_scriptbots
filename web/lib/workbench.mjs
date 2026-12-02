@@ -172,9 +172,12 @@ export function workbench({ request, changeView, follow, visit }) {
   function clearInspection() {
     inspected = null;
     delete byId("specimen-sample").dataset.tick;
-    byId("specimen-sample").textContent = "Reading…";
+    byId("specimen-sample").textContent = "Reading owner sample…";
     byId("brain-model").textContent = "";
-    for (const id of ["actuators", "sensors", "inherited-traits", "brain-activity"]) byId(id).replaceChildren();
+    for (const id of ["food-balance", "reproduction", "known-parents"]) byId(id).textContent = "—";
+    for (const id of ["actuators", "sensors", "inherited-traits", "brain-activity", "actions", "wheel-requests", "eye-grid"]) {
+      byId(id).replaceChildren();
+    }
   }
 
   function inspectionRequest(frame, uid) {
@@ -188,13 +191,43 @@ export function workbench({ request, changeView, follow, visit }) {
       return;
     }
     const sample = byId("specimen-sample");
-    sample.textContent = "Tick " + count.format(BigInt(detail.source.tick));
+    sample.textContent = "Owner sample · Tick " + count.format(BigInt(detail.source.tick));
     sample.dataset.tick = detail.source.tick;
     const model = byId("brain-model");
     model.textContent = detail.brain.startsWith("registry:") ? "Heritable controller" : detail.brain;
     model.title = detail.brain;
     signalRows(byId("actuators"), detail.outputs);
+    signalRows(byId("actions"), detail.outputs.filter(({ name }) => ["spike_target", "boost", "give_intent"].includes(name)));
+    signalRows(byId("wheel-requests"), detail.outputs.filter(({ name }) => name.startsWith("wheel_")));
+    byId("food-balance").textContent = number.format(detail.foodBalanceTotal);
+    byId("reproduction").textContent = number.format(detail.reproductionCounter);
+    byId("known-parents").textContent = detail.lineage.filter((id) => id !== null).length + "/2";
+    renderEyes(detail.sensors);
     if (details.open) showSensors();
+  }
+
+  function renderEyes(sensors) {
+    const values = new Map(sensors.map(({ name, value }) => [name, value]));
+    const grid = byId("eye-grid");
+    for (let index = 0; index < 4; index++) {
+      let eye = grid.children[index];
+      if (!eye) {
+        eye = document.createElement("div");
+        const label = document.createElement("span");
+        label.textContent = "E" + (index + 1);
+        const density = document.createElement("meter");
+        density.max = 1;
+        density.setAttribute("aria-label", "Eye " + (index + 1) + " density");
+        eye.append(label, document.createElement("i"), density);
+        grid.append(eye);
+      }
+      const prefix = "eye" + index + "_";
+      const rgb = ["red", "green", "blue"].map((color) =>
+        Math.round(Math.max(0, Math.min(1, values.get(prefix + color))) * 255));
+      eye.style.setProperty("--eye", "rgb(" + rgb.join(", ") + ")");
+      eye.lastChild.value = Math.min(1, Math.max(0, values.get(prefix + "density")));
+      eye.title = "Eye " + (index + 1) + " · Density " + number.format(values.get(prefix + "density")) + " · RGB " + rgb.join(" / ");
+    }
   }
 
   function showSensors() {
@@ -304,6 +337,7 @@ export function workbench({ request, changeView, follow, visit }) {
       show(tabs[next].dataset.view, true);
     });
   }
+  document.querySelector("[data-back-to-world]").addEventListener("click", () => show("world", true));
   byId("field").addEventListener("keydown", (event) => {
     if (!enabled || event.repeat || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey
       || event.target.closest("input, select, textarea, button, a, summary")) return;

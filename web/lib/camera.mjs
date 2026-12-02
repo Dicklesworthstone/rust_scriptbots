@@ -7,7 +7,7 @@ const MIN_TILT = 6 * Math.PI / 180;
 const MAX_TILT = 87 * Math.PI / 180;
 
 export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
-  const perspective = new THREE.PerspectiveCamera(43, 1, .12, 520);
+  const perspective = new THREE.PerspectiveCamera(43, 1, .08, 520);
   const orthographic = new THREE.OrthographicCamera(-1, 1, 1, -1, .12, 520);
   let camera = perspective;
   const tangent = Math.tan(perspective.fov * Math.PI / 360);
@@ -43,6 +43,14 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       camera.bottom = -half;
       camera.left = -half * perspective.aspect;
       camera.right = half * perspective.aspect;
+    } else {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (followPosition && perspective.aspect < .82 && width && height) {
+        perspective.setViewOffset(width, height, 0, Math.round(height * .17), width, height);
+      } else if (perspective.view?.enabled) {
+        perspective.clearViewOffset();
+      }
     }
     camera.updateProjectionMatrix();
   }
@@ -57,7 +65,11 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
 
   function hit(x, y) {
     const cursor = ray(x, y);
-    const ground = cursor.intersectObject(terrain.mesh, false)[0];
+    const ground = cursor.intersectObjects(terrain.occluders, false)[0];
+    if (terrain.waterMesh) {
+      const wet = cursor.intersectObject(terrain.waterMesh, false)[0];
+      return wet && (!ground || wet.distance < ground.distance) ? wet : ground;
+    }
     const water = cursor.ray.intersectPlane(waterPlane, new THREE.Vector3());
     if (water && terrain.ground(water.x, water.z) < terrain.waterLevel) {
       const distance = cursor.ray.origin.distanceTo(water);
@@ -71,7 +83,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function aboveGround(position) {
-    return position.y >= terrain.surface(position.x, position.z) + 1.15;
+    return position.y >= terrain.surface(position.x, position.z) + .62;
   }
 
   function orbit(dx, dy, pivot, scale = 1) {
@@ -107,7 +119,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     offset.z = THREE.MathUtils.clamp(focus.z + offset.z, -limitZ, limitZ) - focus.z;
     focus.add(offset);
     camera.position.add(offset);
-    camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + 1.15);
+    camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + .62);
     updateProjection();
     moved(true);
   }
@@ -158,9 +170,10 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     camera.up.copy(view === "overhead" ? DOWN : UP);
     framingDirection = null;
     if (view === "perspective") {
-      focus.set(-6, 1.7, -1.8);
-      const portrait = perspective.aspect < .9 ? .89 : 1;
-      camera.position.copy(focus).addScaledVector(offset.set(-33, 38, 49), portrait);
+      focus.set(-5, terrain.surface(-5, -2), -2);
+      const portrait = perspective.aspect < .9 ? .75 : 1;
+      camera.position.copy(focus).addScaledVector(offset.set(-34, 19, 49), portrait);
+      camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + .62);
       camera.lookAt(focus);
     } else {
       framingDirection = view === "overhead" ? UP : view === "iso"
@@ -168,8 +181,8 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
         : new THREE.Vector3(-.22, .67, .55).normalize();
       frameBounds(framingDirection);
     }
-    updateProjection();
     followPosition = null;
+    updateProjection();
   }
 
   function follow(x, y, z) {
@@ -177,8 +190,14 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       framingDirection = null;
       followPosition = new THREE.Vector3(x, y, z);
       focus.copy(followPosition);
-      offset.copy(DOWN).applyQuaternion(camera.quaternion).multiplyScalar(19);
-      camera.position.copy(focus).sub(offset);
+      offset.copy(DOWN).applyQuaternion(camera.quaternion);
+      // Following leaves the overview and puts the specimen against the field.
+      if (Math.abs(offset.y) > .91) offset.set(.48, -.36, -.8);
+      offset.y = THREE.MathUtils.clamp(offset.y, -.52, -.25);
+      camera = perspective;
+      camera.up.copy(UP);
+      camera.position.copy(focus).addScaledVector(offset.normalize(), -5.65);
+      camera.lookAt(focus);
     } else {
       offset.set(x, y, z).sub(followPosition);
       focus.add(offset);
@@ -186,13 +205,16 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       followPosition.set(x, y, z);
     }
     if (!aboveGround(camera.position)) {
-      camera.position.y = terrain.surface(camera.position.x, camera.position.z) + 1.15;
+      camera.position.y = terrain.surface(camera.position.x, camera.position.z) + .62;
       camera.lookAt(focus);
     }
     updateProjection();
   }
 
-  function stopFollowing() { followPosition = null; }
+  function stopFollowing() {
+    followPosition = null;
+    updateProjection();
+  }
 
   function fingers() {
     const [a, b] = touches.values();

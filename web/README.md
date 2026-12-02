@@ -1,6 +1,7 @@
 # ScriptBots on the web
 
-[Open ScriptBots](https://scriptbots.org/) in a WebGPU-capable browser.
+[Open the live world](https://scriptbots.org/play/) in a WebGPU-capable browser.
+The [field guide](https://scriptbots.org/) opens without downloading the simulation.
 Run, Pause, Step, speed and Reset are available in all three views.
 
 - **World.** Drag to orbit about the grabbed point, right-drag to pan, and
@@ -8,8 +9,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   the camera. On touch screens, drag, pan with two fingers, or pinch.
   Click a creature to follow it and read its vitals, nine outputs,
   25 inputs, inherited traits and available recorded brain activity.
-- **Observatory.** The browser uses the same Rust projection as the native
-  Observatory. Choose 120 or 480 completed ticks and pin a chart interval.
+- **Observatory.** The browser uses the native cohort and ecosystem reports.
+  Compare diet, generation, and age groups against the rest of the roster,
+  inspect a histogram bin and follow a living example. In History, choose
+  120 or 480 completed ticks and pin a chart interval.
   Visit an atlas region from the crowding, forage, stress or movement
   layer. Follow a living example from the condition map or lineage and
   anomaly reports.
@@ -26,10 +29,14 @@ open Observatory and Lab, and F toggles follow for a selected creature.
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
 `scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
 founders with the scenario's first seed. The worker has at most one unpublished
-frame packet awaiting the viewport's acknowledgement. The scene uses the
-owner's elevation field, and trees, shore beyond the simulation bounds and
-lighting are visual. The same triangular height surface grounds the creatures
-and their selection marker. FrankenThreeD presents the scene through WebGPU.
+frame packet awaiting the viewport's acknowledgement. For the two packaged
+scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
+landscape, grass, water, creature meshes and terrain photo layers. The
+browser selects a baked field only when its original scientific terrain
+matches the live owner's fingerprint. Other imported terrains use the
+live height grid. FrankenThreeD draws the meshes and composes the desktop
+photo layers with its own PBR material and lighting. Creatures and their
+selection marker sample the same triangles used for the field.
 
 Fetching the static files on first launch requires a connection. After Meadow
 opens, the loaded tab can simulate, analyze, stage actions, run comparisons,
@@ -54,10 +61,20 @@ revision for the Wasm build and the public site.
    ```
 4. Obtain [Three.js 0.186.0](https://registry.npmjs.org/three/-/three-0.186.0.tgz)
    as `/scratch/three.tgz`. The site builder verifies both archive digests.
-5. Assemble fresh output with
-   `bash web/build-site.sh /scratch/franken.tar /scratch/three.tgz /scratch/wasm /scratch/site`.
-   The published `build.json` records source revisions and runtime asset digests.
-6. Run `node web/test-live.mjs /scratch/site /scratch/local-proof` with
+5. Create an empty `/scratch/native` directory. Export the native scene
+   buffers with the locked desktop toolchain, then record the checkout's
+   exact revision in `/scratch/native/source-revision.txt`. The exporter
+   is CPU-only and does not start Bevy or open a GPU device.
+   ```sh
+   cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
+     /scratch/native 42,6000,3000,50 11,2000,1000,50
+   git rev-parse HEAD > /scratch/native/source-revision.txt
+   ```
+6. Assemble fresh output with
+   `bash web/build-site.sh /scratch/franken.tar /scratch/three.tgz /scratch/wasm /scratch/native /scratch/site`.
+   The published `build.json` identifies the native exporter revision and
+   hashes the compressed meshes, textures, and browser assets.
+7. Run `node web/test-live.mjs /scratch/site /scratch/local-proof` with
    Playwright available. Set `SCRIPTBOTS_PLAYWRIGHT` to an existing Playwright
    module path and `SCRIPTBOTS_CHROMIUM` to a Chromium executable if needed.
    The test drives the real canvas and lab, blocks network access, checks the
