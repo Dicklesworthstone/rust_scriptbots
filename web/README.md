@@ -39,7 +39,8 @@ Run, Pause, Step, speed and Reset are available in all three views.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose
-  120 or 480 completed ticks and pin a chart interval.
+  120 or 256 completed ticks (all the history the world keeps) and pin a
+  chart interval.
   Visit an atlas region from the crowding, forage, stress or movement
   layer. Follow a living example from the condition map or lineage and
   anomaly reports.
