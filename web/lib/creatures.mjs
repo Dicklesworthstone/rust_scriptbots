@@ -50,11 +50,13 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     { meshType: 3, material: material("#182334", .81, true), copies: 2 },
     { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
     { meshType: 5, material: new THREE.MeshBasicMaterial({ vertexColors: true }) },
-    { meshType: 6, material: material("#d8edf5", .35), copies: 4 },
-    { meshType: 6, material: material("#18202a", .47), copies: 4 },
-    { meshType: 6, material: material("#3e7485", .46), copies: 2 },
-    { meshType: 6, material: material("#60b5a4", .53) },
+    { meshType: 6, material: material("#d8edf5", .35), copies: 4, detailDiameter: .18 },
+    { meshType: 6, material: material("#18202a", .47), copies: 4, detailDiameter: .08 },
+    { meshType: 6, material: material("#3e7485", .46), copies: 2, detailDiameter: .69 },
+    { meshType: 6, material: material("#60b5a4", .53), detailDiameter: .30 },
   ];
+  const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose] = parts;
+  const details = [eye, pupil, ear, nose];
   const ringTemplate = meshes.get(7);
   const rim = ringTemplate.getAttribute("position");
   const ringGeometry = ringTemplate.clone();
@@ -80,7 +82,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const stripeLight = new THREE.Color("#dfedee");
   const tirePoints = [-1, 1].flatMap((side) => [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
     new THREE.Vector3(.45 * Math.sin(angle), -.45 * Math.cos(angle), side * .084).multiplyScalar(radius)));
-  let capacity = 0;
   let entries = [];
   let receivedAt = 0;
   let interpolation = 0;
@@ -88,22 +89,31 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const drawn = [];
   let laidOut = false;
 
-  function reserve(count) {
-    if (capacity >= count) return false;
-    capacity = 2 ** Math.ceil(Math.log2(Math.max(128, count)));
-    for (const part of parts) {
+  function preparePart(part, count) {
+    const copies = part.copies ?? 1;
+    const detail = part.detailDiameter !== undefined;
+    const capacity = part.mesh ? part.mesh.instanceMatrix.count / copies : 0;
+    const next = 2 ** Math.ceil(Math.log2(Math.max(detail ? 1 : 128, count)));
+    // Reclaim large detail buffers when zooming out. Keep small buffers and
+    // leave a capacity tier of slack when sizes fluctuate near a threshold.
+    let resized = next > capacity || (detail && capacity > Math.max(8, next * 2));
+    if (resized) {
       if (part.mesh) {
         scene.remove(part.mesh);
         part.mesh.dispose();
       }
-      part.mesh = new THREE.InstancedMesh(meshes.get(part.meshType), part.material, capacity * (part.copies ?? 1));
+      part.mesh = new THREE.InstancedMesh(meshes.get(part.meshType), part.material, next * copies);
       part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
-      part.mesh.count = 0;
       part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
       scene.add(part.mesh);
     }
-    return true;
+    part.mesh.count = detail ? 0 : count * copies;
+    if (detail) {
+      resized ||= count > 0 && !part.mesh.visible;
+      part.mesh.visible = count > 0;
+    }
+    return resized;
   }
 
   function setAgents(agents, now, animate) {
@@ -184,7 +194,24 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     return frustum.intersectsBox(viewBounds);
   }
 
-  function layout(now, selectedUid, camera, follow) {
+  function perspectiveRadius({ x, y, z }, camera, focalRadius) {
+    const matrix = camera.matrixWorldInverse.elements;
+    // All four types of detail spheres fit within 1.5 radii of the pose.
+    // Use their nearest possible depth and include off-axis magnification.
+    const reach = 1.5 * radius;
+    const depth = -(matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) - reach;
+    if (depth <= camera.near) return Infinity;
+    const viewX = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+    const viewY = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+    const offset = (Math.hypot(viewX, viewY) + reach) / depth;
+    return focalRadius * Math.hypot(1, offset) / depth;
+  }
+
+  // The source spheres have unit diameter. Keep any part whose largest axis
+  // could cover a pixel in the drawing buffer, and keep every selected part.
+  const showDetail = (part, pose) => pose.detailPixels * part.detailDiameter >= 1;
+
+  function layout(now, selectedUid, camera, follow, width, height) {
     const t = interpolation ? Math.min(1, (now - receivedAt) / interpolation) : 1;
     const poses = new Map();
     for (const entry of entries) {
@@ -203,14 +230,29 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     }
     if (sun?.castShadow) shadowDirection.subVectors(sun.target.position, sun.position);
     else shadowDirection.set(0, 0, 0);
+    const projection = camera?.projectionMatrix.elements;
+    const focalRadius = projection && width > 0 && height > 0
+      ? radius / 2 * Math.max(width * Math.abs(projection[0]), height * Math.abs(projection[5]))
+      : Infinity;
+    const perspective = camera?.isPerspectiveCamera && Number.isFinite(focalRadius);
     drawn.length = 0;
+    for (const part of details) part.visibleCount = 0;
     for (const pose of poses.values()) {
-      if (!camera || inView(pose)) drawn.push(pose);
+      if (camera && !inView(pose)) continue;
+      drawn.push(pose);
+      pose.detailPixels = pose === selected ? Infinity
+        : perspective ? perspectiveRadius(pose, camera, focalRadius) : focalRadius;
+      for (const part of details) {
+        if (showDetail(part, pose)) part.visibleCount++;
+      }
     }
-    const resized = reserve(Math.max(1, drawn.length));
-    const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose] = parts;
+    let resized = false;
+    for (const part of parts) {
+      resized = preparePart(part, part.visibleCount ?? drawn.length) || resized;
+    }
     for (let index = 0; index < drawn.length; index++) {
-      const { x, y, z, heading, agent } = drawn[index];
+      const pose = drawn[index];
+      const { x, y, z, heading, agent } = pose;
       normal.set(
         terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
         terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
@@ -226,22 +268,33 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       place(stripe, index, 0, 0, 0, 1, 1, 1);
       stripe.mesh.setColorAt(index, color.lerp(stripeLight, .64));
       place(mouth, index, 0, 0, 0, 1, 1, 1);
-      place(nose, index, 1.15, .24, 0, .30, .30, .30);
+      if (showDetail(nose, pose)) {
+        const size = nose.detailDiameter;
+        place(nose, nose.mesh.count++, 1.15, .24, 0, size, size, size);
+      }
       const length = 1.165 + Math.max(0, agent.spikeLength) * WORLD_SCALE / radius;
       place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
-      for (const [sideIndex, side] of [-1, 1].entries()) {
-        place(ear, index * 2 + sideIndex, -.12, .58, side * .686, .35, .69, .27, EAR_TURN);
+      if (showDetail(ear, pose)) {
+        for (const side of [-1, 1]) {
+          place(ear, ear.mesh.count++, -.12, .58, side * .686, .35, ear.detailDiameter, .27, EAR_TURN);
+        }
       }
-      for (let socket = 0; socket < 4; socket++) {
-        const [forward, up] = socket < 2 ? [.95, .73] : [.55, .85];
-        const side = socket % 2 ? -.23 : .23;
-        place(eye, index * 4 + socket, forward, up, side, .18, .18, .18);
-        place(pupil, index * 4 + socket, forward + .041, up + .065, side, .08, .08, .08);
+      if (showDetail(eye, pose)) {
+        const showPupils = showDetail(pupil, pose);
+        for (let socket = 0; socket < 4; socket++) {
+          const [forward, up] = socket < 2 ? [.95, .73] : [.55, .85];
+          const side = socket % 2 ? -.23 : .23;
+          const size = eye.detailDiameter;
+          place(eye, eye.mesh.count++, forward, up, side, size, size, size);
+          if (showPupils) {
+            const size = pupil.detailDiameter;
+            place(pupil, pupil.mesh.count++, forward + .041, up + .065, side, size, size, size);
+          }
+        }
       }
     }
 
-    for (const { mesh, copies, colored } of parts) {
-      mesh.count = drawn.length * (copies ?? 1);
+    for (const { mesh, colored } of parts) {
       if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
       if (colored && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     }
@@ -254,10 +307,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   function pick(ray, ndc, width, height, camera) {
     if (!lastPoses.size) return null;
     const nearestSurface = ray.intersectObjects(terrain.occluders, false)[0]?.distance ?? Infinity;
-    const shell = parts[0].mesh;
-    if (shell?.count) {
-      shell.computeBoundingSphere();
-      const body = ray.intersectObject(shell, false)[0];
+    const bodyMesh = shell.mesh;
+    if (bodyMesh?.count) {
+      bodyMesh.computeBoundingSphere();
+      const body = ray.intersectObject(bodyMesh, false)[0];
       if (body && body.distance < nearestSurface) return drawn[body.instanceId].agent.uid;
     }
     // A small screen-space target makes distant creatures selectable. Reject

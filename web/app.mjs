@@ -265,7 +265,8 @@ function followCreature(pose) {
 }
 
 function layoutCreatures(now) {
-  const result = creatures.layout(now, selection, cameraControls.camera, following ? followCreature : undefined);
+  const result = creatures.layout(now, selection, cameraControls.camera,
+    following ? followCreature : undefined, canvas.width, canvas.height);
   animate = result.animating;
   compileNeeded ||= result.resized;
   layout = false;
