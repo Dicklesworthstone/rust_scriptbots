@@ -7040,19 +7040,21 @@ impl HostCore {
         completion
     }
 
-    fn automatic_budget(&mut self, elapsed_nanos: u64, speed_multiplier: f32) -> AutomaticBudget {
+    fn automatic_budget(
+        &mut self,
+        elapsed_nanos: u64,
+        speed_multiplier: f32,
+        step_limit: usize,
+    ) -> AutomaticBudget {
         let speed_units = speed_units(speed_multiplier);
         let threshold = u128::from(self.options.tick_period_nanos) * SPEED_SCALE;
-        let maximum_steps =
-            u128::try_from(self.options.max_automatic_steps_per_drive).unwrap_or(u128::MAX);
+        let step_limit = step_limit.min(self.options.max_automatic_steps_per_drive);
         let total_credit = self
             .cadence_credit
             .saturating_add(u128::from(elapsed_nanos).saturating_mul(u128::from(speed_units)));
         let due = total_credit / threshold;
-        let admitted = due.min(maximum_steps);
-        let steps = usize::try_from(admitted)
-            .unwrap_or(self.options.max_automatic_steps_per_drive)
-            .min(self.options.max_automatic_steps_per_drive);
+        let admitted = due.min(u128::try_from(step_limit).unwrap_or(u128::MAX));
+        let steps = usize::try_from(admitted).unwrap_or(step_limit);
         let skipped = due.saturating_sub(admitted);
         self.cadence_credit =
             (total_credit % threshold).saturating_add(admitted.saturating_mul(threshold));
@@ -7067,18 +7069,26 @@ impl HostCore {
         let threshold = u128::from(self.options.tick_period_nanos) * SPEED_SCALE;
         self.cadence_credit = self.cadence_credit.saturating_sub(threshold);
     }
-}
 
-impl ManualHostDriver for HostCore {
-    fn session_id(&self) -> HostSessionId {
-        self.session_id
-    }
-
+    /// Drive one monotonic boundary with a per-call limit on automatic science.
+    ///
+    /// The configured catch-up bound still applies. Whole opportunities beyond
+    /// the effective limit are reported as skipped, and fractional credit follows
+    /// the ordinary playback rules. A zero limit services commands and journal
+    /// receipts while suppressing automatic science.
+    ///
+    /// # Errors
+    /// Returns a host access error if time moves backwards or the owner cannot
+    /// process the boundary.
     #[allow(
         clippy::too_many_lines,
         reason = "the sole-owner boundary keeps its ordered command, science, health, and publication phases visible together"
     )]
-    fn drive(&mut self, now: ManualInstant) -> Result<DriveReceipt, HostAccessError> {
+    pub fn drive_with_automatic_step_limit(
+        &mut self,
+        now: ManualInstant,
+        step_limit: usize,
+    ) -> Result<DriveReceipt, HostAccessError> {
         if self.last_now.is_some_and(|last| now < last) {
             return Err(protocol_violation("manual time moved backwards"));
         }
@@ -7178,7 +7188,7 @@ impl ManualHostDriver for HostCore {
             && !event_was_pressured
             && !authority_blocked
         {
-            let budget = self.automatic_budget(elapsed_nanos, prior_speed);
+            let budget = self.automatic_budget(elapsed_nanos, prior_speed, step_limit);
             automatic_steps_due = budget.due;
             automatic_steps_skipped = budget.skipped;
             for _ in 0..budget.steps {
@@ -7254,6 +7264,16 @@ impl ManualHostDriver for HostCore {
             events_published,
             blocker: self.current_blocker(),
         })
+    }
+}
+
+impl ManualHostDriver for HostCore {
+    fn session_id(&self) -> HostSessionId {
+        self.session_id
+    }
+
+    fn drive(&mut self, now: ManualInstant) -> Result<DriveReceipt, HostAccessError> {
+        self.drive_with_automatic_step_limit(now, self.options.max_automatic_steps_per_drive)
     }
 }
 
@@ -17695,6 +17715,55 @@ mod tests {
         assert_eq!(fractional.automatic_steps_skipped, 0);
         assert_eq!(fractional.scientific_steps, 1);
         assert_eq!(core.world_tick(), Tick(5));
+    }
+
+    #[test]
+    fn interactive_drive_limits_only_automatic_steps_and_keeps_fractional_credit() {
+        let (mut core, mut port) = host(false);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+
+        let late = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(105), 1)
+            .unwrap();
+        assert_eq!(late.automatic_steps_due, 10);
+        assert_eq!(late.automatic_steps_skipped, 9);
+        assert_eq!(late.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(1));
+
+        let zero = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(112), 0)
+            .unwrap();
+        assert_eq!(zero.automatic_steps_due, 1);
+        assert_eq!(zero.automatic_steps_skipped, 1);
+        assert_eq!(zero.scientific_steps, 0);
+        assert_eq!(core.world_tick(), Tick(1));
+
+        let fractional = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(120), 1)
+            .unwrap();
+        assert_eq!(fractional.automatic_steps_due, 1);
+        assert_eq!(fractional.automatic_steps_skipped, 0);
+        assert_eq!(fractional.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(2));
+
+        let maximum = core.max_automatic_steps_per_drive();
+        let clamped = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(195), usize::MAX)
+            .unwrap();
+        assert_eq!(clamped.scientific_steps, maximum);
+        let generic = core.drive(ManualInstant::from_nanos(250)).unwrap();
+        assert_eq!(generic.scientific_steps, maximum);
+        let before_step = core.world_tick();
+
+        submit(&mut port, 1, HostCommand::Step);
+        let explicit = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(320), 0)
+            .unwrap();
+        assert_eq!(explicit.commands_completed, 1);
+        assert_eq!(explicit.automatic_steps_due, 0);
+        assert_eq!(explicit.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(before_step.0 + 1));
+        assert_eq!(applied(&status(&mut port, 1)).tick, core.world_tick());
     }
 
     #[test]

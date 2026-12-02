@@ -21,6 +21,7 @@ const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
+const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
 
 let worker;
 let renderer;
@@ -32,18 +33,22 @@ let creatures;
 let cameraControls;
 let worldGroup;
 let desktopKey;
+let creatureRadius;
 let latest;
 let pending;
 let nextRequest = 0;
 let selection = null;
 let following = false;
+let compactSpecimen = false;
 let ready = false;
 let failed = false;
 let dirty = true;
 let animate = false;
 let layout = false;
-let compileNeeded = false;
 let worldVisible = true;
+let viewportVisible = true;
+let fastPresentation = false;
+let creaturesNeedRefresh = false;
 let censusAt = -Infinity;
 const populationPulse = [];
 let cssWidth = 0;
@@ -51,6 +56,19 @@ let cssHeight = 0;
 let pixelRatio = 0;
 let viewRevision = 0;
 let submittedViewRevision = 0;
+
+function wantsFastPresentation() {
+  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches
+    && worldVisible && viewportVisible && !document.hidden;
+}
+
+function syncPresentation() {
+  if (!ready || failed) return;
+  const fast = wantsFastPresentation();
+  if (fast === fastPresentation) return;
+  fastPresentation = fast;
+  worker.postMessage({ type: "presentation", fast });
+}
 
 function setStatus(text, tone) {
   const label = status.lastChild;
@@ -196,22 +214,31 @@ function fillMeter(id, value) {
   byId(`${id}-value`).textContent = value.toFixed(2);
 }
 
+function syncSpecimen() {
+  desk.setSpecimen(selection, !compactSpecimen || specimen.dataset.expanded === "true");
+}
+
 function expandSpecimen(expanded) {
   specimen.dataset.expanded = String(expanded);
   const button = byId("specimen-expand");
   button.setAttribute("aria-expanded", String(expanded));
   button.textContent = expanded ? "Less" : "Details";
+  syncSpecimen();
+}
+
+function findAgent(uid) {
+  return latest.snapshot.agents.find((agent) => agent.uid === uid);
 }
 
 function select(uid) {
   cameraControls.stopFollowing();
-  const agent = uid == null ? undefined : latest.snapshot.agents.find((agent) => agent.uid === uid);
+  const agent = uid == null ? undefined : findAgent(uid);
   const nextSelection = agent?.uid ?? null;
-  if (nextSelection !== selection) expandSpecimen(false);
+  const changed = nextSelection !== selection;
   selection = nextSelection;
   following = Boolean(agent);
   showCreature(agent);
-  desk.select(selection);
+  if (changed) expandSpecimen(false);
   if (!agent && latest) {
     censusAt = -Infinity;
     showDietMix(performance.now());
@@ -227,27 +254,37 @@ function stopFollowing() {
   if (following) {
     following = false;
     cameraControls.stopFollowing();
-    showCreature(creatures.pose(selection)?.agent);
+    showCreature(findAgent(selection));
     layout = dirty = true;
   }
 }
 
 async function accept(frame, now) {
-  const sameWorld = latest?.world.id === frame.world.id;
-  if (latest && !sameWorld) {
+  const previous = latest;
+  const sameWorld = previous?.world.id === frame.world.id;
+  if (previous && !sameWorld) {
     populationPulse.length = 0;
     select(null);
     censusAt = -Infinity;
   }
   if (frame.terrain) await mountWorld(frame);
   latest = frame;
+  const solidBodies = String(Array.isArray(frame.spikeTipLimits));
+  if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
   if (selection !== null) {
-    const selected = frame.snapshot.agents.find((agent) => agent.uid === selection);
+    const selected = findAgent(selection);
     if (selected) showCreature(selected);
     else select(null);
   }
   if (worldVisible) {
-    applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    // Control-only publications leave a settled scene intact. An in-flight
+    // interpolation still takes the usual path so pausing settles it immediately.
+    if (viewportVisible && !creaturesNeedRefresh
+        && (!sameWorld || frame.terrain || animate
+          || previous.identity.scientificRevision !== frame.identity.scientificRevision
+          || previous.identity.configRevision !== frame.identity.configRevision)) {
+      applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    }
     showDietMix(now);
   }
   reportChanges(frame);
@@ -255,7 +292,11 @@ async function accept(frame, now) {
 }
 
 function applyCreatures(now, interpolate) {
-  creatures.setAgents(latest.snapshot.agents, now, interpolate);
+  const tipLimits = latest.spikeTipLimits;
+  // Solid ticks can include a bounce. The straight chord between two safe
+  // endpoints may go through another body.
+  creatures.setAgents(latest.snapshot.agents, now, interpolate && !tipLimits, tipLimits);
+  creaturesNeedRefresh = false;
   layout = dirty = true;
 }
 
@@ -268,14 +309,14 @@ function layoutCreatures(now) {
   const result = creatures.layout(now, selection, cameraControls.camera,
     following ? followCreature : undefined, canvas.width, canvas.height);
   animate = result.animating;
-  compileNeeded ||= result.resized;
   layout = false;
   dirty = true;
 }
 
 function animateScene(now) {
   if (failed || frameWork || paintChecks) return;
-  if (!pending && (!worldVisible || !(dirty || layout || animate || compileNeeded))) return;
+  const shouldDraw = worldVisible && viewportVisible && (dirty || layout || animate || creaturesNeedRefresh);
+  if (!pending && !shouldDraw) return;
   frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
 }
 
@@ -286,13 +327,10 @@ async function updateScene(now) {
     await accept(frame, now);
     worker.postMessage({ type: "ack" });
   }
-  if (!worldVisible) return;
+  if (!worldVisible || !viewportVisible) return;
+  if (creaturesNeedRefresh) applyCreatures(now, false);
   if (layout || animate) layoutCreatures(now);
-  if (compileNeeded) {
-    compileNeeded = false;
-    await renderer.compileAsync(scene, cameraControls.camera);
-  }
-  if (dirty && worldVisible) {
+  if (dirty) {
     dirty = false;
     const camera = cameraControls.camera;
     const revision = viewRevision;
@@ -346,7 +384,8 @@ function drawMinimap() {
 }
 
 async function mountWorld(frame) {
-  if (desktopKey && desktopKey === frame.terrain.desktopKey) {
+  const bodyRadius = frame.bodyRadius ?? 10;
+  if (desktopKey && desktopKey === frame.terrain.desktopKey && creatureRadius === bodyRadius) {
     creatures.reset();
     cameraControls.preset("perspective");
     clearPreset();
@@ -356,7 +395,8 @@ async function mountWorld(frame) {
   const group = new THREE.Group();
   terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
     ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(group, terrain, visualAssets.creatures, undefined, sun);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures, bodyRadius, sun);
+  creatureRadius = bodyRadius;
   desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
   field.dataset.terrainSource = terrain.kind ?? "live-grid";
   drawMinimap();
@@ -385,23 +425,31 @@ async function mountWorld(frame) {
   cameraControls.preset("perspective");
   clearPreset();
   byId("perspective").setAttribute("aria-pressed", "true");
-  compileNeeded = true;
 }
 
 async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   await accept(frame, performance.now());
   layoutCreatures(performance.now());
-  compileNeeded = false;
-  await renderer.compileAsync(scene, cameraControls.camera);
-  renderer.render(scene, cameraControls.camera);
+  // Consume the first draw's invalidation before any newer one can arrive.
+  dirty = false;
+  await renderer.renderAsync(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   new ResizeObserver(resized).observe(viewport);
+  // Edge contact alone exposes no canvas pixels. Resume from the current
+  // snapshot when the viewport next has visible area.
+  new IntersectionObserver((entries) => {
+    viewportVisible = entries.at(-1).intersectionRatio > 0;
+    if (!viewportVisible) creaturesNeedRefresh = true;
+    syncPresentation();
+  }, { threshold: Number.EPSILON }).observe(viewport);
   ready = true;
+  syncPresentation();
   censusAt = -Infinity;
   showDietMix(performance.now());
   field.dataset.renderer = renderer.info.f3d.route;
+  void visualAssets.prewarm();
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
@@ -425,6 +473,14 @@ function bindControls() {
   byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
+  new ResizeObserver(([entry]) => {
+    // The inspector's CSS container query uses the field, including in the hero frame.
+    const compact = entry.contentRect.width <= 620;
+    if (compact !== compactSpecimen) {
+      compactSpecimen = compact;
+      syncSpecimen();
+    }
+  }).observe(field);
   const cameraMenu = byId("camera-menu");
   function setCameraMenu(open) {
     field.dataset.cameraOpen = String(open);
@@ -443,7 +499,7 @@ function bindControls() {
     else {
       following = true;
       clearPreset();
-      showCreature(creatures.pose(selection)?.agent);
+      showCreature(findAgent(selection));
       layout = dirty = true;
     }
   });
@@ -468,11 +524,10 @@ function bindControls() {
 function bindFullWindow() {
   const button = byId("expand");
   const label = byId("expand-label");
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  if (!button || !label) return;
   let expanded = false;
   let hiddenSiblings = [];
   let returnFocus = null;
-  let transition = null;
 
   function apply(value) {
     field.dataset.expanded = String(value);
@@ -493,31 +548,14 @@ function bindFullWindow() {
       hiddenSiblings = [];
     }
   }
-  // The root carries the direction while the transition runs, so CSS shows one snapshot at a time: the two
-  // HUD layouts never cross-fade into a double image.
-  function render(value, after) {
-    const update = () => {
-      apply(value);
-      after?.();
-    };
-    if (!document.startViewTransition || reducedMotion.matches || document.hidden) return update();
-    const root = document.documentElement;
-    root.dataset.fieldTransition = value ? "open" : "close";
-    const current = transition = document.startViewTransition(update);
-    const done = () => {
-      if (transition !== current) return;
-      transition = null;
-      delete root.dataset.fieldTransition;
-    };
-    current.finished.then(done, done);
-  }
   function open(trigger) {
     if (expanded) return;
     expanded = true;
     returnFocus = trigger;
-    render(true, () => {
-      if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
-    });
+    // A snapshot transition composites old and new copies of the live
+    // canvas. Resize the existing canvas directly while its owner keeps running.
+    apply(true);
+    if (!field.contains(document.activeElement)) button.focus({ preventScroll: true });
     history.pushState({ ...history.state, scriptbotsFullWindow: true }, "");
   }
   function settle() {
@@ -525,7 +563,8 @@ function bindFullWindow() {
     expanded = false;
     const focus = returnFocus?.isConnected ? returnFocus : button;
     returnFocus = null;
-    render(false, () => focus.focus({ preventScroll: true }));
+    apply(false);
+    focus.focus({ preventScroll: true });
   }
   function close() {
     if (!expanded) return;
@@ -539,7 +578,7 @@ function bindFullWindow() {
     else if (!expanded && history.state?.scriptbotsFullWindow && getComputedStyle(button).display !== "none") {
       expanded = true;
       returnFocus = button;
-      render(true);
+      apply(true);
     }
   });
   button.addEventListener("click", () => expanded ? close() : open(button));
@@ -563,42 +602,131 @@ function bindFullWindow() {
   }, true);
 }
 
-async function boot() {
-  if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
-  const Renderer = THREE.createWebGPURendererClass(THREE);
-  renderer = new Renderer({ canvas, antialias: true, alpha: false });
-  renderer.shadowMap.enabled = true;
-  configureScene();
-  const rendererReady = Promise.all([renderer.init(), loadDesktopScene()]).then(([, assets]) => {
-    visualAssets = assets;
+async function compileSharedWasm() {
+  if (typeof globalThis.WebAssembly?.compileStreaming !== "function") return;
+  try {
+    const url = new URL("./assets/wasm/scriptbots_web_bg.wasm", import.meta.url);
+    return await WebAssembly.compileStreaming(fetch(url));
+  } catch {
+    // The workers' wasm-bindgen loader can fall back on a non-Wasm MIME type.
+  }
+}
+
+function initializeWorker(target, { module, ...options }) {
+  try {
+    target.postMessage({ type: "init", module, ...options });
+  } catch (error) {
+    if (!module) throw error;
+    // A browser that cannot clone a module can load its default URL.
+    target.postMessage({ type: "init", ...options });
+  }
+}
+
+function launchSimulation(rendererReady, module, threads = 0, fallback) {
+  const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
+  worker = target;
+  fastPresentation = wantsFastPresentation();
+  let published = false;
+  let stopped = false;
+  let deadline;
+  function onFailure(error) {
+    if (stopped || failed) return;
+    stopped = true;
+    clearTimeout(deadline);
+    if (!published && fallback) {
+      target.terminate();
+      fallback().catch(fail);
+    } else {
+      fail(error);
+    }
+  }
+  target.addEventListener("error", (event) => {
+    event.preventDefault();
+    onFailure(new Error(event.message || "The simulation worker could not load."));
   });
-  worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
-  bindControls();
-  worker.addEventListener("error", (event) => fail(new Error(event.message || "The simulation worker could not load.")));
-  worker.addEventListener("message", ({ data }) => {
-    if (data.type === "error") fail(new Error(data.message));
+  target.addEventListener("message", ({ data }) => {
+    if (stopped || failed) return;
+    if (data.type === "error") onFailure(new Error(data.message));
     if (data.type === "reply") {
       const entry = requests.get(data.id);
       requests.delete(data.id);
       if (data.error) entry?.reject(new Error(data.error));
       else entry?.resolve(data);
     }
-    if (data.type !== "frame" || failed) return;
-    if (!latest) rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
-    else pending = data;
+    if (data.type !== "frame") return;
+    if (!published) {
+      published = true;
+      clearTimeout(deadline);
+      field.dataset.simulationThreads = String(data.threads ?? 1);
+      rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
+    } else {
+      pending = data;
+    }
   });
-  await rendererReady;
+  if (threads) {
+    deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
+  }
+  try {
+    initializeWorker(target, { module, fast: fastPresentation, threads });
+  } catch (error) {
+    onFailure(error);
+  }
 }
 
+async function boot() {
+  if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
+  const wasmModule = compileSharedWasm();
+  const Renderer = THREE.createWebGPURendererClass(THREE);
+  renderer = new Renderer({ canvas, antialias: true, alpha: false });
+  renderer.shadowMap.enabled = true;
+  configureScene();
+  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; });
+  const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
+    visualAssets = assets;
+  });
+  const studyReady = wasmModule.then((module) => initializeWorker(studyWorker, { module }));
+  const fieldReady = Promise.all([rendererReady, studyReady]);
+  desktopDisplay.addEventListener("change", syncPresentation);
+  document.addEventListener("visibilitychange", syncPresentation);
+  bindControls();
+  const launchSerial = () => wasmModule.then((module) => {
+    if (!failed) launchSimulation(fieldReady, module);
+  });
+  // Keep the larger shared heap on desktops with explicit memory headroom.
+  const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
+    && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
+  let ownerStart;
+  if (parallel) {
+    try {
+      launchSimulation(fieldReady, undefined, 4, launchSerial);
+    } catch {
+      ownerStart = launchSerial();
+    }
+  } else {
+    ownerStart = launchSerial();
+  }
+  await Promise.all([fieldReady, ownerStart]);
+}
+
+// Start loading the study worker now so comparisons can run offline later.
+const studyWorker = new Worker(new URL("./study.worker.mjs", import.meta.url), { type: "module" });
 const desk = workbench({
-  request,
+  request(action, params, transfer, worldId = latest?.world.id) {
+    if (action !== "scenario" || !ready || failed) return request(action, params, transfer, worldId);
+    return visualAssets.loadScenario(params.scenario).then(
+      () => request(action, params, transfer, worldId),
+      (cause) => { throw new Error("The scenario’s 3D field could not load. Check your connection and try again.", { cause }); },
+    );
+  },
+  studyWorker,
   changeView(view) {
     worldVisible = view === "world";
+    syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
     if (worldVisible && ready && !failed) {
       resized();
-      applyCreatures(performance.now(), false);
+      if (viewportVisible) applyCreatures(performance.now(), false);
       showDietMix(performance.now());
     }
   },

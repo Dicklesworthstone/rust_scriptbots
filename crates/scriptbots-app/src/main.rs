@@ -3252,7 +3252,27 @@ fn compose_config_with_scenario(
     // 42-73 births per 1,000 ticks. A 60,000-tick run (rate 1e-6) reached 449-575 and was
     // still growing slowly, so no plateau has been observed yet.
     let defaults = if scenario_document.is_none() {
+        let environment = if cli.mode == RendererMode::Auto {
+            RendererEnvironment::from_process(cli.low_power).ok()
+        } else {
+            Some(RendererEnvironment::default())
+        };
+        let graphical = environment
+            .and_then(|environment| {
+                select_renderer_mode(cli.mode, RendererAvailability::compiled(), environment).ok()
+            })
+            .is_some_and(|mode| matches!(mode, RendererMode::Bevy | RendererMode::Gui));
+        let interactive_bodies = !snapshot_exit_requested(cli)
+            && cli.characterize_v0.is_none()
+            && storage_owning_startup_requested(cli)
+            && graphical
+            && !env::var("SCRIPTBOTS_DET_RUN").is_ok_and(|flag| parse_bool(&flag) == Some(true));
         ScriptBotsConfig {
+            locomotion_model: if interactive_bodies {
+                scriptbots_core::LocomotionModel::Solid
+            } else {
+                base.locomotion_model
+            },
             reproduction_rate_herbivore: 0.0001,
             reproduction_rate_carnivore: 0.0001,
             reproduction_cooldown: 7,
@@ -3266,10 +3286,14 @@ fn compose_config_with_scenario(
     let mut scenario = match &scenario_document {
         Some((document, _bytes)) => document.to_identity(),
         None => {
-            let scenario_id = if cli.config_layers.is_empty() {
-                "scriptbots-app-default-v2"
-            } else {
-                "scriptbots-app-layered-v2"
+            let scenario_id = match (
+                cli.config_layers.is_empty(),
+                defaults.locomotion_model.has_solid_contacts(),
+            ) {
+                (true, false) => "scriptbots-app-default-v2",
+                (false, false) => "scriptbots-app-layered-v2",
+                (true, true) => "scriptbots-app-default-v3",
+                (false, true) => "scriptbots-app-layered-v3",
             };
             ScenarioIdentityV0::caller_seeded(scenario_id)
         }

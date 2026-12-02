@@ -37,6 +37,7 @@ pub mod attribution;
 pub mod audio;
 pub mod channels;
 mod checkpoint;
+mod contacts;
 pub mod detect;
 pub mod economy;
 pub mod gallery;
@@ -99,6 +100,8 @@ pub use checkpoint::{
     MAX_WORLD_CHECKPOINT_BYTES, WORLD_CHECKPOINT_V1_CODEC_VERSION, WORLD_CHECKPOINT_V1_SCHEMA,
     WorldCheckpointError, WorldCheckpointV1, WorldHostCheckpointV1,
 };
+use contacts::ContactSpace;
+pub use contacts::{BODY_CONTACT_RADIUS_FACTOR, solid_spike_tip_limits};
 
 pub use channels::{
     BOOST_THRESHOLD, IoLayoutError, OutputChannel, OutputsExt, SENSOR_LAYOUT, SENSOR_LAYOUT_DIGEST,
@@ -12144,6 +12147,12 @@ impl AgentArena {
 /// Typed rejection at a scientific-state construction or mutation boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScientificStateError {
+    /// A solid creature could not be placed without overlapping another.
+    #[error("no free space for a solid creature at `{path}`")]
+    CreatureContactBlocked {
+        /// Exact placement rejected.
+        path: String,
+    },
     /// An external sensory backend failed before the current transition could complete.
     ///
     /// Earlier stages may have changed state, so this terminal fault cannot be finalized
@@ -12334,6 +12343,7 @@ impl ScientificStateError {
             | Self::DimensionsMismatch { path, .. }
             | Self::IncompletePair { path }
             | Self::ExternalLineageMutation { path }
+            | Self::CreatureContactBlocked { path }
             | Self::GenerationOverflow { path, .. }
             | Self::AgentRngCounterExhausted { path, .. }
             | Self::MissingAgentRngCounters { path }
@@ -13512,6 +13522,16 @@ pub enum LocomotionModel {
     Legacy,
     /// Conventional differential-drive integration retained for experiments.
     Differential,
+    /// Legacy wheel control with deterministic swept contacts between bodies.
+    Solid,
+}
+
+impl LocomotionModel {
+    /// Whether movement and spawn placement enforce a solid chassis.
+    #[must_use]
+    pub const fn has_solid_contacts(self) -> bool {
+        matches!(self, Self::Solid)
+    }
 }
 
 // Keep the public configuration and the historical scientific field sequence under one
@@ -14429,6 +14449,13 @@ impl ScriptBotsConfig {
         reject_unless!(self.sense_radius > 0.0, "sense_radius must be positive");
         reject_unless!(self.bot_speed >= 0.0, "bot_speed must be non-negative");
         reject_unless!(self.bot_radius > 0.0, "bot_radius must be positive");
+        if self.locomotion_model.has_solid_contacts() {
+            let diameter = self.bot_radius.max(1.0) * (2.0 * BODY_CONTACT_RADIUS_FACTOR);
+            reject_unless!(
+                diameter < validated_world_unit_f32(self.world_width.min(self.world_height)),
+                "solid creature diameter must be smaller than either world dimension"
+            );
+        }
         reject_unless!(
             self.boost_multiplier >= 1.0,
             "boost_multiplier must be at least 1.0"
@@ -25480,7 +25507,7 @@ impl WorldState {
         params: LocomotionParams,
     ) -> LocomotionStep {
         let steering_heading = match params.model {
-            LocomotionModel::Legacy => {
+            LocomotionModel::Legacy | LocomotionModel::Solid => {
                 Self::legacy_locomotion_heading(heading, left_speed, right_speed)
             }
             LocomotionModel::Differential => {
@@ -25511,7 +25538,7 @@ impl WorldState {
         }
 
         let mut step = match params.model {
-            LocomotionModel::Legacy => Self::legacy_locomotion_step(
+            LocomotionModel::Legacy | LocomotionModel::Solid => Self::legacy_locomotion_step(
                 position,
                 heading,
                 left_speed,
@@ -25834,7 +25861,7 @@ impl WorldState {
         }
 
         #[cfg(not(feature = "simd_wide"))]
-        let results: Vec<ActuationResult> = collect_handles!(handles, |idx, agent_id| {
+        let mut results: Vec<ActuationResult> = collect_handles!(handles, |idx, agent_id| {
             runtime
                 .get(*agent_id)
                 .map_or_else(ActuationResult::default, |runtime| {
@@ -25910,6 +25937,31 @@ impl WorldState {
                     }
                 })
         });
+
+        if locomotion_model.has_solid_contacts() {
+            let mut order: Vec<_> = (0..handles.len()).collect();
+            order.sort_unstable_by_key(|&index| self.identities[handles[index]].uid);
+            let positions: Vec<_> = order
+                .iter()
+                .map(|&index| positions_snapshot[index])
+                .collect();
+            let mut contacts =
+                ContactSpace::with_positions([width, height], bot_radius, &positions);
+            for (body, &agent) in order.iter().enumerate() {
+                let Some(delta) = &mut results[agent].delta else {
+                    continue;
+                };
+                let resolved = contacts.move_body(body, delta.position);
+                if resolved != delta.position {
+                    let previous = positions[body];
+                    delta.velocity = Velocity::new(
+                        toroidal_delta(resolved.x, previous.x, width),
+                        toroidal_delta(resolved.y, previous.y, height),
+                    );
+                    delta.position = resolved;
+                }
+            }
+        }
 
         if self.resource_ledger.enabled {
             let mut deltas = [ResourceAmounts::default(); 5];
@@ -27061,6 +27113,26 @@ impl WorldState {
         };
         let world_width = validated_world_unit_f32(self.config.world_width);
         let world_height = validated_world_unit_f32(self.config.world_height);
+        let mut space = self.contact_space();
+        let mut place_member = |position, region: Region, kind| {
+            let Some(space) = space.as_mut() else {
+                return Ok(position);
+            };
+            let accepted = space
+                .place_in(position, |point| {
+                    region.contains(point.x, point.y, world_width, world_height)
+                })
+                .ok_or_else(|| {
+                    BrainSpawnError::new(
+                        kind,
+                        ScientificStateError::CreatureContactBlocked {
+                            path: "intervention.placement".to_owned(),
+                        },
+                    )
+                })?;
+            space.insert(accepted);
+            Ok(accepted)
+        };
         for intervention in &self.pending_interventions {
             match intervention {
                 Intervention::InjectCohort {
@@ -27091,7 +27163,7 @@ impl WorldState {
                             world_height,
                         );
                         cohort.push(prepared.prepare_agent(
-                            position,
+                            place_member(position, *region, kind)?,
                             *herbivore_tendency,
                             kind,
                             |rng| {
@@ -27166,7 +27238,7 @@ impl WorldState {
                             world_height,
                         );
                         cohort.push(prepared.prepare_agent(
-                            position,
+                            place_member(position, *region, kind)?,
                             herbivore_tendency.unwrap_or(0.5),
                             family_kind,
                             |rng| {
@@ -28356,7 +28428,7 @@ impl WorldState {
             offspring_rng_identity,
             OffspringRngOperationV1::RuntimeMutation,
         );
-        let child_data = Self::build_child_data(
+        let mut child_data = Self::build_child_data(
             &parent_data,
             Some(&partner_data),
             self.config.reproduction_spawn_jitter,
@@ -28366,6 +28438,13 @@ impl WorldState {
             height,
             &mut population_rng,
         )?;
+        let Ok(position) =
+            self.position_for_arrival(child_data.position, "population.crossover.position")
+        else {
+            self.agent_rng_counters.insert(parent_id, counters_before);
+            return Ok(None);
+        };
+        child_data.position = position;
         let mut child_runtime = self.build_child_runtime(
             &parent_runtime,
             partner_runtime.as_ref(),
@@ -28539,7 +28618,10 @@ impl WorldState {
         let crossover_eligible: Vec<AgentId> = self.agents.iter_handles().collect();
         let result: Result<(), PopulationSpawnError> = (|| {
             while self.agents.len() < minimum {
-                receipt.inserted.push(self.spawn_random_agent(next_tick)?);
+                let Some(agent) = self.spawn_random_agent(next_tick)? else {
+                    break;
+                };
+                receipt.inserted.push(agent);
             }
 
             if scheduled_spawn {
@@ -28561,8 +28643,8 @@ impl WorldState {
                     };
                     if let Some(id) = spawned {
                         receipt.inserted.push(id);
-                    } else {
-                        receipt.inserted.push(self.spawn_random_agent(next_tick)?);
+                    } else if let Some(agent) = self.spawn_random_agent(next_tick)? {
+                        receipt.inserted.push(agent);
                     }
                 }
             }
@@ -28577,8 +28659,10 @@ impl WorldState {
         }
     }
 
-    fn spawn_random_agent(&mut self, record_tick: Tick) -> Result<AgentId, PopulationSpawnError> {
-        let mut reservation = self.reserve_agent_insertion(BirthOrigin::Injected);
+    fn spawn_random_agent(
+        &mut self,
+        record_tick: Tick,
+    ) -> Result<Option<AgentId>, PopulationSpawnError> {
         let width = validated_world_unit_f32(self.config.world_width);
         let height = validated_world_unit_f32(self.config.world_height);
         let (position, heading, color) = {
@@ -28593,6 +28677,10 @@ impl WorldState {
                 ],
             )
         };
+        let Ok(position) = self.position_for_arrival(position, "population.position") else {
+            return Ok(None);
+        };
+        let mut reservation = self.reserve_agent_insertion(BirthOrigin::Injected);
         let data = AgentData::new(
             position,
             Velocity::default(),
@@ -28637,7 +28725,7 @@ impl WorldState {
             BirthOrigin::Injected,
             reservation,
         );
-        Ok(id)
+        Ok(Some(id))
     }
 
     fn agent_rng_counter_error(
@@ -28686,6 +28774,56 @@ impl WorldState {
             identity: self.allocate_identity(origin),
             rng_counters: AgentRngCountersV1::default(),
         }
+    }
+
+    fn contact_space(&self) -> Option<ContactSpace> {
+        self.config.locomotion_model.has_solid_contacts().then(|| {
+            ContactSpace::with_positions(
+                [
+                    validated_world_unit_f32(self.config.world_width),
+                    validated_world_unit_f32(self.config.world_height),
+                ],
+                self.config.bot_radius,
+                self.agents.columns().positions(),
+            )
+        })
+    }
+
+    fn solid_spawn_layout(
+        config: &ScriptBotsConfig,
+        positions: impl IntoIterator<Item = Position>,
+    ) -> bool {
+        if !config.locomotion_model.has_solid_contacts() {
+            return true;
+        }
+        let mut space = ContactSpace::new(
+            [
+                validated_world_unit_f32(config.world_width),
+                validated_world_unit_f32(config.world_height),
+            ],
+            config.bot_radius,
+        );
+        for position in positions {
+            if !space.admits_existing(position) {
+                return false;
+            }
+            space.insert(position);
+        }
+        true
+    }
+
+    fn position_for_arrival(
+        &self,
+        desired: Position,
+        path: &str,
+    ) -> Result<Position, ScientificStateError> {
+        self.contact_space().map_or(Ok(desired), |space| {
+            space
+                .place(desired)
+                .ok_or_else(|| ScientificStateError::CreatureContactBlocked {
+                    path: path.to_owned(),
+                })
+        })
     }
 
     fn insert_agent(
@@ -29980,6 +30118,20 @@ impl WorldState {
         }
         let mut orders = std::mem::take(&mut self.pending_spawns);
         orders.sort_unstable_by_key(|order| order.parent_uid);
+
+        if let Some(mut space) = self.contact_space() {
+            let mut blocked = Vec::new();
+            for mut order in std::mem::take(&mut orders) {
+                if let Some(position) = space.place(order.data.position) {
+                    order.data.position = position;
+                    space.insert(position);
+                    orders.push(order);
+                } else {
+                    blocked.push(order);
+                }
+            }
+            self.refund_spawn_orders(&blocked);
+        }
 
         // Construct every offspring brain before inserting any child. Every operation receives
         // one offspring-identity-keyed stream, so another agent cannot shift this continuation.
@@ -32607,6 +32759,18 @@ impl WorldState {
                 "changing world dimensions at runtime is not supported; restart with the new configuration",
             ));
         }
+        if new_config.locomotion_model.has_solid_contacts()
+            && (new_config.locomotion_model != self.config.locomotion_model
+                || new_config.bot_radius != self.config.bot_radius)
+            && !Self::solid_spawn_layout(
+                &new_config,
+                self.agents.columns().positions().iter().copied(),
+            )
+        {
+            return Err(WorldStateError::InvalidConfig(
+                "solid creature bodies would overlap under the requested configuration",
+            ));
+        }
 
         // The profile owns effective fertility, including explicit per-cell paint. Ordinary
         // controls and changes to capacity/growth/decay coefficients must not erase it. A
@@ -33602,6 +33766,13 @@ impl WorldState {
             self.rng = rng_before;
             return Err(error);
         }
+        match self.position_for_arrival(agent.position, "crossover.position") {
+            Ok(position) => agent.position = position,
+            Err(error) => {
+                self.rng = rng_before;
+                return Err(error);
+            }
+        }
         if let Err(error) = runtime.validate_at("agent.runtime") {
             self.rng = rng_before;
             return Err(error);
@@ -33659,7 +33830,7 @@ impl WorldState {
 
     fn try_insert_agent_with_origin(
         &mut self,
-        agent: AgentData,
+        mut agent: AgentData,
         update_runtime: impl FnOnce(&mut AgentRuntime),
         origin: BirthOrigin,
     ) -> Result<AgentId, ScientificStateError> {
@@ -33676,6 +33847,7 @@ impl WorldState {
             });
         }
         agent.validate()?;
+        agent.position = self.position_for_arrival(agent.position, "agent.position")?;
         let rng_before = self.rng.clone();
         let mut runtime = AgentRuntime::new_random(self.rng.stream(RngDomain::Population));
         update_runtime(&mut runtime);
@@ -33863,6 +34035,11 @@ impl WorldState {
                         }
                         *pos = best_target;
                     }
+                }
+                if !Self::solid_spawn_layout(&self.config, positions.iter().copied()) {
+                    return Err(WorldStateError::InvalidConfig(
+                        "this map relocation would overlap solid creature bodies",
+                    ));
                 }
                 self.agents
                     .columns_mut()
@@ -34276,6 +34453,7 @@ impl WorldState {
         let original_brain_kind = original_runtime.brain.kind().map(str::to_owned);
         let original_lineage = original_runtime.lineage;
         let original_generation = data.generation;
+        let original_position = data.position;
         let original_hybrid = original_runtime.hybrid;
         let ancestry_is_pending = self
             .pending_current_origin_record(id)
@@ -34303,6 +34481,26 @@ impl WorldState {
             });
         }
         data.validate_at(&agent_path)?;
+        if data.position != original_position && self.config.locomotion_model.has_solid_contacts() {
+            let changed = self.agents.index_of(id);
+            let columns = self.agents.columns();
+            let positions = columns
+                .positions()
+                .iter()
+                .enumerate()
+                .map(|(index, &position)| {
+                    if Some(index) == changed {
+                        data.position
+                    } else {
+                        position
+                    }
+                });
+            if !Self::solid_spawn_layout(&self.config, positions) {
+                return Err(ScientificStateError::CreatureContactBlocked {
+                    path: format!("{agent_path}.position"),
+                });
+            }
+        }
         runtime.validate_at(&format!("{agent_path}.runtime"))?;
         let replaced = self.agents.replace_trusted(id, data);
         debug_assert!(replaced);

@@ -53,12 +53,14 @@ cp web/robots.txt web/sitemap.xml "$output/"
 cp web/fonts/*.woff2 "$release/assets/fonts/"
 cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
 cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
+cp web/licenses/wasm-bindgen-rayon.txt "$output/licenses/"
 cp web/lib/*.mjs "$release/lib/"
 cp web/_headers "$output/"
 cp LICENSE "$output/licenses/scriptbots.txt"
 cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
 cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
+cp -R "$wasm/threaded" "$release/assets/wasm/"
 cp "$desktop_assets/"{water,grass,rock}.png "$release/assets/native/"
 gzip -n -c "$desktop_assets/creatures.bin" > "$release/assets/native/creatures.bin.gz"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
@@ -67,18 +69,85 @@ for module in inspector narrative interventions local-study; do
         --outfile "$release/lib/$module.js"
 done
 python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
+import gzip
 import hashlib
 import json
+import math
+import os
 import pathlib
+import struct
 import subprocess
 import sys
 import tomllib
-import gzip
-import shutil
+
+
+def round_for_attribute(value):
+    # Math.round ties toward positive infinity. Integer typed arrays store
+    # nonfinite values as zero and discard the sign of zero.
+    if not math.isfinite(value):
+        return 0
+    lower = math.floor(value)
+    return lower + (value - lower >= 0.5)
+
+
+def pack_normals(source, vertices):
+    normals = bytearray(vertices * 8)
+    for vertex, (x, y, z) in enumerate(struct.iter_unpack("<3f", source)):
+        struct.pack_into(
+            "<3H2x", normals, vertex * 8,
+            round_for_attribute(x * 32767) & 0xFFFF,
+            round_for_attribute(y * 32767) & 0xFFFF,
+            round_for_attribute(z * 32767) & 0xFFFF,
+        )
+    return normals
+
+
+def pack_field(source, packed):
+    if source.read(4) != b"SBM1":
+        raise ValueError(f"{source.name}: expected native SBM1 geometry")
+    length = os.fstat(source.fileno()).st_size
+    # SBM2 keeps the native headers, positions, UVs, and indices verbatim.
+    # Normals and colors use the browser's normalized Int16x4 and Uint8x4.
+    packed.write(b"SBM2")
+    while layer := source.read(16):
+        _, vertices, indices, flags = struct.unpack("<4I", layer)
+        xyz_bytes = vertices * 12
+        color_bytes = vertices * 16 if flags & 1 else 0
+        tail_bytes = vertices * 8 * (flags & 0b110).bit_count() + indices * 4
+        if flags & ~0b111 or source.tell() + 2 * xyz_bytes + color_bytes + tail_bytes > length:
+            raise ValueError(f"{source.name}: invalid native mesh layer")
+        packed.write(layer)
+        packed.write(source.read(xyz_bytes))
+        packed.write(pack_normals(source.read(xyz_bytes), vertices))
+        if color_bytes:
+            packed.write(bytes(
+                round_for_attribute(255 * min(max(value, 0), 1))
+                for (value,) in struct.iter_unpack("<f", source.read(color_bytes))
+            ))
+        packed.write(source.read(tail_bytes))
+
 
 out = pathlib.Path(sys.argv[1])
 prefix = f"/releases/{sys.argv[2]}/"
 release = out / prefix.strip("/")
+# The upstream helper uses a Blob for CDN hosting. These modules are shipped
+# together on one origin, so keep the site's same-origin worker policy.
+worker_helper, = release.glob(
+    "assets/wasm/threaded/snippets/wasm-bindgen-rayon-*/src/workerHelpers.no-bundler.js"
+)
+worker_source = worker_helper.read_text()
+blob_worker = """      // The script is fetched as a blob so it works even if this script is
+      // hosted remotely (e.g. on a CDN). This avoids a cross-origin
+      // security error.
+      let scriptBlob = await fetch(import.meta.url).then(r => r.blob());
+      let url = URL.createObjectURL(scriptBlob);
+      const worker = new Worker(url, {"""
+revoke = "      URL.revokeObjectURL(url);\n"
+if worker_source.count(blob_worker) != 1 or worker_source.count(revoke) != 1:
+    raise ValueError("Unexpected wasm-bindgen-rayon worker helper")
+worker_helper.write_text(
+    worker_source.replace(blob_worker, "      const worker = new Worker(import.meta.url, {").replace(revoke, "")
+)
 # Keep every dependency in the same release namespace. During a rollout a
 # cached document must never resolve to another build's Wasm or worker.
 for page, links in {
@@ -117,7 +186,7 @@ for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded
         raise ValueError(f"Invalid geometry metadata for {name}")
     with (desktop / f"{stem}.bin").open("rb") as source, (release / "assets" / "native" / f"{stem}.bin.gz").open("xb") as target:
         with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
-            shutil.copyfileobj(source, packed)
+            pack_field(source, packed)
 (release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))

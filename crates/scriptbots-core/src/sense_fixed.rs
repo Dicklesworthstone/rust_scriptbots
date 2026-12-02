@@ -183,8 +183,8 @@ fn to_fixed_with_saturation(value: f32) -> (i64, bool) {
         return (0, false);
     }
     let scaled = f64::from(value) * f64::from(ONE as u32);
-    // round-ties-to-even, matching IEEE's default and the shader's rounding.
-    let rounded = round_half_to_even(scaled);
+    // Match the shader's round-to-nearest-even quantization.
+    let rounded = scaled.round_ties_even();
     if rounded >= ACCUM_CEILING as f64 {
         return (ACCUM_CEILING, true);
     }
@@ -192,16 +192,6 @@ fn to_fixed_with_saturation(value: f32) -> (i64, bool) {
         return (-ACCUM_CEILING, true);
     }
     (rounded as i64, false)
-}
-
-fn round_half_to_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let frac = value - floor;
-    // Ties go to the even neighbour, matching IEEE's default rounding mode and
-    // therefore the shader's. A tie broken differently on the two lanes is a
-    // one-ULP disagreement that the accumulator would then carry forever.
-    let round_up = frac > 0.5 || (frac == 0.5 && (floor as i64) % 2 != 0);
-    if round_up { floor + 1.0 } else { floor }
 }
 
 /// Convert back to `f32`.
@@ -358,7 +348,7 @@ fn add_saturating(
     // by MAX_TERM. Enforce that contract here so invalid state cannot make the
     // otherwise associative integer reduction order-dependent.
     let (bounded, term_out_of_range) = bounded_contribution_term(term);
-    let (fixed, conversion_saturated) = to_fixed_with_saturation(bounded);
+    let fixed = bounded_term_to_fixed(bounded);
     let sum = slot.saturating_add(fixed);
     let accumulation_saturated = if sum > ACCUM_CEILING {
         *slot = ACCUM_CEILING;
@@ -370,7 +360,7 @@ fn add_saturating(
         *slot = sum;
         false
     };
-    let newly_saturated = term_out_of_range || conversion_saturated || accumulation_saturated;
+    let newly_saturated = term_out_of_range || accumulation_saturated;
     if newly_saturated && (*saturated_channels & channel_bit) == 0 {
         *saturated_channels |= channel_bit;
         *saturations = saturations.saturating_add(1);
@@ -389,12 +379,19 @@ fn bounded_contribution_term(term: f32) -> (f32, bool) {
     (bounded, out_of_range)
 }
 
+#[inline]
+fn bounded_term_to_fixed(term: f32) -> i64 {
+    // Scaling by 2^20 is exact in f32 for terms up to MAX_TERM. The rounded
+    // result is at most 2^22, within i32 and below ACCUM_CEILING.
+    i64::from((term * (ONE as f32)).round_ties_even() as i32)
+}
+
 /// Apply the production per-neighbour bound and fixed-point rounding to one term.
 #[must_use]
 #[inline]
 pub(crate) fn quantize_contribution_term(term: f32) -> f32 {
     let (bounded, _) = bounded_contribution_term(term);
-    from_fixed(to_fixed(bounded))
+    from_fixed(bounded_term_to_fixed(bounded))
 }
 
 impl SenseAccum {

@@ -41,7 +41,14 @@ open Observatory and Lab, and F toggles follow for a selected creature.
 
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
 `scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
-founders with the scenario's first seed. The worker has at most one unpublished
+founders with the scenario's first seed. New browser worlds use swept solid
+body contact, as do default native desktop runs. Saved worlds retain the
+locomotion model they were created with so they can be replayed exactly.
+On eligible cross-origin-isolated desktops, the live owner uses four Wasm
+workers for the same scientific steps. Phones, browsers without reported
+memory headroom, and failed pool startups use the serial artifact. Studies
+keep their own serial owner.
+The worker has at most one unpublished
 frame packet awaiting the viewport's acknowledgement. For the two packaged
 scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
 landscape, grass, water, creature meshes and terrain photo layers. The
@@ -51,9 +58,12 @@ live height grid. FrankenThreeD draws the meshes and composes the desktop
 photo layers with its own PBR material and lighting. Creatures and their
 selection marker sample the same triangles used for the field.
 
-Fetching the static files on first launch requires a connection. After Meadow
-opens, the loaded tab can simulate, analyze, stage actions, run comparisons,
-and exchange files offline. Reloading offline depends on the browser cache.
+Fetching the static files on first launch requires a connection. As soon as
+Meadow opens, the loaded tab can simulate, analyze, stage actions, and exchange
+files offline. Keep the tab connected while the comparison worker initializes
+and Food-funded Meadow downloads. Once those finish, comparisons and both
+packaged scenarios are available offline. Reloading offline depends on the
+browser cache.
 The site has no API, account, or telemetry service. The desktop edition
 provides native control servers and recorded-run review.
 
@@ -67,13 +77,14 @@ preview shows the build that served it.
 ## Build and verify
 
 Set up an external scratch directory, the locked Cargo dependencies, the
-`wasm32-unknown-unknown` Rust target, the `wasm-bindgen` CLI version from
+`wasm32-unknown-unknown` Rust target, the `rust-src` component for the pinned
+nightly, the `wasm-bindgen` CLI version from
 `Cargo.lock`, Bun, and Python 3.11 or newer. Run commands below as DSR quality
 checks with the ScriptBots checkout as the work directory. Use a clean source
 revision for the Wasm build and the public site.
 
 1. Fetch the locked browser dependencies with `cargo fetch --locked --target wasm32-unknown-unknown`.
-2. Build the release with `CARGO_TARGET_DIR=/scratch/target bash web/build-wasm.sh /scratch/wasm`.
+2. Build both browser artifacts with `CARGO_TARGET_DIR=/scratch/target bash web/build-wasm.sh /scratch/wasm`.
 3. Archive the exact FrankenThreeD source with Git.
    ```sh
    git -C /path/to/franken_threed -c tar.umask=0002 archive --format=tar \

@@ -23,8 +23,10 @@ tracing = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# Browser builds intentionally use core's scalar, single-thread path.
+# The compatible browser build uses the scalar path. The separate shared
+# artifact can use the same ordered Rayon reductions as the native core.
 scriptbots-core = { path = "../scriptbots-core", default-features = false, features = ["batch-brains"] }
+wasm-bindgen-rayon = { version = "=1.3.0", features = ["no-bundler"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Native parity fixtures are the production reference lane. Spell the feature
@@ -32,6 +34,7 @@ scriptbots-core = { path = "../scriptbots-core", default-features = false, featu
 scriptbots-core = { path = "../scriptbots-core", default-features = false, features = ["batch-brains", "parallel", "simd_wide"] }
 
 [features]
+wasm-threads = ["dep:wasm-bindgen-rayon", "scriptbots-core/parallel"]
 # Enables the cross-architecture parity test that compares wasm execution against
 # the committed native-generated fixture (tests/fixtures/native_parity_v2.postcard).
 # The authoritative CI browser lane and the documented local parity command enable

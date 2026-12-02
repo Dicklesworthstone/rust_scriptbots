@@ -51,7 +51,7 @@ use thiserror::Error;
 
 /// Strict schema carried by the first world checkpoint envelope.
 pub const WORLD_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.world-checkpoint.v1.3";
-/// Codec revision for [`WorldCheckpointV1`].
+/// Codec revision for legacy and differential-drive [`WorldCheckpointV1`] data.
 ///
 /// Any serialized field or variant layout, nested live DTO layout, or canonicalization change
 /// requires a codec bump. A change to future-state coverage or field meaning requires a new
@@ -61,6 +61,8 @@ pub const WORLD_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.world-checkpoint.v1.3";
 // omissions left holes in the positional payload; the science-state coverage is unchanged.
 pub const WORLD_CHECKPOINT_V1_CODEC_VERSION: u16 = 8;
 const WORLD_CHECKPOINT_V1_CODEC: &str = "postcard+blake3-v8";
+const SOLID_WORLD_CHECKPOINT_CODEC_VERSION: u16 = 9;
+const SOLID_WORLD_CHECKPOINT_CODEC: &str = "postcard+blake3-v9";
 
 /// Maximum complete checkpoint wire accepted by the decoder.
 ///
@@ -1170,10 +1172,18 @@ impl WorldCheckpointV1 {
                 maximum: MAX_WORLD_CHECKPOINT_PAYLOAD_BYTES,
             });
         }
+        let (codec_version, codec) = if self.state.config.locomotion_model.has_solid_contacts() {
+            (
+                SOLID_WORLD_CHECKPOINT_CODEC_VERSION,
+                SOLID_WORLD_CHECKPOINT_CODEC,
+            )
+        } else {
+            (WORLD_CHECKPOINT_V1_CODEC_VERSION, WORLD_CHECKPOINT_V1_CODEC)
+        };
         let wire = WorldCheckpointWireV1 {
             schema: WORLD_CHECKPOINT_V1_SCHEMA.to_owned(),
-            codec_version: WORLD_CHECKPOINT_V1_CODEC_VERSION,
-            codec: WORLD_CHECKPOINT_V1_CODEC.to_owned(),
+            codec_version,
+            codec: codec.to_owned(),
             payload_blake3: *blake3::hash(&payload).as_bytes(),
             payload,
         };
@@ -1218,16 +1228,20 @@ impl WorldCheckpointV1 {
                 expected: WORLD_CHECKPOINT_V1_SCHEMA,
             });
         }
-        if wire.codec_version != WORLD_CHECKPOINT_V1_CODEC_VERSION {
-            return Err(WorldCheckpointError::CodecVersion {
-                found: wire.codec_version,
-                expected: WORLD_CHECKPOINT_V1_CODEC_VERSION,
-            });
-        }
-        if wire.codec != WORLD_CHECKPOINT_V1_CODEC {
+        let expected_codec = match wire.codec_version {
+            WORLD_CHECKPOINT_V1_CODEC_VERSION => WORLD_CHECKPOINT_V1_CODEC,
+            SOLID_WORLD_CHECKPOINT_CODEC_VERSION => SOLID_WORLD_CHECKPOINT_CODEC,
+            found => {
+                return Err(WorldCheckpointError::CodecVersion {
+                    found,
+                    expected: WORLD_CHECKPOINT_V1_CODEC_VERSION,
+                });
+            }
+        };
+        if wire.codec != expected_codec {
             return Err(WorldCheckpointError::CodecIdentity {
                 found: wire.codec,
-                expected: WORLD_CHECKPOINT_V1_CODEC,
+                expected: expected_codec,
             });
         }
         if *blake3::hash(&wire.payload).as_bytes() != wire.payload_blake3 {
@@ -1249,6 +1263,14 @@ impl WorldCheckpointV1 {
                     detail: error.to_string(),
                 }
             })?;
+        if state.config.locomotion_model.has_solid_contacts()
+            != (wire.codec_version == SOLID_WORLD_CHECKPOINT_CODEC_VERSION)
+        {
+            return contract_error(
+                "config.locomotion_model",
+                "the movement model does not match the checkpoint codec",
+            );
+        }
         if !trailing.is_empty() {
             return Err(WorldCheckpointError::TrailingBytes {
                 layer: "payload",
@@ -1412,6 +1434,15 @@ impl WorldCheckpointV1 {
         }
         validate_environment_checkpoint(state)?;
         validate_agent_checkpoint(state)?;
+        if !WorldState::solid_spawn_layout(
+            &state.config,
+            state.agents.iter().map(|agent| agent.data.position),
+        ) {
+            return contract_error(
+                "agents.position",
+                "solid creature bodies overlap or leave the world",
+            );
+        }
         validate_agent_rng_checkpoint(state)?;
         validate_origin_checkpoint(state)?;
         for (index, effect) in state.active_effects.iter().enumerate() {
@@ -1976,6 +2007,7 @@ impl WorldState {
         // preallocating an imported host-history capacity would let a tiny checkpoint request an
         // enormous allocation even though history is intentionally outside this format.
         let mut construction_config = state.config.clone();
+        construction_config.locomotion_model = crate::LocomotionModel::Legacy;
         construction_config.world_width = construction_config.food_cell_size;
         construction_config.world_height = construction_config.food_cell_size;
         construction_config.history_capacity = 1;

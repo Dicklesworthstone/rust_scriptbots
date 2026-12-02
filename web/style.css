@@ -65,7 +65,6 @@ button[aria-pressed="true"]:enabled:hover, button[aria-selected="true"]:enabled:
   position: relative; isolation: isolate; width: 100%; height: 100%; overflow: hidden;
   background: #0b1a10;
   font-size: 14px;
-  view-transition-name: scriptbots-field;
 }
 .simulator .field, .field[data-expanded="true"] { --top: calc(var(--gutter) + env(safe-area-inset-top, 0px)); }
 .field[data-expanded="true"] { position: fixed; inset: 0; z-index: 100; width: auto; height: auto; }
@@ -442,15 +441,6 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   .touch-help { display: block; }
 }
 
-/* The full window grows out of the frame and shrinks back into it. Only one snapshot shows at a time (the
-   frame's HUD and the full window's HUD differ), and closing hands over to the live page at the very end. */
-::view-transition-group(scriptbots-field) { animation-duration: .42s; animation-timing-function: cubic-bezier(.19, 1, .22, 1); overflow: clip; }
-::view-transition-old(scriptbots-field), ::view-transition-new(scriptbots-field) { height: 100%; object-fit: cover; animation: none; }
-:root[data-field-transition="open"]::view-transition-old(scriptbots-field) { opacity: 0; }
-:root[data-field-transition="close"]::view-transition-old(scriptbots-field) { animation: field-snapshot-out .42s both; }
-:root[data-field-transition="close"]::view-transition-new(scriptbots-field) { animation: field-snapshot-in .42s both; }
-@keyframes field-snapshot-out { 0%, 72% { opacity: 1; } to { opacity: 0; } }
-@keyframes field-snapshot-in { 0%, 72% { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .field:has(#status[data-tone="live"]) .field-badge i { animation: none; }
   button, select { transition: none; }

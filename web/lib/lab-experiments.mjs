@@ -7,7 +7,7 @@ const decimal = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, max
 const format = (value, integer = false) => value == null ? "—" : (integer ? count : decimal).format(value);
 const text = (error) => error?.message || String(error);
 
-export function labExperiments(request) {
+export function labExperiments(request, worker) {
   const action = byId("intervention-kind");
   const strength = byId("effect-strength");
   const duration = byId("effect-duration");
@@ -25,9 +25,6 @@ export function labExperiments(request) {
   let lateRead;
   let nextId = 0;
   let workerReady = false;
-  // Open the separate owner while assets are available. It reuses its module
-  // between studies, and the shared executor frees each arm before the next.
-  const worker = new Worker(new URL("../study.worker.mjs", import.meta.url), { type: "module" });
 
   const controller = new InterventionController({
     send: async (intervention) => (await request("intervene", { intervention })).value,
