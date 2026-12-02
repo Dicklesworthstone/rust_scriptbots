@@ -15,10 +15,10 @@
   <main class="field" id="field" aria-labelledby="field-title" tabindex="-1" data-panel="world">
     <div class="viewport" id="viewport">
       <canvas id="scene" tabindex="0" aria-label="Meadow 3D view. Drag to orbit, right drag to pan, scroll to zoom, or use arrow keys and plus or minus."></canvas>
-              <div class="scene-message" id="scene-message">
-                <p id="scene-title">Opening the field</p>
-                <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
-              </div>
+      <div class="scene-message" id="scene-message">
+        <p id="scene-title">Opening the field</p>
+        <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
+      </div>
     </div>
     <div id="world-panel" role="tabpanel" aria-labelledby="world-tab">
       <aside class="specimen-placeholder floating" id="specimen-empty">
@@ -60,17 +60,22 @@
           <div><h4>Actions</h4><div id="actions" class="signals" aria-label="Recorded action requests"></div></div>
         </div>
         <div id="wheel-requests" class="signals" aria-label="Wheel requests"></div>
-        <div class="eye-heading"><h4>Eyes</h4><span>Signal color and density</span></div>
+        <div class="eye-heading"><h4>Eyes ↑ Forward</h4><span>Aim, field of view, color and density</span></div>
         <div class="eye-grid" id="eye-grid" aria-label="Four eye readings"></div>
+        <h4 class="instrument-caption">Other sensors</h4>
+        <div id="sensors" class="signals signal-grid" aria-label="Other recorded sensor inputs"></div>
         <h4 class="instrument-caption">Brain outputs <small id="brain-model"></small></h4>
         <div id="actuators" class="signals signal-grid" aria-label="Brain outputs"></div>
-        <details id="sensor-details">
-          <summary>All sensor inputs and inherited traits</summary>
-          <div id="sensors" class="signals signal-grid" aria-label="Recorded sensor inputs"></div>
+        <h4 class="instrument-caption">Brain activity</h4>
+        <div id="brain-activity" class="brain-activity"></div>
+        <div class="specimen-scales">
+          <div><p id="diet-reading">Diet</p><div class="spectrum" id="diet-spectrum"></div></div>
+          <div><p id="temperature-reading">Temperature preference</p><div class="spectrum" id="temperature-spectrum"></div></div>
+        </div>
+        <details>
+          <summary>Inherited traits</summary>
           <dl id="inherited-traits" class="ruled-data"></dl>
         </details>
-        <button id="read-brain" type="button">Read brain activity</button>
-        <div id="brain-activity" class="brain-activity"></div>
       </aside>
     </div>
     <div id="observatory-panel" class="work-panel" role="tabpanel" aria-labelledby="observatory-tab" hidden>
@@ -107,7 +112,8 @@
             <section class="instrument cohort-detail" aria-labelledby="cohort-detail-title">
               <div class="instrument-heading"><h4 id="cohort-detail-title">Cohort comparison</h4></div>
               <p id="cohort-coverage" class="subtle"></p>
-              <p id="cohort-values" class="cohort-values"></p>
+              <p class="cohort-values"><span id="cohort-group-value"></span><span id="cohort-rest-value"></span></p>
+              <p class="subtle" id="cohort-scale"></p>
               <div id="cohort-histogram" class="cohort-histogram" role="group" aria-label="Trait histogram"></div>
               <div class="distribution-scale"><span>0</span><span id="cohort-tail"></span></div>
               <div class="atlas-detail">
@@ -116,6 +122,7 @@
               </div>
               <div class="comparison-meter"><label for="cohort-rank" id="cohort-rank-label">Higher-bin score</label><meter id="cohort-rank" min="0" max="1"></meter></div>
               <div class="comparison-meter"><label for="cohort-overlap" id="cohort-overlap-label">Distribution overlap</label><meter id="cohort-overlap" min="0" max="1"></meter></div>
+              <p class="subtle cohort-method">Rank counts same-bin pairs as half. Overlap is the share the two distributions have in common.</p>
             </section>
           </div>
           <div class="observatory-grid" data-observatory-pane="history" hidden>

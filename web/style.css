@@ -44,6 +44,8 @@ button[aria-pressed="true"], button[aria-selected="true"] { background: #294e56;
   background: #354a49;
 }
 .viewport { position: absolute; inset: 0; background: radial-gradient(ellipse at 62% 20%, #69847c, #324849 68%); }
+#world-panel { position: absolute; inset: 0; pointer-events: none; }
+#world-panel .floating { pointer-events: auto; }
 #scene { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 #scene:active { cursor: grabbing; }
 #scene:focus-visible { outline-offset: -4px; }
@@ -108,9 +110,10 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
 .eye-heading h4 { font-size: .72rem; color: var(--ink); font-weight: 500; }
 .eye-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .eye-grid > div { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 2px 3px; background: #1e3635; border-radius: 5px; padding: 5px; font: .67rem var(--mono); }
-.eye-grid i { border: 1px solid #78b2aa; background: radial-gradient(circle at 34% 29%, #ffffff49, transparent 34%), var(--eye, #2c4942); width: 21px; aspect-ratio: 1; border-radius: 50%; justify-self: center; }
+.eye-grid canvas { width: 34px; height: 34px; justify-self: center; }
 .eye-grid meter { grid-column: 1 / -1; }
-.signal-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 8px; margin: 6px 0 8px; }
+.signal-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px 8px; margin: 6px 0 8px; }
+#sensors { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .specimen details { border-top: 1px solid var(--line); margin: 9px 0 7px; }
 .specimen summary { padding: 8px 0; cursor: pointer; color: var(--muted); font-size: .75rem; }
 .ruled-data { margin: 0 0 8px; font-size: .75rem; }
@@ -119,8 +122,14 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
 .brain-activity { display: grid; gap: 6px; margin: 6px 0 0; }
 .brain-activity:empty { display: none; }
 .brain-activity p, .brain-activity h5 { font-size: .72rem; color: var(--muted); }
-.activations { display: flex; gap: 2px; height: 13px; }
-.activations span { flex: 1; background: color-mix(in srgb, var(--signal) var(--level), #23363a); }
+.activations { display: flex; gap: 1px; height: 24px; }
+.activations span { flex: 1; position: relative; border-radius: 2px; background: linear-gradient(#263f3d 49%, #6b9490 50%, #263f3d 53%); }
+.activations span::before { content: ""; position: absolute; inset: auto 0 50%; height: var(--level); border-radius: 2px 2px 0 0; background: #cd9f5b; }
+.activations span[data-sign="negative"]::before { inset: 50% 0 auto; border-radius: 0 0 2px 2px; background: #5999ce; }
+.specimen-scales { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 9px; color: var(--muted); font-size: .72rem; }
+.spectrum { position: relative; margin-top: 5px; height: 5px; border-radius: 2px; background: linear-gradient(90deg, #a25753, #b5a35c, #5da366); }
+#temperature-spectrum { background: linear-gradient(90deg, #528fbe, #93b6a7, #d87d4d); }
+.spectrum[data-sampled]::after { content: ""; position: absolute; inset: -2px auto -2px var(--sample); width: 5px; border-radius: 2px; translate: -50% 0; background: #e0efcf; }
 .dock {
   position: absolute; inset: auto var(--gutter) var(--bottom);
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px 15px;
@@ -178,7 +187,10 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
 .cohort-histogram button { display: flex; align-items: end; padding: 0; border-radius: 4px; overflow: hidden; }
 .cohort-histogram i { width: 50%; background: var(--green); }
 .cohort-histogram i + i { background: var(--cold); }
-.cohort-values { font-size: 1rem; margin: 7px 0 10px; color: var(--green); }
+.cohort-values { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 1rem; margin: 7px 0; color: var(--green); }
+#cohort-rest-value { color: var(--cold); }
+#cohort-scale { margin-bottom: 5px; }
+.cohort-method { margin-top: 9px; }
 .distribution-scale { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .72rem; margin-top: 5px; }
 .comparison-meter { margin-top: 9px; display: grid; gap: 4px; color: var(--muted); font-size: .78rem; }
 #cohort-overlap::-webkit-meter-optimum-value { background: var(--cold); }
@@ -266,6 +278,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 3p
     inset: auto var(--gutter) calc(var(--bottom) + var(--dock-reserved) + var(--gutter));
     width: auto; max-height: 36dvh; padding: 10px;
   }
+  #sensors, .signal-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .desktop-help { display: none; }
   .touch-help { display: block; }
   .work-heading, .observatory-controls { gap: 6px; }

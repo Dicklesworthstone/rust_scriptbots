@@ -124,7 +124,7 @@ export function observatory({ follow, visit }) {
         button.disabled = !profile.measured;
         button.setAttribute("aria-pressed", String(cohort.group === group && cohort.trait === trait && !button.disabled));
         button.setAttribute("aria-label", traitNames[key] + ", " + labels[group] + ", " + value);
-        button.lastChild.style.setProperty("--width", (rank == null ? 0 : Math.abs(rank - .5) * 180) + "%");
+        button.lastChild.style.setProperty("--width", (rank == null ? 0 : Math.abs(rank - .5) * 90) + "%");
         button.lastChild.dataset.rank = rank < .5 ? "lower" : "higher";
       });
     });
@@ -138,8 +138,8 @@ export function observatory({ follow, visit }) {
     const group = (partition === "generations" ? "Generation " : partition === "ages" ? "Age " : "") + label;
     byId("cohort-detail-title").textContent = group + " · " + traitNames[trait_key];
     byId("cohort-coverage").textContent = count.format(profile.measured) + " measured in group · " + count.format(outside) + " in rest";
-    byId("cohort-values").textContent = group + " " + cohortMean(profile, scale) + "   ·   Rest "
-      + cohortMean({ mean: contrast?.outside_mean }, scale);
+    byId("cohort-group-value").textContent = group + " " + cohortMean(profile, scale);
+    byId("cohort-rest-value").textContent = "Rest " + cohortMean({ mean: contrast?.outside_mean }, scale);
     const bins = profile.bins.slice(0, scale.kind === "flag" ? 2 : profile.bins.length).map((bin, index) => ({
       inside: Number(bin.count), outside: Number(whole.bins[index].count) - Number(bin.count),
       uid: bin.representative_uid,
@@ -147,6 +147,7 @@ export function observatory({ follow, visit }) {
     const inShare = (bin) => profile.measured ? bin.inside / Number(profile.measured) : 0;
     const outShare = (bin) => outside ? bin.outside / outside : 0;
     const top = Math.max(.01, ...bins.flatMap((bin) => [inShare(bin), outShare(bin)]));
+    byId("cohort-scale").textContent = "Bin share · 0–" + pct.format(top);
     if (histogram.children.length !== bins.length) {
       histogram.replaceChildren();
       for (const button of makeTiles(histogram, bins.length)) button.append(document.createElement("i"), document.createElement("i"));

@@ -231,15 +231,14 @@ try {
   const selected = await followVisibleCreature(rect);
   await page.getByRole("heading", { name: `Creature ${selected.selection}`, exact: true }).waitFor();
   assert.equal(await page.locator("#follow").getAttribute("aria-pressed"), "true");
-  await waitRead(() => document.querySelectorAll("#actuators .signal").length === 9);
+  await waitRead(() => document.querySelectorAll("#actuators .signal").length === 7);
   assert.equal(await page.locator("#eye-grid > div").count(), 4);
+  assert.equal(await page.locator("#eye-grid canvas").count(), 4);
+  assert.match(await page.locator("#eye-grid > div").first().getAttribute("title"), /Aim.*View ±.*Density.*RGB/);
   assert.equal(await page.locator("#wheel-requests .signal").count(), 2);
-  await page.locator("#sensor-details summary").click();
-  await waitRead(() => document.querySelectorAll("#sensors .signal").length === 25);
-  await page.getByRole("button", { name: "Read brain activity" }).click();
-  await waitRead(() => Boolean(document.getElementById("brain-activity").textContent.trim()));
+  await waitRead(() => document.querySelectorAll("#sensors .signal").length === 9);
+  await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
-  await page.locator("#sensor-details summary").click();
   await waitRead(() => document.getElementById("field").dataset.studyReady === "true");
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.

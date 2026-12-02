@@ -72,17 +72,21 @@ function showBrain(data) {
     const label = document.createElement("h5");
     const band = document.createElement("div");
     const values = layer.values;
-    const visible = Math.min(36, values.length);
-    label.textContent = layer.name + " · " + (visible < values.length ? visible + " sampled of " : "")
-      + values.length + " values";
+    const visible = Math.min(48, values.length);
+    label.textContent = layer.name + " · " + values.length + " values"
+      + (visible < values.length ? " in " + visible + " groups" : "");
     band.className = "activations";
     band.setAttribute("role", "img");
     band.setAttribute("aria-label", label.textContent);
     for (let index = 0; index < visible; index++) {
-      const value = values[Math.floor(index * values.length / visible)];
+      let value = 0;
+      for (let at = Math.floor(index * values.length / visible);
+        at < Math.floor((index + 1) * values.length / visible); at++) {
+        if (Math.abs(values[at]) > Math.abs(value)) value = values[at];
+      }
       const cell = document.createElement("span");
-      cell.style.setProperty("--signal", value < 0 ? "#f09b90" : "#7ce4a0");
-      cell.style.setProperty("--level", Math.min(100, Math.abs(value) * 100) + "%");
+      cell.dataset.sign = value < 0 ? "negative" : "positive";
+      cell.style.setProperty("--level", Math.min(50, Math.abs(value) * 25) + "%");
       cell.title = number.format(value);
       band.append(cell);
     }
@@ -102,7 +106,6 @@ function download(bytes, name) {
 export function workbench({ request, changeView, follow, visit }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
-  const details = byId("sensor-details");
   const start = byId("start-scenario");
   const save = byId("save-checkpoint");
   const load = byId("load-checkpoint");
@@ -110,7 +113,6 @@ export function workbench({ request, changeView, follow, visit }) {
   const scenario = byId("scenario");
   const format = byId("checkpoint-format");
   const receipt = byId("lab-receipt");
-  const brainButton = byId("read-brain");
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
@@ -120,11 +122,11 @@ export function workbench({ request, changeView, follow, visit }) {
   let busy = false;
   let latest;
   let selected = null;
-  let inspected;
   let windowSize = 120;
   let pending = false;
   let sampled = "";
   let nextRead = 0;
+  let nextBrainRead = 0;
   let sampleTimer;
   let timelineDisplay = "";
   let timelineTimer;
@@ -170,7 +172,7 @@ export function workbench({ request, changeView, follow, visit }) {
   }
 
   function clearInspection() {
-    inspected = null;
+    nextBrainRead = 0;
     delete byId("specimen-sample").dataset.tick;
     byId("specimen-sample").textContent = "Reading owner sample…";
     byId("brain-model").textContent = "";
@@ -178,6 +180,9 @@ export function workbench({ request, changeView, follow, visit }) {
     for (const id of ["actuators", "sensors", "inherited-traits", "brain-activity", "actions", "wheel-requests", "eye-grid"]) {
       byId(id).replaceChildren();
     }
+    byId("diet-reading").textContent = "Diet";
+    byId("temperature-reading").textContent = "Temperature preference";
+    for (const id of ["diet-spectrum", "temperature-spectrum"]) byId(id).removeAttribute("data-sampled");
   }
 
   function inspectionRequest(frame, uid) {
@@ -185,7 +190,6 @@ export function workbench({ request, changeView, follow, visit }) {
   }
 
   function showInspection(detail) {
-    inspected = detail;
     if (!detail) {
       byId("specimen-sample").textContent = "Creature unavailable";
       return;
@@ -196,17 +200,24 @@ export function workbench({ request, changeView, follow, visit }) {
     const model = byId("brain-model");
     model.textContent = detail.brain.startsWith("registry:") ? "Heritable controller" : detail.brain;
     model.title = detail.brain;
-    signalRows(byId("actuators"), detail.outputs);
+    signalRows(byId("actuators"), detail.outputs.filter(({ name }) => !name.startsWith("wheel_")));
     signalRows(byId("actions"), detail.outputs.filter(({ name }) => ["spike_target", "boost", "give_intent"].includes(name)));
     signalRows(byId("wheel-requests"), detail.outputs.filter(({ name }) => name.startsWith("wheel_")));
     byId("food-balance").textContent = number.format(detail.foodBalanceTotal);
     byId("reproduction").textContent = number.format(detail.reproductionCounter);
     byId("known-parents").textContent = detail.lineage.filter((id) => id !== null).length + "/2";
-    renderEyes(detail.sensors);
-    if (details.open) showSensors();
+    renderEyes(detail);
+    signalRows(byId("sensors"), detail.sensors.filter(({ name }) => !name.startsWith("eye")));
+    inheritedRows(detail);
+    byId("diet-reading").textContent = "Diet " + number.format(detail.herbivoreTendency) + " · Meat → plants";
+    byId("temperature-reading").textContent = "Temperature " + number.format(detail.temperaturePreference) + " · Cool → warm";
+    for (const [id, value] of [["diet-spectrum", detail.herbivoreTendency], ["temperature-spectrum", detail.temperaturePreference]]) {
+      byId(id).style.setProperty("--sample", Math.min(100, Math.max(0, value * 100)) + "%");
+      byId(id).dataset.sampled = "";
+    }
   }
 
-  function renderEyes(sensors) {
+  function renderEyes({ sensors, eyeDirection, eyeFov }) {
     const values = new Map(sensors.map(({ name, value }) => [name, value]));
     const grid = byId("eye-grid");
     for (let index = 0; index < 4; index++) {
@@ -218,22 +229,50 @@ export function workbench({ request, changeView, follow, visit }) {
         const density = document.createElement("meter");
         density.max = 1;
         density.setAttribute("aria-label", "Eye " + (index + 1) + " density");
-        eye.append(label, document.createElement("i"), density);
+        const dial = document.createElement("canvas");
+        dial.width = dial.height = 64;
+        dial.setAttribute("aria-hidden", "true");
+        eye.append(label, dial, density);
         grid.append(eye);
       }
       const prefix = "eye" + index + "_";
       const rgb = ["red", "green", "blue"].map((color) =>
         Math.round(Math.max(0, Math.min(1, values.get(prefix + color))) * 255));
-      eye.style.setProperty("--eye", "rgb(" + rgb.join(", ") + ")");
-      eye.lastChild.value = Math.min(1, Math.max(0, values.get(prefix + "density")));
-      eye.title = "Eye " + (index + 1) + " · Density " + number.format(values.get(prefix + "density")) + " · RGB " + rgb.join(" / ");
+      const density = values.get(prefix + "density");
+      const aim = eyeDirection[index];
+      const halfArc = Math.min(Math.PI, eyeFov[index]);
+      const heading = aim - Math.PI / 2;
+      const dial = eye.children[1];
+      const ctx = dial.getContext("2d");
+      const center = dial.width / 2;
+      function dot(angle, distance, radius, color) {
+        ctx.beginPath();
+        ctx.arc(center + Math.cos(angle) * distance, center + Math.sin(angle) * distance, radius, 0, 2 * Math.PI);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+      ctx.clearRect(0, 0, dial.width, dial.height);
+      dot(0, 0, 28, "#142827");
+      ctx.beginPath();
+      ctx.arc(center, center, 28, 0, 2 * Math.PI);
+      ctx.strokeStyle = "#668c83";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(center, center);
+      ctx.arc(center, center, 25, heading - halfArc, heading + halfArc);
+      ctx.closePath();
+      ctx.fillStyle = "#3b8376";
+      ctx.fill();
+      dot(-Math.PI / 2, 27, 2.2, "#a8c9be");
+      dot(heading - halfArc, 19, 3.4, "#ffc066");
+      dot(heading + halfArc, 19, 3.4, "#ffc066");
+      dot(heading, 16, 4.2, "#8aeacc");
+      dot(0, 0, 5.5, "rgb(" + rgb.join(", ") + ")");
+      eye.lastChild.value = Math.min(1, Math.max(0, density));
+      eye.title = "Eye " + (index + 1) + " · Aim " + number.format(aim * 180 / Math.PI) + "° · View ±"
+        + number.format(eyeFov[index] * 180 / Math.PI) + "° · Density " + number.format(density) + " · RGB " + rgb.join(" / ");
     }
-  }
-
-  function showSensors() {
-    if (!inspected) return;
-    signalRows(byId("sensors"), inspected.sensors);
-    inheritedRows(inspected);
   }
 
   function observation() {
@@ -270,7 +309,20 @@ export function workbench({ request, changeView, follow, visit }) {
         byId("observatory-source").dataset.tick = String(value.tick);
         byId("observatory-source").dataset.window = String(read.params.window);
       } else {
-        showInspection(validateInspection(value, inspectionRequest(frame, read.params.uid)));
+        const source = inspectionRequest(frame, read.params.uid);
+        const detail = validateInspection(value, source);
+        showInspection(detail);
+        if (detail && (frame.playback.paused || performance.now() >= nextBrainRead)) {
+          nextBrainRead = performance.now() + 720;
+          try {
+            const activity = await request("brain", read.params);
+            if (activity.worldId === frame.world.id && observation()?.scope === read.scope) {
+              showBrain(validateBrainInspection(activity.value, source));
+            }
+          } catch (error) {
+            if (observation()?.scope === read.scope) byId("brain-activity").textContent = message(error);
+          }
+        }
       }
     } catch (error) {
       if (observation()?.scope !== read.scope) return;
@@ -360,19 +412,6 @@ export function workbench({ request, changeView, follow, visit }) {
     if (active === "lab" && latest && !document.hidden) observeTimeline(latest);
     experiments.enable(enabled && active === "lab" && !document.hidden);
     void refresh(true);
-  });
-  details.addEventListener("toggle", () => { if (details.open) showSensors(); });
-  brainButton.addEventListener("click", async () => {
-    if (!selected || !latest) return;
-    const uid = selected;
-    const frame = latest;
-    brainButton.disabled = true;
-    try {
-      const { value, worldId } = await request("brain", { uid });
-      if (worldId === latest.world.id && uid === selected) showBrain(validateBrainInspection(value, inspectionRequest(frame, uid)));
-    } catch (error) {
-      if (frame.world.id === latest.world.id && uid === selected) byId("brain-activity").textContent = message(error);
-    } finally { brainButton.disabled = false; }
   });
   scenario.addEventListener("change", () => {
     byId("scenario-description").textContent = scenario.value === "meadow"

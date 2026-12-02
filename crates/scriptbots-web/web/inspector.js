@@ -92,6 +92,12 @@ export function validateInspection(detail, request) {
     throw new Error("Creature inspection contains invalid physiology or lineage");
   }
   for (const uid of detail.lineage) if (uid !== null) exactIdentity(uid);
+  for (const angles of [detail.eyeDirection, detail.eyeFov]) {
+    if (!Array.isArray(angles) || angles.length !== 4 || angles.some((angle) => !Number.isFinite(angle))) {
+      throw new Error("Creature inspection has invalid eye geometry");
+    }
+  }
+  if (detail.eyeFov.some((angle) => angle < 0)) throw new Error("Eye angular radius cannot be negative");
   for (const [object, fields] of [[detail.mutationRates, ["primary", "secondary"]],
     [detail.traitModifiers, ["smell", "sound", "hearing", "eye", "blood"]]]) {
     if (fields.some((field) => !Number.isFinite(object?.[field]))) {
