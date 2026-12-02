@@ -129,6 +129,24 @@ def pack_field(source, packed):
 out = pathlib.Path(sys.argv[1])
 prefix = f"/releases/{sys.argv[2]}/"
 release = out / prefix.strip("/")
+# The upstream helper uses a Blob for CDN hosting. These modules are shipped
+# together on one origin, so keep the site's same-origin worker policy.
+worker_helper, = release.glob(
+    "assets/wasm/threaded/snippets/wasm-bindgen-rayon-*/src/workerHelpers.no-bundler.js"
+)
+worker_source = worker_helper.read_text()
+blob_worker = """      // The script is fetched as a blob so it works even if this script is
+      // hosted remotely (e.g. on a CDN). This avoids a cross-origin
+      // security error.
+      let scriptBlob = await fetch(import.meta.url).then(r => r.blob());
+      let url = URL.createObjectURL(scriptBlob);
+      const worker = new Worker(url, {"""
+revoke = "      URL.revokeObjectURL(url);\n"
+if worker_source.count(blob_worker) != 1 or worker_source.count(revoke) != 1:
+    raise ValueError("Unexpected wasm-bindgen-rayon worker helper")
+worker_helper.write_text(
+    worker_source.replace(blob_worker, "      const worker = new Worker(import.meta.url, {").replace(revoke, "")
+)
 # Keep every dependency in the same release namespace. During a rollout a
 # cached document must never resolve to another build's Wasm or worker.
 for page, links in {
