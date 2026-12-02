@@ -30,7 +30,7 @@ struct Hit {
     center: Point,
 }
 
-pub(super) struct ContactSpace {
+pub struct ContactSpace {
     size: Point,
     diameter: f64,
     separation: f64,

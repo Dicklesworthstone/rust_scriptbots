@@ -28818,11 +28818,11 @@ impl WorldState {
         path: &str,
     ) -> Result<Position, ScientificStateError> {
         self.contact_space().map_or(Ok(desired), |space| {
-            space.place(desired).ok_or_else(|| {
-                ScientificStateError::CreatureContactBlocked {
+            space
+                .place(desired)
+                .ok_or_else(|| ScientificStateError::CreatureContactBlocked {
                     path: path.to_owned(),
-                }
-            })
+                })
         })
     }
 
