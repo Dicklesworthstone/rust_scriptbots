@@ -6567,6 +6567,9 @@ mod tests {
     ///   cargo test -p scriptbots-web --lib \
     ///   tests::native_parity_fixture_generator -- --exact --ignored
     /// ```
+    ///
+    /// Set `SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT` to stage a candidate at a
+    /// new path for comparison before updating the committed fixture.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "fixture writer; run explicitly with SCRIPTBOTS_WEB_WRITE_PARITY_FIXTURE=1"]
@@ -6589,11 +6592,19 @@ mod tests {
             first, second,
             "fixture generation is not deterministic; refusing to write"
         );
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/native_parity_v2.postcard");
-        std::fs::create_dir_all(path.parent().expect("fixture parent"))
-            .expect("create fixture directory");
-        std::fs::write(&path, &first).expect("write fixture");
+        let path = if let Some(output) = std::env::var_os("SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT") {
+            let path = std::path::PathBuf::from(output);
+            let mut file = std::fs::File::create_new(&path).expect("reserve fresh fixture path");
+            std::io::Write::write_all(&mut file, &first).expect("write staged fixture");
+            path
+        } else {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/native_parity_v2.postcard");
+            std::fs::create_dir_all(path.parent().expect("fixture parent"))
+                .expect("create fixture directory");
+            std::fs::write(&path, &first).expect("write fixture");
+            path
+        };
         eprintln!(
             "wrote {} ({} bytes, schema {PARITY_FIXTURE_SCHEMA})",
             path.display(),
