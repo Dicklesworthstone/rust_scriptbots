@@ -56,7 +56,7 @@ function inheritedRows(inherited) {
   const modifiers = inherited.traitModifiers;
   const rows = [
     ["Parents", inherited.lineage.filter(Boolean).join(", ") || "Founder"],
-    ["Net food balance", number.format(inherited.foodBalanceTotal)],
+    ["Recorded lifetime balance", number.format(inherited.foodBalanceTotal)],
     ["Reproductive progress", number.format(inherited.reproductionCounter)],
     ["Temperature preference", number.format(inherited.temperaturePreference)],
     ["Clock divisors", inherited.clockScales.map((value) => number.format(value)).join(" / ")],
@@ -233,7 +233,8 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     signalRows(byId("actuators"), detail.outputs.filter(({ name }) => !name.startsWith("wheel_")));
     signalRows(byId("actions"), detail.outputs.filter(({ name }) => ["spike_target", "boost", "give_intent"].includes(name)));
     signalRows(byId("wheel-requests"), detail.outputs.filter(({ name }) => name.startsWith("wheel_")));
-    byId("food-balance").textContent = number.format(detail.foodBalanceTotal);
+    byId("food-balance").textContent = Number.isFinite(detail.foodDelta)
+      ? number.format(detail.foodDelta) : "—";
     byId("reproduction").textContent = number.format(detail.reproductionCounter);
     byId("known-parents").textContent = detail.lineage.filter((id) => id !== null).length + "/2";
     renderEyes(detail);

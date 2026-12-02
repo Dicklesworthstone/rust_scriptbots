@@ -30400,6 +30400,7 @@ impl WorldState {
         runtime.sensors = [0.0; INPUT_SIZE];
         runtime.outputs = [0.0; OUTPUT_SIZE];
         runtime.food_delta = 0.0;
+        runtime.food_balance_total = 0.0;
         runtime.spiked = false;
         runtime.sound_output = 0.0;
         runtime.give_intent = 0.0;
@@ -53464,6 +53465,9 @@ reproduction_child_energy = 0.25
         let config = food_funded_reproduction_config();
         let (mut dry, dry_parent) = food_funded_reproduction_world(config.clone(), 1.0);
         let (mut fed, fed_parent) = food_funded_reproduction_world(config, 1.0);
+        fed.agent_runtime_mut(fed_parent)
+            .expect("fed parent")
+            .food_balance_total = 64.0;
         fed.food.fill(0.5).expect("two ground meals per cell");
 
         for tick in 1..=2 {
@@ -53500,12 +53504,18 @@ reproduction_child_energy = 0.25
             .iter_handles()
             .find(|id| *id != fed_parent)
             .expect("food-earned child");
+        let newborn = fed.agent_runtime(child).expect("newborn");
+        assert_eq!(newborn.reproduction_counter.to_bits(), 0);
         assert_eq!(
-            fed.agent_runtime(child)
-                .expect("newborn")
-                .reproduction_counter
-                .to_bits(),
-            0
+            newborn.food_balance_total.to_bits(),
+            0,
+            "a newborn must start its own lifetime intake tally"
+        );
+        assert!(
+            fed.agent_runtime(fed_parent)
+                .expect("parent")
+                .food_balance_total
+                > 64.0
         );
         assert_eq!(
             fed.agent_runtime(fed_parent)

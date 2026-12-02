@@ -698,6 +698,8 @@ pub struct AgentInspection {
     pub brain_bound: bool,
     /// Current energy reserve.
     pub energy: f32,
+    /// Net food and energy change during the inspected tick.
+    pub food_delta: f32,
     /// Accumulated net food/energy balance, including losses and outgoing sharing.
     pub food_balance_total: f32,
     /// Diet on the carnivore (0) to herbivore (1) axis.
@@ -742,6 +744,7 @@ impl From<AgentInspectorData> for AgentInspection {
             brain: value.brain_descriptor.chars().take(256).collect(),
             brain_bound: value.brain_bound,
             energy: value.physiology.energy,
+            food_delta: value.physiology.food_delta,
             food_balance_total: value.life.food_balance_total,
             herbivore_tendency: value.physiology.herbivore_tendency,
             temperature_preference: value.physiology.temperature_preference,

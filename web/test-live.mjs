@@ -490,6 +490,8 @@ try {
   await save("workbench-deep-lineage.png");
   await page.getByRole("button", { name: "Follow generation 20,000", exact: true }).click();
   await waitRead(() => document.getElementById("generation").textContent === "20000");
+  await waitRead(() => document.getElementById("specimen-sample").dataset.tick === "68083500"
+    && /^-?[0-9](?:\.\d+)?$/.test(document.getElementById("food-balance").textContent));
   assert.equal(await tick(), 68083500n, "Following the deepest descendant advanced scientific time");
   await save("workbench-deep-creature.png");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
