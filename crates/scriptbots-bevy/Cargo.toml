@@ -35,7 +35,7 @@ winit = { version = "0.30", default-features = false }
 wgpu = { version = "26", default-features = false, features = ["metal", "wgsl"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-scriptbots-brain = { path = "../scriptbots-brain", default-features = false, features = ["mlp"] }
+scriptbots-brain = { path = "../scriptbots-brain", default-features = false, features = ["mlp", "dwraon", "assembly"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "26", default-features = false, features = ["dx12", "wgsl"] }

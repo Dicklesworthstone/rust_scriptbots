@@ -2,12 +2,33 @@ import { observatory } from "./observatory.mjs";
 import { labExperiments } from "./lab-experiments.mjs";
 import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
+import { presets } from "../assets/presets/catalog.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
 const number = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const title = (value) => value.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase());
 const message = (error) => error?.message || String(error);
+
+function savedPreset(mode, operation) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("scriptbots-world-presets", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("worlds", { keyPath: "name" });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const transaction = db.transaction("worlds", mode);
+        const result = operation(transaction.objectStore("worlds"));
+        transaction.oncomplete = () => { db.close(); resolve(result.result); };
+        transaction.onabort = () => { db.close(); reject(result.error ?? transaction.error); };
+      } catch (error) {
+        db.close();
+        reject(error);
+      }
+    };
+  });
+}
 
 function signalRows(root, signals) {
   if (root.children.length !== signals.length) root.replaceChildren();
@@ -112,6 +133,13 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const file = byId("checkpoint-file");
   const scenario = byId("scenario");
   const format = byId("checkpoint-format");
+  const preset = byId("world-preset");
+  const presetName = byId("preset-name");
+  const openPreset = byId("open-preset");
+  const savePreset = byId("save-preset");
+  const shippedPresets = new Map(presets.map((item) => ["shipped:" + item.id, item]));
+  const shippedBuffers = new Map();
+  let readSavedPresets = false;
   const receipt = byId("lab-receipt");
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
@@ -347,6 +375,9 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     start.disabled = load.disabled = busy || !enabled;
     save.disabled = busy || !enabled || !latest?.playback.paused;
     scenario.disabled = format.disabled = busy;
+    preset.disabled = openPreset.disabled = busy || !enabled;
+    presetName.disabled = busy || !enabled || !latest?.playback.paused;
+    savePreset.disabled = presetName.disabled || !presetName.value.trim();
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
   }
@@ -376,6 +407,12 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     }
     changeView(view);
     if (view === "lab" && latest) {
+      if (!readSavedPresets) {
+        readSavedPresets = true;
+        savedPreset("readonly", (store) => store.getAllKeys()).then((names) => {
+          for (const name of names) addPresetOption("saved:" + name, name);
+        }).catch(() => { readSavedPresets = false; });
+      }
       timeline.setEnabled(!document.hidden);
       observeTimeline(latest);
     } else timeline.setEnabled(false);
@@ -418,14 +455,75 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     void refresh(true);
   });
   scenario.addEventListener("change", () => {
-    byId("scenario-description").textContent = scenario.value === "meadow"
-      ? "An open world with replenishing food and a growing population."
-      : "A closed world. Creatures earn reproductive progress through food and pay for each offspring.";
+    const descriptions = {
+      evolution_meadow_v1: "An open world where grazing and hunting pay for offspring.",
+      food_funded_meadow_v1: "A closed world. Creatures earn reproductive progress through food and pay for each offspring.",
+      meadow: "An open world where time also earns reproductive progress. Crowding can grow quickly.",
+    };
+    byId("scenario-description").textContent = descriptions[scenario.value];
   });
   start.addEventListener("click", () => void labAction(async () => {
     const label = scenario.selectedOptions[0].textContent;
     await request("scenario", { scenario: scenario.value });
     indicate(label + " opened at tick zero. Press Run when you are ready.");
+  }));
+  function addPresetOption(value, label) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    preset.append(option);
+  }
+  function describePreset() {
+    byId("preset-description").textContent = shippedPresets.get(preset.value)?.description
+      ?? "A world saved in this browser.";
+  }
+  function fetchPreset({ id }) {
+    if (!shippedBuffers.has(id)) {
+      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url))
+        .then((response) => {
+          if (!response.ok) throw new Error("The evolved preset could not be downloaded.");
+          return response.arrayBuffer();
+        })
+        .catch((error) => {
+          shippedBuffers.delete(id);
+          throw error;
+        });
+      shippedBuffers.set(id, pending);
+    }
+    return shippedBuffers.get(id);
+  }
+  for (const [value, {name}] of shippedPresets) addPresetOption(value, name);
+  describePreset();
+  preset.addEventListener("change", describePreset);
+  presetName.addEventListener("input", updateLab);
+  openPreset.addEventListener("click", () => void labAction(async () => {
+    const shipped = shippedPresets.get(preset.value);
+    const worldId = latest.world.id;
+    const local = shipped ? undefined : await savedPreset("readonly", (store) => store.get(preset.value.slice(6)));
+    if (!shipped && !local) throw new Error("The saved world is unavailable.");
+    const label = shipped?.name ?? local.name;
+    // A built-in buffer stays ready for repeated opens. Transfer its copy.
+    const bytes = shipped ? (await fetchPreset(shipped)).slice(0) : local.bytes.buffer;
+    const { value } = await request("restore", { scientific: true, bytes, label }, [bytes], worldId);
+    indicate(label + " opened at tick " + count.format(BigInt(value.tick)) + ".");
+    show("world", true);
+  }));
+  savePreset.addEventListener("click", () => void labAction(async () => {
+    const name = presetName.value.trim();
+    if (!name) return;
+    const { value: { bytes, tick } } = await request("save", { scientific: true });
+    try {
+      await savedPreset("readwrite", (store) => store.add({ name, bytes, tick }));
+    } catch (error) {
+      if (error?.name === "ConstraintError") throw new Error("Choose a name you have not used.");
+      throw error;
+    }
+    const key = "saved:" + name;
+    if (![...preset.options].some(({ value }) => value === key)) addPresetOption(key, name);
+    preset.value = key;
+    presetName.value = "";
+    describePreset();
+    indicate(name + " saved at tick " + count.format(BigInt(tick)) + ".");
   }));
   save.addEventListener("click", () => void labAction(async () => {
     const scientific = format.value === "science";
@@ -452,6 +550,10 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
 
   return {
+    async prewarmPresets() {
+      const results = await Promise.allSettled(presets.map(fetchPreset));
+      return results.every(({ status }) => status === "fulfilled");
+    },
     enable(value) {
       enabled = value;
       for (const tab of tabs) tab.disabled = !value;

@@ -2511,6 +2511,7 @@ mod tests {
                 crate::AgentGroundFootprint {
                     radius: 10.0,
                     spike_extension: 0.0,
+                    spike_tip_limit: None,
                 },
                 crate::AgentDisplayPose {
                     translation: pose.translation,

@@ -149,6 +149,8 @@ try {
     releaseAlternate();
   }
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
+  assert.equal(await page.locator("#field-title").innerText(), "Evolution Meadow",
+    "The worker must launch the food-funded scenario on the landing page");
   assert.equal(await page.locator("#field").getAttribute("data-solid-bodies"), "true",
     "The landing page must use solid creature bodies");
   await save("scriptbots-site-desktop.png");
@@ -280,8 +282,8 @@ try {
   await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
   await waitRead(() => {
-    const { scenarioAssets, studyReady } = document.getElementById("field").dataset;
-    return scenarioAssets === "ready" && studyReady === "true";
+    const { scenarioAssets, studyReady, presets } = document.getElementById("field").dataset;
+    return scenarioAssets === "ready" && studyReady === "true" && presets === "ready";
   });
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
@@ -450,9 +452,37 @@ try {
   assert.deepEqual((await observe()).grid, [160, 80], "Food-funded Meadow grid differs from the desktop mesh");
   await save("meadow-food-funded.png");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
-  await page.getByLabel("Scenario", { exact: true }).selectOption("meadow");
+  await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:evolved-meadow-42");
+  await page.getByRole("button", { name: "Open preset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "500000"
+    && document.getElementById("population").textContent === "176");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Name this world").fill("500,000-tick field");
+  await page.getByRole("button", { name: "Save as preset", exact: true }).click();
+  await waitRead(() => document.getElementById("world-preset").value === "saved:500,000-tick field");
+  await page.getByRole("button", { name: "Open preset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "500000"
+    && document.getElementById("field-title").textContent === "500,000-tick field");
+  await waitRead(() => document.getElementById("diet-hunters").textContent === "17"
+    && document.getElementById("population-pulse").childElementCount === 1);
+  await save("workbench-evolved-preset.png");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "500001");
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
+  await page.getByRole("button", { name: "Show field", exact: true }).waitFor();
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:evolved-meadow-137");
+  await page.getByRole("button", { name: "Open preset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "500000"
+    && document.getElementById("population").textContent === "68");
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).waitFor();
+  await page.locator("#scene").waitFor({ state: "visible" });
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "500001");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
-  await waitRead(() => document.getElementById("field-title").textContent === "Meadow");
+  await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
 
@@ -539,6 +569,8 @@ try {
     };
   });
   assert.deepEqual(mobileDock.clipped, [], "A narrow dock control was clipped");
+  assert.equal(await page.locator("#field").evaluate((field) => field.scrollLeft), 0,
+    "Focusing a dock control scrolled the narrow field horizontally");
   const { buttonTops } = mobileDock;
   assert(Math.max(...buttonTops) - Math.min(...buttonTops) < 2, "Narrow playback controls split across rows");
   await save("workbench-mobile-observatory.png", "#field");
@@ -548,6 +580,32 @@ try {
   assert.deepEqual([phoneFull.x, phoneFull.y, phoneFull.width, phoneFull.height], [0, 0, 320, 844], "The phone full window must cover the browser");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "The phone full window horizontally overflows");
   await save("workbench-mobile-full-window.png");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  const beforeFastForward = await observe();
+  const liveWorld = await page.locator("#field").getAttribute("data-world");
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
+  await page.getByRole("button", { name: "Show field", exact: true }).waitFor();
+  assert(await page.locator("#fast-forward-message").isVisible());
+  assert.equal(await page.locator("#scene").isVisible(), false);
+  assert(await page.getByLabel("Simulation speed").isDisabled());
+  const fastTick = await tick();
+  const fastRenders = (await observe()).presentedRenders;
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) >= BigInt(start) + 120n,
+    String(fastTick));
+  assert.equal((await observe()).presentedRenders, fastRenders, "The hidden 3D field kept drawing");
+  await save("workbench-fast-forward.png", "#field");
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  const fastPaused = await tick();
+  await page.waitForTimeout(280);
+  assert.equal(await tick(), fastPaused, "Fast-forward ignored Pause");
+  await page.getByRole("button", { name: "Show field", exact: true }).click();
+  await page.locator("#scene").waitFor({ state: "visible" });
+  assert(await page.getByLabel("Simulation speed").isEnabled());
+  assert.equal(await tick(), fastPaused);
+  assert.equal(await page.locator("#field").getAttribute("data-world"), liveWorld);
+  assert((await observe()).presentedRenders > fastRenders && fastRenders >= beforeFastForward.presentedRenders);
+  await save("workbench-fast-forward-returned.png", "#field");
   await page.goBack();
   await waitRead(() => document.getElementById("field").dataset.expanded === "false");
 

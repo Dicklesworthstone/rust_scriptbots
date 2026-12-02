@@ -53,6 +53,7 @@ cp web/robots.txt web/sitemap.xml "$output/"
 # The Results chapter's scripts and data are published beside the page they are drawn into.
 cp web/research/README.md web/research/measure.mjs web/research/determinism.mjs web/research/charts.py "$output/research/"
 cp web/research/data/*.json "$output/research/data/"
+cp scenarios/evolution_meadow_v1.scenario.toml "$output/research/"
 cp web/fonts/*.woff2 "$release/assets/fonts/"
 cp web/fonts/inter-license.txt "$output/licenses/inter.txt"
 cp web/fonts/jetbrains-mono-license.txt "$output/licenses/jetbrains-mono.txt"
@@ -188,7 +189,8 @@ for page, links in {
 scenarios = {}
 fields = {}
 desktop = pathlib.Path(sys.argv[-1])
-for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded Meadow")):
+for name, label in (("evolution_meadow_v1", "Evolution Meadow"), ("meadow", "Timed Meadow"),
+                    ("food_funded_meadow_v1", "Food-funded Meadow")):
     source = pathlib.Path("scenarios", f"{name}.scenario.toml")
     scenario = tomllib.loads(source.read_text())
     scenarios[name] = {"label": label, "seed": scenario["seeds"][0], "config": scenario["config"]}
@@ -198,13 +200,29 @@ for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded
     fields[key] = {"file": stem, "columns": int(cols), "rows": int(rows), "waterline": float(waterline)}
     if len(key) != 64 or int(vertices) != (int(cols) + 1) * (int(rows) + 1):
         raise ValueError(f"Invalid geometry metadata for {name}")
-    with (desktop / f"{stem}.bin").open("rb") as source, (release / "assets" / "native" / f"{stem}.bin.gz").open("xb") as target:
-        with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
-            pack_field(source, packed)
+    packed_path = release / "assets" / "native" / f"{stem}.bin.gz"
+    if not packed_path.exists():
+        with (desktop / f"{stem}.bin").open("rb") as source, packed_path.open("xb") as target:
+            with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
+                pack_field(source, packed)
 (release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
+presets_root = pathlib.Path("web/presets")
+presets = json.loads((presets_root / "index.json").read_text())
+preset_output = release / "assets" / "presets"
+preset_output.mkdir()
+for preset in presets:
+    ident = preset["id"]
+    if not ident or not all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in ident):
+        raise ValueError(f"Invalid evolved preset ID {ident!r}")
+    name = f"{ident}.sbworld"
+    contents = (presets_root / name).read_bytes()
+    if hashlib.sha256(contents).hexdigest() != preset["sha256"]:
+        raise ValueError(f"Scientific preset hash mismatch: {name}")
+    (preset_output / name).write_bytes(contents)
+(preset_output / "catalog.mjs").write_text("export const presets = " + json.dumps(presets, separators=(",", ":")) + ";\n")
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))
-    + ";\nexport const meadow = scenarios.meadow;\n"
+    + ";\nexport const defaultScenario = 'evolution_meadow_v1';\nexport const meadow = scenarios[defaultScenario];\n"
 )
 paths = sorted(path for path in out.rglob("*") if path.is_file())
 manifest = dict(zip(("site", "wasm", "desktopAssets", "frankenThreeD", "three"), sys.argv[2:-1], strict=True))

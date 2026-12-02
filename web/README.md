@@ -44,7 +44,9 @@ Run, Pause, Step, speed and Reset are available in all three views.
   Visit an atlas region from the crowding, forage, stress or movement
   layer. Follow a living example from the condition map or lineage and
   anomaly reports.
-- **Lab.** Start Meadow or Food-funded Meadow. Read the scientific
+- **Lab.** Start Evolution Meadow, the closed Food-funded Meadow, or the
+  historical Timed Meadow. Open an evolved population in Presets or save
+  the current world by name. Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
@@ -55,8 +57,10 @@ With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
 
 The browser runs the Rust owner in a dedicated Wasm worker. It applies
-`scenarios/meadow.scenario.toml` to the Rust defaults and seeds 64 mixed-brain
-founders with the scenario's first seed. New browser worlds use swept solid
+`scenarios/evolution_meadow_v1.scenario.toml` to the Rust defaults and seeds
+64 mixed-brain founders with the scenario's first seed. Meals earn progress
+toward reproduction and a parent pays the new creature's starting reserve.
+Fast-forward suspends 3D drawing while the same world continues. New browser worlds use swept solid
 body contact, as do default native desktop runs. Saved worlds retain the
 locomotion model they were created with so they can be replayed exactly.
 On eligible cross-origin-isolated desktops, the live owner uses four Wasm

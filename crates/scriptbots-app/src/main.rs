@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use asupersync::types::{Budget, Outcome};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use owo_colors::OwoColorize;
@@ -468,6 +468,10 @@ fn main() -> Result<()> {
     }
     let cli = AppCli::parse();
     init_tracing();
+
+    if let Some(AppSubcommand::OpenPreset(args)) = &cli.subcommand {
+        return open_scientific_preset(&cli, args);
+    }
 
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
         run_lab_subcommand(lab_args)?;
@@ -3238,19 +3242,9 @@ fn compose_config_with_scenario(
         history_capacity: 600,
         ..ScriptBotsConfig::default()
     };
-    // A scenario document is a self-contained experiment on the core defaults. A launch
-    // without one runs the app's own ecology (bd-vgsx). Under the core defaults, the
-    // reproduction counter advances every tick and each birth hands the child full energy
-    // at no cost to the parent, so lineages multiply without eating: three seeds passed
-    // 3,000 agents by tick ~6,000-8,000. As in the C++ (repcounter falls only by 3 * intake
-    // and carcass share, REPRATE = 7), reproduction here is paid for by food. Validation
-    // requires positive per-tick rates, so they are set small enough that the time path
-    // needs 70,000 ticks to reach the cooldown, against ~1,000 through eating. (1e-6 was
-    // measured too, but its exponent form does not survive the run manifest's JSON
-    // round trip: bd-vhqk.) Regrowth is lowered so that food bounds the population.
-    // Measured with the app founders, seeds 11/42/137: 180-288 agents at tick 30,000 with
-    // 42-73 births per 1,000 ticks. A 60,000-tick run (rate 1e-6) reached 449-575 and was
-    // still growing slowly, so no plateau has been observed yet.
+    // Interactive launches share the browser's food-earned ecology. Explicit scenario
+    // documents and headless default recipes retain their recorded configurations.
+    let mut interactive_ecology = false;
     let defaults = if scenario_document.is_none() {
         let environment = if cli.mode == RendererMode::Auto {
             RendererEnvironment::from_process(cli.low_power).ok()
@@ -3267,18 +3261,21 @@ fn compose_config_with_scenario(
             && storage_owning_startup_requested(cli)
             && graphical
             && !env::var("SCRIPTBOTS_DET_RUN").is_ok_and(|flag| parse_bool(&flag) == Some(true));
-        ScriptBotsConfig {
-            locomotion_model: if interactive_bodies {
-                scriptbots_core::LocomotionModel::Solid
-            } else {
-                base.locomotion_model
-            },
-            reproduction_rate_herbivore: 0.0001,
-            reproduction_rate_carnivore: 0.0001,
-            reproduction_cooldown: 7,
-            food_growth_rate: 0.0005,
-            population_minimum: 20,
-            ..base
+        interactive_ecology = interactive_bodies;
+        if interactive_ecology {
+            base.with_scenario_toml(include_str!(
+                "../../../scenarios/evolution_meadow_v1.scenario.toml"
+            ))
+            .context("invalid built-in Evolution Meadow scenario")?
+        } else {
+            ScriptBotsConfig {
+                reproduction_rate_herbivore: 0.0001,
+                reproduction_rate_carnivore: 0.0001,
+                reproduction_cooldown: 7,
+                food_growth_rate: 0.0005,
+                population_minimum: 20,
+                ..base
+            }
         }
     } else {
         base
@@ -3286,14 +3283,11 @@ fn compose_config_with_scenario(
     let mut scenario = match &scenario_document {
         Some((document, _bytes)) => document.to_identity(),
         None => {
-            let scenario_id = match (
-                cli.config_layers.is_empty(),
-                defaults.locomotion_model.has_solid_contacts(),
-            ) {
+            let scenario_id = match (cli.config_layers.is_empty(), interactive_ecology) {
                 (true, false) => "scriptbots-app-default-v2",
                 (false, false) => "scriptbots-app-layered-v2",
-                (true, true) => "scriptbots-app-default-v3",
-                (false, true) => "scriptbots-app-layered-v3",
+                (true, true) => "scriptbots-app-default-v4",
+                (false, true) => "scriptbots-app-layered-v4",
             };
             ScenarioIdentityV0::caller_seeded(scenario_id)
         }
@@ -3854,10 +3848,183 @@ enum AppSubcommand {
     Experiment(ExperimentArgs),
     /// Replay an intervention journal or scripted experiment and verify against world characterization digest.
     Replay(ReplayArgs),
+    /// Open a portable scientific world or a built-in evolved population.
+    OpenPreset(OpenPresetArgs),
     /// Headless highlight reel montage exporter (ASCII/GIF) (bd-16g.9.2).
     Reel(ReelArgs),
     /// Deterministic offline soundtrack render for reels + tick-rate impact gate (bd-16g.14.2).
     RenderAudio(scriptbots_app::render_audio::RenderAudioArgs),
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+struct OpenPresetArgs {
+    /// Built-in preset ID or a path to a .sbworld file.
+    source: PathBuf,
+    /// Perform this many steps without drawing and report the completed boundary.
+    #[arg(long)]
+    headless_ticks: Option<u64>,
+    /// Keep the final scientific cut as a new file.
+    #[arg(long, requires = "headless_ticks")]
+    output: Option<PathBuf>,
+    /// Enable the configured local REST and MCP control servers for the new window.
+    #[arg(long, conflicts_with = "headless_ticks")]
+    control: bool,
+}
+
+const EVOLVED_PRESETS: [(&str, &str, &[u8]); 2] = [
+    (
+        "evolved-meadow-42",
+        "Evolved Meadow · Seed 42",
+        include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
+    ),
+    (
+        "evolved-meadow-137",
+        "Evolved Meadow · Seed 137",
+        include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
+    ),
+];
+
+fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let limit = scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES as u64;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= limit,
+        "expected a regular .sbworld file of at most {limit} bytes"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "the scientific preset exceeds {limit} bytes"
+    );
+    Ok(bytes)
+}
+
+fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
+    let built_in = EVOLVED_PRESETS
+        .iter()
+        .find(|(id, _, _)| args.source == Path::new(id));
+    let owned;
+    let bytes = if let Some((_, _, bytes)) = built_in {
+        *bytes
+    } else {
+        owned = read_scientific_preset(&args.source)?;
+        &owned
+    };
+    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes)?;
+    configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
+    let mut world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
+    let mut persistence = world.bind_persistence(Box::new(NullPersistence))?;
+    let start = world.tick().0;
+    let source_digest = world.world_digest_v1()?.overall;
+    if let Some(ticks) = args.headless_ticks {
+        let elapsed = Instant::now();
+        let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
+        for _ in 0..ticks {
+            let completion = persistence.step_outcome(&mut world)?;
+            persistence.admit_pending(&mut world)?;
+            if let Some(fault) = completion.fault {
+                return Err(fault.into());
+            }
+            births = births.saturating_add(completion.outcome.summary.births as u64);
+            deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
+            spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
+        }
+        persistence.finalize(&mut world)?;
+        if let Some(path) = &args.output {
+            let checkpoint = world.checkpoint_v1()?.encode()?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            file.write_all(&checkpoint)?;
+            file.sync_all()?;
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "start_tick": start, "end_tick": world.tick().0, "living": world.agent_count(),
+                "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
+                "births": births, "deaths": deaths, "spike_hits": spike_hits,
+                "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
+                "source_digest": source_digest, "final_digest": world.world_digest_v1()?.overall,
+            })
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "bevy_render")]
+    {
+        info!(tick = start, digest = %source_digest, "Opening preset at verified scientific boundary");
+        return open_preset_window(world, persistence, args.control);
+    }
+    #[cfg(not(feature = "bevy_render"))]
+    {
+        bail!(
+            "Opening a preset window requires --features bevy_render. Use --headless-ticks to run without a window."
+        )
+    }
+}
+
+#[cfg(feature = "bevy_render")]
+fn open_preset_window(
+    world: WorldState,
+    persistence: PersistenceAdmissionSession,
+    control: bool,
+) -> Result<()> {
+    let mut config = if control {
+        ControlServerConfig::try_from_env()?
+    } else {
+        ControlServerConfig {
+            rest_enabled: false,
+            mcp_transport: scriptbots_app::McpTransportConfig::Disabled,
+            ..ControlServerConfig::default()
+        }
+    };
+    // This is a fresh volatile session at the cut, with no inherited database.
+    config.database_path = None;
+    let reservation = ControlServerReservation::prepare(config)?;
+    let session = HostSessionId::new(rand::random());
+    let options = HostCoreOptions {
+        initial_playback: PlaybackSnapshot {
+            paused: true,
+            speed_multiplier: 1.0,
+        },
+        capture_agent_visuals: true,
+        ..Default::default()
+    };
+    let journal = scriptbots_runtime::VolatileJournal::for_session(
+        session,
+        options.volatile_event_history_capacity,
+    );
+    let host = HostThread::spawn(
+        session,
+        world,
+        persistence,
+        Box::new(journal),
+        options,
+        ChannelHostOptions::default(),
+    )?;
+    let result = reservation.launch(host.port(), false);
+    let result = match result {
+        Ok((runtime, commands)) => {
+            let view = run_bevy_window(host.port(), &runtime, commands);
+            view.and(runtime.shutdown())
+        }
+        Err(error) => Err(error),
+    };
+    result.and(host.join().map(|_| ()))
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
@@ -5487,30 +5654,53 @@ impl Renderer for BevyRenderer {
     }
 
     fn run(&self, ctx: RendererContext<'_>) -> Result<()> {
-        prepare_linux_gui_backend();
-        let control_health: scriptbots_bevy::ControlHealthFn =
-            Arc::new(ctx.control_runtime.health_probe());
-        let lab_control = ctx
-            .control_runtime
-            .control_handle()
-            .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
-        let native_view = scriptbots_bevy::native_view::NativeViewControl::default();
-        lab_control.attach_native_view(Some(native_view.clone()))?;
-        let bevy_ctx = BevyRendererContext {
-            host: ctx.host,
-            command_submit: Arc::clone(&ctx.command_submit),
-            control_health: Some(control_health),
-            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(
-                lab_control.clone(),
-            )),
-            logging: scriptbots_bevy::LoggingOwnership::Host,
-        };
-        let result = scriptbots_bevy::run_renderer_with_view_control(bevy_ctx, Some(native_view));
-        let detach_result = lab_control.attach_native_view(None);
-        result?;
-        detach_result?;
-        Ok(())
+        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit)
     }
+}
+
+#[cfg(feature = "bevy_render")]
+fn run_bevy_window(
+    host: scriptbots_runtime::channel::ChannelHostPort,
+    control: &scriptbots_app::ControlRuntime,
+    commands: scriptbots_app::CommandSubmit,
+) -> Result<()> {
+    prepare_linux_gui_backend();
+    let control_health: scriptbots_bevy::ControlHealthFn = Arc::new(control.health_probe());
+    let lab_control = control
+        .control_handle()
+        .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
+    let native_view = scriptbots_bevy::native_view::NativeViewControl::default();
+    lab_control.attach_native_view(Some(native_view.clone()))?;
+    let bevy_ctx = BevyRendererContext {
+        host,
+        command_submit: commands,
+        control_health: Some(control_health),
+        lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(
+            lab_control.clone(),
+        )),
+        logging: scriptbots_bevy::LoggingOwnership::Host,
+    };
+    let presets = EVOLVED_PRESETS
+        .iter()
+        .map(|&(id, name, _)| {
+            let open = Arc::new(move || {
+                let mut child = Command::new(std::env::current_exe()?)
+                    .args(["open-preset", id])
+                    .spawn()?;
+                std::thread::spawn(move || match child.wait() {
+                    Ok(status) if status.success() => (),
+                    Ok(status) => {
+                        warn!(%status, preset = id, "Preset window exited unsuccessfully")
+                    }
+                    Err(error) => warn!(%error, preset = id, "Could not reap preset process"),
+                });
+                Ok(())
+            });
+            scriptbots_bevy::NativePreset { name, open }
+        })
+        .collect();
+    let result = scriptbots_bevy::run_renderer_with_presets(bevy_ctx, Some(native_view), presets);
+    result.and(lab_control.attach_native_view(None).map_err(Into::into))
 }
 
 #[cfg(all(target_os = "linux", any(feature = "gui", feature = "bevy_render")))]

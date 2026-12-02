@@ -881,6 +881,24 @@ pub fn run_renderer_with_view_control(
     ctx: BevyRendererContext,
     view_control: Option<native_view::NativeViewControl>,
 ) -> Result<()> {
+    run_renderer_with_presets(ctx, view_control, Vec::new())
+}
+
+/// A prepared world that the application can open in a separate live window.
+pub struct NativePreset {
+    pub name: &'static str,
+    pub open: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+}
+
+#[derive(Resource)]
+struct NativePresetMenu(Vec<NativePreset>);
+
+/// Present the application-owned preset choices alongside the ordinary field controls.
+pub fn run_renderer_with_presets(
+    ctx: BevyRendererContext,
+    view_control: Option<native_view::NativeViewControl>,
+    presets: Vec<NativePreset>,
+) -> Result<()> {
     info!("Launching Bevy renderer from host snapshots");
 
     let BevyRendererContext {
@@ -1001,6 +1019,8 @@ pub fn run_renderer_with_view_control(
     .init_resource::<HudDiagnostics>()
     .init_resource::<HudDisplaySettings>()
     .init_resource::<HudFollowMenu>()
+    .init_resource::<FastForwardMode>()
+    .insert_resource(NativePresetMenu(presets))
     .insert_non_send_resource(BevyLifecycleFailureInbox {
         receiver: failure_rx,
         first_failure: Arc::clone(&first_worker_failure),
@@ -1034,7 +1054,12 @@ pub fn run_renderer_with_view_control(
     .add_systems(
         Update,
         (
-            (poll_snapshots, lab_workflows::update).chain(),
+            (
+                poll_snapshots,
+                lab_workflows::update,
+                handle_fast_forward.run_if(lab_workflows::world_controls_allowed),
+            )
+                .chain(),
             (
                 sync_world,
                 sync_far_terrain_color,
@@ -1046,7 +1071,8 @@ pub fn run_renderer_with_view_control(
                 smooth_spike_poses,
                 animate_idle_bodies,
             )
-                .chain(),
+                .chain()
+                .run_if(field_drawing_enabled),
             (
                 handle_playback_shortcuts.run_if(lab_workflows::world_controls_allowed),
                 handle_playback_buttons.run_if(lab_workflows::world_controls_allowed),
@@ -1082,13 +1108,14 @@ pub fn run_renderer_with_view_control(
                 scroll_hud_panels,
                 layout_hud_panels,
                 update_scene_scrollbar,
-                handle_selection_input,
+                handle_selection_input.run_if(field_drawing_enabled),
             )
                 .chain(),
             (
                 handle_follow_button_interactions,
                 handle_camera_view_buttons,
-            ),
+            )
+                .run_if(field_drawing_enabled),
             handle_clear_selection_button.run_if(lab_workflows::world_controls_allowed),
             update_playback_button_colors,
             update_follow_button_colors,
@@ -1099,18 +1126,22 @@ pub fn run_renderer_with_view_control(
                 update_inspector_page_button_colors,
             )
                 .chain(),
-            control_camera,
+            control_camera.run_if(field_drawing_enabled),
             sync_camera_tonemapping,
             (
-                poll_owner_inspector,
+                poll_owner_inspector.run_if(field_drawing_enabled),
                 toggle_creature_details,
                 handle_inspector_page.run_if(lab_workflows::camera_controls_allowed),
                 update_genome_slice_button_visibility,
                 update_hud,
                 update_population_trend,
-                update_creature_card,
-                update_creature_eye_fields,
-                update_creature_terrain_map,
+                (
+                    update_creature_card,
+                    update_creature_eye_fields,
+                    update_creature_terrain_map,
+                )
+                    .chain()
+                    .run_if(field_drawing_enabled),
             )
                 .chain(),
         )
@@ -1130,7 +1161,11 @@ pub fn run_renderer_with_view_control(
     )
     .add_systems(
         Update,
-        lab_workflows::refresh_panel.after(lab_workflows::update),
+        (
+            lab_workflows::refresh_panel.after(lab_workflows::update),
+            update_fast_forward_generation.after(handle_fast_forward),
+            handle_native_presets,
+        ),
     );
     if let Some(view_control) = view_control {
         native_view::install(&mut app, view_control);
@@ -3518,6 +3553,7 @@ mod native_command_feedback_tests {
 const SPEED_STEP: f32 = 0.5;
 const MIN_SPEED: f32 = 0.0;
 const MAX_SPEED: f32 = 8.0;
+const FAST_FORWARD_SPEED: f32 = 32.0;
 
 #[derive(Clone, Debug)]
 struct SimControlData {
@@ -4471,6 +4507,7 @@ fn layout_hud_panels(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     state: Option<Res<SnapshotState>>,
     diagnostics: Option<Res<HudDiagnostics>>,
+    fast_forward: Option<Res<FastForwardMode>>,
     buttons: Query<&Interaction, (With<HudToggleButton>, Changed<Interaction>)>,
     mut panels: HudLayoutQuery<'_, '_>,
     mut watermarks: Query<(&ComputedNode, &mut Node), With<SoftwareRendererWatermark>>,
@@ -4532,8 +4569,19 @@ fn layout_hud_panels(
         || buttons
             .iter()
             .any(|interaction| *interaction == Interaction::Pressed);
+    let field_visible = field_drawing_enabled(fast_forward);
     for (mut node, mut visibility, scene, _) in &mut panels {
         let is_scene = scene.is_some();
+        if is_scene {
+            let display = if field_visible {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if node.display != display {
+                node.display = display;
+            }
+        }
         let panel_width = Val::Px(if stacked || !is_scene {
             available_width
         } else {
@@ -5780,6 +5828,80 @@ struct CameraFrameButton;
 #[derive(Component)]
 struct PlaybackButton {
     action: PlaybackAction,
+}
+
+#[derive(Resource, Default)]
+struct FastForwardMode {
+    return_speed: Option<f32>,
+}
+
+#[derive(Component)]
+struct FastForwardButton;
+
+#[derive(Component)]
+struct FastForwardLabel;
+
+#[derive(Component)]
+struct FastForwardPanel;
+
+#[derive(Component)]
+struct FastForwardGeneration;
+
+#[derive(Component)]
+enum NativePresetButton {
+    Toggle,
+    Open(usize),
+}
+
+#[derive(Component)]
+struct NativePresetPanel;
+
+#[derive(Component)]
+struct NativePresetFeedback;
+
+fn handle_native_presets(
+    presets: Res<NativePresetMenu>,
+    buttons: Query<(&NativePresetButton, &Interaction), Changed<Interaction>>,
+    mut panels: Query<&mut Node, With<NativePresetPanel>>,
+    mut feedback: Query<&mut Text, With<NativePresetFeedback>>,
+) {
+    for (button, interaction) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        let Ok(mut panel) = panels.single_mut() else {
+            continue;
+        };
+        match *button {
+            NativePresetButton::Toggle => {
+                panel.display = if panel.display == Display::None {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            }
+            NativePresetButton::Open(index) => {
+                let Some(preset) = presets.0.get(index) else {
+                    continue;
+                };
+                match (preset.open)() {
+                    Ok(()) => panel.display = Display::None,
+                    Err(error) => {
+                        if let Ok(mut text) = feedback.single_mut() {
+                            set_hud_text_if_changed(
+                                &mut text,
+                                format!("Could not open preset: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn field_drawing_enabled(mode: Option<Res<FastForwardMode>>) -> bool {
+    mode.is_none_or(|mode| mode.return_speed.is_none())
 }
 
 #[derive(Clone, Copy)]
@@ -7419,6 +7541,7 @@ fn setup_scene(
     mut images: ResMut<Assets<Image>>,
     mut fonts: Option<ResMut<Assets<Font>>>,
     effective: Res<EffectiveRenderSettings>,
+    preset_menu: Option<Res<NativePresetMenu>>,
 ) {
     let camera_transform = Transform::from_xyz(0.0, 1800.0, 1400.0).looking_at(Vec3::ZERO, Vec3::Y);
     let sky_image = images.add(sky_backdrop_image());
@@ -7505,6 +7628,41 @@ fn setup_scene(
         Visibility::default(),
         InheritedVisibility::default(),
     ));
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Percent(36.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+            Visibility::Hidden,
+            FocusPolicy::Pass,
+            FastForwardPanel,
+        ))
+        .with_children(|panel| {
+            panel.spawn((
+                Text::new("Fast-forward"),
+                TextFont::from_font_size(30.0),
+                TextColor(FIELD_INK),
+            ));
+            panel.spawn((
+                Text::new("3D drawing is suspended"),
+                TextFont::from_font_size(15.0),
+                TextColor(FIELD_MUTED),
+            ));
+            panel.spawn((
+                Text::new(""),
+                TextFont::from_font_size(15.0),
+                TextColor(FIELD_INK),
+                FastForwardGeneration,
+            ));
+        });
 
     let interface_font = fonts.as_mut().map(|fonts| {
         fonts.add(
@@ -9212,6 +9370,9 @@ fn setup_scene(
         })
         .id();
     commands.entity(controls_root).add_child(controls_content);
+    let has_presets = preset_menu
+        .as_ref()
+        .is_some_and(|presets| !presets.0.is_empty());
     commands.entity(controls_content).with_children(|parent| {
         let playback_buttons = [
             (PlaybackAction::Play, "Run"),
@@ -9343,6 +9504,23 @@ fn setup_scene(
                             ));
                         });
                     }
+                    row.spawn((
+                        Button,
+                        toolbar_button.clone(),
+                        BackgroundColor(follow_idle_color()),
+                        BorderRadius::all(Val::Px(6.0)),
+                        BorderColor::all(button_border_color),
+                        FastForwardButton,
+                    ))
+                    .with_children(|button| {
+                        button.spawn((
+                            Text::new("Fast-forward"),
+                            secondary_font.clone(),
+                            TextColor(secondary_text_color),
+                            toolbar_probe::ToolbarLabel,
+                            FastForwardLabel,
+                        ));
+                    });
                 });
 
                 // Camera controls wrap as a group on smaller windows.
@@ -9426,6 +9604,23 @@ fn setup_scene(
                             toolbar_probe::ToolbarLabel,
                         ));
                     });
+                    if has_presets {
+                        row.spawn((
+                            Button,
+                            toolbar_button.clone(),
+                            BackgroundColor(follow_idle_color()),
+                            BorderRadius::all(Val::Px(6.0)),
+                            NativePresetButton::Toggle,
+                        ))
+                        .with_children(|button| {
+                            button.spawn((
+                                Text::new("Presets"),
+                                secondary_font.clone(),
+                                TextColor(FIELD_INK),
+                                toolbar_probe::ToolbarLabel,
+                            ));
+                        });
+                    }
                     for (label, diagnostic) in [("Settings", false), ("Diagnostics", true)] {
                         let mut button = row.spawn((
                             Button,
@@ -9486,6 +9681,38 @@ fn setup_scene(
                     });
                 });
             });
+
+        if let Some(presets) = preset_menu.as_ref().filter(|presets| !presets.0.is_empty()) {
+            let mut preset_row = button_row_node.clone();
+            preset_row.display = Display::None;
+            parent
+                .spawn((preset_row, NativePresetPanel))
+                .with_children(|row| {
+                    for (index, preset) in presets.0.iter().enumerate() {
+                        row.spawn((
+                            Button,
+                            button_node.clone(),
+                            BackgroundColor(follow_idle_color()),
+                            BorderRadius::all(Val::Px(6.0)),
+                            NativePresetButton::Open(index),
+                        ))
+                        .with_children(|button| {
+                            button.spawn((
+                                Text::new(preset.name),
+                                secondary_font.clone(),
+                                TextColor(FIELD_INK),
+                                toolbar_probe::ToolbarLabel,
+                            ));
+                        });
+                    }
+                    row.spawn((
+                        Text::new("Opens paused in a new window"),
+                        secondary_font.clone(),
+                        TextColor(FIELD_MUTED),
+                        NativePresetFeedback,
+                    ));
+                });
+        }
 
         let follow_buttons = [
             (FollowMode::Off, "Follow off"),
@@ -23458,12 +23685,117 @@ fn handle_selection_input(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct FastForwardCameras<'w, 's> {
+    world: Query<'w, 's, &'static mut Camera, With<PrimaryCamera>>,
+    hud: Query<'w, 's, &'static mut Camera, (With<Camera2d>, Without<PrimaryCamera>)>,
+}
+
+fn handle_fast_forward(
+    mut mode: ResMut<FastForwardMode>,
+    controls: Res<SimulationControl>,
+    submitter: Option<Res<CommandSubmitter>>,
+    buttons: Query<&Interaction, (With<FastForwardButton>, Changed<Interaction>)>,
+    mut cameras: FastForwardCameras,
+    mut labels: Query<&mut Text, With<FastForwardLabel>>,
+    mut panels: Query<&mut Visibility, With<FastForwardPanel>>,
+) {
+    if !buttons
+        .iter()
+        .any(|interaction| *interaction == Interaction::Pressed)
+    {
+        return;
+    }
+    let before = controls.snapshot();
+    let entering = mode.return_speed.is_none();
+    let speed = mode.return_speed.unwrap_or(FAST_FORWARD_SPEED);
+    let paused = !entering && before.paused;
+    let command = SimulationCommand {
+        paused: Some(paused),
+        speed_multiplier: Some(speed),
+        step_once: false,
+    };
+    if submitter
+        .as_ref()
+        .is_some_and(|submitter| !submit_simulation_command(submitter, command))
+    {
+        return;
+    }
+    controls.update(|state| {
+        state.paused = paused;
+        state.speed_multiplier = speed;
+        state.pending_steps = 0;
+        state.auto_pause_reason = None;
+    });
+    mode.return_speed = entering.then_some(if before.speed_multiplier > MIN_SPEED {
+        before.speed_multiplier
+    } else {
+        1.0
+    });
+    for mut camera in &mut cameras.world {
+        camera.is_active = !entering;
+    }
+    for mut camera in &mut cameras.hud {
+        if let bevy::camera::CameraOutputMode::Write { clear_color, .. } = &mut camera.output_mode {
+            *clear_color = if entering {
+                ClearColorConfig::Custom(Color::srgb(0.04, 0.09, 0.07))
+            } else {
+                ClearColorConfig::None
+            };
+        }
+    }
+    for mut text in &mut labels {
+        set_hud_text_if_changed(
+            &mut text,
+            if entering {
+                "Show field"
+            } else {
+                "Fast-forward"
+            }
+            .into(),
+        );
+    }
+    for mut visibility in &mut panels {
+        *visibility = if entering {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+fn update_fast_forward_generation(
+    mode: Res<FastForwardMode>,
+    snapshot: Res<SnapshotState>,
+    mut labels: Query<&mut Text, With<FastForwardGeneration>>,
+) {
+    if mode.return_speed.is_none() {
+        return;
+    }
+    if let Some(snapshot) = snapshot.latest.as_ref() {
+        let detail = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.generation)
+            .max()
+            .map_or_else(
+                || "No living creatures".to_owned(),
+                |generation| format!("Highest living generation {generation}"),
+            );
+        for mut text in &mut labels {
+            set_hud_text_if_changed(&mut text, detail.clone());
+        }
+    }
+}
+
 fn handle_playback_buttons(
     controls: Res<SimulationControl>,
     submitter: Option<Res<CommandSubmitter>>,
+    fast_forward: Option<Res<FastForwardMode>>,
     mut query: Query<(&PlaybackButton, &Interaction), ChangedButtonFilter>,
 ) {
     let command_is_authoritative = submitter.is_some();
+    let fast_forward = !field_drawing_enabled(fast_forward);
     for (button, interaction) in query.iter_mut() {
         if *interaction != Interaction::Pressed {
             continue;
@@ -23477,7 +23809,9 @@ fn handle_playback_buttons(
             match button.action {
                 PlaybackAction::Play => {
                     state.paused = false;
-                    if state.speed_multiplier <= MIN_SPEED {
+                    if fast_forward {
+                        state.speed_multiplier = FAST_FORWARD_SPEED;
+                    } else if state.speed_multiplier <= MIN_SPEED {
                         state.speed_multiplier = 1.0;
                     }
                     state.pending_steps = 0;
@@ -23506,6 +23840,9 @@ fn handle_playback_buttons(
                     info!("Bevy playback: step once");
                 }
                 PlaybackAction::SpeedDown => {
+                    if fast_forward {
+                        return;
+                    }
                     state.speed_multiplier = (state.speed_multiplier - SPEED_STEP).max(MIN_SPEED);
                     if state.speed_multiplier <= MIN_SPEED {
                         state.speed_multiplier = 0.0;
@@ -23523,6 +23860,9 @@ fn handle_playback_buttons(
                     command.paused = Some(state.paused);
                 }
                 PlaybackAction::SpeedUp => {
+                    if fast_forward {
+                        return;
+                    }
                     state.speed_multiplier =
                         (state.speed_multiplier + SPEED_STEP).clamp(SPEED_STEP, MAX_SPEED);
                     state.paused = false;
@@ -23548,15 +23888,21 @@ fn handle_playback_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<SimulationControl>,
     submitter: Option<Res<CommandSubmitter>>,
+    fast_forward: Option<Res<FastForwardMode>>,
 ) {
     let command_is_authoritative = submitter.is_some();
+    let fast_forward = !field_drawing_enabled(fast_forward);
     if keys.just_pressed(KeyCode::Space) {
         let before = controls.snapshot();
         let mut command = SimulationCommand::default();
         controls.update(|state| {
             state.paused = !state.paused;
-            if !state.paused && state.speed_multiplier <= MIN_SPEED {
-                state.speed_multiplier = 1.0;
+            if !state.paused {
+                if fast_forward {
+                    state.speed_multiplier = FAST_FORWARD_SPEED;
+                } else if state.speed_multiplier <= MIN_SPEED {
+                    state.speed_multiplier = 1.0;
+                }
             }
             state.pending_steps = 0;
             state.auto_pause_reason = None;
@@ -23587,6 +23933,9 @@ fn handle_playback_shortcuts(
         }
     }
 
+    if fast_forward {
+        return;
+    }
     if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd) {
         let before = controls.snapshot();
         let mut command = SimulationCommand::default();
@@ -23636,6 +23985,7 @@ fn handle_playback_shortcuts(
 fn update_playback_button_colors(
     controls: Res<SimulationControl>,
     lab: Option<Res<lab_workflows::LabPresentation>>,
+    fast_forward: Option<Res<FastForwardMode>>,
     mut query: Query<(
         &PlaybackButton,
         &Interaction,
@@ -23644,6 +23994,7 @@ fn update_playback_button_colors(
     )>,
 ) {
     let enabled = lab_workflows::world_controls_allowed(lab);
+    let fast_forward = !field_drawing_enabled(fast_forward);
     let snapshot = controls.snapshot();
     for (button, interaction, mut color, node) in query.iter_mut() {
         let primary = match button.action {
@@ -23651,7 +24002,11 @@ fn update_playback_button_colors(
             PlaybackAction::Pause => Some(!snapshot.paused),
             _ => None,
         };
-        if let (Some(visible), Some(mut node)) = (primary, node) {
+        let visible = primary.or(match button.action {
+            PlaybackAction::SpeedDown | PlaybackAction::SpeedUp => Some(!fast_forward),
+            _ => None,
+        });
+        if let (Some(visible), Some(mut node)) = (visible, node) {
             let display = if visible {
                 Display::Flex
             } else {
@@ -35478,6 +35833,45 @@ mod tests {
         let after = app.world().get::<Transform>(camera).unwrap();
         assert!(before.translation.distance(after.translation) < 0.001);
         assert!(before.rotation.dot(after.rotation).abs() > 0.99999);
+    }
+
+    #[test]
+    fn fast_forward_suspends_the_world_camera_and_restores_paused_playback() {
+        let mut app = App::new();
+        app.init_resource::<FastForwardMode>()
+            .add_systems(Update, handle_fast_forward);
+        let controls = SimulationControl::new();
+        controls.update(|state| state.speed_multiplier = 2.0);
+        app.insert_resource(controls.clone());
+        let camera = app
+            .world_mut()
+            .spawn((PrimaryCamera, Camera::default()))
+            .id();
+        let button = app
+            .world_mut()
+            .spawn((FastForwardButton, Interaction::Pressed))
+            .id();
+        app.update();
+        assert!(!app.world().get::<Camera>(camera).unwrap().is_active);
+        assert_eq!(
+            controls.snapshot().speed_multiplier.to_bits(),
+            FAST_FORWARD_SPEED.to_bits()
+        );
+        assert!(!controls.snapshot().paused);
+
+        controls.update(|state| state.paused = true);
+        app.world_mut().entity_mut(button).insert(Interaction::None);
+        app.update();
+        app.world_mut()
+            .entity_mut(button)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert!(app.world().get::<Camera>(camera).unwrap().is_active);
+        assert_eq!(
+            controls.snapshot().speed_multiplier.to_bits(),
+            2.0_f32.to_bits()
+        );
+        assert!(controls.snapshot().paused);
     }
 
     #[test]

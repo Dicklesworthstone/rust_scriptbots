@@ -13,8 +13,9 @@ use scriptbots_app::terminal::MAX_HEADLESS_FRAMES;
 use scriptbots_app::{ScenarioDocumentV1, ScenarioEnvelopeV1};
 use scriptbots_core::ScriptBotsConfig;
 
-const CATALOG: [&str; 7] = [
+const CATALOG: [&str; 8] = [
     "meadow",
+    "evolution_meadow_v1",
     "food_funded_meadow_v1",
     "drought_recovery",
     "predator_prey",

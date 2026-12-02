@@ -91,7 +91,7 @@
 
     <div class="wrap">
       <dl class="stats" aria-label="The simulation in numbers">
-        <div><dt>Founders</dt><dd><b>64</b><span>Meadow at seed 42 opens with 22 MLP, 21 DWRAON and 21 Assembly brains.</span></dd></div>
+        <div><dt>Founders</dt><dd><b>64</b><span>Evolution Meadow at seed 42 opens with 22 MLP, 21 DWRAON and 21 Assembly brains.</span></dd></div>
         <div><dt>Senses → actions</dt><dd><b>25 → 9</b><span>Every tick, each brain turns 25 sensor values into 9 actions.</span></dd></div>
         <div><dt>Seeded streams</dt><dd><b>6</b><span>Environment, food, population, lineage, mutation and crossover each draw their own randomness.</span></dd></div>
         <div><dt>Server round-trips</dt><dd><b>0</b><span>The Rust simulation runs in a worker on your device.</span></dd></div>
@@ -269,10 +269,10 @@
           </div>
           <div class="split">
             <div class="prose">
-              <p>Grazing and carcass meals always earn reproduction progress. In Meadow, time earns some as well; in Food-funded Meadow it earns nothing. With enough progress and energy, a creature has one child.</p>
-              <p>With probability 0.15 the oldest other creature, wherever it is on the map, joins in, and the child’s traits are blended from both. Brains only cross within a family: an MLP parent and a DWRAON parent can blend body traits, but the child’s brain comes whole from one family, the primary parent’s.</p>
-              <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The steps run in the order of the C++ <code>Agent::reproduce</code>, though body traits move in much smaller steps than in the original.</p>
-              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the higher generation of its two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
+              <p>Grazing and carcass meals earn reproductive progress in Evolution Meadow. A parent that earns seven units and has enough reserve can have a child and pays the child’s starting energy. Time contributes to birth progress in Timed Meadow.</p>
+              <p>Ordinary births in Evolution Meadow have one parent. The open world still admits periodic arrivals, including crossover. In scenarios that enable paired births, traits blend from both parents and brains cross only within their own family.</p>
+              <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The steps follow the order of the C++ <code>Agent::reproduce</code>, with smaller changes to body traits.</p>
+              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the older of two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
             </div>
             <div class="panel">
               <p class="panel-title">What a child inherits</p>
@@ -455,8 +455,10 @@ output += damping × (target − output)</code></pre>
           </div>
           <div class="split">
             <dl class="ledger">
-              <div><dt>New world</dt><dd>Start Meadow (seed 42) or Food-funded Meadow (seed 11) from tick zero.</dd></div>
-              <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. Each is recorded with the tick it applied and how many cells and creatures it touched.</dd></div>
+              <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero.</dd></div>
+              <div><dt>Presets</dt><dd>Open a population evolved for 500,000 ticks or save your paused world by name.</dd></div>
+              <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
+              <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
               <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) in the checkpoint format the desktop branch studies read. Files stay on your disk.</dd></div>
             </dl>
@@ -496,18 +498,18 @@ output += damping × (target − output)</code></pre>
           </div>
           <div class="table-scroll">
             <table class="compare settings">
-              <thead><tr><th scope="col">Setting</th><th scope="col">Rust default</th><th scope="col">Meadow</th><th scope="col">Food-funded Meadow</th></tr></thead>
+              <thead><tr><th scope="col">Setting</th><th scope="col">Evolution Meadow</th><th scope="col">Timed Meadow</th><th scope="col">Food-funded Meadow</th></tr></thead>
               <tbody>
-                <tr><th scope="row">World</th><td data-label="Rust default">6000 × 3000, open</td><td data-label="Meadow">The same</td><td data-label="Food-funded Meadow">2000 × 1000, closed</td></tr>
-                <tr><th scope="row">Food at the start</th><td data-label="Rust default">None; cells grow from empty</td><td data-label="Meadow">None</td><td data-label="Food-funded Meadow">0.25 in every cell</td></tr>
-                <tr><th scope="row">Food regrowth rate</th><td data-label="Rust default">0.05</td><td data-label="Meadow">0.01</td><td data-label="Food-funded Meadow">0.0005</td></tr>
-                <tr><th scope="row">Random refill</th><td data-label="Rust default">0.5 into one cell every 15 ticks</td><td data-label="Meadow">Every 25 ticks</td><td data-label="Food-funded Meadow">None</td></tr>
-                <tr><th scope="row">Progress from time</th><td data-label="Rust default">1 a tick</td><td data-label="Meadow">1 a tick</td><td data-label="Food-funded Meadow">None</td></tr>
-                <tr><th scope="row">Progress per child</th><td data-label="Rust default">300</td><td data-label="Meadow">60</td><td data-label="Food-funded Meadow">7</td></tr>
-                <tr><th scope="row">Chance to try</th><td data-label="Rust default">10% every 15 ticks</td><td data-label="Meadow">20%</td><td data-label="Food-funded Meadow">10%</td></tr>
-                <tr><th scope="row">Child’s energy</th><td data-label="Rust default">1.0, free</td><td data-label="Meadow">1.0, free</td><td data-label="Food-funded Meadow">0.25, paid by the parent</td></tr>
-                <tr><th scope="row">Population floor</th><td data-label="Rust default">None</td><td data-label="Meadow">24</td><td data-label="Food-funded Meadow">None</td></tr>
-                <tr><th scope="row">Arrivals</th><td data-label="Rust default">1 every 100 ticks, half of them bred from the living</td><td data-label="Meadow">2 every 600 ticks, 30% bred</td><td data-label="Food-funded Meadow">None</td></tr>
+                <tr><th scope="row">World</th><td data-label="Evolution Meadow">6000 × 3000, open</td><td data-label="Timed Meadow">6000 × 3000, open</td><td data-label="Food-funded Meadow">2000 × 1000, closed</td></tr>
+                <tr><th scope="row">Food at the start</th><td data-label="Evolution Meadow">0.035 per cell</td><td data-label="Timed Meadow">None</td><td data-label="Food-funded Meadow">0.25 per cell</td></tr>
+                <tr><th scope="row">Food regrowth rate</th><td data-label="Evolution Meadow">0.0002</td><td data-label="Timed Meadow">0.01</td><td data-label="Food-funded Meadow">0.0005</td></tr>
+                <tr><th scope="row">Random refill</th><td data-label="Evolution Meadow">0.5 into one cell every 15 ticks</td><td data-label="Timed Meadow">Every 25 ticks</td><td data-label="Food-funded Meadow">None</td></tr>
+                <tr><th scope="row">Progress from time</th><td data-label="Evolution Meadow">None</td><td data-label="Timed Meadow">1 a tick</td><td data-label="Food-funded Meadow">None</td></tr>
+                <tr><th scope="row">Progress per child</th><td data-label="Evolution Meadow">7</td><td data-label="Timed Meadow">60</td><td data-label="Food-funded Meadow">7</td></tr>
+                <tr><th scope="row">Chance to try</th><td data-label="Evolution Meadow">10% every 15 ticks</td><td data-label="Timed Meadow">20%</td><td data-label="Food-funded Meadow">10%</td></tr>
+                <tr><th scope="row">Child’s energy</th><td data-label="Evolution Meadow">0.25, paid by the parent</td><td data-label="Timed Meadow">1.0, free</td><td data-label="Food-funded Meadow">0.25, paid by the parent</td></tr>
+                <tr><th scope="row">Population floor</th><td data-label="Evolution Meadow">64</td><td data-label="Timed Meadow">24</td><td data-label="Food-funded Meadow">None</td></tr>
+                <tr><th scope="row">Arrivals</th><td data-label="Evolution Meadow">1 every 100 ticks, 50% bred</td><td data-label="Timed Meadow">2 every 600 ticks, 30% bred</td><td data-label="Food-funded Meadow">None</td></tr>
               </tbody>
             </table>
           </div>
@@ -620,7 +622,7 @@ progress += share</code></pre>
           <div class="split">
             <div class="prose">
               <p>Each tick a creature’s progress grows by the time rate for its diet plus whatever its meals earned. Once progress reaches the scenario’s cost and its energy is at least 0.65, it gets a chance to breed every 15th tick. A successful attempt makes one child just behind it, which inherits as described in <a href="#birth-title">02.2</a>, and its progress starts again from zero.</p>
-              <p>In Food-funded Meadow the parent also gives the child its 0.25 starting energy. In the default world and in Meadow the child gets 1.0 energy from nowhere, which is one reason Meadow grows the way it does in <a href="#results">05.1</a>.</p>
+              <p>In Evolution Meadow and Food-funded Meadow the parent pays the child’s 0.25 starting energy. Timed Meadow gives each child 1.0 free energy, contributing to the growth measured in <a href="#results">05.1</a>.</p>
             </div>
             <div class="panel">
               <p class="panel-title">The gate</p>
@@ -687,14 +689,14 @@ regrowth = rate × (0.5 − food)
           <div>
             <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 05 · Measured runs</p>
             <h2 id="results-title">What the two worlds <span class="life">actually do.</span></h2>
-            <p class="thesis">We ran the simulation this page serves outside the page, under Node: Meadow for 1,500 ticks and Food-funded Meadow for 10,000, on each scenario’s three declared seeds. That is one run per seed, so these figures describe those six runs. They are not averages.</p>
+            <p class="thesis">We ran two of the page’s scenarios under Node. Timed Meadow ran for 1,500 ticks and Food-funded Meadow ran for 10,000, each on three declared seeds. That is one run per seed, so these figures describe those six runs. They are not averages.</p>
           </div>
         </header>
 
         <section class="sec" aria-labelledby="meadow-results-title">
           <div class="sec-head">
-            <p class="sec-num">05.1 · Meadow</p>
-            <h3 id="meadow-results-title">Meadow never levels off.</h3>
+            <p class="sec-num">05.1 · Timed Meadow</p>
+            <h3 id="meadow-results-title">Timed Meadow grows past 3,000 by tick 850.</h3>
             <p>All three seeds grow from 64 founders to about 13,000 creatures in 1,500 ticks, and none has slowed by the end.</p>
           </div>
           <div class="charts">
@@ -776,7 +778,7 @@ seed 43
           <div class="charts">
             <!-- chart: cost -->
             <div class="prose">
-              <p>These times are for the serial build alone, without drawing anything. The live page also renders every creature each frame, and where the browser allows shared-memory threads it splits the simulation across four workers. In this build’s release check, Chromium on a 14-core machine stepped a 5,255-creature world with 95th-percentile tick times of about 35 ms on one thread and about 17 ms on four workers. A crowded Meadow will still slow the page down; Lab’s New world starts it over.</p>
+              <p>These times are for the serial build alone, without drawing anything. The live page also renders every creature each frame, and where the browser allows shared-memory threads it splits the simulation across four workers. In this build’s release check, Chromium on a 14-core machine stepped a 5,255-creature world with 95th-percentile tick times of about 35 ms on one thread and about 17 ms on four workers. Changing the scenario in Lab starts a new world. Fast-forward suspends 3D rendering and continues the current world.</p>
             </div>
           </div>
         </section>
@@ -834,23 +836,28 @@ seed 43
         <section class="sec" aria-labelledby="scenarios-title">
           <div class="sec-head">
             <p class="sec-num">06.2 · Scenarios</p>
-            <h3 id="scenarios-title">Seven worlds, two of them here.</h3>
-            <p>A scenario is a TOML file in the repository: a description, a hypothesis, declared seeds, the settings it changes from the Rust defaults, and a check (its envelope) that a run must pass at a fixed tick. The browser opens two of them from their first declared seed. The desktop app runs any of them with <code class="long">--scenario scenarios/&lt;name&gt;.scenario.toml</code>.</p>
+            <h3 id="scenarios-title">Choose an ecology.</h3>
+            <p>A scenario file declares a hypothesis, its seeds, its changes to the Rust defaults, and a check at a fixed tick. The browser offers three scenarios from their first declared seed. The desktop app can run any scenario document with <code class="long">--scenario scenarios/&lt;name&gt;.scenario.toml</code>.</p>
           </div>
           <ul class="cards">
             <li class="card">
               <span class="tag on">Opens on load</span>
-              <h4>Meadow</h4>
-              <p>“Balanced introductory ecosystem: open world, moderate food, mixed brains.” It is not balanced here. Its own check allows at most 250 creatures at tick 360. With this page’s 64 founders and solid bodies, all three declared seeds end that tick with 301 to 359, then pass 3,000 by tick 850. Treat it as a lively start, not an equilibrium.</p>
-              <p class="hypo"><b>Hypothesis</b> “A balanced open meadow sustains grazing, reproduction, and occasional combat without population collapse or explosion.” Not met in the browser build: <a href="#results">05.1</a>.</p>
+              <h4>Evolution Meadow</h4>
+              <p>Creatures earn offspring by grazing and hunting. Scattered food pulses, slow regrowth and a charge for moving shape the selection pressure.</p>
               <dl>
                 <div><dt>Seed</dt><dd>42</dd></div>
                 <div><dt>World</dt><dd>6000 × 3000, open</dd></div>
-                <div><dt>Floor</dt><dd>24, plus 2 arrivals per 600 ticks</dd></div>
-                <div><dt>Births</dt><dd>Food and time</dd></div>
-                <div><dt>Food regrowth</dt><dd>0.01</dd></div>
+                <div><dt>Floor</dt><dd>64, with 1 scheduled arrival per 100 ticks</dd></div>
+                <div><dt>Births</dt><dd>Food only</dd></div>
+                <div><dt>Food regrowth</dt><dd>0.0002</dd></div>
               </dl>
-              <p><a href="https://github.com/Dicklesworthstone/rust_scriptbots/blob/main/scenarios/meadow.scenario.toml">meadow.scenario.toml</a></p>
+              <p><a href="/research/evolution_meadow_v1.scenario.toml">evolution_meadow_v1.scenario.toml</a></p>
+            </li>
+            <li class="card">
+              <span class="tag">In Lab</span>
+              <h4>Timed Meadow</h4>
+              <p>The former browser starting world. Its check allows 250 creatures at tick 360. The measured browser runs reached 301 to 359 by then and passed 3,000 by tick 850.</p>
+              <p><a href="#results">See the measurement</a></p>
             </li>
             <li class="card">
               <span class="tag">In Lab</span>
@@ -887,10 +894,9 @@ seed 43
                 <p>“Altruistic food sharing and kinship: giving is cheap, sharing is frequent, partners are common.”</p>
                 <p class="hypo"><b>Hypothesis</b> “Cheap sharing and high partner probability stabilize kin groups: population persists above the floor with sustained births while food is shared rather than hoarded.”</p>
                 <dl>
-                  <div><dt>Changes</dt><dd>Gifts of 0.5 energy a tick to each neighbor within 40 units (the default is 0.001 within 50); a second parent 80% of the time</dd></div>
+                  <div><dt>Changes</dt><dd>A gift to a neighbor within 40 units is capped at 0.5 energy and 90% of the donor’s current reserve. A second parent is attempted 80% of the time.</dd></div>
                   <div><dt>Check</dt><dd>Tick 300: 10 to 250 alive, at least 5 births</dd></div>
                 </dl>
-                <p class="card-note">The file also sets <code>food_sharing_rate = 0.9</code>, which changes nothing: the current core validates that setting but never reads it.</p>
               </li>
               <li class="card">
                 <span class="tag">drought_recovery</span>
@@ -964,10 +970,9 @@ seed 43
           </div>
           <ul class="limits">
             <li>Parity with the C++ is transcribed, not measured. Locomotion, the 25-input layout, carcass sharing and the temperature formula were copied, but there is no harness that runs the original beside this one.</li>
-            <li>Meadow is not balanced. In the browser build every declared seed has more than the 250 creatures its own check allows at tick 360, and close to 13,000 by tick 1,500.</li>
-            <li>The measured runs in <a href="#results">Results</a> are one run per seed of the serial browser build. They describe those runs; they are not averages and carry no intervals. The declared desktop study of Food-funded Meadow has not been run, and neither makes an equilibrium claim.</li>
-            <li>A browser run and a desktop run of the same scenario and seed are different worlds. The browser starts 64 founders with solid bodies; the desktop app starts a scenario file from a 4 × 4 grid of 16 founders whose bodies overlap, as in the C++. The README reports that Meadow passes its 360-tick check there and passes 3,000 creatures by about tick 1,200.</li>
-            <li>A browser comparison is one seed: one control against one treatment. It describes that pair. Desktop branch studies across matched seeds add bootstrap intervals and sign-flip p-values without correcting for multiple comparisons; the experiment runner and <code>sb-analyze</code> apply Benjamini–Hochberg across their declared endpoints.</li>
+            <li>Timed Meadow exceeded 3,000 by tick 850 on the measured browser runs and around tick 1,200 in the reported desktop runs. Founder layout and platform execution can affect the trajectory. Both retained 500,000-tick Evolution Meadow cuts contain hunters and grazers.</li>
+            <li>The closed Food-funded Meadow trials on seeds 11, 42 and 137 lost their hunters by tick 150,000. The Results chapter also preserves the shorter 10,000-tick comparison.</li>
+            <li>A browser comparison describes one control and one treatment on a single seed. Matched-seed desktop studies can add bootstrap intervals and sign-flip p-values. The experiment runner and <code>sb-analyze</code> apply Benjamini–Hochberg across their declared endpoints.</li>
             <li>Checkpoint checksums detect corruption. They are not signatures and say nothing about where a file came from.</li>
             <li>Replay starts from checkpoints, which desktop runs take every 1,000 ticks. A candidate for restoring a complete session exists but is not yet qualified.</li>
           </ul>
@@ -1151,8 +1156,8 @@ cargo run -p scriptbots-app</code></pre>
             <div><p>No. A creature’s brain genome is fixed from birth to death. It changes only between generations, through mutation and, within one brain family, crossover. Any improvement comes from selection: creatures whose brains keep them fed leave more children.</p></div>
           </details>
           <details>
-            <summary>Why does the Meadow population grow so fast?</summary>
-            <div><p>Meadow makes births cheap. Every tick earns one unit of reproduction progress on top of what food earns, a birth needs only 60 units (the default is 300), and each child starts with full energy at no cost to its parent. Births outrun deaths: in the browser, each of its declared seeds passes 3,000 creatures by tick 850 and is near 13,000 at tick 1,500 (<a href="#results">Results</a>). The page slows as the count climbs, because every creature senses, thinks and moves each tick. For a world where every birth has to be earned, open Food-funded Meadow in Lab. It is closed, only grazing and spiked-carcass meals pay for children, and a population there can die out.</p></div>
+            <summary>What keeps the population in check?</summary>
+            <div><p>In Evolution Meadow, each child has to be paid for from food and the parent’s reserve. The open world admits arrivals even when local lineages struggle. Choose Food-funded Meadow in Lab to test survival without arrivals, or Timed Meadow to see how the former birth timer changes population growth.</p></div>
           </details>
           <details>
             <summary>Is a run repeatable?</summary>

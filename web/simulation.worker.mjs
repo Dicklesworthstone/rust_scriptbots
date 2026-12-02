@@ -1,9 +1,11 @@
 import * as serial from "./assets/wasm/scriptbots_web.js";
-import { scenarios } from "./assets/meadow.mjs";
+import { defaultScenario, scenarios } from "./assets/meadow.mjs";
 import { captureLocalStudy } from "./lib/local-study.js";
 
 const FRAME_INTERVAL = 50;
 const FAST_FRAME_INTERVAL = 1000 / 60;
+const FAST_FORWARD_FRAME_INTERVAL = 250;
+const FAST_FORWARD_SPEED = 32;
 const DRIVE_INTERVAL = 24;
 let sim;
 let owner = serial;
@@ -23,7 +25,8 @@ let awaitingAck = false;
 let dirty = true;
 let lastFrame = -Infinity;
 let frameInterval = FRAME_INTERVAL;
-let scenarioId = "meadow";
+let fastForward = false;
+let scenarioId = defaultScenario;
 let worldId = 0;
 let world;
 
@@ -41,8 +44,8 @@ function resetDriveClock() {
   nextDrive = started + driveDelay();
 }
 
-function publish(now) {
-  if (!dirty || awaitingAck || now - lastFrame < frameInterval) return;
+function publish(now, interval) {
+  if (!dirty || awaitingAck || now - lastFrame < interval) return;
   const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
   const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits } = frame;
   dirty = false;
@@ -53,7 +56,7 @@ function publish(now) {
     elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
     desktopKey: sim.terrainSceneKey(),
   };
-  postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits, threads },
+  postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits, threads, fastForward },
     terrain ? [terrain.elevations.buffer] : []);
   terrainPublished = true;
   revision = identity.publicationRevision;
@@ -96,9 +99,10 @@ function pump(fromTimer = false) {
       dirty ||= result.snapshots_published > 0;
       now = finished;
     }
-    publish(now);
+    const publishInterval = fastForward ? FAST_FORWARD_FRAME_INTERVAL : frameInterval;
+    publish(now, publishInterval);
     let wake = speed > 0 ? nextDrive : Infinity;
-    if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + frameInterval);
+    if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + publishInterval);
     wakeAt(wake);
   } catch (error) {
     fail(error);
@@ -125,7 +129,7 @@ function scenarioOwner(id) {
   });
 }
 
-function replaceOwner(next, label, seed, playbackSpeed = 0) {
+function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = false) {
   try {
     next.setSpeed(playbackSpeed);
   } catch (error) {
@@ -136,16 +140,17 @@ function replaceOwner(next, label, seed, playbackSpeed = 0) {
   sim = next;
   world = { id: ++worldId, label, seed };
   speed = playbackSpeed;
+  fastForward = keepFastForward && fastForward;
   resetDriveClock();
   revision = undefined;
   terrainPublished = false;
   dirty = true;
 }
 
-function openScenario(id, playbackSpeed = 0) {
+function openScenario(id, playbackSpeed = 0, keepFastForward = false) {
   const next = scenarioOwner(id);
   const { label, seed } = scenarios[id];
-  replaceOwner(next, label, seed, playbackSpeed);
+  replaceOwner(next, label, seed, playbackSpeed, keepFastForward);
   scenarioId = id;
 }
 
@@ -174,7 +179,8 @@ function handleRequest(data) {
     }
     case "restore": {
       const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
-      replaceOwner(resume(new Uint8Array(data.bytes)), data.scientific ? "Imported world" : "Restored world", null);
+      replaceOwner(resume(new Uint8Array(data.bytes)),
+        data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
       return { tick: sim.ownerStatus().identity.tick };
     }
     case "scenario":
@@ -208,14 +214,22 @@ function handleMessage({ data }) {
       pump();
       return;
     }
-    if (data.type === "speed") changeSpeed(data.value);
+    if (data.type === "speed") {
+      changeSpeed(fastForward && data.value > 0 ? FAST_FORWARD_SPEED : data.value);
+      lastFrame = -Infinity;
+    }
+    if (data.type === "fast-forward") {
+      changeSpeed(data.enabled ? FAST_FORWARD_SPEED : speed > 0 ? data.speed : 0);
+      fastForward = data.enabled;
+      lastFrame = -Infinity;
+    }
     if (data.type === "step") {
       changeSpeed(0);
       sim.tick(1);
     }
     if (data.type === "reset") {
       if (world.seed == null) {
-        openScenario(scenarioId, speed);
+        openScenario(scenarioId, speed, true);
       } else {
         // The same seed and configuration can reuse the existing terrain.
         sim.reset(world.seed);
@@ -247,7 +261,7 @@ async function boot(module, fast, poolSize) {
     await owner.default(module ? { module_or_path: module } : undefined);
   }
   frameInterval = fast ? FAST_FRAME_INTERVAL : FRAME_INTERVAL;
-  openScenario("meadow");
+  openScenario(defaultScenario);
   onmessage = handleMessage;
   pump();
 }

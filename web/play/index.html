@@ -40,6 +40,11 @@
         <p id="scene-title">Opening the field</p>
         <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
       </div>
+      <div class="scene-message" id="fast-forward-message" hidden>
+        <p id="fast-forward-title">Fast-forward</p>
+        <p>3D drawing is suspended.</p>
+        <p id="fast-forward-generation"></p>
+      </div>
     </div>
     <div class="field-bar">
       <p class="field-badge"><i aria-hidden="true"></i>Live · simulated in this tab</p>
@@ -222,8 +227,8 @@
             <section class="instrument" aria-labelledby="scenario-title">
               <div class="instrument-heading"><h4 id="scenario-title">New world</h4></div>
               <label for="scenario">Scenario</label>
-              <select id="scenario"><option value="meadow">Meadow</option><option value="food_funded_meadow_v1">Food-funded Meadow</option></select>
-              <p id="scenario-description" class="subtle">An open world with replenishing food and a growing population.</p>
+              <select id="scenario"><option value="evolution_meadow_v1">Evolution Meadow</option><option value="food_funded_meadow_v1">Food-funded Meadow</option><option value="meadow">Timed Meadow</option></select>
+              <p id="scenario-description" class="subtle">An open world where grazing and hunting pay for offspring.</p>
               <button type="button" id="start-scenario" class="secondary-action" disabled>Start scenario</button>
             </section>
             <section class="instrument" aria-labelledby="checkpoint-title">
@@ -237,6 +242,18 @@
               </div>
               <input id="checkpoint-file" type="file" hidden>
               <p id="checkpoint-hint" class="subtle">Pause the world to save its current tick.</p>
+            </section>
+            <section class="instrument" aria-labelledby="preset-title">
+              <div class="instrument-heading"><h4 id="preset-title">Presets</h4></div>
+              <label for="world-preset">Saved world</label>
+              <select id="world-preset" disabled></select>
+              <p id="preset-description" class="subtle"></p>
+              <button type="button" id="open-preset" disabled>Open preset</button>
+              <label for="preset-name">Name this world</label>
+              <div class="inline-actions">
+                <input id="preset-name" type="text" maxlength="60" placeholder="For example, Riverbank hunters" disabled>
+                <button type="button" id="save-preset" disabled>Save as preset</button>
+              </div>
             </section>
           </div>
           <p id="lab-receipt" class="lab-receipt" role="status" hidden></p>
@@ -282,7 +299,7 @@
     <footer class="dock floating" aria-label="World controls">
       <div class="dock-world">
         <div class="dock-title"><h2>Live world</h2><span id="status" class="state" role="status"><i aria-hidden="true"></i> Opening world…</span></div>
-        <p class="dock-scene"><span id="field-title">Meadow</span><span id="seed-label">Seed <span id="seed">42</span></span></p>
+        <p class="dock-scene"><span id="field-title">Evolution Meadow</span><span id="seed-label">Seed <span id="seed">42</span></span></p>
         <dl class="telemetry" aria-label="Latest completed tick">
             <div><dt>Tick</dt><dd id="tick">—</dd></div>
             <div><dt>Living</dt><dd id="population">—</dd></div>
@@ -295,6 +312,7 @@
             <button type="button" id="step" disabled>Step</button>
             <label class="speed"><span class="sr-only">Simulation speed</span><select id="speed" disabled><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
             <button id="reset" type="button" title="Restart the current scenario" disabled>Reset</button>
+            <button id="fast-forward" type="button" title="Run at up to 32× with the 3D view off" disabled>Fast-forward</button>
             <button id="camera-menu" type="button" aria-expanded="false" aria-controls="camera-controls" disabled>Camera</button>
           </div>
       <div class="view-tools" id="camera-controls" aria-label="Camera controls">
