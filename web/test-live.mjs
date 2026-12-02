@@ -399,6 +399,8 @@ try {
   await showView("Isometric");
   assert((await observe()).terrain[0] < initial.terrain[0], "Scenario used the old scene dimensions");
   assert.equal((await observe()).surface, "desktop", "Food-funded Meadow did not use its own source-matched desktop map");
+  assert.deepEqual((await observe()).grid, [160, 80], "Food-funded Meadow grid differs from the desktop mesh");
+  await save("meadow-food-funded.png");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Scenario", { exact: true }).selectOption("meadow");
   await page.getByRole("button", { name: "Start scenario" }).click();

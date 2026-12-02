@@ -492,7 +492,13 @@ export function observatory({ follow, visit }) {
       histogram.replaceChildren();
       cohort = { group: 0, trait: 1, bin: null };
       byId("cohort-detail-title").textContent = "Cohort comparison";
-      byId("cohort-coverage").textContent = byId("cohort-values").textContent = "";
+      for (const id of ["cohort-coverage", "cohort-group-value", "cohort-rest-value", "cohort-scale", "cohort-tail"]) {
+        byId(id).textContent = "";
+      }
+      byId("cohort-reading").textContent = "Choose a bin to inspect its counts.";
+      byId("cohort-rank-label").textContent = "Higher-bin score";
+      byId("cohort-overlap-label").textContent = "Distribution overlap";
+      byId("cohort-rank").value = byId("cohort-overlap").value = 0;
       byId("cohort-follow").disabled = true;
       delete byId("cohort-follow").dataset.uid;
       byId("visit-region").disabled = byId("trend-latest").disabled = cursor.disabled = true;

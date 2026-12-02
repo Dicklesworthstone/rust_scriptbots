@@ -23,7 +23,7 @@ function signalRows(root, signals) {
     }
     const label = title(name);
     const [text, meter, valueLabel] = row.children;
-    text.textContent = label;
+    text.textContent = name === "temperature" ? "Temp." : label;
     meter.setAttribute("aria-label", label + " magnitude");
     meter.value = Math.min(1, Math.abs(value));
     valueLabel.textContent = number.format(value);
