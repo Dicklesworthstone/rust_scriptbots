@@ -3774,58 +3774,46 @@ impl LabWorkflows {
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::RetryFailedExperiment { .. }
-                ) {
-                    self.clear_failed_retry_observation(&job.request);
-                    self.set_notice(format!(
-                        "Failed-run retry outcome is unconfirmed: {}. Refresh status before another explicit retry.",
-                        bounded_message(&error),
-                    ));
-                    return None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ExperimentCapabilities) {
-                    self.experiment_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::BranchCapabilities) {
-                    self.branch_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ReplayCapabilities) {
-                    self.replay_capabilities = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ReviewReplay { .. }) {
-                    self.replay_review = None;
-                }
-                if matches!(&job.request, LabWorkflowRequest::ListArtifacts { .. }) {
-                    self.artifacts = None;
-                    self.selected_artifact = None;
-                }
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::GetCheckpointBranch { .. }
-                        | LabWorkflowRequest::CancelCheckpointBranch { .. }
-                        | LabWorkflowRequest::GetCheckpointBranchReport { .. }
-                ) {
-                    self.branch_report = None;
-                }
-                if matches!(
-                    &job.request,
-                    LabWorkflowRequest::GetExperiment { .. }
-                        | LabWorkflowRequest::CancelExperiment { .. }
-                        | LabWorkflowRequest::ResumeExperiment { .. }
-                        | LabWorkflowRequest::Compare { .. }
-                        | LabWorkflowRequest::CompareFamily { .. }
-                ) {
-                    self.comparison = None;
-                    self.comparison_family = None;
-                    self.comparison_family_offset = 0;
-                }
-                self.notice = Some(format!("Lab request failed: {}", bounded_message(&error)));
+                self.request_failed(&job.request, &error);
                 return None;
             }
         };
         self.accept_response(&job.request, response)
+    }
+
+    fn request_failed(&mut self, request: &LabWorkflowRequest, error: &str) {
+        match request {
+            LabWorkflowRequest::RetryFailedExperiment { .. } => {
+                self.clear_failed_retry_observation(request);
+                self.set_notice(format!(
+                    "Failed-run retry outcome is unconfirmed: {}. Refresh status before another explicit retry.",
+                    bounded_message(error),
+                ));
+                return;
+            }
+            LabWorkflowRequest::ExperimentCapabilities => self.experiment_capabilities = None,
+            LabWorkflowRequest::BranchCapabilities => self.branch_capabilities = None,
+            LabWorkflowRequest::ReplayCapabilities => self.replay_capabilities = None,
+            LabWorkflowRequest::ReviewReplay { .. } => self.replay_review = None,
+            LabWorkflowRequest::ListArtifacts { .. } => {
+                self.artifacts = None;
+                self.selected_artifact = None;
+            }
+            LabWorkflowRequest::GetCheckpointBranch { .. }
+            | LabWorkflowRequest::CancelCheckpointBranch { .. }
+            | LabWorkflowRequest::GetCheckpointBranchReport { .. } => self.branch_report = None,
+            LabWorkflowRequest::GetExperiment { .. }
+            | LabWorkflowRequest::CancelExperiment { .. }
+            | LabWorkflowRequest::ResumeExperiment { .. }
+            | LabWorkflowRequest::Compare { .. }
+            | LabWorkflowRequest::CompareFamily { .. } => {
+                self.comparison = None;
+                self.comparison_family = None;
+                self.comparison_family_offset = 0;
+            }
+            _ => {}
+        }
+        self.notice = Some(format!("Lab request failed: {}", bounded_message(error)));
     }
 
     fn accept_response(
@@ -4857,25 +4845,7 @@ impl LabWorkflows {
                 }
             }
             action @ LabAction::RetryFailedExperiment { .. } => {
-                if self.failed_experiment_retry_action().as_ref() != Some(&action) {
-                    self.set_notice("Refresh the selected failed experiment before retrying; its source or observed generation changed, or a request is still pending.");
-                    return;
-                }
-                if let LabAction::RetryFailedExperiment {
-                    experiment_id,
-                    session_id,
-                    expected_generation,
-                } = action
-                {
-                    self.comparison = None;
-                    self.comparison_family = None;
-                    self.comparison_family_offset = 0;
-                    self.start(LabWorkflowRequest::RetryFailedExperiment {
-                        experiment_id,
-                        session_id,
-                        expected_generation,
-                    });
-                }
+                self.retry_failed_experiment(action);
             }
             LabAction::ReviewCheckpoint => {
                 if let Some(row) = self.selected_checkpoint_metadata() {
@@ -4891,6 +4861,28 @@ impl LabWorkflows {
                     self.start(request);
                 }
             }
+        }
+    }
+
+    fn retry_failed_experiment(&mut self, action: LabAction) {
+        if self.failed_experiment_retry_action().as_ref() != Some(&action) {
+            self.set_notice("Refresh the selected failed experiment before retrying; its source or observed generation changed, or a request is still pending.");
+            return;
+        }
+        if let LabAction::RetryFailedExperiment {
+            experiment_id,
+            session_id,
+            expected_generation,
+        } = action
+        {
+            self.comparison = None;
+            self.comparison_family = None;
+            self.comparison_family_offset = 0;
+            self.start(LabWorkflowRequest::RetryFailedExperiment {
+                experiment_id,
+                session_id,
+                expected_generation,
+            });
         }
     }
 
@@ -5424,6 +5416,38 @@ fn comparison_family_row_lines(comparison: &LabComparison) -> Vec<String> {
         lines.push(format!("Undefined standardized effect: {reason}."));
     }
     lines
+}
+
+fn append_branch_outcome_metrics(lines: &mut Vec<String>, label: &str, outcome: &LabBranchOutcome) {
+    lines.push(format!(
+        "{label}: {} living agents; food {:.3} food energy units; live-agent energy {:.3} energy units.",
+        outcome.population, outcome.total_food, outcome.total_energy,
+    ));
+    lines.push(outcome.average_health.map_or_else(
+        || format!("{label} mean health: unavailable (no living agents)."),
+        |health| format!("{label} mean live-agent health: {health:.3} health units."),
+    ));
+    lines.push(format!(
+        "{label} population baseline at tick {}: {}; minimum since baseline {}; first zero population tick since baseline {}.",
+        outcome.baseline_tick,
+        outcome.baseline_population,
+        outcome.minimum_population,
+        outcome
+            .extinction_tick
+            .map_or_else(|| "not observed".into(), |tick| tick.to_string()),
+    ));
+    lines.push(outcome.recovery_ratio.map_or_else(
+        || {
+            format!(
+                "{label} final/baseline population ratio: unavailable (empty baseline population)."
+            )
+        },
+        |ratio| format!("{label} final/baseline population ratio: {ratio:.3}."),
+    ));
+    lines.push(format!(
+        "{label} terminal scientific digest: {}.",
+        outcome.final_digest
+    ));
 }
 
 fn comparison_is_bounded(comparison: &LabComparison) -> bool {

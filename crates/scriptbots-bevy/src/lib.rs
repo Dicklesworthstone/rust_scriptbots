@@ -6806,7 +6806,7 @@ fn apply_daynight_lighting(
         }
     }
     if let Some(mut images) = images {
-        let step = sky_daylight_step(day);
+        let step = daylight_color_step(day);
         let sampled_day = f32::from(step) / 255.0;
         if let Some(mut backdrop) = backdrop
             && step != backdrop.daylight_step
@@ -6855,12 +6855,18 @@ struct SkyBackdrop {
     daylight_step: u8,
 }
 
-fn sky_daylight_step(day: f32) -> u8 {
+fn daylight_color_step(day: f32) -> u8 {
     if day.is_finite() {
         (day.clamp(0.0, 1.0) * 255.0).round() as u8
     } else {
         255
     }
+}
+
+// Keep exact daylight for the sun, ambient light and simulation. Static
+// albedo assets need only the same 8-bit daylight precision as the sky.
+fn terrain_albedo_daylight(day: f32) -> f32 {
+    f32::from(daylight_color_step(day)) / 255.0
 }
 
 fn sky_gradient_srgb(day: f32, up: f32) -> [f32; 3] {
@@ -9333,6 +9339,11 @@ fn same_terrain_except_daylight(a: &TerrainHeightSnapshot, b: &TerrainHeightSnap
         && a.fertility == b.fertility
         && a.temperature == b.temperature
         && a.kinds == b.kinds
+}
+
+fn same_terrain_albedo(a: &TerrainHeightSnapshot, b: &TerrainHeightSnapshot) -> bool {
+    daylight_color_step(a.daylight) == daylight_color_step(b.daylight)
+        && same_terrain_except_daylight(a, b)
 }
 
 /// A normal samples one vertex beyond the chunk and the cubic height sampler
@@ -23581,7 +23592,9 @@ fn sync_terrain(
         && same_terrain_except_daylight(&input.terrain, &snapshot.terrain_height)
     {
         for chunk in registry.chunks.values_mut() {
-            if input.terrain.daylight != snapshot.terrain_height.daylight {
+            if daylight_color_step(input.terrain.daylight)
+                != daylight_color_step(snapshot.terrain_height.daylight)
+            {
                 refresh_chunk_daylight(&snapshot.terrain_height, chunk, palette, meshes);
             }
             chunk.last_tick = snapshot.tick;
@@ -23618,7 +23631,9 @@ fn sync_terrain(
                 && meshes.get(&record.mesh).is_some()
                 && chunk_surface_unchanged(&input.terrain, &snapshot.terrain_height, bounds)
             {
-                if input.terrain.daylight != snapshot.terrain_height.daylight {
+                if daylight_color_step(input.terrain.daylight)
+                    != daylight_color_step(snapshot.terrain_height.daylight)
+                {
                     refresh_chunk_daylight(&snapshot.terrain_height, record, palette, meshes);
                 }
                 record.last_tick = snapshot.tick;
