@@ -64,14 +64,63 @@ for module in inspector narrative interventions local-study; do
         --outfile "$release/lib/$module.js"
 done
 python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
+import gzip
 import hashlib
 import json
+import math
+import os
 import pathlib
+import struct
 import subprocess
 import sys
 import tomllib
-import gzip
-import shutil
+
+
+def round_for_attribute(value):
+    # Math.round ties toward positive infinity. Integer typed arrays store
+    # nonfinite values as zero and discard the sign of zero.
+    if not math.isfinite(value):
+        return 0
+    lower = math.floor(value)
+    return lower + (value - lower >= 0.5)
+
+
+def pack_normals(source, vertices):
+    normals = bytearray(vertices * 8)
+    for vertex, (x, y, z) in enumerate(struct.iter_unpack("<3f", source)):
+        struct.pack_into(
+            "<3H2x", normals, vertex * 8,
+            round_for_attribute(x * 32767) & 0xFFFF,
+            round_for_attribute(y * 32767) & 0xFFFF,
+            round_for_attribute(z * 32767) & 0xFFFF,
+        )
+    return normals
+
+
+def pack_field(source, packed):
+    if source.read(4) != b"SBM1":
+        raise ValueError(f"{source.name}: expected native SBM1 geometry")
+    length = os.fstat(source.fileno()).st_size
+    # SBM2 keeps the native headers, positions, UVs, and indices verbatim.
+    # Normals and colors use the browser's normalized Int16x4 and Uint8x4.
+    packed.write(b"SBM2")
+    while layer := source.read(16):
+        _, vertices, indices, flags = struct.unpack("<4I", layer)
+        xyz_bytes = vertices * 12
+        color_bytes = vertices * 16 if flags & 1 else 0
+        tail_bytes = vertices * 8 * (flags & 0b110).bit_count() + indices * 4
+        if flags & ~0b111 or source.tell() + 2 * xyz_bytes + color_bytes + tail_bytes > length:
+            raise ValueError(f"{source.name}: invalid native mesh layer")
+        packed.write(layer)
+        packed.write(source.read(xyz_bytes))
+        packed.write(pack_normals(source.read(xyz_bytes), vertices))
+        if color_bytes:
+            packed.write(bytes(
+                round_for_attribute(255 * min(max(value, 0), 1))
+                for (value,) in struct.iter_unpack("<f", source.read(color_bytes))
+            ))
+        packed.write(source.read(tail_bytes))
+
 
 out = pathlib.Path(sys.argv[1])
 prefix = f"/releases/{sys.argv[2]}/"
@@ -112,7 +161,7 @@ for name, label in (("meadow", "Meadow"), ("food_funded_meadow_v1", "Food-funded
         raise ValueError(f"Invalid geometry metadata for {name}")
     with (desktop / f"{stem}.bin").open("rb") as source, (release / "assets" / "native" / f"{stem}.bin.gz").open("xb") as target:
         with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=6, mtime=0) as packed:
-            shutil.copyfileobj(source, packed)
+            pack_field(source, packed)
 (release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))

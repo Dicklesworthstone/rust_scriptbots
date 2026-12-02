@@ -13,10 +13,10 @@ async function meshBuffer(name) {
 async function unpack(blob, compact = false) {
   const buffer = await new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
   const header = new DataView(buffer);
-  if (header.getUint32(0, false) !== 0x53424d31) throw new Error("Unrecognized desktop geometry.");
+  const magic = compact ? 0x53424d32 : 0x53424d31; // SBM2 fields, SBM1 creatures
+  if (header.getUint32(0, false) !== magic) throw new Error("Unrecognized desktop geometry.");
   const meshes = [];
   let offset = 4;
-  const attributes = [["color", 4], ["uv", 2], ["uv1", 2]];
   while (offset < buffer.byteLength) {
     const type = header.getUint32(offset, true);
     const vertices = header.getUint32(offset + 4, true);
@@ -24,30 +24,17 @@ async function unpack(blob, compact = false) {
     const flags = header.getUint32(offset + 12, true);
     offset += 16;
     const geometry = new THREE.BufferGeometry();
-    const attribute = (name, size) => {
-      const values = new Float32Array(buffer, offset, vertices * size);
+    const attribute = (name, size, ArrayType = Float32Array, normalized = false) => {
+      const values = new ArrayType(buffer, offset, vertices * size);
       offset += values.byteLength;
-      // Positions stay exact. Normal and color precision are already below a
-      // visible step at field scale. Pack them before the renderer snapshots
-      // buffers so large static fields leave room for animated instances.
-      if (compact && name === "color") {
-        const color = Uint8Array.from(values, (value) => Math.round(255 * Math.max(0, Math.min(1, value))));
-        geometry.setAttribute(name, new THREE.BufferAttribute(color, size, true));
-      } else if (compact && name === "normal") {
-        const normal = new Int16Array(vertices * 4);
-        for (let vertex = 0; vertex < vertices; vertex++) {
-          for (let axis = 0; axis < 3; axis++) normal[vertex * 4 + axis] = Math.round(32767 * values[vertex * 3 + axis]);
-        }
-        geometry.setAttribute(name, new THREE.BufferAttribute(normal, 4, true));
-      } else {
-        geometry.setAttribute(name, new THREE.BufferAttribute(values, size));
-      }
+      geometry.setAttribute(name, new THREE.BufferAttribute(values, size, normalized));
     };
     attribute("position", 3);
-    attribute("normal", 3);
-    attributes.forEach(([name, size], bit) => {
-      if (flags & (1 << bit)) attribute(name, size);
-    });
+    if (compact) attribute("normal", 4, Int16Array, true);
+    else attribute("normal", 3);
+    if (flags & 1) attribute("color", 4, compact ? Uint8Array : Float32Array, compact);
+    if (flags & 2) attribute("uv", 2);
+    if (flags & 4) attribute("uv1", 2);
     if (indices) {
       const values = new Uint32Array(buffer, offset, indices);
       offset += values.byteLength;
