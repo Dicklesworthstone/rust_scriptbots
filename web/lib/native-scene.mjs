@@ -1,4 +1,5 @@
 import * as THREE from "../assets/engine.mjs";
+import { scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
 
 export const WORLD_SCALE = 1 / 44;
@@ -45,7 +46,39 @@ async function unpack(blob, compact = false) {
   return meshes;
 }
 
-export async function loadDesktopScene() {
+export async function loadDesktopScene(reportFieldStatus) {
+  const maps = new Map(Object.entries(fields).map(([key, field]) => [key, { ...field }]));
+  const byFile = new Map([...maps.values()].map((field) => [field.file, field]));
+  function scenarioField(id) {
+    return byFile.get("field-" + scenarios[id]?.seed);
+  }
+  function reportFields() {
+    const entries = [...maps.values()];
+    const state = entries.some(({ state }) => state === "unavailable") ? "unavailable"
+      : entries.every(({ state }) => state === "ready") ? "ready" : "loading";
+    reportFieldStatus?.(state);
+  }
+  function loadField(field) {
+    if (!field) return Promise.resolve();
+    if (!field.request) {
+      field.state = "loading";
+      field.request = meshBuffer(field.file).then((blob) => {
+        field.state = "ready";
+        reportFields();
+        return blob;
+      }, (error) => {
+        field.state = "unavailable";
+        field.request = undefined;
+        reportFields();
+        throw error;
+      });
+      reportFields();
+    }
+    return field.request;
+  }
+
+  const first = scenarioField("meadow");
+  if (!first) throw new Error("Missing desktop Meadow geometry.");
   const loader = new THREE.TextureLoader();
   const loadPhoto = async (name) => {
     const photo = await loader.loadAsync(asset(name + ".png").href);
@@ -54,14 +87,16 @@ export async function loadDesktopScene() {
     photo.anisotropy = 8;
     return photo;
   };
-  const [creatures, photos, maps] = await Promise.all([
+  const [creatures, photos] = await Promise.all([
     meshBuffer("creatures").then(unpack),
     Promise.all(["water", "grass", "rock"].map(loadPhoto)),
-    Promise.all(Object.entries(fields).map(async ([key, field]) => [
-      key, { ...field, blob: await meshBuffer(field.file) },
-    ])),
+    loadField(first),
   ]);
-  return { creatures, photos, fields: new Map(maps) };
+  return {
+    creatures, photos, fields: maps, loadField,
+    loadScenario(id) { return loadField(scenarioField(id)); },
+    prewarm() { return Promise.allSettled([...maps.values()].map(loadField)); },
+  };
 }
 
 function landMaterial(photos, cell) {
@@ -166,7 +201,10 @@ function exteriorHeightLookup(geometry) {
 export async function desktopTerrain(scene, visual, key, world) {
   const field = visual.fields.get(key);
   if (!field) return null;
-  const meshes = await unpack(field.blob, true);
+  // An imported world can identify its matching field only after the owner opens it.
+  const blob = await visual.loadField(field).catch(() => undefined);
+  if (!blob) return null;
+  const meshes = await unpack(blob, true);
   const land = landMaterial(visual.photos, world.width * WORLD_SCALE * 4 / field.columns);
   const grass = new THREE.MeshStandardNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97,

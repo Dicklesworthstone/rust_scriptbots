@@ -39,9 +39,12 @@ live height grid. FrankenThreeD draws the meshes and composes the desktop
 photo layers with its own PBR material and lighting. Creatures and their
 selection marker sample the same triangles used for the field.
 
-Fetching the static files on first launch requires a connection. After Meadow
-opens, the loaded tab can simulate, analyze, stage actions, run comparisons,
-and exchange files offline. Reloading offline depends on the browser cache.
+Fetching the static files on first launch requires a connection. As soon as
+Meadow opens, the loaded tab can simulate, analyze, stage actions, and exchange
+files offline. Keep the tab connected while the comparison worker initializes
+and Food-funded Meadow downloads. Once those finish, comparisons and both
+packaged scenarios are available offline. Reloading offline depends on the
+browser cache.
 The site has no API, account, or telemetry service. The desktop edition
 provides native control servers and recorded-run review.
 

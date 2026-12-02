@@ -16,8 +16,9 @@ const mime = {
   ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8",
   ".png": "image/png", ".webp": "image/webp", ".ttf": "font/ttf",
 };
+const alternateAsset = "/assets/native/field-11.bin.gz";
 
-async function serve(directory) {
+async function serve(directory, alternateResponse) {
   const root = resolve(directory);
   const lines = (await readFile(resolve(root, "_headers"), "utf8")).split("\n");
   const headers = Object.fromEntries(lines.filter((line) => /^  [\w-]+:/.test(line)).map((line) => {
@@ -30,6 +31,7 @@ async function serve(directory) {
     const path = resolve(root, "." + requestPath);
     if (!path.startsWith(root + sep)) { response.writeHead(403).end(); return; }
     try {
+      if (requestPath.endsWith(alternateAsset)) await alternateResponse;
       const data = await readFile(path);
       response.writeHead(200, { ...headers, "Content-Type": mime[extname(path)] ?? "application/octet-stream" });
       response.end(data);
@@ -46,9 +48,12 @@ async function serve(directory) {
 const distance = (a, b) => Math.hypot(...a.map((value, i) => value - b[i]));
 await mkdir(output);
 const hosted = /^https:\/\//.test(target);
-const { server, url } = hosted ? { url: new URL(target).href } : await serve(target);
+let releaseAlternate;
+const alternateResponse = new Promise((resolve) => { releaseAlternate = resolve; });
+const { server, url } = hosted ? { url: new URL(target).href } : await serve(target, alternateResponse);
 const errors = [];
 const requests = new Set();
+let alternateRequests = 0;
 const screenshots = [];
 let browser;
 let page;
@@ -123,7 +128,10 @@ try {
   page = await context.newPage();
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
-  context.on("request", (request) => requests.add(request.url()));
+  context.on("request", (request) => {
+    requests.add(request.url());
+    if (new URL(request.url()).pathname.endsWith(alternateAsset)) alternateRequests++;
+  });
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
   entry = await page.locator('script[type=module][src$="/app.mjs"]').getAttribute("src");
@@ -134,6 +142,11 @@ try {
     if (status.dataset.tone === "error") throw Error(document.getElementById("scene-detail").textContent);
     return field.dataset.renderer && BigInt(field.dataset.tick) >= 12n;
   });
+  if (!hosted) {
+    assert.equal(await page.locator("#field").getAttribute("data-scenario-assets"), "loading",
+      "Meadow must present and run while the alternate field response is held");
+    releaseAlternate();
+  }
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
   await save("scriptbots-site-desktop.png");
   await page.locator("#plate-image").evaluate((image) => image.decode());
@@ -241,7 +254,10 @@ try {
   await waitRead(() => document.querySelectorAll("#sensors .signal").length === 9);
   await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
-  await waitRead(() => document.getElementById("field").dataset.studyReady === "true");
+  await waitRead(() => {
+    const { scenarioAssets, studyReady } = document.getElementById("field").dataset;
+    return scenarioAssets === "ready" && studyReady === "true";
+  });
   await context.setOffline(true);
   // This probe is intentionally routed through a fresh URL and bypasses the disk cache.
   const offline = await page.evaluate(async () => {
@@ -482,6 +498,7 @@ try {
   const runtimePaths = [...requests].map((request) => new URL(request).pathname).filter((path) => /\.(css|m?js|wasm)$/.test(path));
   assert(runtimePaths.includes(prefix + "assets/wasm/scriptbots_web_bg.wasm"), "Chromium did not fetch the namespaced Wasm");
   assert(runtimePaths.every((path) => path.startsWith(prefix)), "Chromium loaded runtime assets from different release paths");
+  assert.equal(alternateRequests, 1, "The alternate field must be fetched once and reused offline");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
@@ -504,6 +521,7 @@ try {
   }
   process.exitCode = 1;
 } finally {
+  releaseAlternate();
   await browser?.close();
   server?.close();
 }

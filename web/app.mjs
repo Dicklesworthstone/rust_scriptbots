@@ -402,6 +402,7 @@ async function start(frame) {
   censusAt = -Infinity;
   showDietMix(performance.now());
   field.dataset.renderer = renderer.info.f3d.route;
+  void visualAssets.prewarm();
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
@@ -480,7 +481,8 @@ async function boot() {
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
   configureScene();
-  const rendererReady = Promise.all([renderer.init(), loadDesktopScene()]).then(([, assets]) => {
+  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; });
+  const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });
   worker = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
@@ -513,7 +515,13 @@ async function boot() {
 // Start loading the study worker now so comparisons can run offline later.
 const studyWorker = new Worker(new URL("./study.worker.mjs", import.meta.url), { type: "module" });
 const desk = workbench({
-  request,
+  request(action, params, transfer, worldId = latest?.world.id) {
+    if (action !== "scenario" || !ready || failed) return request(action, params, transfer, worldId);
+    return visualAssets.loadScenario(params.scenario).then(
+      () => request(action, params, transfer, worldId),
+      (cause) => { throw new Error("The scenario’s 3D field could not load. Check your connection and try again.", { cause }); },
+    );
+  },
   studyWorker,
   changeView(view) {
     worldVisible = view === "world";
