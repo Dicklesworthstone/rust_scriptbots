@@ -102,6 +102,11 @@ cards in `media/` crop the real `creatures.webp` capture. The site builder
 rewrites their absolute URLs into the release namespace, so a cached social
 preview shows the build that served it.
 
+The four `media/workbench-*.webp` captures in the field guide's "Reading the
+screen" section are `test-live.mjs` screenshots at 1440 × 1000. Their
+numbered pins are placed in the captures' own pixel coordinates, so when the
+workbench layout changes, retake the captures and move the pins with them.
+
 ## Build and verify
 
 Set up an external scratch directory, the locked Cargo dependencies, the
