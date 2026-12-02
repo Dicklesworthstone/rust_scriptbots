@@ -61,13 +61,14 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const rim = ringTemplate.getAttribute("position");
   const ringGeometry = ringTemplate.clone();
   const ringPositions = ringGeometry.getAttribute("position");
-  ringPositions.setUsage(THREE.DynamicDrawUsage);
   const ring = new THREE.Mesh(ringGeometry, new THREE.MeshBasicMaterial({
     color: "#a7d5dc", vertexColors: true, side: THREE.DoubleSide,
   }));
   ring.frustumCulled = false;
   ring.visible = false;
   scene.add(ring);
+  let ringX;
+  let ringZ;
 
   const object = new THREE.Object3D();
   const rootRotation = new THREE.Quaternion();
@@ -171,12 +172,17 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   function markSelection(pose) {
     ring.visible = !!pose;
     if (!pose) return;
+    // The mounted terrain and selected X/Z determine every ring vertex.
+    if (Object.is(pose.x, ringX) && Object.is(pose.z, ringZ)) return;
     for (let i = 0; i < rim.count; i++) {
       const x = pose.x + rim.getX(i) * radius * 1.65;
       const z = pose.z + rim.getZ(i) * radius * 1.65;
       ringPositions.setXYZ(i, x, terrain.surface(x, z) + .014, z);
     }
+    // The default static usage lets the renderer reuse this version's upload.
     ringPositions.needsUpdate = true;
+    ringX = pose.x;
+    ringZ = pose.z;
   }
 
   function inView(pose) {
@@ -350,6 +356,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     lastPoses.clear();
     laidOut = false;
     ring.visible = false;
+    ringX = undefined;
+    ringZ = undefined;
   }
 
   return { setAgents, layout, pick, reset, pose: (uid) => lastPoses.get(uid), poses: () => lastPoses.values() };
