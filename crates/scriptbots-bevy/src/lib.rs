@@ -38,7 +38,7 @@ use bevy::light::{
     CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
     EnvironmentMapLight, LightProbe,
 };
-use bevy::math::primitives::{Capsule3d, Cone, Rectangle, Sphere};
+use bevy::math::primitives::{Capsule3d, Cone, Sphere};
 use bevy::mesh::MeshTag;
 use bevy::pbr::prelude::*;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, ScreenSpaceAmbientOcclusion};
@@ -2220,7 +2220,7 @@ pub(crate) struct AgentMeshes {
     joint: Handle<Mesh>,
     spike: Handle<Mesh>,
     sphere: Handle<Mesh>,
-    quad: Handle<Mesh>,
+    glow: Handle<Mesh>,
     ring: Handle<Mesh>,
 }
 
@@ -2238,10 +2238,47 @@ impl AgentMeshes {
                 height: 1.0,
             }))),
             sphere: meshes.add(creature_vertex_layout(Mesh::from(Sphere::new(0.5)))),
-            quad: meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))),
+            glow: meshes.add(creature_glow_mesh()),
             ring: meshes.add(creature_vertex_layout(selection_ring_mesh())),
         }
     }
+}
+
+fn creature_glow_mesh() -> Mesh {
+    const SIDES: u16 = 24;
+    let vertices = usize::from(1 + 2 * SIDES);
+    let mut positions = Vec::with_capacity(vertices);
+    let mut colors = Vec::with_capacity(vertices);
+    let mut indices = Vec::with_capacity(9 * usize::from(SIDES));
+    positions.push([0.0, 0.0, 0.0]);
+    colors.push([1.0, 1.0, 1.0, 1.0]);
+    for (radius, alpha) in [(0.24, 0.46), (0.5, 0.0)] {
+        for side in 0..SIDES {
+            let angle = f32::from(side) * (std::f32::consts::TAU / f32::from(SIDES));
+            let (sine, cosine) = angle.sin_cos();
+            positions.push([radius * cosine, radius * sine, 0.0]);
+            colors.push([1.0, 1.0, 1.0, alpha]);
+        }
+    }
+    for side in 0..SIDES {
+        let inner = 1 + u32::from(side);
+        let next = 1 + u32::from((side + 1) % SIDES);
+        let outer = inner + u32::from(SIDES);
+        let outer_next = next + u32::from(SIDES);
+        indices.extend([
+            0, inner, next, inner, outer, outer_next, inner, outer_next, next,
+        ]);
+    }
+    creature_vertex_layout(
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; vertices])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(indices)),
+    )
 }
 
 /// Creature parts share the same PBR vertex layout so a UV or color slot
@@ -33401,7 +33438,7 @@ fn spawn_agent_entity(
     let boost_core = boost_style.core_srgb;
     let boost = spawn_part(
         commands,
-        &meshes.quad,
+        &meshes.glow,
         materials,
         Color::srgb(boost_core[0], boost_core[1], boost_core[2]),
         Color::linear_rgb(
@@ -33466,7 +33503,7 @@ fn spawn_agent_entity(
 
     let indicator = spawn_part(
         commands,
-        &meshes.quad,
+        &meshes.glow,
         materials,
         Color::srgb(0.48, 0.82, 0.36),
         Color::linear_rgb(0.32, 0.7, 0.26),
@@ -33699,7 +33736,7 @@ fn apply_agent_visuals(
     let boost_strength = clamp01(agent.boost);
     let boost_length = (scale_factor * (0.6 + boost_strength * 0.9)).max(0.05);
     let boost_transform = Transform {
-        // The unit XY quad extends along X. Anchor its forward edge behind
+        // The XY glow extends along X. Anchor its forward edge behind
         // the body so stronger boosts lengthen the trail rearward.
         translation: Vec3::new(
             -body_length * 0.62 - boost_length * 0.5,
@@ -33798,8 +33835,8 @@ fn apply_agent_visuals(
 
     let indicator_intensity = clamp01(agent.indicator.intensity);
     let indicator_rgb = Vec3::from_array(agent.indicator.color);
-    let indicator_alpha =
-        0.35 + indicator_intensity * 0.4 + agent.reproduction_intent.clamp(0.0, 1.0) * 0.2;
+    let reproduction_intent = agent.reproduction_intent.clamp(0.0, 1.0);
+    let indicator_alpha = indicator_intensity * 0.65 + reproduction_intent * 0.2;
     let indicator_color = srgb_from_vec_with_palette(indicator_rgb, indicator_alpha, palette);
     let indicator_emissive = palette_emissive_from_vec(
         Vec3::new(
@@ -33810,11 +33847,7 @@ fn apply_agent_visuals(
         palette,
     );
     let indicator_transform = Transform {
-        translation: Vec3::new(
-            0.0,
-            body_radius * (1.75 + agent.reproduction_intent.clamp(0.0, 1.0) * 0.45),
-            0.0,
-        ),
+        translation: Vec3::new(0.0, body_radius * (1.75 + reproduction_intent * 0.45), 0.0),
         rotation: Quat::from_rotation_y(FRAC_PI_2),
         scale: Vec3::new(
             (scale_factor * 0.38).max(0.05),
@@ -38347,12 +38380,12 @@ mod tests {
         app.insert_resource(AgentRegistry::default());
         app.insert_resource(TerrainChunkRegistry::default());
         let mut meshes = Assets::<Mesh>::default();
-        let quad = meshes.add(Mesh::from(Rectangle::new(1.0, 1.0)));
+        let glow = meshes.add(creature_glow_mesh());
         let body = meshes.add(creature_body_mesh());
         app.insert_resource(AgentMeshes {
             base_radius: 1.0,
             body: body.clone(),
-            quad: quad.clone(),
+            glow: glow.clone(),
             ..default()
         });
         app.insert_resource(meshes);
