@@ -1482,7 +1482,9 @@ impl SnapshotMotion {
         let current = Arc::new(MotionCut::from_snapshot(snapshot, observed_at));
         let previous = previous
             .map(|pair| &pair.current)
-            .filter(|previous| current.can_follow(previous))
+            // Swept contacts can turn within a tick. A straight presentation
+            // between committed cuts could pass through the body we hit.
+            .filter(|previous| !snapshot.solid_bodies && current.can_follow(previous))
             .cloned();
         Self { previous, current }
     }
@@ -6170,6 +6172,7 @@ pub(crate) struct WorldSnapshot {
     /// One shared presentation fraction for every pose reader this frame.
     motion_alpha: f32,
     reduced_motion: bool,
+    solid_bodies: bool,
     paused: bool,
     world_size: Vec2,
     /// Resolved source seed for deterministic scene presentation.
@@ -6928,6 +6931,7 @@ impl WorldSnapshot {
             motion: None,
             motion_alpha: 1.0,
             reduced_motion: config.render.reduced_motion.unwrap_or(false),
+            solid_bodies: config.locomotion_model.has_solid_contacts(),
             paused: snapshot.playback.paused,
             world_size: Vec2::new(width, height),
             world_seed: Some(snapshot.visual_seed),
@@ -6957,6 +6961,7 @@ impl WorldSnapshot {
     fn same_render_content(&self, other: &Self) -> bool {
         self.tick == other.tick
             && self.reduced_motion == other.reduced_motion
+            && self.solid_bodies == other.solid_bodies
             && self.paused == other.paused
             && self.world_size == other.world_size
             && self.world_seed == other.world_seed
@@ -7135,6 +7140,7 @@ impl WorldSnapshot {
             motion: None,
             motion_alpha: 1.0,
             reduced_motion: config.render.reduced_motion.unwrap_or(false),
+            solid_bodies: config.locomotion_model.has_solid_contacts(),
             paused: false,
             world_size: Vec2::new(width, height),
             world_seed: Some(world.agent_substream_protocol_v1().root_seed()),
@@ -27777,6 +27783,7 @@ mod terrain_tests {
             motion: None,
             motion_alpha: 1.0,
             reduced_motion: false,
+            solid_bodies: false,
             paused: false,
             world_size,
             world_seed: Some(42),
@@ -30184,6 +30191,7 @@ mod terrain_tests {
             motion: None,
             motion_alpha: 1.0,
             reduced_motion: false,
+            solid_bodies: false,
             paused: false,
             world_size: Vec2::splat(150.0),
             world_seed: Some(42),

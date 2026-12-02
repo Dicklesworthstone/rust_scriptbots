@@ -3252,7 +3252,21 @@ fn compose_config_with_scenario(
     // 42-73 births per 1,000 ticks. A 60,000-tick run (rate 1e-6) reached 449-575 and was
     // still growing slowly, so no plateau has been observed yet.
     let defaults = if scenario_document.is_none() {
+        let interactive_bodies = !snapshot_exit_requested(cli)
+            && cli.characterize_v0.is_none()
+            && storage_owning_startup_requested(cli)
+            && matches!(
+                cli.mode,
+                RendererMode::Auto | RendererMode::Bevy | RendererMode::Gui
+            )
+            && (cfg!(feature = "bevy_render") || cfg!(feature = "gui"))
+            && !env::var("SCRIPTBOTS_DET_RUN").is_ok_and(|flag| parse_bool(&flag) == Some(true));
         ScriptBotsConfig {
+            locomotion_model: if interactive_bodies {
+                scriptbots_core::LocomotionModel::Solid
+            } else {
+                base.locomotion_model
+            },
             reproduction_rate_herbivore: 0.0001,
             reproduction_rate_carnivore: 0.0001,
             reproduction_cooldown: 7,
