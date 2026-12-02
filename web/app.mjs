@@ -232,8 +232,9 @@ function stopFollowing() {
 }
 
 async function accept(frame, now) {
-  const sameWorld = latest?.world.id === frame.world.id;
-  if (latest && !sameWorld) {
+  const previous = latest;
+  const sameWorld = previous?.world.id === frame.world.id;
+  if (previous && !sameWorld) {
     populationPulse.length = 0;
     select(null);
     censusAt = -Infinity;
@@ -246,7 +247,13 @@ async function accept(frame, now) {
     else select(null);
   }
   if (worldVisible) {
-    applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    // Control-only publications leave a settled scene intact. An in-flight
+    // interpolation still takes the usual path so pausing settles it immediately.
+    if (!sameWorld || frame.terrain || animate
+        || previous.identity.scientificRevision !== frame.identity.scientificRevision
+        || previous.identity.configRevision !== frame.identity.configRevision) {
+      applyCreatures(now, sameWorld && ready && !frame.playback.paused);
+    }
     showDietMix(now);
   }
   reportChanges(frame);
