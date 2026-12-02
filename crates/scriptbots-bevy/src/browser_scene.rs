@@ -17,7 +17,7 @@ use std::{
 ///
 /// Returns an error for a nonempty output directory, invalid geometry, or
 /// an unsuccessful read or write.
-pub fn export(directory: &Path, seeds: &[u64]) -> Result<()> {
+pub fn export(directory: &Path, fields: Vec<scriptbots_core::ScriptBotsConfig>) -> Result<()> {
     anyhow::ensure!(
         std::fs::read_dir(directory)?.next().is_none(),
         "output directory must be empty"
@@ -56,17 +56,14 @@ pub fn export(directory: &Path, seeds: &[u64]) -> Result<()> {
         )?;
     }
 
-    for &seed in seeds {
-        export_field(directory, seed)?;
+    for config in fields {
+        export_field(directory, config)?;
     }
     Ok(())
 }
 
-fn export_field(directory: &Path, seed: u64) -> Result<()> {
-    let config = scriptbots_core::ScriptBotsConfig {
-        rng_seed: Some(seed),
-        ..default()
-    };
+fn export_field(directory: &Path, config: scriptbots_core::ScriptBotsConfig) -> Result<()> {
+    let seed = config.rng_seed.context("desktop terrain requires a seed")?;
     let extent = [config.world_width, config.world_height];
     let world = WorldState::new(config)?;
     let tiles = world.terrain();
