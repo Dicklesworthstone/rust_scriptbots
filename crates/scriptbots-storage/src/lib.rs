@@ -588,6 +588,7 @@ const DEFAULT_SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STORAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TRANSACTION_ATTEMPTS: u8 = 4;
 const MAX_STORAGE_QUERY_PAGE: usize = 4_096;
+const MAX_MIGRATION_RULE_BYTES: usize = 64;
 const MAX_NARRATIVE_QUERY_BYTES: usize = 1_024;
 /// Largest single host-journal archive and largest accepted journal-page byte limit.
 ///
@@ -15997,40 +15998,82 @@ impl StorageReader {
              ORDER BY tick ASC, seq ASC",
             &[sqlite_run_id(self.run_id)],
         )?;
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tick = checked_u64("migrations.tick", decode(&row, 0, "migrations.tick")?)?;
-            let seq = checked_u64("migrations.seq", decode(&row, 1, "migrations.seq")?)?;
-            let from_raw: i64 = decode(&row, 2, "migrations.island_id_from")?;
-            let to_raw: i64 = decode(&row, 3, "migrations.island_id_to")?;
-            let island_id_from = checked_u32("migrations.island_id_from", from_raw)?;
-            let island_id_to = checked_u32("migrations.island_id_to", to_raw)?;
-            let agent_uid = checked_u64(
-                "migrations.agent_uid",
-                decode(&row, 4, "migrations.agent_uid")?,
-            )?;
-            let agent_uid_to = checked_u64(
-                "migrations.agent_uid_to",
-                decode(&row, 5, "migrations.agent_uid_to")?,
-            )?;
-            let rule: String = decode(&row, 6, "migrations.rule")?;
-            let key_value: f64 = decode(&row, 7, "migrations.key_value")?;
-            let rank_raw: i64 = decode(&row, 8, "migrations.rank")?;
-            let rank = usize::try_from(rank_raw).map_err(|e| StorageError::InvalidData {
-                context: "migrations.rank",
-                reason: e.to_string(),
-            })?;
-            records.push(ArchipelagoMigrationRecord {
-                tick,
-                seq,
-                island_id_from,
-                island_id_to,
-                agent_uid,
-                agent_uid_to,
-                rule,
-                key_value,
-                rank,
+        rows.iter()
+            .map(persisted_migration_from_query_row)
+            .collect()
+    }
+
+    /// Read at most `limit` migrations after an exclusive `(tick, sequence)` key.
+    ///
+    /// The finished-run lease holds the selected run immutable across pages. The first
+    /// page uses `None`; a following page uses the last returned record's `(tick, seq)`.
+    /// Results preserve application order, including when a page ends inside a barrier.
+    /// Every returned field has a fixed numeric representation except the selection rule,
+    /// which is limited to 64 UTF-8 bytes before the SQL result materializes it. These
+    /// are result bounds, not an engine-memory or query-execution deadline.
+    ///
+    /// # Errors
+    ///
+    /// Refuses non-finished readers, limits outside 1..=4096, cursors outside the durable
+    /// integer domain, and malformed selected rows. A page validates its returned range;
+    /// callers verifying a complete recording must traverse from `None` to exhaustion.
+    pub fn migration_page(
+        &self,
+        limit: usize,
+        after: Option<(u64, u64)>,
+    ) -> Result<Vec<ArchipelagoMigrationRecord>, StorageError> {
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "migration_page.limit",
+                reason: "migration page limit must be nonzero".to_owned(),
             });
+        }
+        let row_limit = checked_query_limit("migration_page.limit", limit)?;
+        let (after_tick, after_seq) = match after {
+            Some((tick, seq)) => (
+                encode_u64("migration_page.after_tick", tick)?.into(),
+                encode_u64("migration_page.after_seq", seq)?.into(),
+            ),
+            None => (SqliteValue::Null, SqliteValue::Null),
+        };
+        let rows = self.finished_connection()?.query_with_params(
+            "SELECT
+                CASE WHEN typeof(tick) = 'integer' THEN tick ELSE NULL END,
+                CASE WHEN typeof(seq) = 'integer' THEN seq ELSE NULL END,
+                CASE WHEN typeof(island_id_from) = 'integer' THEN island_id_from ELSE NULL END,
+                CASE WHEN typeof(island_id_to) = 'integer' THEN island_id_to ELSE NULL END,
+                CASE WHEN typeof(agent_uid) = 'integer' THEN agent_uid ELSE NULL END,
+                CASE WHEN typeof(agent_uid_to) = 'integer' THEN agent_uid_to ELSE NULL END,
+                CASE WHEN typeof(rule) = 'text'
+                          AND length(CAST(rule AS BLOB)) BETWEEN 1 AND ?5
+                     THEN rule ELSE NULL END,
+                CASE WHEN typeof(key_value) IN ('integer', 'real') THEN key_value ELSE NULL END,
+                CASE WHEN typeof(rank) = 'integer' THEN rank ELSE NULL END
+             FROM migrations
+             WHERE run_id = ?1 AND
+                   (?2 IS NULL OR tick > ?2 OR (tick = ?2 AND seq > ?3))
+             ORDER BY tick ASC, seq ASC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                after_tick,
+                after_seq,
+                row_limit.into(),
+                checked_i64("migration_page.rule_bytes", MAX_MIGRATION_RULE_BYTES)?.into(),
+            ],
+        )?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut previous = after;
+        for row in &rows {
+            let record = persisted_migration_from_query_row(row)?;
+            let identity = (record.tick, record.seq);
+            if previous.is_some_and(|cursor| identity <= cursor) {
+                return Err(StorageError::InvalidData {
+                    context: "migration_page.order",
+                    reason: format!("migration identity {identity:?} did not advance {previous:?}"),
+                });
+            }
+            previous = Some(identity);
+            records.push(record);
         }
         Ok(records)
     }
@@ -31250,6 +31293,62 @@ fn replay_event_row_from_query_row(row: &Row) -> Result<ReplayEventRow, StorageE
     })
 }
 
+fn persisted_migration_from_query_row(
+    row: &Row,
+) -> Result<ArchipelagoMigrationRecord, StorageError> {
+    let tick = checked_u64("migrations.tick", decode(row, 0, "migrations.tick")?)?;
+    let seq = checked_u64("migrations.seq", decode(row, 1, "migrations.seq")?)?;
+    let island_id_from = checked_u32(
+        "migrations.island_id_from",
+        decode(row, 2, "migrations.island_id_from")?,
+    )?;
+    let island_id_to = checked_u32(
+        "migrations.island_id_to",
+        decode(row, 3, "migrations.island_id_to")?,
+    )?;
+    if island_id_from == island_id_to {
+        return Err(StorageError::InvalidData {
+            context: "migrations.island_id_to",
+            reason: "a migration must change islands".to_owned(),
+        });
+    }
+    let agent_uid = checked_u64(
+        "migrations.agent_uid",
+        decode(row, 4, "migrations.agent_uid")?,
+    )?;
+    let agent_uid_to = checked_u64(
+        "migrations.agent_uid_to",
+        decode(row, 5, "migrations.agent_uid_to")?,
+    )?;
+    let rule = decode::<Option<String>>(row, 6, "migrations.rule")?
+        .filter(|rule| !rule.is_empty() && rule.len() <= MAX_MIGRATION_RULE_BYTES)
+        .ok_or_else(|| StorageError::InvalidData {
+            context: "migrations.rule",
+            reason: format!(
+                "selection rule must contain 1..={MAX_MIGRATION_RULE_BYTES} UTF-8 bytes"
+            ),
+        })?;
+    let key_value: f64 = decode(row, 7, "migrations.key_value")?;
+    if !key_value.is_finite() {
+        return Err(StorageError::InvalidData {
+            context: "migrations.key_value",
+            reason: "migration selection key must be finite".to_owned(),
+        });
+    }
+    let rank = checked_usize("migrations.rank", decode(row, 8, "migrations.rank")?)?;
+    Ok(ArchipelagoMigrationRecord {
+        tick,
+        seq,
+        island_id_from,
+        island_id_to,
+        agent_uid,
+        agent_uid_to,
+        rule,
+        key_value,
+        rank,
+    })
+}
+
 /// Preserve the complete persisted replay identity at every public readback boundary.
 fn persisted_replay_event_from_query_row(row: &Row) -> Result<PersistedReplayEvent, StorageError> {
     let replay_row = replay_event_row_from_query_row(row)?;
@@ -43380,6 +43479,172 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn finished_migration_pages_preserve_barrier_order_scope_and_cursor_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let expected_keys = [(0_u64, 0_u64), (0, 1), (5, 0), (5, 1), (5, 2), (9, 0)];
+        let connection = Connection::open_existing(&path)?;
+        for (tick, seq) in expected_keys.into_iter().rev() {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, agent_uid_to, rule, key_value, rank)
+                 VALUES (?1, ?2, ?3, 0, 7, ?4, ?5, 'Random', ?6, ?3)",
+                &[
+                    sqlite_run_id(first_run),
+                    encode_u64("test.tick", tick)?.into(),
+                    encode_u64("test.seq", seq)?.into(),
+                    encode_u64("test.uid", tick * 10 + seq + 1)?.into(),
+                    encode_u64("test.uid_to", tick * 10 + seq + 101)?.into(),
+                    (seq as f64 + 0.25).into(),
+                ],
+            )?;
+        }
+        connection.execute_with_params(
+            "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                agent_uid, agent_uid_to, rule, key_value, rank)
+             VALUES (?1, 0, 0, 7, 0, 88, 99, 'Fittest', 2.5, 3)",
+            &[sqlite_run_id(other_run)],
+        )?;
+        connection.close()?;
+        let before = fs::read(&path)?;
+        let live = StorageReader::open_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            live.migration_page(1, None),
+            "host_journal_conformance.finished_reader",
+        );
+        live.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        for limit in [1, 2, 4, MAX_STORAGE_QUERY_PAGE] {
+            let mut cursor = None;
+            let mut records = Vec::new();
+            loop {
+                let page = reader.migration_page(limit, cursor)?;
+                assert!(page.len() <= limit);
+                let Some(last) = page.last() else { break };
+                cursor = Some((last.tick, last.seq));
+                records.extend(page);
+            }
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|row| (row.tick, row.seq))
+                    .collect::<Vec<_>>(),
+                expected_keys
+            );
+            for row in &records {
+                assert_eq!((row.island_id_from, row.island_id_to), (0, 7));
+                assert_eq!(row.agent_uid, row.tick * 10 + row.seq + 1);
+                assert_eq!(row.agent_uid_to, row.tick * 10 + row.seq + 101);
+                assert_eq!(row.rule, "Random");
+                assert_eq!(row.key_value, row.seq as f64 + 0.25);
+                assert_eq!(row.rank, usize::try_from(row.seq)?);
+            }
+            assert_eq!(records, reader.migrations()?);
+        }
+        let middle = reader.migration_page(1, Some((5, 0)))?;
+        assert_eq!((middle[0].tick, middle[0].seq), (5, 1));
+        assert!(reader.migration_page(2, Some((9, 0)))?.is_empty());
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(reader.migration_page(limit, None), "migration_page.limit");
+        }
+        assert_invalid_data_context(
+            reader.migration_page(1, Some((u64::MAX, 0))),
+            "migration_page.after_tick",
+        );
+        assert_invalid_data_context(
+            reader.migration_page(1, Some((0, u64::MAX))),
+            "migration_page.after_seq",
+        );
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_eq!(reader.migration_page(1, None)?.len(), 1);
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        reader.close()?;
+        let other = StorageReader::open_finished_for_run(&path, other_run)?;
+        let row = other
+            .migration_page(2, None)?
+            .pop()
+            .expect("other run movement");
+        assert_eq!((row.tick, row.seq), (0, 0));
+        assert_eq!((row.island_id_from, row.island_id_to), (7, 0));
+        assert_eq!((row.agent_uid, row.agent_uid_to), (88, 99));
+        assert_eq!(row.rule, "Fittest");
+        other.close()?;
+        assert_eq!(
+            fs::read(&path)?,
+            before,
+            "paged reads must preserve the source"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_pages_bound_rule_bytes_and_refuse_malformed_selected_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        for run in [first_run, other_run] {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, agent_uid_to, rule, key_value, rank)
+                 VALUES (?1, 1, 0, 0, 7, 1, 4, 'Random', 0.25, 0)",
+                &[sqlite_run_id(run)],
+            )?;
+        }
+        connection.execute_with_params(
+            "UPDATE migrations SET rule = ?2 WHERE run_id = ?1",
+            &[
+                sqlite_run_id(other_run),
+                "r".repeat(MAX_MIGRATION_RULE_BYTES).into(),
+            ],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+        assert_eq!(
+            reader.migration_page(1, None)?[0].rule.len(),
+            MAX_MIGRATION_RULE_BYTES
+        );
+        reader.close()?;
+
+        let malformed: [(&str, SqliteValue, &str); 4] = [
+            (
+                "rule",
+                "é".repeat(MAX_MIGRATION_RULE_BYTES).into(),
+                "migrations.rule",
+            ),
+            ("tick", 1.5_f64.into(), "migrations.tick"),
+            ("rank", 0.5_f64.into(), "migrations.rank"),
+            ("key_value", "not-a-number".into(), "migrations.key_value"),
+        ];
+        for (column, value, context) in malformed {
+            let connection = Connection::open_existing(&path)?;
+            connection.execute_with_params(
+                "UPDATE migrations SET tick = 1, rule = 'Random', key_value = 0.25, rank = 0
+                 WHERE run_id = ?1",
+                &[sqlite_run_id(other_run)],
+            )?;
+            connection.execute_with_params(
+                &format!("UPDATE migrations SET {column} = ?2 WHERE run_id = ?1"),
+                &[sqlite_run_id(other_run), value],
+            )?;
+            connection.close()?;
+            let before = fs::read(&path)?;
+            let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+            assert_eq!(reader.migration_page(1, None)?[0].agent_uid_to, 4);
+            reader.close()?;
+            let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+            assert_invalid_data_context(reader.migration_page(1, None), context);
+            reader.close()?;
+            assert_eq!(
+                fs::read(&path)?,
+                before,
+                "refusal must preserve malformed evidence"
+            );
+        }
+        Ok(())
+    }
+
     /// bd-16g.5.5.1: archipelago islands and migrations are written to the database and
     /// reconstructed from the database alone.
     ///
@@ -43500,7 +43765,7 @@ mod tests {
         // ===================================================================
         // RECONSTRUCTION FROM DB ALONE
         // ===================================================================
-        let reader = StorageReader::open(&path_string)?;
+        let reader = StorageReader::open_finished(&path_string)?;
 
         // 1. Reconstruct islands
         let islands = reader.archipelago_islands()?;
@@ -43518,6 +43783,21 @@ mod tests {
             !migrations.is_empty(),
             "migrations table must not be empty after running with migration config"
         );
+        for limit in [1, 3, migrations.len()] {
+            let mut paged = Vec::new();
+            let mut after = None;
+            loop {
+                let page = reader.migration_page(limit, after)?;
+                assert!(page.len() <= limit);
+                let Some(last) = page.last() else { break };
+                after = Some((last.tick, last.seq));
+                paged.extend(page);
+            }
+            assert_eq!(
+                paged, migrations,
+                "real applied moves must survive page boundaries"
+            );
+        }
         for m in &migrations {
             // bd-16g.5.5.1 acceptance: island_id_from <> island_id_to
             assert_ne!(
