@@ -241,6 +241,9 @@ struct BrowserFrame<'a> {
     playback: BrowserRemotePlayback,
     #[serde(serialize_with = "serialize_browser_snapshot")]
     snapshot: &'a SimulationSnapshot,
+    body_radius: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spike_tip_limits: Option<Vec<Option<f32>>>,
     environment: Option<BrowserEnvironment<'a>>,
 }
 
@@ -419,6 +422,16 @@ impl<'a> BrowserFrame<'a> {
                 speed_multiplier: publication.playback.speed_multiplier,
             },
             snapshot: &publication.world,
+            body_radius: publication.config.bot_radius.max(1.0),
+            spike_tip_limits: scriptbots_core::solid_spike_tip_limits(
+                &publication.config,
+                publication.world.agents.iter().map(|agent| {
+                    (
+                        scriptbots_core::Position::new(agent.position[0], agent.position[1]),
+                        agent.spike_length,
+                    )
+                }),
+            ),
             environment: None,
         }
     }

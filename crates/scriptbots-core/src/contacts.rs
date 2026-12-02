@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use crate::Position;
+use crate::{Position, ScriptBotsConfig, validated_world_unit_f32};
 
 /// Conservative horizontal radius of the chassis and wheels on slopes,
 /// relative to the visual creature scale.
@@ -128,17 +128,17 @@ impl ContactSpace {
         self.positions[index] = position;
     }
 
-    fn visit(&self, from: Point, to: Point, mut visitor: impl FnMut(usize, Position)) {
-        let [x0, y0] = self.lower_cell([
-            from[0].min(to[0]) - self.separation,
-            from[1].min(to[1]) - self.separation,
-        ]);
-        let [x1, y1] = self.lower_cell([
-            from[0].max(to[0]) + self.separation,
-            from[1].max(to[1]) + self.separation,
-        ]);
-        let columns = (x1 - x0 + 1).min(self.cells_per_axis[0]);
-        let rows = (y1 - y0 + 1).min(self.cells_per_axis[1]);
+    fn visit(&self, from: Point, to: Point, radius: f64, mut visitor: impl FnMut(usize, Position)) {
+        let [x0, y0] = self.lower_cell([from[0].min(to[0]) - radius, from[1].min(to[1]) - radius]);
+        let [x1, y1] = self.lower_cell([from[0].max(to[0]) + radius, from[1].max(to[1]) + radius]);
+        let columns = x1
+            .saturating_sub(x0)
+            .saturating_add(1)
+            .min(self.cells_per_axis[0]);
+        let rows = y1
+            .saturating_sub(y0)
+            .saturating_add(1)
+            .min(self.cells_per_axis[1]);
         let population = i64::try_from(self.positions.len()).unwrap_or(i64::MAX);
         if columns.saturating_mul(rows) > population {
             for (index, &position) in self.positions.iter().enumerate() {
@@ -170,7 +170,7 @@ impl ContactSpace {
     fn unobstructed(&self, position: Position, separation: f64) -> bool {
         let point = Self::point(position);
         let mut clear = true;
-        self.visit(point, point, |_, neighbor| {
+        self.visit(point, point, separation, |_, neighbor| {
             let delta = self.delta(Self::point(neighbor), point);
             clear &= dot(delta, delta) >= separation * separation;
         });
@@ -186,8 +186,8 @@ impl ContactSpace {
         desired: Position,
         permitted: impl Fn(Position) -> bool,
     ) -> Option<Position> {
+        let desired = self.wrap_position(Self::point(desired));
         let point = Self::point(desired);
-        let desired = self.wrap_position(point);
         if permitted(desired) && self.unobstructed(desired, self.separation) {
             return Some(desired);
         }
@@ -234,7 +234,7 @@ impl ContactSpace {
         let periodic_x = i32::from(reach[0] >= self.size[0] * 0.5);
         let periodic_y = i32::from(reach[1] >= self.size[1] * 0.5);
         let mut first: Option<Hit> = None;
-        self.visit(from, end, |other, position| {
+        self.visit(from, end, self.separation, |other, position| {
             if other == index {
                 return;
             }
@@ -310,6 +310,56 @@ impl ContactSpace {
         self.replace(index, next);
         next
     }
+}
+
+/// Per-creature visible spike limits for a solid-body publication, in input
+/// order and world units. Each cone stays inside half the nearest center
+/// separation, so two extended tips cannot cross. The simulation's requested
+/// extension and combat reach are independent of this drawing clearance.
+#[must_use]
+pub fn solid_spike_tip_limits(
+    config: &ScriptBotsConfig,
+    poses: impl IntoIterator<Item = (Position, f32)>,
+) -> Option<Vec<Option<f32>>> {
+    if !config.locomotion_model.has_solid_contacts() {
+        return None;
+    }
+    let size = [
+        validated_world_unit_f32(config.world_width),
+        validated_world_unit_f32(config.world_height),
+    ];
+    let radius = config.bot_radius.max(1.0);
+    let mut space = ContactSpace::new(size, radius);
+    let mut extensions = Vec::new();
+    for (position, extension) in poses {
+        space.insert(position);
+        extensions.push(extension);
+    }
+    Some(
+        space
+            .positions
+            .iter()
+            .zip(extensions)
+            .enumerate()
+            .map(|(index, (&position, extension))| {
+                let point = ContactSpace::point(position);
+                // The rest tip is at 2.295 radii. Leave margin for its vertical offset
+                // and use an f64 bound even for large imported actuator values.
+                let search = 2.0 * (2.35 * f64::from(radius) + f64::from(extension.max(0.0)));
+                let mut nearest_sq = search * search;
+                space.visit(point, point, search, |other, neighbor| {
+                    if other != index {
+                        let delta = space.delta(ContactSpace::point(neighbor), point);
+                        nearest_sq = nearest_sq.min(dot(delta, delta));
+                    }
+                });
+                (nearest_sq < search * search).then(|| {
+                    let margin = space.separation - space.diameter;
+                    (0.5 * nearest_sq.sqrt() - margin).max(0.0) as f32
+                })
+            })
+            .collect(),
+    )
 }
 
 fn dot(a: Point, b: Point) -> f64 {
@@ -430,5 +480,27 @@ mod tests {
             WorldState::restore_checkpoint_v1(&checkpoint, BrainRegistry::default()).unwrap();
         assert_eq!(restored.config().locomotion_model, LocomotionModel::Solid);
         assert_eq!(restored.checkpoint_v1().unwrap().encode().unwrap(), encoded);
+    }
+
+    #[test]
+    fn solid_contacts_keep_opposing_spike_envelopes_separate() {
+        let config = ScriptBotsConfig {
+            locomotion_model: crate::LocomotionModel::Solid,
+            ..ScriptBotsConfig::default()
+        };
+        let tips = solid_spike_tip_limits(
+            &config,
+            [
+                (Position::new(20.0, 30.0), 9.0),
+                (Position::new(54.0, 30.0), 6.0),
+                (Position::new(1000.0, 30.0), 9.0),
+            ],
+        )
+        .unwrap();
+        let first = tips[0].unwrap();
+        let second = tips[1].unwrap();
+        assert!(first >= 16.0 && second >= 16.0);
+        assert!(first + second < 34.0);
+        assert!(tips[2].is_none());
     }
 }

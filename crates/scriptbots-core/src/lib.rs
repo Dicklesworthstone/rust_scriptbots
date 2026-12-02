@@ -100,8 +100,8 @@ pub use checkpoint::{
     MAX_WORLD_CHECKPOINT_BYTES, WORLD_CHECKPOINT_V1_CODEC_VERSION, WORLD_CHECKPOINT_V1_SCHEMA,
     WorldCheckpointError, WorldCheckpointV1, WorldHostCheckpointV1,
 };
-pub use contacts::BODY_CONTACT_RADIUS_FACTOR;
 use contacts::ContactSpace;
+pub use contacts::{BODY_CONTACT_RADIUS_FACTOR, solid_spike_tip_limits};
 
 pub use channels::{
     BOOST_THRESHOLD, IoLayoutError, OutputChannel, OutputsExt, SENSOR_LAYOUT, SENSOR_LAYOUT_DIGEST,

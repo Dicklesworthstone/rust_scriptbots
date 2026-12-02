@@ -1768,6 +1768,7 @@ struct AgentDisplayPose {
 struct AgentGroundFootprint {
     radius: f32,
     spike_extension: f32,
+    spike_tip_limit: Option<f32>,
 }
 
 /// A wheel may extend independently below the chassis to follow uneven ground.
@@ -2011,6 +2012,7 @@ fn smooth_spike_poses(
                 .is_none_or(|display| target.tick >= display.tick)
             && let (Some(snapshot), Some(key)) =
                 (state.as_ref().and_then(|state| state.latest.as_ref()), key)
+            && !snapshot.solid_bodies
             && target.tick == snapshot.tick
             && let Some(pose) = sampled_motion_pose(snapshot, key.0)
             && let Some(current) = snapshot
@@ -6795,6 +6797,7 @@ struct AgentVisual {
     generation: u32,
     reference_age_ticks: u64,
     spike_length: f32,
+    spike_tip_limit: Option<f32>,
     boost: f32,
     wheel_left: f32,
     wheel_right: f32,
@@ -6862,6 +6865,15 @@ impl WorldSnapshot {
             daylight: visual::daylight_factor(snapshot.world.tick, cycle_ticks, start_phase),
             smooth_grid: None,
         };
+        let spike_limits = scriptbots_core::solid_spike_tip_limits(
+            config,
+            snapshot.world.agents.iter().map(|agent| {
+                (
+                    scriptbots_core::Position::new(agent.position[0], agent.position[1]),
+                    agent.spike_length,
+                )
+            }),
+        );
         let mut agents = Vec::with_capacity(snapshot.world.agents.len());
         for (index, agent) in snapshot.world.agents.iter().enumerate() {
             // A drawing host must capture visual detail. Absence is a malformed
@@ -6881,6 +6893,7 @@ impl WorldSnapshot {
                 generation: agent.generation.0,
                 reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
                 spike_length: agent.spike_length,
+                spike_tip_limit: spike_limits.as_ref().and_then(|limits| limits[index]),
                 boost: if agent.boost { 1.0 } else { 0.0 },
                 wheel_left: visual.wheel_left,
                 wheel_right: visual.wheel_right,
@@ -7016,6 +7029,10 @@ impl WorldSnapshot {
         let boosts = columns.boosts();
         let generations = columns.generations();
         let runtime = world.runtime();
+        let spike_limits = scriptbots_core::solid_spike_tip_limits(
+            config,
+            positions.iter().copied().zip(spikes.iter().copied()),
+        );
 
         let mut agents = Vec::with_capacity(arena.len());
         for (idx, agent_id) in arena.iter_handles().enumerate() {
@@ -7097,6 +7114,7 @@ impl WorldSnapshot {
                 heading: headings[idx],
                 color: colors[idx],
                 spike_length: spikes[idx],
+                spike_tip_limit: spike_limits.as_ref().and_then(|limits| limits[idx]),
                 boost: if boosts[idx] { 1.0 } else { 0.0 },
                 wheel_left,
                 wheel_right,
@@ -12688,6 +12706,7 @@ mod hud_inspector_tests {
             generation: 7,
             reference_age_ticks: 1,
             spike_length: 4.0,
+            spike_tip_limit: None,
             boost: 1.0,
             wheel_left: 0.25,
             wheel_right: -0.5,
@@ -26852,6 +26871,7 @@ mod terrain_tests {
             generation: 7,
             reference_age_ticks: TEST_REFERENCE_AGE_TICKS,
             spike_length: 4.0,
+            spike_tip_limit: None,
             boost: 1.0,
             wheel_left: 0.25,
             wheel_right: -0.5,
@@ -32032,6 +32052,7 @@ mod terrain_tests {
             .spawn(AgentGroundFootprint {
                 radius: 10.0,
                 spike_extension: 0.0,
+                spike_tip_limit: None,
             })
             .id();
         let wheel = app
@@ -32591,7 +32612,7 @@ mod terrain_tests {
             rotation,
             tick: 2,
         };
-        let spike_transform = |extension: f32| spike_visual_transform(10.0, extension);
+        let spike_transform = |extension: f32| spike_visual_transform(10.0, extension, None);
         let mut app = App::new();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
@@ -33118,7 +33139,8 @@ fn apply_agent_visuals(
     update_agent_part_colors(materials, &record.nose, nose_color, nose_emissive)?;
 
     let spike_ready = visuals.spike_readiness;
-    let spike_transform = spike_visual_transform(scale_factor, agent.spike_length);
+    let spike_transform =
+        spike_visual_transform(scale_factor, agent.spike_length, agent.spike_tip_limit);
     update_part_transform(commands, &record.spike, spike_transform);
     commands.entity(record.spike.entity).insert((
         SpikePoseTarget {
@@ -33383,15 +33405,19 @@ fn agent_ground_footprint(snapshot: &WorldSnapshot, agent: &AgentVisual) -> Agen
     AgentGroundFootprint {
         radius: snapshot.agent_radius.clamp(0.2, 1024.0),
         spike_extension: agent.spike_length.max(0.0),
+        spike_tip_limit: agent.spike_tip_limit,
     }
 }
 
 /// Anchor the cone inside the front cap while retaining the previous tip:
 /// physical spike extension is already in world units, not body radii.
-fn spike_visual_transform(radius: f32, extension: f32) -> Transform {
+fn spike_visual_transform(radius: f32, extension: f32, tip_limit: Option<f32>) -> Transform {
     const BASE: f32 = 1.13;
     const REST_TIP: f32 = 2.295;
     let length = (REST_TIP - BASE) * radius + extension.max(0.0);
+    let length = tip_limit.map_or(length, |limit| {
+        length.min((limit - (BASE + 0.06) * radius).max(0.06))
+    });
     Transform {
         translation: Vec3::new(BASE * radius + length * 0.5, 0.06 * radius, 0.0),
         rotation: Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
@@ -33953,7 +33979,8 @@ fn terrain_footprint_height(
         );
     }
     // The cone extends forward from the nose; sample its lower edge as well.
-    let spike_transform = spike_visual_transform(radius, footprint.spike_extension);
+    let spike_transform =
+        spike_visual_transform(radius, footprint.spike_extension, footprint.spike_tip_limit);
     let base = spike_transform.transform_point(-Vec3::Y * 0.5).x;
     let spike = spike_transform.scale.y;
     for (fraction, lower) in [(0.0, -0.156), (0.5, -0.048), (1.0, 0.06)] {
@@ -36153,6 +36180,7 @@ mod tests {
         let footprint = AgentGroundFootprint {
             radius: 10.0,
             spike_extension: 0.0,
+            spike_tip_limit: None,
         };
         let start = AgentPoseTarget {
             translation: Vec3::new(-100.0, 0.45 * TERRAIN_HEIGHT_SCALE + 0.1, 0.0),
