@@ -23,6 +23,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const yaw = new THREE.Quaternion();
   const pitch = new THREE.Quaternion();
   const touches = new Map();
+  const movedTouches = new Set();
   const listeners = new AbortController();
   let drag = null;
   let followPosition = null;
@@ -230,15 +231,18 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     const next = fingers();
     const dx = next.x - gesture.panX;
     const dy = next.y - gesture.panY;
-    // Defer until both pointer updates have arrived. A centered pinch should
-    // zoom through the follow camera rather than be mistaken for a pan.
-    const panned = Math.hypot(dx, dy) >= 2;
+    // A browser can deliver the two pointer moves on different animation
+    // frames. Only paired movement can break follow through a pan.
+    const paired = movedTouches.size === 2;
+    if (paired) movedTouches.clear();
+    const panned = paired && Math.hypot(dx, dy) >= 2;
     if (panned) pan(dx, dy);
     if (gesture.span > 6 && next.span > 6) zoom(Math.log(gesture.span / next.span), pivotAt(next.x, next.y));
     gesture = { ...next, panX: panned ? next.x : gesture.panX, panY: panned ? next.y : gesture.panY };
   }
 
   function startGesture() {
+    movedTouches.clear();
     if (touches.size !== 2) return null;
     const point = fingers();
     return { ...point, panX: point.x, panY: point.y };
@@ -274,9 +278,12 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
 
   listen("pointermove", (event) => {
     const { clientX: x, clientY: y } = event;
-    if (touches.has(event.pointerId)) {
+    const previous = touches.get(event.pointerId);
+    if (previous) {
       touches.set(event.pointerId, { x, y });
       if (gesture) {
+        if (x === previous.x && y === previous.y) return;
+        movedTouches.add(event.pointerId);
         if (!touchUpdate) touchUpdate = requestAnimationFrame(moveFingers);
         return;
       }

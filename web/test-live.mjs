@@ -493,8 +493,15 @@ try {
   ];
   const beforePinch = (await observe()).range;
   await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: touchPoints(30) });
+  let previousRadius = 30;
   for (const radius of [38, 46, 57]) {
+    const firstFinger = touchPoints(radius);
+    firstFinger[1].x = midX + previousRadius;
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: firstFinger });
+    // Force one rendered frame between the two pointer updates.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: touchPoints(radius) });
+    previousRadius = radius;
   }
   await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   assert((await observe()).range < beforePinch * .8, "Two-finger pinch did not zoom");
