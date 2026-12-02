@@ -13,6 +13,8 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const tangent = Math.tan(perspective.fov * Math.PI / 360);
   const focus = new THREE.Vector3();
   const raycaster = new THREE.Raycaster();
+  const dragRaycaster = new THREE.Raycaster();
+  const dragFocus = new THREE.Vector3();
   const waterPlane = new THREE.Plane(UP, -terrain.waterLevel);
   const pointer = new THREE.Vector2();
   const forward = new THREE.Vector3();
@@ -57,16 +59,15 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     camera.updateProjectionMatrix();
   }
 
-  function ray(x, y) {
+  function ray(x, y, cursor = raycaster) {
     const rect = canvas.getBoundingClientRect();
     pointer.set(2 * (x - rect.left) / rect.width - 1, 1 - 2 * (y - rect.top) / rect.height);
     camera.updateMatrixWorld();
-    raycaster.setFromCamera(pointer, camera);
-    return raycaster;
+    cursor.setFromCamera(pointer, camera);
+    return cursor;
   }
 
-  function hit(x, y) {
-    const cursor = ray(x, y);
+  function hit(cursor) {
     const ground = cursor.intersectObjects(terrain.occluders, false)[0];
     if (terrain.waterMesh) {
       const wet = cursor.intersectObject(terrain.waterMesh, false)[0];
@@ -81,7 +82,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   }
 
   function pivotAt(x, y) {
-    return hit(x, y)?.point ?? focus.clone();
+    return hit(ray(x, y))?.point ?? focus.clone();
   }
 
   function aboveGround(position) {
@@ -259,10 +260,15 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
         return;
       }
     } else if (drag) return;
+    if (event.button === 0) {
+      // The camera can move between the press and the first drag update.
+      ray(event.clientX, event.clientY, dragRaycaster);
+      dragFocus.copy(focus);
+    }
     drag = {
       id: event.pointerId, x: event.clientX, y: event.clientY,
       startX: event.clientX, startY: event.clientY, button: event.button,
-      pivot: pivotAt(event.clientX, event.clientY), moved: false,
+      pivot: null, moved: false,
     };
   });
 
@@ -283,8 +289,12 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     const scale = event.ctrlKey ? .25 : 1;
     drag.x = x;
     drag.y = y;
-    if (drag.button !== 0) pan(dx, dy, scale);
-    else if (event.altKey) zoom(dy * .013 * scale, drag.pivot);
+    if (drag.button !== 0) {
+      pan(dx, dy, scale);
+      return;
+    }
+    drag.pivot ??= hit(dragRaycaster)?.point ?? dragFocus;
+    if (event.altKey) zoom(dy * .013 * scale, drag.pivot);
     else orbit(dx, dy, drag.pivot, scale);
   });
 
@@ -343,7 +353,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       if (framingDirection) frameBounds(framingDirection);
       updateProjection();
     },
-    groundPoint: (x, y) => hit(x, y)?.point,
+    groundPoint: (x, y) => hit(ray(x, y))?.point,
     dispose() {
       listeners.abort();
       if (touchUpdate) cancelAnimationFrame(touchUpdate);
