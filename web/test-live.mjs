@@ -494,6 +494,37 @@ try {
     && /^-?[0-9](?:\.\d+)?$/.test(document.getElementById("food-balance").textContent));
   assert.equal(await tick(), 68083500n, "Following the deepest descendant advanced scientific time");
   await save("workbench-deep-creature.png");
+  assert(![...requests].some((url) => /\/assets\/(?:presets\/closed-|native\/field-closed-)/.test(new URL(url).pathname)),
+    "Closed-world presets and their terrain must wait until opened before downloading");
+  async function openClosedPreset(id, expectedTick, expectedPopulation) {
+    await page.getByRole("tab", { name: "Lab", exact: true }).click();
+    await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:" + id);
+    await page.getByRole("button", { name: "Open preset", exact: true }).click();
+    await waitRead(({ expectedTick, expectedPopulation }) =>
+      document.getElementById("field").dataset.tick === expectedTick
+      && (!expectedPopulation || document.getElementById("population").textContent === expectedPopulation),
+    { expectedTick, expectedPopulation });
+    await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+    assert.equal((await observe()).surface, "desktop", "The preset must use its exact desktop terrain");
+  }
+  await context.setOffline(false);
+  await openClosedPreset("closed-basin-million", "1000000", "167");
+  assert.equal((await observe()).selection, null, "A restored population kept an earlier world's selection");
+  await save("workbench-closed-basin.png");
+  await openClosedPreset("closed-meadow-350k", "350000", "292");
+  await openClosedPreset("closed-basin-hunt", "400574");
+  await page.getByRole("heading", { name: "Creature 24631", exact: true }).waitFor();
+  assert((await observe()).following, "The hunt did not open following its lead hunter");
+  await context.setOffline(true);
+  await openClosedPreset("closed-basin-hunt", "400574");
+  await page.getByRole("heading", { name: "Creature 24631", exact: true }).waitFor();
+  for (let next = 400575; next <= 400602; next++) {
+    await page.getByRole("button", { name: "Step", exact: true }).click();
+    await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(next));
+    if (next === 400594) await save("workbench-closed-hunt.png");
+  }
+  assert((await observe()).following, "Stepping the paused hunt lost the selected hunter");
+  console.log("Closed worlds opened on demand. The saved hunt followed hunter 24631 through tick 400602 offline.");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
