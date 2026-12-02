@@ -482,6 +482,10 @@ html.field-expanded .top { visibility: hidden; }
 .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; align-items: start; }
 .trio .panel h4 { margin: 0 0 .7rem; font-size: 1.2rem; font-weight: 750; letter-spacing: -.02em; color: #fff; }
 .trio .ledger > div { grid-template-columns: minmax(0, 1fr); gap: .2rem; padding: .75rem 0; }
+/* The glossary reads as two columns of short entries, each term above its meaning. */
+.glossary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 3rem; }
+.glossary > div { grid-template-columns: minmax(0, 1fr); align-content: start; gap: .3rem; padding: .85rem 0; }
+.glossary > div:nth-last-child(2) { border-bottom: 1px solid var(--hair); }
 .trio .ledger dd { font-size: .9rem; }
 
 /* The scenario library. */
@@ -614,6 +618,8 @@ html.field-expanded .top { visibility: hidden; }
   .desktop-card { grid-template-columns: minmax(0, 1fr); }
   .io { grid-template-columns: minmax(0, 1fr); }
   .cards.five { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .glossary { grid-template-columns: minmax(0, 1fr); }
+  .glossary > div:nth-last-child(2) { border-bottom: 0; }
 }
 @media (max-width: 620px) {
   :root { --nav: 3.5rem; }

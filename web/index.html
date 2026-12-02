@@ -272,7 +272,7 @@
               <p>Grazing and carcass meals earn reproductive progress in Evolution Meadow. A parent that earns seven units and has enough reserve can have a child and pays the child’s starting energy. Time contributes to birth progress in Timed Meadow.</p>
               <p>Ordinary births in Evolution Meadow have one parent. The open world still admits periodic arrivals, including crossover. In scenarios that enable paired births, traits blend from both parents and brains cross only within their own family.</p>
               <p>Then the child’s brain and traits shift by amounts set by two mutation rates, and those rates are inherited and mutate too. The steps follow the order of the C++ <code>Agent::reproduce</code>, with smaller changes to body traits.</p>
-              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the older of two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
+              <p>Generation counts up from the founders: a child is one more than its parent, or one more than the higher generation of its two parents. Every creature keeps a stable ID and up to two parent IDs, so the Observatory can trace founder families to the creatures alive now.</p>
             </div>
             <div class="panel">
               <p class="panel-title">What a child inherits</p>
@@ -1183,6 +1183,10 @@ cargo run -p scriptbots-app</code></pre>
             <div><p>Any browser with WebGPU. Current Chrome and Edge have it on desktop and on recent Android phones, and Safari 26 has it on macOS, iPhone and iPad. In Firefox, support depends on the version and platform. Without WebGPU the page says so instead of starting the world; there is no WebGL fallback.</p></div>
           </details>
           <details>
+            <summary>Will it run on my phone?</summary>
+            <div><p>Yes, if its browser has WebGPU. On a phone the world steps on one Wasm worker. The four-worker build is kept for desktops with a fine pointer, a window at least 960 pixels wide, eight or more logical cores, at least 8 GB of reported memory and a cross-origin-isolated page. The console, inspector and panels fit themselves to the field’s size, and touch can orbit, pan with two fingers and pinch to zoom. Evolution Meadow’s population of about a hundred is light work. A Timed Meadow world in the thousands will slow any phone down.</p></div>
+          </details>
+          <details>
             <summary>Does anything I do leave my device?</summary>
             <div><p>No. The world runs in a worker inside your tab. The site has no API, account or telemetry service, Cloudflare’s analytics injection is off, and the security policy only lets the page fetch its own files from scriptbots.org. Files you save in Lab go to your own disk.</p></div>
           </details>
@@ -1191,12 +1195,24 @@ cargo run -p scriptbots-app</code></pre>
             <div><p>Yes, once the first world has opened. The loaded tab keeps simulating, analyzing, staging actions, running comparisons, and saving and loading files without a connection. Reloading needs a connection, since the site has no service worker.</p></div>
           </details>
           <details>
+            <summary>How fast does the world run?</summary>
+            <div><p>At 1× it advances 60 ticks a second, and the speed menu also offers 0.5×, 2× and 4×. Fast-forward stops drawing and asks for 32×, about 1,900 ticks a second, getting as close as the device allows. Pause still holds the current tick, and Show field returns to the creatures at normal speed. How much work a tick takes depends on how many are alive: 7 to 11 microseconds per creature on one desktop core in our measurements (<a href="#cost-title">05.6</a>).</p></div>
+          </details>
+          <details>
             <summary>Do the creatures learn during their lives?</summary>
             <div><p>No. A creature’s brain genome is fixed from birth to death. It changes only between generations, through mutation and, within one brain family, crossover. Any improvement comes from selection: creatures whose brains keep them fed leave more children.</p></div>
           </details>
           <details>
             <summary>What keeps the population in check?</summary>
             <div><p>Food. In Evolution Meadow each child costs 7 units of progress that only meals earn, plus 0.25 of the parent’s energy, and the field regrows slowly, so births can only run as fast as creatures find food. In our runs the population stayed between 64 and 114 for 50,000 ticks (<a href="#em-results-title">05.1</a>). The floor works the other way: arrivals keep at least 64 alive even when lineages struggle. Choose Food-funded Meadow in Lab to test survival without arrivals, or Timed Meadow to see what a birth timer does: about 13,000 creatures by tick 1,500.</p></div>
+          </details>
+          <details>
+            <summary>What are the presets?</summary>
+            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
+          </details>
+          <details>
+            <summary>Can I change the rules?</summary>
+            <div><p>Not one setting at a time in the browser. There you choose among three scenarios, open a preset, or stage a Lab action (Food bloom, Drought, Close world or Open world) at a paused tick. The desktop app exposes every setting. A scenario file changes any of them from the Rust defaults, and <code>--config</code> files, environment variables and command-line flags can override the scenario, in that order. The defaults are in <code>ScriptBotsConfig</code> in <code>scriptbots-core</code>.</p></div>
           </details>
           <details>
             <summary>Is a run repeatable?</summary>
@@ -1219,6 +1235,37 @@ cargo run -p scriptbots-app</code></pre>
             <div><p>The source is on GitHub under the MIT license with a rider: it grants no rights to OpenAI, Anthropic, their affiliates or parties acting for them, and any distribution must carry the rider unmodified. Three.js, FrankenThreeD and the fonts carry their own licenses, listed on the <a href="./licenses/">licenses page</a>.</p></div>
           </details>
         </div>
+
+        <section class="sec" aria-labelledby="glossary-title">
+          <div class="sec-head">
+            <p class="sec-num">Glossary</p>
+            <h3 id="glossary-title">Words this page uses.</h3>
+            <p>Each term means the same thing everywhere on the page, in the workbench and in the repository.</p>
+          </div>
+          <dl class="ledger glossary">
+            <div><dt>Tick</dt><dd>One step of the world: fifteen stages in a fixed order. Food regrows, every creature senses, thinks and acts, then eating, combat, births and deaths settle (<a href="#tick-title">02.1</a>). At 1× the page runs 60 a second.</dd></div>
+            <div><dt>Seed</dt><dd>The number a world starts from. Six independent random streams are derived from it, so the same seed and settings give the same world.</dd></div>
+            <div><dt>Scenario</dt><dd>A TOML file with a description, a hypothesis, declared seeds, the settings it changes from the Rust defaults and an envelope. The browser offers three; the repository has eight.</dd></div>
+            <div><dt>Envelope</dt><dd>A scenario’s own check at a fixed tick: how many may be alive, and how many births and deaths there must have been.</dd></div>
+            <div><dt>Founder</dt><dd>A creature a world starts with: 64 in the browser, 16 in a desktop scenario run, 20 in a desktop window without a scenario. Founders are generation 0.</dd></div>
+            <div><dt>Arrival</dt><dd>A creature added from outside, on the world’s schedule or to keep its floor. Some are bred from two living creatures. Arrivals are not counted as births.</dd></div>
+            <div><dt>Floor</dt><dd>The fewest creatures an open world keeps alive by adding arrivals: 64 in Evolution Meadow, 24 in Timed Meadow. Closed worlds have none and may die out.</dd></div>
+            <div><dt>Generation</dt><dd>How many births separate a creature from a founder: one more than its parent, or one more than the higher generation of its two parents.</dd></div>
+            <div><dt>Lineage</dt><dd>A founder and its descendants, traced through first parents by stable creature IDs.</dd></div>
+            <div><dt>Brain family</dt><dd>The kind of brain a creature has: MLP, DWRAON or Assembly in the browser, plus NeuroFlow and FtBrain on desktop. Brains cross only within a family.</dd></div>
+            <div><dt>Diet</dt><dd>A heritable number from 0, meat only, to 1, plants only. Below 0.5 a creature’s spike does damage. The Observatory calls diet below ⅓ a hunter and above ⅔ a grazer.</dd></div>
+            <div><dt>Health</dt><dd>Up to 2. Every tick’s drain takes from it, only meat puts it back, and a creature dies when it runs out.</dd></div>
+            <div><dt>Reserve</dt><dd>Energy, up to 2. The drain takes from it, eating refills it, a birth needs at least 0.65, and in Evolution and Food-funded Meadow the parent gives 0.25 to the child. A creature cannot sense its own reserve.</dd></div>
+            <div><dt>Progress</dt><dd>What a creature has saved toward its next child. Meals earn it everywhere and time earns it in Timed Meadow. A birth spends the scenario’s cost: 7 units in Evolution and Food-funded Meadow, 60 in Timed Meadow.</dd></div>
+            <div><dt>Fertility</dt><dd>A number from 0 to 1 for each food cell, set once from the terrain under it. It decides how much food the cell holds, how fast it regrows and how slowly it decays.</dd></div>
+            <div><dt>Cohort</dt><dd>A group of the living that the Observatory compares with the rest, by diet, generation or age.</dd></div>
+            <div><dt>Checkpoint</dt><dd>A saved world. A browser continuation (<code>.sbcheckpoint</code>) resumes the page; a scientific world cut (<code>.sbworld</code>) holds every body, genome, food cell and random-stream counter at a completed tick and opens in the desktop app too.</dd></div>
+            <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
+            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as the 500,000-tick Evolution Meadow worlds and Deep Meadow, or one you saved by name.</dd></div>
+            <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick and applied to the whole map: Food bloom, Drought, Close world or Open world.</dd></div>
+            <div><dt>Control and treatment</dt><dd>The two arms of a Lab comparison. Both start from the same paused cut and run the same number of ticks; only the treatment gets the intervention.</dd></div>
+          </dl>
+        </section>
       </section>
     </div>
   </main>
