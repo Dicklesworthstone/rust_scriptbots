@@ -117,6 +117,65 @@ function landMaterial(photos, cell) {
   return material;
 }
 
+function exteriorHeightLookup(geometry) {
+  const positions = geometry.getAttribute("position");
+  const indices = geometry.getIndex().array;
+  const { min, max } = new THREE.Box3().setFromBufferAttribute(positions);
+  const side = 128;
+  const scaleX = side / (max.x - min.x);
+  const scaleZ = side / (max.z - min.z);
+  const bucket = (coordinate, origin, scale) =>
+    Math.min(side - 1, Math.max(0, Math.floor((coordinate - origin) * scale)));
+  const cells = new Array(side * side);
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const read = (offset) => {
+    a.fromBufferAttribute(positions, indices[offset]);
+    b.fromBufferAttribute(positions, indices[offset + 1]);
+    c.fromBufferAttribute(positions, indices[offset + 2]);
+  };
+  // Pad projected bounds for roundoff on shared triangle and bucket edges.
+  // The buckets only eliminate candidates. The hit test still uses the mesh.
+  const padding = 1e-7;
+  for (let offset = 0; offset < indices.length; offset += 3) {
+    read(offset);
+    const left = bucket(Math.min(a.x, b.x, c.x) - padding, min.x, scaleX);
+    const right = bucket(Math.max(a.x, b.x, c.x) + padding, min.x, scaleX);
+    const top = bucket(Math.min(a.z, b.z, c.z) - padding, min.z, scaleZ);
+    const bottom = bucket(Math.max(a.z, b.z, c.z) + padding, min.z, scaleZ);
+    for (let row = top; row <= bottom; row++) {
+      for (let column = left; column <= right; column++) {
+        (cells[row * side + column] ??= []).push(offset);
+      }
+    }
+  }
+  const ray = new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
+  const hit = new THREE.Vector3();
+  return (x, z) => {
+    if (x < min.x - padding || x > max.x + padding || z < min.z - padding || z > max.z + padding) {
+      return undefined;
+    }
+    const cell = bucket(z, min.z, scaleZ) * side + bucket(x, min.x, scaleX);
+    const candidates = cells[cell];
+    if (!candidates) return undefined;
+    ray.origin.set(x, 400, z);
+    let nearest = Infinity;
+    let height;
+    // Retain the Raycaster's front-face rule, distance metric, and mesh order.
+    for (const offset of candidates) {
+      read(offset);
+      if (!ray.intersectTriangle(a, b, c, true, hit)) continue;
+      const distance = ray.origin.distanceTo(hit);
+      if (distance < nearest) {
+        nearest = distance;
+        height = hit.y;
+      }
+    }
+    return height;
+  };
+}
+
 export async function desktopTerrain(scene, visual, key, world) {
   const field = visual.fields.get(key);
   if (!field) return null;
@@ -153,13 +212,13 @@ export async function desktopTerrain(scene, visual, key, world) {
   const sizeX = world.width * WORLD_SCALE;
   const sizeZ = world.height * WORLD_SCALE;
   const waterLevel = field.waterline * WORLD_SCALE;
-  const outerRay = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
-  const outer = surfaces[1];
+  const outerGeometry = surfaces[1]?.geometry;
+  let outsideHeight;
   function ground(x, z) {
-    if (outer && (Math.abs(x) > sizeX / 2 || Math.abs(z) > sizeZ / 2)) {
-      outerRay.ray.origin.set(x, 400, z);
-      const hit = outerRay.intersectObject(outer, false)[0];
-      if (hit) return hit.point.y;
+    if (outerGeometry && (Math.abs(x) > sizeX / 2 || Math.abs(z) > sizeZ / 2)) {
+      outsideHeight ??= exteriorHeightLookup(outerGeometry);
+      const height = outsideHeight(x, z);
+      if (height !== undefined) return height;
     }
     const u = THREE.MathUtils.clamp((x / sizeX + .5) * columns, 0, columns);
     const v = THREE.MathUtils.clamp((.5 - z / sizeZ) * rows, 0, rows);
