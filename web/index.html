@@ -456,7 +456,7 @@ output += damping × (target − output)</code></pre>
           <div class="split">
             <dl class="ledger">
               <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero.</dd></div>
-              <div><dt>Presets</dt><dd>Explore two populations at 500,000 ticks or open Deep Meadow, an open world that reached generation 20,000 after 68,083,500 ticks. You can also save your paused world by name.</dd></div>
+              <div><dt>Presets</dt><dd>Explore two open populations at 500,000 ticks, Deep Meadow at generation 20,000 after 68,083,500 ticks, or two closed worlds that kept hunters and grazers with no arrivals: Closed Basin at 1,000,000 ticks and Closed Meadow at 350,000. A sixth preset opens paused just before two hunters strike one grazer. You can also save your paused world by name.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Close world and Open world, staged at a paused tick and applied to the whole map. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
@@ -1354,7 +1354,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>What are the presets?</summary>
-            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
+            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Three more are closed worlds, where every birth was paid for with food and no creature has arrived since the founders. Closed Basin reached tick 1,000,000 with 45 specialist hunters, 108 specialist grazers and 14 generalists. Closed Meadow, a wider field from seed 173, has 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks. Closed Basin · Two-sided hunt opens paused at tick 400,574, following hunter 24,631; step to ticks 400,594 and 400,602 to see two hunters strike the same grazer from different sides. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
           </details>
           <details>
             <summary>Can I change the rules?</summary>
@@ -1407,7 +1407,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Cohort</dt><dd>A group of the living that the Observatory compares with the rest, by diet, generation or age.</dd></div>
             <div><dt>Checkpoint</dt><dd>A saved world. A browser continuation (<code>.sbcheckpoint</code>) resumes the page; a scientific world cut (<code>.sbworld</code>) holds every body, genome, food cell and random-stream counter at a completed tick and opens in the desktop app too.</dd></div>
             <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
-            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as the 500,000-tick Evolution Meadow worlds and Deep Meadow, or one you saved by name.</dd></div>
+            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Deep Meadow or the closed, million-tick Closed Basin, or one you saved by name.</dd></div>
             <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick and applied to the whole map: Food bloom, Drought, Close world or Open world.</dd></div>
             <div><dt>Control and treatment</dt><dd>The two arms of a Lab comparison. Both start from the same paused cut and run the same number of ticks; only the treatment gets the intervention.</dd></div>
           </dl>
