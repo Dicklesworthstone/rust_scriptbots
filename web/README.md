@@ -13,7 +13,8 @@ Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
 what each brain family computes), the field guide, the rules (the Evolution,
 Timed and Food-funded Meadow settings, with the drain, grazing, combat,
-breeding and food-field formulas and worked examples), results measured in the
+breeding and food-field formulas, worked examples and a table of every
+setting), results measured in the
 browser build, the method (determinism, the eight scenarios, how the page runs
 and what is not yet claimed), the desktop edition and the project's origins.
 Each fact there is taken from the repository README or the code; change the
@@ -30,7 +31,10 @@ and `build-site.sh` replaces each `<!-- chart: name -->` marker in
 `index.html` with its figure, failing if a marker and a figure do not pair up.
 The site publishes the scripts and data at `/research/`; `research/README.md`
 gives the commands that reproduce each file. Each data file records the
-release and Wasm hash it ran against.
+release and Wasm hash it ran against. The rules chapter's table of every
+setting is built the same way: `research/defaults.mjs` reads `default_config()`
+from the Wasm being packaged and `charts.parameters()` sets it beside the three
+browser scenarios' changes.
 
 Run, Pause, Step, speed and Reset are available in all three views.
 

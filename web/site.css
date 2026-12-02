@@ -569,6 +569,22 @@ html.field-expanded .top { visibility: hidden; }
 .chart-table tbody th { font-weight: 600; color: #fff; }
 .chart-table td { font: 500 .8rem var(--mono); color: var(--soft); }
 .chart-table .table-scroll { max-height: 22rem; overflow: auto; }
+/* 04.7: the parameter reference. Values are mono and right-aligned; a world's changes are bright. */
+.params-wrap > summary { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 1.1rem; border: 1px solid rgb(74 222 128 / .35); border-radius: .7rem; color: var(--life-2); font-weight: 650; cursor: pointer; }
+.params-wrap[open] > summary { margin-bottom: 1rem; }
+.params { width: 100%; border-collapse: collapse; font-size: .88rem; font-variant-numeric: tabular-nums; }
+.params th, .params td { padding: .55rem .9rem .55rem 0; border-top: 1px solid var(--hair); text-align: left; vertical-align: baseline; line-height: 1.45; }
+.params thead th { border-top: 0; font: 600 .66rem var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.params thead th:nth-child(n + 3) { text-align: right; }
+.params tbody th { font-weight: 500; }
+.params tbody th code { font: 500 .78rem var(--mono); color: #fff; white-space: nowrap; }
+.params .m { color: var(--soft); }
+.params .v { font: 500 .8rem var(--mono); color: var(--soft); text-align: right; white-space: nowrap; }
+.params td:last-child, .params th:last-child { padding-right: 0; }
+.params .v.set { color: var(--life-2); font-weight: 700; }
+.params .v.same { color: var(--dim); }
+.params .group th { padding-top: 1.6rem; border-top: 0; font: 600 .7rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--life); }
+.params .group a { color: var(--life-2); }
 
 .site-footer { margin-top: clamp(4.5rem, 9vw, 8rem); border-top: 1px solid var(--hair); }
 .foot {
@@ -649,6 +665,17 @@ html.field-expanded .top { visibility: hidden; }
   .phases li { display: grid; grid-template-columns: 2.1rem minmax(0, 1fr); column-gap: .6rem; padding: .85rem .9rem; }
   .phases li::before { grid-row: span 2; margin: .1rem 0 0; }
   .ledger > div, .timeline li { grid-template-columns: minmax(0, 1fr); }
+  /* Each setting stacks: its name and meaning, then the four values in a labelled row. */
+  .params thead { display: none; }
+  .params, .params tbody { display: block; }
+  .params tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .15rem .45rem; padding: .75rem 0; border-top: 1px solid var(--hair); }
+  .params tr.group { display: block; padding: 1.4rem 0 .2rem; border-top: 0; }
+  .params th, .params td { padding: 0; border: 0; }
+  .params tbody th, .params .m { grid-column: 1 / -1; }
+  .params .m { margin-bottom: .35rem; font-size: .84rem; }
+  .params tbody th code { white-space: normal; overflow-wrap: anywhere; }
+  .params .v { text-align: left; }
+  .params .v::before { content: attr(data-label); display: block; font: 600 .56rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--dim); }
   .io li { grid-template-columns: 3.9rem minmax(0, 1fr); gap: .6rem; }
   /* Each row stacks, labelled, so the Rust column never hides off-screen. */
   .compare thead { display: none; }

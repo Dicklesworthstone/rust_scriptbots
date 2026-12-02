@@ -17,7 +17,11 @@ the numbers describe these runs. They are not averages and carry no intervals.
   seed's population at tick 360, the horizon of that scenario's envelope.
 - `charts.py` turns the data into the page's SVG figures. `web/build-site.sh` calls it during
   every site build and places each figure at its `<!-- chart: name -->` marker in
-  `web/index.html`.
+  `web/index.html`. Its `parameters()` draws the rules chapter's settings table (04.7).
+- `defaults.mjs` prints `default_config()` of a serial build as JSON. The site build runs it on
+  the Wasm it packages and hands the result to `parameters()` with the three browser scenarios'
+  settings, so the table's defaults come from the shipped code. The build fails if a listed
+  setting no longer exists or a browser scenario changes a setting the table leaves out.
 - `data/` holds the outputs: `em-<seed>.json` for 50,000 ticks of Evolution Meadow sampled
   every 250, `meadow-<seed>.json` for 1,500 ticks of Timed Meadow sampled every 25,
   `ffm-<seed>.json` for 10,000 ticks of Food-funded Meadow sampled every 100, and

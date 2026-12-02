@@ -13,6 +13,7 @@ import html
 import json
 import math
 import pathlib
+import struct
 import sys
 
 W, H = 640, 320
@@ -297,6 +298,161 @@ def render(data):
          for seed in (42, 137, 20260717)],
         "Scatter chart of milliseconds per tick against living creatures for three Timed Meadow runs.")
     return figures
+
+
+# The parameter reference: settings that change what happens in a world, grouped by the section
+# that explains them. Logging, storage, archive, render and agent-control settings are left out.
+PARAMETER_GROUPS = [
+    ("World and bodies", "body-title", "01.1", [
+        ("world_width", "World width in units"),
+        ("world_height", "World height in units"),
+        ("closed", "No arrivals at all, floor included"),
+        ("bot_radius", "Body radius"),
+        ("bot_speed", "Wheel speed at full output"),
+        ("boost_multiplier", "Wheel speed multiplier while boosting"),
+        ("locomotion_model", "How wheel outputs move the body"),
+        ("sense_radius", "Reach of smell, sound, hearing and blood"),
+        ("topography_enabled", "Let slopes change speed and cost"),
+        ("topography_speed_gain", "Speed gained per unit of downhill slope, lost uphill"),
+        ("topography_energy_penalty", "Drain per unit of uphill slope, when enabled"),
+    ]),
+    ("Moving and paying", "moving-title", "04.2", [
+        ("metabolism_drain", "Basal drain each tick"),
+        ("movement_drain", "Drain per unit of wheel effort"),
+        ("metabolism_boost_penalty", "Extra drain on each boosted tick"),
+        ("metabolism_ramp_floor", "Reserve above which the ramp applies"),
+        ("metabolism_ramp_rate", "Extra drain per unit of reserve above the floor"),
+        ("temperature_discomfort_rate", "Health drain from temperature discomfort"),
+        ("temperature_comfort_band", "Temperature difference felt as comfortable"),
+        ("temperature_gradient_exponent", "Shape of the temperature gradient across the map"),
+        ("temperature_discomfort_exponent", "Power applied to discomfort beyond the band"),
+        ("aging_tick_interval", "Ticks between age increments"),
+        ("aging_health_decay_start", "Age at which old-age health decay starts"),
+        ("aging_health_decay_rate", "Old-age health decay per tick beyond that age"),
+        ("aging_health_decay_max", "Cap on old-age health decay per tick"),
+        ("aging_energy_penalty_rate", "Extra energy drain per unit of old-age decay"),
+    ]),
+    ("Grazing and giving", "grazing-title", "04.3", [
+        ("food_intake_rate", "Most food eaten in a tick"),
+        ("food_waste_rate", "Food a grazer removes from its cell each tick"),
+        ("food_requires_stillness", "Graze only when nearly still"),
+        ("stillness_speed_threshold", "Speed counted as still, when required"),
+        ("food_transfer_rate", "Most energy given to each neighbor in a tick"),
+        ("food_sharing_rate", "Most of the giver’s reserve given to each neighbor"),
+        ("food_sharing_distance", "How close a neighbor must be to receive"),
+        ("food_sharing_radius", "Upper bound on that distance"),
+    ]),
+    ("Spikes and meat", "meat-title", "04.4", [
+        ("carnivore_threshold", "Diet below which a spike does damage"),
+        ("spike_radius", "Hit reach beyond the spike’s length"),
+        ("spike_alignment_cosine", "Cosine of the widest hit angle off the spike’s line"),
+        ("spike_damage", "Base damage of a hit"),
+        ("spike_length_damage_bonus", "Extra damage per unit of spike length"),
+        ("spike_speed_damage_bonus", "Extra damage per unit of the faster wheel"),
+        ("spike_min_length", "Second minimum length for a hit, after the fixed 0.5"),
+        ("spike_growth_rate", "How far the spike moves toward its target each tick"),
+        ("spike_energy_cost", "Energy per tick per unit of spike output, when extended"),
+        ("carcass_distribution_radius", "Reach of a kill’s meat"),
+        ("carcass_health_reward", "Meat shared out, before weighting"),
+        ("carcass_energy_share_rate", "Energy gained per unit of meat"),
+        ("carcass_reproduction_reward", "Progress shared out, before weighting"),
+        ("carcass_maturity_age", "Victim age, in units, that leaves full meat"),
+        ("carcass_neighbor_exponent", "Power of the number sharing that divides each share"),
+    ]),
+    ("Breeding", "breeding-title", "04.5", [
+        ("reproduction_cooldown", "Progress a child costs"),
+        ("reproduction_rate_herbivore", "Progress from time each tick, for a pure grazer"),
+        ("reproduction_rate_carnivore", "Progress from time each tick, for a pure hunter"),
+        ("reproduction_food_bonus", "Progress per unit of food eaten"),
+        ("reproduction_fertility_bonus", "Extra progress on fertile cells (b in 04.3)"),
+        ("reproduction_energy_threshold", "Reserve needed to breed"),
+        ("reproduction_energy_cost", "Reserve the parent pays per child"),
+        ("reproduction_child_energy", "Child’s starting reserve"),
+        ("reproduction_attempt_interval", "Ticks between breeding attempts"),
+        ("reproduction_attempt_chance", "Chance an attempt succeeds"),
+        ("reproduction_partner_chance", "Chance of a second parent"),
+        ("reproduction_mutation_scale", "Body-trait step as a share of the inherited rate"),
+        ("reproduction_meta_mutation_chance", "Chance the mutation rates themselves mutate"),
+        ("reproduction_meta_mutation_scale", "Size of that change"),
+        ("reproduction_color_jitter", "Color change per channel at birth"),
+        ("reproduction_spawn_back_distance", "How far behind the parent a child appears"),
+        ("reproduction_spawn_jitter", "Random scatter of that position"),
+    ]),
+    ("Population", "worlds-title", "04.1", [
+        ("population_minimum", "Floor kept by arrivals"),
+        ("population_spawn_interval", "Ticks between scheduled arrivals"),
+        ("population_spawn_count", "Creatures per scheduled arrival"),
+        ("population_crossover_chance", "Share of arrivals bred from two living creatures"),
+    ]),
+    ("The food field", "field-rules-title", "04.6", [
+        ("food_cell_size", "Side of one food cell"),
+        ("initial_food", "Food in every cell at tick 0"),
+        ("food_max", "Food a cell can hold before fertility"),
+        ("food_growth_rate", "Regrowth rate (g in 04.6)"),
+        ("food_decay_rate", "Decay rate (d in 04.6)"),
+        ("food_diffusion_rate", "Share moved toward the neighbors’ mean each tick"),
+        ("food_respawn_interval", "Ticks between random refills"),
+        ("food_respawn_amount", "Food added to the refilled cell"),
+        ("food_fertility_base", "Fertility before terrain"),
+        ("food_moisture_weight", "Fertility per unit of moisture"),
+        ("food_elevation_weight", "Fertility lost per unit of elevation"),
+        ("food_slope_weight", "Fertility lost per unit of slope"),
+        ("food_capacity_base", "Capacity share at fertility 0"),
+        ("food_capacity_fertility", "Capacity share added at fertility 1"),
+        ("food_growth_fertility", "How much fertility speeds regrowth"),
+        ("food_decay_infertility", "How much infertility speeds decay"),
+    ]),
+]
+WORLDS = [("evolution_meadow_v1", "Evolution"), ("meadow", "Timed"), ("food_funded_meadow_v1", "Food-funded")]
+
+
+def setting(value):
+    """A setting as its scenario file would write it. f32 values arrive widened to f64, so print the
+    shortest decimal that names the same f32."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) or float(value).is_integer():
+        return str(int(value))
+    target = struct.unpack("<f", struct.pack("<f", value))[0]
+    for digits in range(1, 10):
+        text = f"{value:.{digits}g}"
+        if struct.unpack("<f", struct.pack("<f", float(text)))[0] == target:
+            return text
+    return repr(value)
+
+
+def parameters(defaults, scenarios):
+    """The homepage's parameter reference: every listed setting's Rust default, read from the
+    packaged Wasm, and what each browser scenario changes. Fails the build if a listed setting
+    disappears or a browser scenario changes a setting the table does not list."""
+    listed = [key for _, _, _, rows in PARAMETER_GROUPS for key, _ in rows]
+    missing = [key for key in listed if key not in defaults]
+    if missing or len(set(listed)) != len(listed):
+        raise ValueError(f"parameter table lists unknown or repeated settings: {missing}")
+    for world, _ in WORLDS:
+        unlisted = sorted(set(scenarios[world]) - set(listed))
+        if unlisted:
+            raise ValueError(f"{world} changes settings the parameter table omits: {unlisted}")
+    head = "".join(f'<th scope="col">{esc(h)}</th>' for h in ("Setting", "Meaning", "Default", *(n for _, n in WORLDS)))
+    groups = []
+    for title, anchor, number, rows in PARAMETER_GROUPS:
+        body = [f'<tr class="group"><th scope="colgroup" colspan="6">{esc(title)} · <a href="#{anchor}">{number}</a></th></tr>']
+        for key, meaning in rows:
+            default = setting(defaults[key])
+            cells = [f'<td class="v" data-label="Default">{esc(default)}</td>']
+            for world, name in WORLDS:
+                if key in scenarios[world] and setting(scenarios[world][key]) != default:
+                    cells.append(f'<td class="v set" data-label="{esc(name)}">{esc(setting(scenarios[world][key]))}</td>')
+                else:
+                    cells.append(f'<td class="v same" data-label="{esc(name)}"><span aria-hidden="true">·</span>'
+                                 f'<span class="sr-only">default</span></td>')
+            body.append(f'<tr><th scope="row"><code>{esc(key)}</code></th><td class="m">{esc(meaning)}</td>{"".join(cells)}</tr>')
+        groups.append("<tbody>" + "".join(body) + "</tbody>")
+    return (f'<details class="params-wrap"><summary>Show all {len(listed)} settings</summary>'
+            f'<div class="table-scroll"><table class="params"><thead><tr>{head}</tr></thead>{"".join(groups)}</table></div>'
+            f'</details>\n')
 
 
 if __name__ == "__main__":

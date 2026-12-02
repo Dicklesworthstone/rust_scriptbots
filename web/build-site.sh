@@ -51,7 +51,7 @@ cp web/media/*.webp web/media/*.jpg "$release/media/"
 cp web/brand/* "$output/"
 cp web/robots.txt web/sitemap.xml "$output/"
 # The Results chapter's scripts and data are published beside the page they are drawn into.
-cp web/research/README.md web/research/measure.mjs web/research/determinism.mjs web/research/charts.py "$output/research/"
+cp web/research/README.md web/research/measure.mjs web/research/determinism.mjs web/research/defaults.mjs web/research/charts.py "$output/research/"
 cp web/research/data/*.json "$output/research/data/"
 cp scenarios/evolution_meadow_v1.scenario.toml "$output/research/"
 cp web/fonts/*.woff2 "$release/assets/fonts/"
@@ -65,6 +65,8 @@ cp "$work/franken/LICENSE" "$output/licenses/franken-threed.txt"
 cp "$work/three/package/LICENSE" "$output/licenses/three.txt"
 cp "$wasm/scriptbots_web.js" "$wasm/scriptbots_web_bg.wasm" "$release/assets/wasm/"
 cp -R "$wasm/threaded" "$release/assets/wasm/"
+# The homepage's parameter table is drawn from the defaults of the Wasm this site ships.
+bun web/research/defaults.mjs "$release/assets/wasm" > "$work/defaults.json"
 cp "$desktop_assets/"{water,grass,rock}.png "$release/assets/native/"
 gzip -n -c "$desktop_assets/creatures.bin" > "$release/assets/native/creatures.bin.gz"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
@@ -72,7 +74,7 @@ for module in inspector narrative interventions local-study; do
     bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
         --outfile "$release/lib/$module.js"
 done
-python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
+SCRIPTBOTS_DEFAULTS="$work/defaults.json" python3 - "$output" "$site_revision" "$wasm_revision" "$native_revision" "$franken_revision" "$three_revision" "$desktop_assets" <<'PY'
 import gzip
 import hashlib
 import json
@@ -178,7 +180,13 @@ for page, links in {
         sys.dont_write_bytecode = True
         sys.path.insert(0, "web/research")
         import charts
-        for name, figure in charts.render(pathlib.Path("web/research/data")).items():
+        figures = charts.render(pathlib.Path("web/research/data"))
+        figures["parameters"] = charts.parameters(
+            json.loads(pathlib.Path(os.environ["SCRIPTBOTS_DEFAULTS"]).read_text()),
+            {name: tomllib.loads(pathlib.Path("scenarios", f"{name}.scenario.toml").read_text())["config"]
+             for name, _ in charts.WORLDS},
+        )
+        for name, figure in figures.items():
             marker = f"<!-- chart: {name} -->"
             if html.count(marker) != 1:
                 raise ValueError(f"index.html must place chart {name} exactly once")
