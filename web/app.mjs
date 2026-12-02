@@ -17,6 +17,7 @@ const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
+const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
@@ -91,7 +92,6 @@ function configureScene() {
   scene.background = new THREE.Color("#8ba3af");
   scene.fog = new THREE.FogExp2("#8ba3af", .0048);
   const sky = new THREE.HemisphereLight("#cce5f3", "#777c64", 1.32);
-  const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
   sun.position.set(-51, 76, 36);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1536, 1536);
@@ -119,7 +119,7 @@ function resized() {
   pixelRatio = ratio;
   renderer.setDrawingBufferSize(width, height, ratio);
   cameraControls.resize(width / height);
-  dirty = true;
+  layout = dirty = true;
 }
 
 function reportChanges({ identity, snapshot, playback, world }) {
@@ -228,6 +228,7 @@ function stopFollowing() {
     following = false;
     cameraControls.stopFollowing();
     showCreature(creatures.pose(selection)?.agent);
+    layout = dirty = true;
   }
 }
 
@@ -254,8 +255,21 @@ async function accept(frame, now) {
 }
 
 function applyCreatures(now, interpolate) {
-  compileNeeded = creatures.setAgents(latest.snapshot.agents, now, interpolate) || compileNeeded;
+  creatures.setAgents(latest.snapshot.agents, now, interpolate);
   layout = dirty = true;
+}
+
+function followCreature(pose) {
+  cameraControls.follow(pose.x, pose.y, pose.z);
+  return cameraControls.camera;
+}
+
+function layoutCreatures(now) {
+  const result = creatures.layout(now, selection, cameraControls.camera, following ? followCreature : undefined);
+  animate = result.animating;
+  compileNeeded ||= result.resized;
+  layout = false;
+  dirty = true;
 }
 
 function animateScene(now) {
@@ -272,13 +286,7 @@ async function updateScene(now) {
     worker.postMessage({ type: "ack" });
   }
   if (!worldVisible) return;
-  if (layout || animate) {
-    animate = creatures.layout(now, selection);
-    layout = false;
-    const pose = following && creatures.pose(selection);
-    if (pose) cameraControls.follow(pose.x, pose.y, pose.z);
-    dirty = true;
-  }
+  if (layout || animate) layoutCreatures(now);
   if (compileNeeded) {
     compileNeeded = false;
     await renderer.compileAsync(scene, cameraControls.camera);
@@ -347,7 +355,7 @@ async function mountWorld(frame) {
   const group = new THREE.Group();
   terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
     ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(group, terrain, visualAssets.creatures);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures, undefined, sun);
   desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
   field.dataset.terrainSource = terrain.kind ?? "live-grid";
   drawMinimap();
@@ -368,7 +376,7 @@ async function mountWorld(frame) {
     moved(pan) {
       clearPreset();
       if (pan) stopFollowing();
-      dirty = true;
+      layout = dirty = true;
     },
   });
   cssWidth = 0;
@@ -382,8 +390,7 @@ async function mountWorld(frame) {
 async function start(frame) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
   await accept(frame, performance.now());
-  creatures.layout(performance.now(), null);
-  layout = false;
+  layoutCreatures(performance.now());
   compileNeeded = false;
   await renderer.compileAsync(scene, cameraControls.camera);
   renderer.render(scene, cameraControls.camera);
@@ -450,7 +457,7 @@ function bindControls() {
         cameraMenu.focus({ preventScroll: true });
       }
       viewRevision++;
-      dirty = true;
+      layout = dirty = true;
     });
   }
 }

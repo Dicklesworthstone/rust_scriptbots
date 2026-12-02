@@ -10,8 +10,25 @@ const SPIKE_TURN = BODY_TURN.clone().invert();
 const AXLE_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
 const EAR_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), .38);
 
-export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
+export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const radius = radiusInWorld * WORLD_SCALE;
+  const heightBounds = (mesh) => {
+    if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    return mesh.geometry.boundingBox;
+  };
+  const interiorCeiling = Math.max(terrain.waterLevel, heightBounds(terrain.mesh).max.y);
+  let exteriorCeiling = interiorCeiling;
+  let receiverFloor = Math.min(terrain.waterLevel, heightBounds(terrain.mesh).min.y);
+  for (const layer of scene.children) {
+    if (!layer.isMesh || !layer.receiveShadow) continue;
+    const bounds = heightBounds(layer);
+    receiverFloor = Math.min(receiverFloor, bounds.min.y);
+    exteriorCeiling = Math.max(exteriorCeiling, bounds.max.y);
+  }
+  const frustum = new THREE.Frustum();
+  const viewProjection = new THREE.Matrix4();
+  const viewBounds = new THREE.Box3();
+  const shadowDirection = new THREE.Vector3();
   const meshes = new Map(assets.map(({ type, geometry }) => [type, geometry]));
   const material = (color, roughness, vertexColors = false) =>
     new THREE.MeshStandardMaterial({ color, roughness, vertexColors });
@@ -68,6 +85,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
   let receivedAt = 0;
   let interpolation = 0;
   let lastPoses = new Map();
+  const drawn = [];
   let laidOut = false;
 
   function reserve(count) {
@@ -89,7 +107,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
   }
 
   function setAgents(agents, now, animate) {
-    const resized = reserve(Math.max(1, agents.length));
     interpolation = animate && laidOut ? THREE.MathUtils.clamp(now - receivedAt, 25, 90) : 0;
     receivedAt = now;
     entries = agents.map((agent) => {
@@ -100,7 +117,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
         startX: previous?.x ?? x, startZ: previous?.z ?? z, startHeading: previous?.heading ?? agent.heading,
       };
     });
-    return resized;
   }
 
   function place(part, index, forward, altitude, side, sx, sy, sz, rotation, lift = 0) {
@@ -142,24 +158,66 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
     ringPositions.needsUpdate = true;
   }
 
-  function layout(now, selectedUid) {
+  function inView(pose) {
+    const { x, y, z, agent } = pose;
+    // Three radii enclose every rigid part at any orientation, before adding
+    // the spike extension. Wheel contact samples stay within 1.55 radii.
+    const reach = 3 * radius + Math.max(0, agent.spikeLength) * WORLD_SCALE;
+    const interior = Math.abs(x) + 1.55 * radius <= terrain.sizeX / 2
+      && Math.abs(z) + 1.55 * radius <= terrain.sizeZ / 2;
+    const ceiling = interior ? interiorCeiling : exteriorCeiling;
+    // A raised wheel can reach at most one radius above the highest contact.
+    viewBounds.min.set(x - reach, y - reach, z - reach);
+    viewBounds.max.set(x + reach, Math.max(y + reach, ceiling + radius), z + reach);
+    if (shadowDirection.y < 0 && viewBounds.max.y > receiverFloor) {
+      // Keep casters whose shadows can reach the camera, even when the body
+      // itself is outside. Include a radius of slack for the shadow bias.
+      const distance = (viewBounds.max.y - receiverFloor + radius) / -shadowDirection.y;
+      const dx = shadowDirection.x * distance;
+      const dz = shadowDirection.z * distance;
+      viewBounds.min.x += Math.min(0, dx);
+      viewBounds.max.x += Math.max(0, dx);
+      viewBounds.min.z += Math.min(0, dz);
+      viewBounds.max.z += Math.max(0, dz);
+      viewBounds.min.y = Math.min(viewBounds.min.y, receiverFloor - radius);
+    }
+    return frustum.intersectsBox(viewBounds);
+  }
+
+  function layout(now, selectedUid, camera, follow) {
     const t = interpolation ? Math.min(1, (now - receivedAt) / interpolation) : 1;
     const poses = new Map();
-    const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose] = parts;
-    for (let index = 0; index < entries.length; index++) {
-      const entry = entries[index];
+    for (const entry of entries) {
       const { agent, startX, startZ, startHeading } = entry;
       const x = wrap(startX + closestDelta(startX, entry.x, terrain.sizeX) * t, terrain.sizeX);
       const z = wrap(startZ + closestDelta(startZ, entry.z, terrain.sizeZ) * t, terrain.sizeZ);
       const heading = startHeading + closestDelta(startHeading, entry.heading, TURN) * t;
-      const ground = terrain.surface(x, z);
+      poses.set(agent.uid, { x, y: terrain.surface(x, z) + radius * .93, z, heading, agent });
+    }
+    const selected = poses.get(selectedUid);
+    if (selected && follow) camera = follow(selected);
+    if (camera) {
+      camera.updateMatrixWorld();
+      viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem, camera.reversedDepth);
+    }
+    if (sun?.castShadow) shadowDirection.subVectors(sun.target.position, sun.position);
+    else shadowDirection.set(0, 0, 0);
+    drawn.length = 0;
+    for (const pose of poses.values()) {
+      if (!camera || inView(pose)) drawn.push(pose);
+    }
+    const resized = reserve(Math.max(1, drawn.length));
+    const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose] = parts;
+    for (let index = 0; index < drawn.length; index++) {
+      const { x, y, z, heading, agent } = drawn[index];
       normal.set(
         terrain.surface(x - radius, z) - terrain.surface(x + radius, z), radius * 2,
         terrain.surface(x, z - radius) - terrain.surface(x, z + radius),
       ).normalize();
       slope.setFromUnitVectors(UP, normal);
       rootRotation.setFromAxisAngle(UP, terrain.kind === "desktop" ? heading : -heading).premultiply(slope);
-      center.set(x, ground + radius * .93, z);
+      center.set(x, y, z);
       color.setRGB(...agent.color, THREE.SRGBColorSpace)
         .lerp(agent.herbivoreTendency >= .5 ? cool : warm, .60);
       placeWheels(wheel, joint, index);
@@ -180,26 +238,28 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
         place(eye, index * 4 + socket, forward, up, side, .18, .18, .18);
         place(pupil, index * 4 + socket, forward + .041, up + .065, side, .08, .08, .08);
       }
-      poses.set(agent.uid, { x, y: center.y, z, heading, agent });
     }
 
     for (const { mesh, copies, colored } of parts) {
-      mesh.count = entries.length * (copies ?? 1);
+      mesh.count = drawn.length * (copies ?? 1);
       if (mesh.count) mesh.instanceMatrix.needsUpdate = true;
       if (colored && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     }
     lastPoses = poses;
     laidOut = true;
-    markSelection(lastPoses.get(selectedUid));
-    return t < 1;
+    markSelection(selected);
+    return { animating: t < 1, resized };
   }
 
   function pick(ray, ndc, width, height, camera) {
-    if (!parts[0].mesh?.count) return null;
+    if (!lastPoses.size) return null;
     const nearestSurface = ray.intersectObjects(terrain.occluders, false)[0]?.distance ?? Infinity;
-    parts[0].mesh.computeBoundingSphere();
-    const body = ray.intersectObject(parts[0].mesh, false)[0];
-    if (body && body.distance < nearestSurface) return entries[body.instanceId].agent.uid;
+    const shell = parts[0].mesh;
+    if (shell?.count) {
+      shell.computeBoundingSphere();
+      const body = ray.intersectObject(shell, false)[0];
+      if (body && body.distance < nearestSurface) return drawn[body.instanceId].agent.uid;
+    }
     // A small screen-space target makes distant creatures selectable. Reject
     // centers hidden by terrain so clicks cannot follow underground silhouettes.
     let best = 13;
@@ -218,6 +278,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10) {
 
   function reset() {
     entries = [];
+    drawn.length = 0;
+    for (const { mesh } of parts) if (mesh) mesh.count = 0;
     lastPoses.clear();
     laidOut = false;
     ring.visible = false;
