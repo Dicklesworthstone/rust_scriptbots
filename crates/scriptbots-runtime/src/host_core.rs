@@ -10064,63 +10064,84 @@ mod tests {
     }
 
     #[test]
-    fn one_hundred_twenty_eight_projection_clients_are_isolated_and_science_invariant() {
-        let core = HostCore::new(
-            HostSessionId::new(76),
-            snapshot_measurement_world(128),
-            options(true),
-        )
-        .expect("projection matrix host");
-        let source = core.latest_snapshot();
-        let source_before = source.as_ref().clone();
-        let digest_before = core
-            .scientific_digest_v1()
-            .expect("projection matrix digest");
-        let revisions_before = source.revisions;
+    fn projection_client_matrix_is_bounded_isolated_and_science_invariant() {
+        for agent_count in [1_000, 10_000] {
+            let core = HostCore::new(
+                HostSessionId::new(76),
+                snapshot_measurement_world(agent_count),
+                options(true),
+            )
+            .expect("projection matrix host");
+            let source = core.latest_snapshot();
+            let source_before = source.as_ref().clone();
+            let digest_before = core.scientific_digest_v1().expect("projection matrix digest");
+            for clients in [0, 1, 32, 128] {
+                assert_projection_clients(&source, clients, agent_count);
+            }
+            assert_eq!(core.latest_snapshot().as_ref(), &source_before);
+            assert_eq!(
+                core.scientific_digest_v1().expect("post-projection matrix digest"),
+                digest_before
+            );
+        }
+    }
+
+    fn assert_projection_clients(source: &RenderSnapshot, clients: u16, agent_count: usize) {
         let mut broker = ProjectionBroker::with_byte_capacity(16, 8 * 1024 * 1024)
             .expect("bounded projection matrix broker");
+        let limits = ProjectionLimits::default();
         let mut first = None;
-        let mut second = None;
-
-        for client in 0_u16..128 {
+        for client in 0..clients {
+            let request = projection_matrix_request(client);
             let projection = broker
-                .project(
-                    &source,
-                    &projection_matrix_request(client),
-                    ProjectionLimits::default(),
-                )
-                .unwrap_or_else(|error| {
-                    // ubs:ignore[rust.ownership.panic-macro] — matrix test fails on projection error.
-                    panic!("projection client {client} failed: {error}")
-                });
+                .project(source, &request, limits)
+                .expect("matrix projection");
+            let cache_hit = broker
+                .project(source, &request, limits)
+                .expect("matrix cache hit");
+            assert!(Arc::ptr_eq(&projection, &cache_hit));
             assert_eq!(projection.source.snapshot, source.revision);
-            assert_eq!(projection.source.host, revisions_before);
+            assert_eq!(projection.source.host, source.revisions);
+            assert_eq!(projection.request.client_id, request.client_id);
+            assert_eq!(projection.build.agents_examined, agent_count);
+            assert_eq!(projection.cells.len(), 80 * 45);
+            assert_eq!(projection.top_agents.len(), usize::from(request.top_k));
+            assert_eq!(
+                projection.focused_agent.as_ref().map(|agent| agent.uid),
+                request.selection.focused
+            );
             if client == 0 {
-                first = Some(projection.as_ref().clone());
-            } else if client == 1 {
-                second = Some(projection.as_ref().clone());
+                first = Some((Arc::downgrade(&projection), projection.as_ref().clone()));
             }
         }
-
-        let first = first.expect("first client projection");
-        assert_ne!(first, second.expect("second client projection"));
-        let rebuilt_first = broker
-            .project(
-                &source,
-                &projection_matrix_request(0),
-                ProjectionLimits::default(),
-            )
-            .expect("deterministic first-client rebuild");
-        assert_eq!(rebuilt_first.as_ref(), &first);
-        assert!(broker.len() <= 16);
+        assert_eq!(broker.hits(), u64::from(clients));
+        assert_eq!(broker.misses(), u64::from(clients));
+        assert_eq!(broker.evictions() + broker.len() as u64, u64::from(clients));
+        assert!(broker.len() <= 16.min(usize::from(clients)));
         assert!(broker.retained_output_capacity_bytes() <= broker.byte_capacity());
-        assert!(broker.evictions() > 0);
-        assert_eq!(source.as_ref(), &source_before);
-        assert_eq!(core.latest_snapshot().revisions, revisions_before);
+        if let Some((first_owner, first_projection)) = first {
+            assert_eq!(first_owner.upgrade().is_some(), clients == 1);
+            let rebuilt = broker
+                .project(source, &projection_matrix_request(0), limits)
+                .expect("deterministic first-client rebuild");
+            assert_eq!(rebuilt.as_ref(), &first_projection);
+        }
+        let mut refused = projection_matrix_request(0);
+        refused.top_k = limits.max_top_k + 1;
+        let retained_before = (broker.len(), broker.retained_output_capacity_bytes());
+        assert!(matches!(
+            broker.project(source, &refused, limits),
+            Err(crate::ProjectionError::TopKTooLarge { .. })
+        ));
+        refused.top_k = 1;
+        refused.viewport.width = limits.max_canvas_cells;
+        assert!(matches!(
+            broker.project(source, &refused, limits),
+            Err(crate::ProjectionError::CanvasTooLarge { .. })
+        ));
         assert_eq!(
-            core.scientific_digest_v1()
-                .expect("post-projection matrix digest"),
-            digest_before
+            (broker.len(), broker.retained_output_capacity_bytes()),
+            retained_before
         );
     }
 
@@ -14390,6 +14411,25 @@ mod tests {
                 u64::try_from(id).expect("small event sequence"),
             ))
             .expect("scientific event drive");
+        }
+
+        let hub = core.event_hub();
+        for last_seen in 1..=3 {
+            for limit in [0, 1, usize::MAX] {
+                let cursor = hub.resume_after(EventSequence::new(last_seen));
+                let crate::EventPoll::Contiguous(page) =
+                    hub.poll(cursor, limit).expect("bounded hot page")
+                else {
+                    unreachable!("every cursor at or beyond the hot prefix has a hot page");
+                };
+                assert_eq!(page.latest, EventSequence::new(3));
+                assert!(
+                    page.events
+                        .iter()
+                        .map(|entry| entry.event.sequence.get())
+                        .eq(((last_seen + 1)..=3).take(limit))
+                );
+            }
         }
 
         let gap = match client
