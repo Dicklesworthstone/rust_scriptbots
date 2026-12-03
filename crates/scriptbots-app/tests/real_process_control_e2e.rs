@@ -405,6 +405,242 @@ fn retained_experiment_cli(
     })
 }
 
+/// Isolate finite-run startup from ambient app overrides and retain its database.
+fn finite_run_cli_command(directory: &Path, database: &Path) -> Command {
+    let mut command = Command::new(binary());
+    for (name, _) in std::env::vars_os() {
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b"SCRIPTBOTS_") || bytes.starts_with(b"SB_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(["--storage", "file", "--threads", "1", "--brain", "mlp"])
+        .args(["--rng-seed", &CHECKPOINT_RUN_SEED.to_string()])
+        .args(["--checkpoint-interval", "0"])
+        .args(["--set", "persistence_interval=60"])
+        .args(["--set", "population_minimum=2"])
+        .args(["--set", "world_width=200"])
+        .args(["--set", "world_height=200"])
+        .args(["--set", "food_cell_size=50"])
+        .env("SCRIPTBOTS_STORAGE_PATH", database)
+        .env("SCRIPTBOTS_ARTIFACTS_DIR", directory.join("artifacts"))
+        .env("SCRIPTBOTS_CONTROL_REST_ENABLED", "false")
+        .env("SCRIPTBOTS_CONTROL_MCP", "disabled")
+        .env("RUST_LOG", "warn,scriptbots_app=info")
+        .current_dir(directory);
+    command
+}
+
+/// A finite live run must stop itself and durably seal an off-cadence final tail.
+#[test]
+#[serial]
+fn real_process_finite_server_run_retains_exact_tail_and_manifest() -> Result<()> {
+    let directory = tempdir()?.keep();
+    for (label, target_tick, bootstrap_ticks, controls_enabled) in [
+        ("live-with-controls", 3_u64, 0_u64, true),
+        ("bootstrap-and-live", 5, 2, false),
+        ("bootstrap-complete", 3, 3, false),
+    ] {
+        let run_directory = directory.join(label);
+        std::fs::create_dir(&run_directory)?;
+        let database = run_directory.join("world.sqlite");
+        let mut command = finite_run_cli_command(&run_directory, &database);
+        command
+            .args(["--mode", "server"])
+            .args(["--run-ticks", &target_tick.to_string()])
+            .args(["--bootstrap-ticks", &bootstrap_ticks.to_string()]);
+        if controls_enabled {
+            command
+                .env("SCRIPTBOTS_CONTROL_REST_ENABLED", "1")
+                .env("SCRIPTBOTS_CONTROL_REST_ADDR", "127.0.0.1:0")
+                .env("SCRIPTBOTS_CONTROL_MCP", "http")
+                .env("SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR", "127.0.0.1:0");
+        }
+        let output = retained_experiment_cli(&run_directory, "finite-run", &mut command)?;
+        assert!(
+            output.status.success(),
+            "{label}: finite server failed: {}\nstdout:\n{}\nstderr:\n{}\nlogs: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            run_directory.display()
+        );
+
+        let reader =
+            scriptbots_storage::StorageReader::open_finished(&database.to_string_lossy())?;
+        assert_eq!(
+            reader.max_tick()?,
+            Some(target_tick),
+            "{label}: shutdown must retain exactly the requested terminal tick"
+        );
+        let summary_ticks: Vec<_> = reader
+            .summary_ticks()?
+            .into_iter()
+            .filter(|tick| *tick > 0)
+            .collect();
+        assert_eq!(
+            summary_ticks,
+            vec![target_tick],
+            "{label}: the final partial tail must persist below the 60-tick cadence"
+        );
+        let watermarks = reader.persistence_watermarks()?;
+        assert!(
+            watermarks.admitted.is_some(),
+            "{label}: the completed run must admit persistence"
+        );
+        assert_eq!(
+            watermarks.admitted, watermarks.applied,
+            "{label}: every admitted batch must be applied"
+        );
+        assert_eq!(
+            watermarks.applied, watermarks.durable,
+            "{label}: every applied batch must be durable before process exit"
+        );
+
+        let replay_events = reader.load_replay_events()?;
+        let mut narrative_ticks: Vec<_> = replay_events
+            .iter()
+            .filter_map(|entry| match &entry.event.kind {
+                scriptbots_core::ReplayEventKind::NarrativeInputV1 { record } => {
+                    Some(record.input.tick.0)
+                }
+                _ => None,
+            })
+            .collect();
+        narrative_ticks.sort_unstable();
+        assert_eq!(
+            narrative_ticks,
+            (1..=target_tick).collect::<Vec<_>>(),
+            "{label}: shutdown must retain every completed tick's narrative input"
+        );
+        assert!(
+            replay_events.iter().any(|entry| {
+                entry.tick == target_tick
+                    && matches!(
+                        &entry.event.kind,
+                        scriptbots_core::ReplayEventKind::WorldDigest { overall }
+                            if !overall.is_empty()
+                    )
+            }),
+            "{label}: the terminal persistence boundary must retain its world digest"
+        );
+
+        let manifest_record = reader.run_manifest()?;
+        assert_eq!(manifest_record.requested_tick_budget, Some(target_tick));
+        assert_eq!(manifest_record.live_run_policy, None);
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_record.manifest_json)?;
+        assert_eq!(
+            manifest["identity"]["requested_tick_budget"].as_u64(),
+            Some(target_tick),
+            "{label}: database provenance must describe the finite run"
+        );
+        assert!(manifest["identity"]["live_run_policy"].is_null());
+        assert_eq!(
+            manifest["scenario"]["bootstrap_ticks"].as_u64(),
+            Some(bootstrap_ticks)
+        );
+        reader.close()?;
+
+        let sidecar: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(database.with_extension("manifest.json"))?)?;
+        assert_eq!(
+            sidecar["identity"], manifest["identity"],
+            "{label}: sidecar and database must name the same finite run"
+        );
+        assert_eq!(
+            sidecar["bootstrap_evidence"]["completed"].as_u64(),
+            Some(bootstrap_ticks),
+            "{label}: reaching the horizon during bootstrap must retain its evidence"
+        );
+        println!(
+            "FINITE_RUN: label={label}, target={target_tick}, bootstrap={bootstrap_ticks}, \
+             summaries={summary_ticks:?}, narrative={narrative_ticks:?}, \
+             watermarks={watermarks:?}, artifacts={}",
+            run_directory.display()
+        );
+    }
+    Ok(())
+}
+
+/// Invalid finite budgets must fail before creating a run or reserving its output.
+#[test]
+#[serial]
+fn real_process_finite_run_refuses_invalid_startup_before_storage() -> Result<()> {
+    let directory = tempdir()?.keep();
+    let outside_storage_range = (u64::try_from(i64::MAX)? + 1).to_string();
+    for (label, arguments) in [
+        (
+            "zero",
+            vec!["--mode", "server", "--run-ticks", "0"],
+        ),
+        (
+            "outside-storage-range",
+            vec!["--mode", "server", "--run-ticks", outside_storage_range.as_str()],
+        ),
+        (
+            "bootstrap-exceeds-limit",
+            vec![
+                "--mode", "server", "--run-ticks", "3", "--bootstrap-ticks", "4",
+            ],
+        ),
+        (
+            "interactive-mode",
+            vec!["--mode", "terminal", "--run-ticks", "3"],
+        ),
+        (
+            "replay",
+            vec![
+                "--mode", "server", "--run-ticks", "3", "--replay-db", "missing.sqlite",
+            ],
+        ),
+        (
+            "profile",
+            vec!["--mode", "server", "--run-ticks", "3", "--profile-steps", "1"],
+        ),
+        (
+            "checkpoint-handoff",
+            vec![
+                "--mode", "server", "--run-ticks", "3", "--checkpoint-handoff", "finite-cut",
+            ],
+        ),
+    ] {
+        let run_directory = directory.join(label);
+        std::fs::create_dir(&run_directory)?;
+        let database = run_directory.join("world.sqlite");
+        let mut command = finite_run_cli_command(&run_directory, &database);
+        command.args(arguments);
+        let output = retained_experiment_cli(&run_directory, "invalid-finite-run", &mut command)?;
+        assert!(
+            !output.status.success(),
+            "{label}: invalid finite-run startup unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--run-ticks"),
+            "{label}: refusal must identify the finite-run option: {stderr}"
+        );
+        assert!(
+            !database.exists(),
+            "{label}: invalid startup must not create its database"
+        );
+        assert!(
+            !database.with_extension("manifest.json").exists(),
+            "{label}: invalid startup must not emit a manifest"
+        );
+        assert!(
+            !run_directory.join("artifacts").exists(),
+            "{label}: invalid startup must not create its artifact directory"
+        );
+        println!(
+            "FINITE_RUN_REFUSAL: label={label}, status={}, artifacts={}",
+            output.status,
+            run_directory.display()
+        );
+    }
+    Ok(())
+}
+
 fn small_experiment_cli_plan(ticks: u64) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1,

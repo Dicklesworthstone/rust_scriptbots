@@ -661,6 +661,17 @@ fn main() -> Result<()> {
     let effective_bootstrap_ticks = cli
         .bootstrap_ticks
         .unwrap_or(launch_scenario.bootstrap_ticks);
+    if let Some(limit) = cli.run_ticks {
+        if cli.mode != RendererMode::Server {
+            bail!("--run-ticks requires --mode server");
+        }
+        if effective_bootstrap_ticks > limit {
+            bail!(
+                "--bootstrap-ticks {effective_bootstrap_ticks} exceeds --run-ticks {limit}; \
+                 the finite-run limit includes bootstrap"
+            );
+        }
+    }
     launch_scenario.bootstrap_ticks = effective_bootstrap_ticks;
     let launch_scenario_shared = Arc::new(launch_scenario.clone());
 
@@ -963,6 +974,7 @@ fn main() -> Result<()> {
             storage_mode: cli.storage,
             thresholds,
             bootstrap_ticks: effective_bootstrap_ticks,
+            requested_tick_budget: cli.run_ticks,
             thread_policy: policy,
             scenario: launch_scenario,
             config_overrides,
@@ -1050,6 +1062,7 @@ fn main() -> Result<()> {
             } else {
                 0
             },
+            stop_at_tick: cli.run_ticks.map(scriptbots_core::Tick),
             ..Default::default()
         },
         native_channel_options(&cli),
@@ -1076,6 +1089,11 @@ fn main() -> Result<()> {
     // Capture every ordinary post-bootstrap exit so the exact retained tail is
     // finalized and the worker is acknowledged before this function returns.
     let runtime_result = (|| -> Result<()> {
+        // A bootstrap that reaches the horizon already requested owner shutdown.
+        // Do not launch controls or submit the renderer's initial Resume at that cut.
+        if cli.run_ticks == Some(effective_bootstrap_ticks) {
+            return Ok(());
+        }
         #[cfg(feature = "bevy_render")]
         if cli.dump_semantic_png.is_some() {
             return Ok(());
@@ -1162,6 +1180,15 @@ fn main() -> Result<()> {
         };
         renderer.run(context)
     })();
+    let runtime_result = runtime_result.and_then(|()| {
+        if let Some(limit) = cli.run_ticks {
+            let completed = host_port.snapshot_hub().latest().world.tick;
+            if completed != limit {
+                bail!("finite run stopped at tick {completed} before --run-ticks {limit}");
+            }
+        }
+        Ok(())
+    });
     drop(host_port);
     let teardown = close_runtime_regions(
         control_to_close,
@@ -3206,6 +3233,7 @@ struct BootstrapRequest {
     storage_mode: StorageMode,
     thresholds: ThresholdsOverride,
     bootstrap_ticks: u64,
+    requested_tick_budget: Option<u64>,
     thread_policy: ThreadPolicy,
     scenario: ScenarioIdentityV0,
     config_overrides: Vec<ConfigFieldOverride>,
@@ -3231,6 +3259,7 @@ fn bootstrap_world(
         storage_mode,
         thresholds,
         bootstrap_ticks,
+        requested_tick_budget,
         thread_policy,
         mut scenario,
         config_overrides,
@@ -3278,8 +3307,10 @@ fn bootstrap_world(
     let identity = RunIdentityV1::new(
         allocate_run_id(),
         started_at_unix_ms,
-        None,
-        Some(LIVE_RUN_POLICY.to_owned()),
+        requested_tick_budget,
+        requested_tick_budget
+            .is_none()
+            .then(|| LIVE_RUN_POLICY.to_owned()),
     );
     identity
         .validate()
@@ -5092,6 +5123,40 @@ struct AppCli {
         env = "SCRIPTBOTS_BOOTSTRAP_TICKS"
     )]
     bootstrap_ticks: Option<u64>,
+    /// Stop a server run at this terminal world tick, including bootstrap, and drain storage.
+    /// Paused controls still pause the run; this is a science limit, not a wall-clock timeout.
+    #[arg(
+        long,
+        value_name = "TICKS",
+        env = "SCRIPTBOTS_RUN_TICKS",
+        value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64),
+        conflicts_with_all = [
+            "replay_db",
+            "recover_storage",
+            "report_archipelago",
+            "config_only",
+            "characterize_v0",
+            "det_check",
+            "det_check_archipelago",
+            "profile_steps",
+            "profile_storage_steps",
+            "profile_sweep",
+            "run_archipelago",
+            "create_bundle",
+            "verify_bundle",
+            "lab_goal",
+            "dump_png",
+            "checkpoint_handoff",
+            "continue_host_db",
+            "compare_host_db",
+            "auto_tune"
+        ]
+    )]
+    #[cfg_attr(
+        feature = "bevy_render",
+        arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"])
+    )]
+    run_ticks: Option<u64>,
     /// Path to a FrankenSQLite run to verify via headless deterministic replay.
     #[arg(long = "replay-db", value_name = "FILE", env = "SCRIPTBOTS_REPLAY_DB")]
     replay_db: Option<PathBuf>,
@@ -8646,6 +8711,41 @@ mod tests {
 
     #[test]
     #[serial]
+    fn finite_run_cli_bounds_and_environment_override_are_explicit() {
+        with_clean_config_env(|| {
+            assert_eq!(default_cli().run_ticks, None);
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_RUN_TICKS", "12");
+            }
+            let from_env = AppCli::parse_from(["scriptbots-app", "--mode", "server"]);
+            assert_eq!(from_env.run_ticks, Some(12));
+            let from_cli = AppCli::parse_from([
+                "scriptbots-app",
+                "--mode",
+                "server",
+                "--run-ticks",
+                "37",
+                "--bootstrap-ticks",
+                "7",
+            ]);
+            assert_eq!(from_cli.run_ticks, Some(37));
+            assert_eq!(from_cli.bootstrap_ticks, Some(7));
+            for invalid in ["0", "9223372036854775808"] {
+                let error = AppCli::try_parse_from([
+                    "scriptbots-app",
+                    "--mode",
+                    "server",
+                    "--run-ticks",
+                    invalid,
+                ])
+                .expect_err("finite run must fit the positive storage tick domain");
+                assert!(error.to_string().contains("--run-ticks"));
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
     fn startup_defaults_begin_at_tick_zero_and_preserve_explicit_bootstrap() {
         with_env_lock(|| {
             let previous_mode = std::env::var("SCRIPTBOTS_MODE").ok();
@@ -10677,8 +10777,9 @@ activation = "Sigmoid"
     /// scenario. Tests that need deterministic provenance clear all of them: an ambient brain
     /// preset changes the population recipe, while an ambient configuration value adds a
     /// digest-recorded layer statement.
-    const CONFIG_ENV_VARS: [&str; 26] = [
+    const CONFIG_ENV_VARS: [&str; 27] = [
         "SCRIPTBOTS_BRAIN",
+        "SCRIPTBOTS_RUN_TICKS",
         "SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS",
         "SCRIPTBOTS_CONFIG_OVERRIDES",
         "SCRIPTBOTS_NEUROFLOW_ENABLED",
@@ -11089,6 +11190,7 @@ activation = "Sigmoid"
                     storage_mode: StorageMode::File,
                     thresholds: ThresholdsOverride::default(),
                     bootstrap_ticks: 0,
+                    requested_tick_budget: None,
                     thread_policy: resolve_thread_policy(None, None, None, false),
                     scenario: ScenarioIdentityV0::caller_seeded("invalid-neuroflow-test"),
                     config_overrides: Vec::new(),

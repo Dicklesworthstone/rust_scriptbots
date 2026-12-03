@@ -275,6 +275,35 @@ SCRIPTBOTS_MAX_THREADS=8 cargo run -p scriptbots-app -- --profile-steps 1000
 SCRIPTBOTS_MAX_THREADS=8 cargo run -p scriptbots-app -- --profile-storage-steps 3000 --storage memory --storage-thresholds 128,4096,1024,1024
 ```
 
+#### Finite recorded server runs
+
+Use a positive terminal world tick for a server that shuts down after a known
+amount of science:
+
+```bash
+SCRIPTBOTS_CONTROL_REST_ENABLED=false \
+SCRIPTBOTS_CONTROL_MCP=disabled \
+SCRIPTBOTS_STORAGE_PATH=finite-run.db \
+cargo run -p scriptbots-app -- \
+  --mode server --storage file --brain mlp --threads 1 \
+  --rng-seed 42 --run-ticks 10000
+```
+
+`--run-ticks N` is an inclusive terminal tick, so
+`--bootstrap-ticks 200 --run-ticks 10000` leaves 9,800 ticks after bootstrap.
+If bootstrap reaches the limit, the run drains and exits without launching
+control services. If bootstrap exceeds it, startup fails before storage is
+created. The option requires `--mode server` and accepts values from 1 through
+9,223,372,036,854,775,807. The manifest records the requested budget.
+
+The simulation owner enforces the limit across automatic catch-up and queued
+commands, then uses the normal ordered shutdown to retain the final partial
+persistence batch and await its required receipt. Storage or shutdown failures,
+and a server stopped before the requested tick, return a nonzero exit status.
+REST/MCP controls can remain enabled; pausing still pauses the run until resumed.
+The limit bounds science ticks, not elapsed time, population, or database size.
+It does not change the in-memory storage scaling described above.
+
 
 Set logging verbosity with `RUST_LOG`, for example:
 ```bash
@@ -703,6 +732,7 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
   - `bevy`: require the Bevy frontend and fail clearly unless built with the `bevy_render` application feature.
   - `terminal`: force emoji TUI.
 - `--bootstrap-ticks N`: explicitly run `N` science ticks after seeding and before frontend launch (default `0`, so ordinary startup launches at tick zero).
+- `--run-ticks N`: stop a `--mode server` run at terminal world tick `N`, including bootstrap, and drain storage before exit. Accepts positive storage-representable ticks; incompatible with replay, profiling, and checkpoint handoff/continuation modes.
  - `--sense-backend {cpu|gpu|auto}`: select fixed-point CPU sensing (default), require GPU sensing, or choose a certified GPU with CPU fallback.
  - `--sense-parity-report FILE`: select retained comparison evidence for `gpu` or `auto` (env `SCRIPTBOTS_SENSE_PARITY_REPORT`). The production matcher revalidates the actual adapter and build before allowing reproducible GPU execution.
  - `--allow-approximate-sense`: explicitly allow an uncertified GPU lane with `gpu`; its manifest remains non-reproducible. This does not repair a missing or malformed explicitly selected report.
@@ -871,6 +901,7 @@ endpoint captures keep their existing contract.
 - `SCRIPTBOTS_MODE` — `auto|gui|bevy|terminal|server` (frontend or server-only selection).
 - `SCRIPTBOTS_FORCE_TERMINAL` / `SCRIPTBOTS_FORCE_GUI` — override Auto-mode renderer detection (`1|true|yes`); explicit `--mode` remains authoritative.
 - `SCRIPTBOTS_BOOTSTRAP_TICKS` — explicit pre-frontend science ticks (default `0`, equivalent to `--bootstrap-ticks`; set a nonzero value only when an intentional warmup is part of the run).
+- `SCRIPTBOTS_RUN_TICKS` — optional terminal world tick for `--mode server` (equivalent to `--run-ticks`; unset keeps an open-ended live run).
 - `SCRIPTBOTS_TERMINAL_HEADLESS` — render TUI to an in-memory buffer for CI smoke tests.
 - `SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES` — maximum evenly spaced frames to render and retain in headless mode (default 12; range 1–360). The final tick is always captured. Without an explicit tick budget, this also selects the number of science ticks, preserving one tick per frame.
 - `SCRIPTBOTS_TERMINAL_HEADLESS_TICKS` — explicit scientific tick budget (range 1–1,000,000), independent of the frame limit. Every tick passes through the real host's Step acknowledgement and publication barrier. A run that cannot complete its requested horizon fails instead of reporting partial success.

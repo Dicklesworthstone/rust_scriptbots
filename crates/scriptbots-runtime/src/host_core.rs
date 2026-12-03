@@ -823,6 +823,12 @@ impl HostCheckpointV1 {
     fn validate(&self) -> Result<(), HostCheckpointError> {
         let state = &self.state;
         validate_options(state.options)?;
+        if state.options.stop_at_tick.is_some_and(|limit| self.tick() > limit) {
+            return Err(checkpoint_error(
+                "options.stop_at_tick",
+                "checkpoint science is beyond its terminal world tick",
+            ));
+        }
         for capacity in [
             state.options.command_capacity,
             state.options.archived_command_capacity,
@@ -1331,6 +1337,13 @@ pub struct HostCoreOptions {
     /// Zero selects the unchanged ordinary step path. A nonzero capacity uses the existing
     /// core tracer at the owner's science step and retains its exact success/error captures.
     pub trace_history_capacity: usize,
+    /// Inclusive terminal world tick for a finite run, including any bootstrap ticks.
+    ///
+    /// The owner refuses later science and requests its ordinary ordered shutdown at this
+    /// boundary. Automatic catch-up, queued Steps and resumed checkpoints share the limit.
+    /// This bounds scientific transitions, not wall time, population or stored bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at_tick: Option<Tick>,
 }
 
 impl Default for HostCoreOptions {
@@ -1348,6 +1361,7 @@ impl Default for HostCoreOptions {
             volatile_event_history_capacity: DEFAULT_VOLATILE_EVENT_HISTORY_CAPACITY,
             capture_agent_visuals: false,
             trace_history_capacity: 0,
+            stop_at_tick: None,
         }
     }
 }
@@ -3632,6 +3646,11 @@ impl HostCore {
         journal: Box<dyn JournalPort>,
         events: EventHub,
     ) -> Result<Self, HostCoreBuildError> {
+        if options.stop_at_tick.is_some_and(|limit| world.tick() > limit) {
+            return Err(HostCoreBuildError::InvalidOptions {
+                message: "stop_at_tick precedes the supplied world's current tick".to_owned(),
+            });
+        }
         if let Some(error @ ScientificStateError::SenseProvider { .. }) = world.scientific_fault() {
             return Err(error.clone().into());
         }
@@ -4044,6 +4063,36 @@ impl HostCore {
         {
             return Ok(());
         }
+        match self.request_shutdown() {
+            Ok(_)
+            | Err(HostAccessError::CommandAuthorityLookup {
+                failure:
+                    crate::CommandAuthorityLookupFailure::Pending
+                    | crate::CommandAuthorityLookupFailure::Busy
+                    | crate::CommandAuthorityLookupFailure::Capacity { .. },
+                ..
+            }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn tick_limit_reached(&self) -> bool {
+        self.options
+            .stop_at_tick
+            .is_some_and(|limit| self.world.tick() >= limit)
+    }
+
+    fn request_tick_limit_shutdown(&mut self) -> Result<(), HostAccessError> {
+        if !self.tick_limit_reached()
+            || self.latched_fault.is_some()
+            || self.shutdown_command_id().is_some()
+        {
+            return Ok(());
+        }
+        // Stop cadence immediately, even while the reserved lifecycle command waits for
+        // journal authority or earlier admissions. No receipt is claimed by this request.
+        self.playback.paused = true;
+        self.cadence_credit = 0;
         match self.request_shutdown() {
             Ok(_)
             | Err(HostAccessError::CommandAuthorityLookup {
@@ -5080,6 +5129,7 @@ impl HostCore {
         // parking a paused host then would leave its Durable receipt unread.
         let journal_drain_required = !self.inflight_journal.is_empty();
         if self.lifecycle == HostLifecycle::Stopping
+            || self.tick_limit_reached()
             || (journal_drain_required
                 && (self.playback.paused || speed_units(self.playback.speed_multiplier) == 0))
         {
@@ -6168,6 +6218,10 @@ impl HostCore {
             return Ok(result);
         }
 
+        if let Some(result) = self.reject_tick_limit_science(admission, &envelope)? {
+            return Ok(result);
+        }
+
         let next_control = self
             .revisions
             .control
@@ -6386,6 +6440,49 @@ impl HostCore {
             admission,
             "science_blocked",
             "host science is stopped by a latched fault".to_owned(),
+        )?;
+        Ok(Some(ApplyResult::completed(blocked)))
+    }
+
+    fn reject_tick_limit_science(
+        &mut self,
+        admission: AdmissionSequence,
+        envelope: &CommandEnvelope,
+    ) -> Result<Option<ApplyResult>, HostAccessError> {
+        if !self.tick_limit_reached()
+            || !matches!(
+                &envelope.command,
+                HostCommand::Step
+                    | HostCommand::Resume
+                    | HostCommand::UpdateSimulation(
+                        scriptbots_core::SimulationCommand {
+                            paused: Some(false),
+                            ..
+                        } | scriptbots_core::SimulationCommand {
+                            step_once: true,
+                            ..
+                        }
+                    )
+                    | HostCommand::UpdateConfig(_)
+                    | HostCommand::AdjustAgentMutationRates { .. }
+                    | HostCommand::SpawnAgent { .. }
+                    | HostCommand::SpawnCrossover { .. }
+                    | HostCommand::Emigrate { .. }
+                    | HostCommand::Immigrate { .. }
+                    | HostCommand::ApplyMap { .. }
+                    | HostCommand::Intervention(_)
+            )
+        {
+            return Ok(None);
+        }
+        let blocked = self.complete_failed(
+            envelope.command_id,
+            admission,
+            "tick_limit_reached",
+            format!(
+                "the finite run reached its terminal world tick {}; no later science is allowed",
+                self.world.tick().0
+            ),
         )?;
         Ok(Some(ApplyResult::completed(blocked)))
     }
@@ -7209,6 +7306,12 @@ impl HostCore {
         let speed_units = speed_units(speed_multiplier);
         let threshold = u128::from(self.options.tick_period_nanos) * SPEED_SCALE;
         let step_limit = step_limit.min(self.options.max_automatic_steps_per_drive);
+        let step_limit = self.options.stop_at_tick.map_or(step_limit, |limit| {
+            step_limit.min(
+                usize::try_from(limit.0.saturating_sub(self.world.tick().0))
+                    .unwrap_or(usize::MAX),
+            )
+        });
         let total_credit = self
             .cadence_credit
             .saturating_add(u128::from(elapsed_nanos).saturating_mul(u128::from(speed_units)));
@@ -7267,6 +7370,7 @@ impl HostCore {
         let authority_blocked = self.shared.borrow_mut().poll_pending_command_authority();
         if !authority_blocked {
             self.request_scheduled_failure_shutdown()?;
+            self.request_tick_limit_shutdown()?;
         }
         if self.event_pressure.is_some() {
             self.prepare_scientific_event_slot()?;
@@ -7291,15 +7395,14 @@ impl HostCore {
                 {
                     break;
                 }
-                let requests_science = self.next_command_requires_scientific_event();
+                let requests_science = self.next_command_requires_scientific_event()
+                    && !self.tick_limit_reached();
                 if (self.scheduled_barrier.is_some() || requests_science)
                     && !self.service_due_config_patch(requests_science)?
                 {
                     break;
                 }
-                if self.next_command_requires_scientific_event()
-                    && !self.prepare_scientific_event_slot()?
-                {
+                if requests_science && !self.prepare_scientific_event_slot()? {
                     break;
                 }
                 let Some(admitted) = self.pop_command() else {
@@ -7344,6 +7447,7 @@ impl HostCore {
             && self.pending_journal_persistence.is_none()
             && self.scheduled_barrier.is_none()
             && self.latched_fault.is_none()
+            && !self.tick_limit_reached()
             && self.event_pressure.is_none()
             && !event_was_pressured
             && !authority_blocked
@@ -7352,6 +7456,9 @@ impl HostCore {
             automatic_steps_due = budget.due;
             automatic_steps_skipped = budget.skipped;
             for _ in 0..budget.steps {
+                if self.tick_limit_reached() {
+                    break;
+                }
                 if !self.service_due_config_patch(true)? {
                     break;
                 }
@@ -7378,6 +7485,7 @@ impl HostCore {
             self.cadence_credit = 0;
         }
 
+        self.request_tick_limit_shutdown()?;
         self.synchronize_health()?;
         let latest = self.snapshots.latest();
         let (command_queue_depth, last_applied_command) = {
@@ -10186,6 +10294,7 @@ mod tests {
             volatile_event_history_capacity: 512,
             capture_agent_visuals: false,
             trace_history_capacity: 0,
+            stop_at_tick: None,
         }
     }
 
@@ -13893,6 +14002,257 @@ mod tests {
         assert_eq!(
             core.latest_snapshot().revisions.config,
             ConfigRevision::new(0)
+        );
+    }
+
+    #[test]
+    fn finite_run_clamps_catch_up_and_uses_ordered_shutdown() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(3)),
+                ..options(false)
+            },
+        )
+        .expect("finite owner");
+        let mut port = core.local_port();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let receipt = core.drive(ManualInstant::from_nanos(1_000)).unwrap();
+        assert_eq!(receipt.scientific_steps, 3);
+        assert_eq!(receipt.automatic_steps_due, 100);
+        assert_eq!(receipt.automatic_steps_skipped, 97);
+        assert_eq!(core.world_tick(), Tick(3));
+        assert!(core.latest_snapshot().playback.paused);
+        assert!(core.shutdown_command_id().is_some());
+        assert!(core.health().fault().is_none());
+        assert!(matches!(
+            submit(&mut port, 91, HostCommand::Step).application(),
+            ApplicationState::Rejected(RejectionReason::HostStopping)
+        ));
+
+        let (mut oracle, _) = host(false);
+        oracle.drive(ManualInstant::from_nanos(0)).unwrap();
+        oracle.drive(ManualInstant::from_nanos(30)).unwrap();
+        assert_eq!(
+            core.scientific_digest_v1().unwrap(),
+            oracle.scientific_digest_v1().unwrap(),
+            "the horizon must not change the science at the last legal tick"
+        );
+        for now in 1_001..=1_004 {
+            core.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(core.world_tick(), Tick(3));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Terminated);
+        assert_eq!(
+            core.shutdown_command_status().unwrap().journal(),
+            &JournalState::CommittedVolatile
+        );
+    }
+
+    #[test]
+    fn finite_run_refuses_queued_steps_resumes_and_world_changes_at_the_boundary() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(2)),
+                ..options(true)
+            },
+        )
+        .unwrap();
+        let original_growth = core.world.config().food_growth_rate;
+        let mut config = core.world.config().clone();
+        config.food_growth_rate = original_growth + 0.1;
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        submit(
+            &mut port,
+            2,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                step_once: true,
+                ..Default::default()
+            }),
+        );
+        submit(&mut port, 3, HostCommand::Resume);
+        submit(
+            &mut port,
+            4,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                step_once: true,
+                paused: Some(false),
+                speed_multiplier: Some(7.0),
+            }),
+        );
+        submit(
+            &mut port,
+            5,
+            HostCommand::SpawnAgent {
+                herbivore_tendency: 0.5,
+            },
+        );
+        submit(&mut port, 6, HostCommand::UpdateConfig(Box::new(config)));
+        let receipt = core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(receipt.scientific_steps, 2);
+        assert_eq!(core.world_tick(), Tick(2));
+        assert_eq!(applied(&status(&mut port, 1)).tick, Tick(1));
+        assert_eq!(applied(&status(&mut port, 2)).tick, Tick(2));
+        for id in 3..=6 {
+            assert!(matches!(
+                status(&mut port, id).application(),
+                ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+            ));
+        }
+        assert_eq!(core.world.config().food_growth_rate, original_growth);
+        assert_eq!(core.playback.speed_multiplier, 1.0);
+        assert!(core.playback.paused);
+        assert!(core.health().fault().is_none());
+        for now in 1..=4 {
+            core.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.world_tick(), Tick(2));
+    }
+
+    #[test]
+    fn finite_run_zero_horizon_shuts_down_without_starting_science() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(0)),
+                ..options(false)
+            },
+        )
+        .unwrap();
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        for now in 0..=3 {
+            let receipt = core.drive(ManualInstant::from_nanos(now)).unwrap();
+            assert_eq!(receipt.scientific_steps, 0);
+        }
+        assert!(matches!(
+            status(&mut port, 1).application(),
+            ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+        ));
+        assert_eq!(core.world_tick(), Tick(0));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+    }
+
+    #[test]
+    fn finite_run_waits_for_durable_final_tail_without_advancing_again() {
+        let journal_state = Rc::new(RefCell::new(FakeJournalState {
+            suppress_receipts: true,
+            ..FakeJournalState::default()
+        }));
+        let mut core = HostCore::with_journal(
+            HostSessionId::new(19),
+            world(60),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(2)),
+                ..options(true)
+            },
+            Box::new(FakeJournal {
+                state: Rc::clone(&journal_state),
+            }),
+        )
+        .unwrap();
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        submit(&mut port, 2, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(1)).unwrap();
+        let attempts = journal_state.borrow().attempts.clone();
+        let tail = attempts
+            .iter()
+            .find(|batch| {
+                batch.command().is_some_and(|command| {
+                    matches!(&command.command, HostCommand::Shutdown)
+                })
+            })
+            .expect("ordinary shutdown journal batch");
+        assert_eq!(tail.persistence().unwrap().summary.tick, Tick(2));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert_eq!(core.world_tick(), Tick(2));
+        for batch in &attempts {
+            journal_state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                batch.id(),
+                JournalReceiptState::CommittedVolatile,
+            ));
+        }
+        core.drive(ManualInstant::from_nanos(2)).unwrap();
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+        assert_eq!(core.world_tick(), Tick(2));
+        for batch in &attempts {
+            journal_state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                batch.id(),
+                JournalReceiptState::Durable,
+            ));
+        }
+        core.drive(ManualInstant::from_nanos(3)).unwrap();
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.world_tick(), Tick(2));
+        assert_eq!(core.shutdown_command_status().unwrap().journal(), &JournalState::Durable);
+        assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(2)));
+    }
+
+    #[test]
+    fn finite_run_checkpoint_preserves_remaining_horizon() {
+        let mut original = HostCore::new(
+            HostSessionId::new(0xf101),
+            continuation_world(),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(3)),
+                ..options(true)
+            },
+        )
+        .unwrap();
+        settle_continuation_command(&mut original, envelope(1, HostCommand::Step), 0);
+        let paired = original.capture_volatile_host_checkpoint_v1().unwrap();
+        let encoded = paired.encode().unwrap();
+        let decoded = VolatileHostCheckpointV1::decode(&encoded).unwrap();
+        assert_eq!(decoded.host.state.options.stop_at_tick, Some(Tick(3)));
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        let mut invalid = decoded.host.clone();
+        invalid.state.options.stop_at_tick = Some(Tick(0));
+        assert!(invalid.encode().is_err(), "past-horizon owner cuts must refuse");
+
+        let world = decoded
+            .host_checkpoint()
+            .restore_world(scriptbots_core::BrainRegistry::new())
+            .unwrap();
+        let persistence = world.bind_persistence(Box::new(NullPersistence)).unwrap();
+        let mut restored = HostCore::restore_volatile_host_checkpoint_v1(
+            &decoded,
+            world,
+            persistence,
+            None,
+            ManualInstant::from_nanos(100),
+        )
+        .unwrap();
+        let mut port = restored.local_port();
+        for id in 2..=5 {
+            submit(&mut port, id, HostCommand::Step);
+        }
+        for now in 100..=110 {
+            restored.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(restored.world_tick(), Tick(3));
+        assert_eq!(restored.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        for id in 4..=5 {
+            assert!(matches!(
+                status(&mut port, id).application(),
+                ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+            ));
+        }
+        let unbounded = serde_json::to_value(options(true)).unwrap();
+        assert!(unbounded.get("stop_at_tick").is_none());
+        assert_eq!(
+            serde_json::from_value::<HostCoreOptions>(unbounded).unwrap().stop_at_tick,
+            None,
+            "existing unbounded checkpoint options retain their canonical representation"
         );
     }
 

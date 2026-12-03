@@ -2283,6 +2283,7 @@ mod tests {
             volatile_event_history_capacity: 512,
             trace_history_capacity: 0,
             capture_agent_visuals: false,
+            stop_at_tick: None,
         }
     }
 
