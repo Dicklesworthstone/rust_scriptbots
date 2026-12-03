@@ -224,7 +224,7 @@ function handleRequest(data) {
       return sim.interventionHistory(data.sessionId, data.epoch, data.afterSeq, data.limit);
     case "captureStudy":
       if (speed !== 0) throw new Error("Pause the world before capturing a comparison.");
-      return captureLocalStudy(sim, data.intervention, data.ticks, owner.checkpoint_byte_limit(), data.delay);
+      return captureLocalStudy(sim, data.schedule, data.ticks, owner.checkpoint_byte_limit());
     case "checkpointLimit": return data.scientific ? owner.world_checkpoint_byte_limit() : owner.checkpoint_byte_limit();
     case "save": {
       if (speed !== 0) throw new Error("Pause the world before saving a checkpoint.");

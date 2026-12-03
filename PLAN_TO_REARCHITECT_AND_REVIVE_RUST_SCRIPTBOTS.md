@@ -2,6 +2,20 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Public playground comparison recovery (2026-12-03):**
+[Source-reviewed repair — Codex; contribution to `bd-2z0.12.3`;
+DSR execution and packaged-browser qualification remain open]
+
+The public Lab now sends an ordered intervention schedule through its worker
+to the shared study implementation and renders that same validated schedule.
+The old action-plus-delay call was rejected before capture; the result view
+also accessed fields removed from the shared result schema. The repair restores
+the existing delayed control/treatment path without changing scientific rules.
+
+The execution environment became unavailable before DSR could run the focused
+regressions or the existing public-browser journey. This records source review,
+not a test pass, native/WASM build, live-browser result or parent-bead completion.
+
 **Recorded archipelago replay (2026-12-01):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-16g.5` and `bd-2z0.11.9`; native qualification remains open]

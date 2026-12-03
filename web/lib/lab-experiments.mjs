@@ -150,9 +150,10 @@ export function labExperiments(request, worker, selection = () => null) {
     if (!result) return;
     const control = result.control.samples[Number(cursor.value)];
     const treatment = result.treatment.samples[Number(cursor.value)];
-    const name = result.action.kind.replaceAll("_", " ");
+    const treatmentDescription = result.schedule.map(({ action, delayTicks }) =>
+      action.kind.replaceAll("_", " ") + " at delay " + delayTicks).join("; ");
     const note = "Comparison from tick " + count.format(BigInt(result.source.tick)) + " · "
-      + name + " at delay " + result.delayTicks + " · viewing tick " + count.format(BigInt(control.tick));
+      + treatmentDescription + " · viewing tick " + count.format(BigInt(control.tick));
     byId("study-source").textContent = note;
     cursor.setAttribute("aria-valuetext", note);
     const rows = [
@@ -196,7 +197,7 @@ export function labExperiments(request, worker, selection = () => null) {
     try {
       if (!ticks.reportValidity() || !delay.reportValidity()) throw new Error("Choose a comparison horizon and a delay inside it.");
       const { value } = await request("captureStudy", {
-        intervention: describeAction(), ticks: ticks.valueAsNumber, delay: delay.valueAsNumber,
+        schedule: [{ delayTicks: delay.valueAsNumber, action: describeAction() }], ticks: ticks.valueAsNumber,
       });
       if (pending !== job) return;
       if (job.superseded) { finish(job, "The source world changed before capture completed."); return; }
