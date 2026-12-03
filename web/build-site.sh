@@ -227,6 +227,10 @@ for name, label in (("evolution_meadow_v1", "Evolution Meadow"), ("meadow", "Tim
     pack_desktop_field(f"field-{scenario['seeds'][0]}")
 presets_root = pathlib.Path("web/presets")
 presets = json.loads((presets_root / "index.json").read_text())
+startup_presets = [preset for preset in presets if preset.get("startup") is True]
+if len(startup_presets) != 1 or "desktopField" not in startup_presets[0]:
+    raise ValueError("Choose exactly one startup preset with a desktop field")
+startup_index = presets.index(startup_presets[0])
 preset_output = release / "assets" / "presets"
 preset_output.mkdir()
 for preset in presets:
@@ -241,7 +245,10 @@ for preset in presets:
     if "desktopField" in preset:
         pack_desktop_field(preset["desktopField"], prewarm=False)
 (release / "assets/native-fields.mjs").write_text("export const fields = " + json.dumps(fields, separators=(",", ":")) + ";\n")
-(preset_output / "catalog.mjs").write_text("export const presets = " + json.dumps(presets, separators=(",", ":")) + ";\n")
+(preset_output / "catalog.mjs").write_text(
+    "export const presets = " + json.dumps(presets, separators=(",", ":")) + ";\n"
+    + f"export const startupPreset = presets[{startup_index}];\n"
+)
 (release / "assets/meadow.mjs").write_text(
     "export const scenarios = " + json.dumps(scenarios, separators=(",", ":"))
     + ";\nexport const defaultScenario = 'evolution_meadow_v1';\nexport const meadow = scenarios[defaultScenario];\n"

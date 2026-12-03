@@ -6,16 +6,17 @@ The authoritative roadmap is `PLAN_TO_REARCHITECT_AND_REVIVE_RUST_SCRIPTBOTS.md`
 
 ### Play Meadow in your browser
 
-[Open ScriptBots](https://scriptbots.org/) to run Evolution Meadow in 3D.
+[Open ScriptBots](https://scriptbots.org/) to watch Closed Basin resume at
+tick 1,000,000 with 167 living creatures and no immigration since founding.
 Orbit, pan, zoom and follow individual creatures. The Rust simulation runs
 locally in WebAssembly and keeps running in the loaded tab after it goes
 offline. The [website source and build instructions](web/README.md) live in
 this repository.
 
 Grazing and carcass meals earn progress toward the next birth. The parent
-pays the child’s starting energy. Evolution Meadow leaves the world open
-to periodic arrivals. Choose **Food-funded Meadow** in Lab for a closed
-study, or **Timed Meadow** to reproduce the original web scenario.
+pays the child’s starting energy. To start from founders, choose **Evolution
+Meadow** in Lab for an open world with arrivals, **Food-funded Meadow** for
+a closed study, or **Timed Meadow** to reproduce the original web scenario.
 
 Use **Fast-forward** in the browser or Bevy control dock to suspend 3D
 drawing and run at up to 32×. **Pause** still holds the current tick.
@@ -1075,7 +1076,7 @@ Deterministic, staged tick pipeline (six seeded, domain-separated RNG streams; e
 ### Legacy parity (what matches the C++ original and what does not)
 - **Transcribed from the C++:** the exact two-rotation locomotion (the default model), the 25-input sensor layout (four eyes, smell, sound, hearing, blood, clocks, temperature), carcass sharing (spiked kills only, maturity multiplier, `numaround^1.25` split) and the temperature-discomfort formula.
 - **Deliberately different:** combat runs every tick with reach `spike radius + spike length`, multiplicative damage bonuses and partial spike retraction, where the C++ checks every second tick for `d < 2r` within π/8 and snaps the spike to zero; health and energy are separate budgets; reproduction may take a partner (with probability `partner_chance`, the oldest other agent) and yields one child, where the C++ is asexual with `BABIES=2`; the population floor defaults to `population_minimum = 0` instead of topping up to `NUMBOTS=70`; food also regrows continuously in every cell (`food_growth_rate = 0.05`), where the C++ only refills one random cell to `FOODMAX` every 15 ticks.
-- **Launch ecology:** graphical launches without `--scenario` (`scriptbots-app-default-v4` / `-layered-v4`) and the browser landing page use the reproduction and resource rules from [Evolution Meadow](scenarios/evolution_meadow_v1.scenario.toml). A launch without a scenario still uses the native spread founder recipe. Scenario-free headless launches keep the recorded v2 recipe and explicit scenarios supply their own configuration. The library defaults and the Timed Meadow control still use time-funded births. Their historical trajectories and the change in graphical defaults are tracked in `bd-lmk6`.
+- **Launch ecology:** native graphical launches without `--scenario` (`scriptbots-app-default-v4` / `-layered-v4`) use the reproduction and resource rules from [Evolution Meadow](scenarios/evolution_meadow_v1.scenario.toml) with the native spread founder recipe. The browser starts from the evolved Closed Basin checkpoint. Scenario-free headless launches keep the recorded v2 recipe and explicit scenarios supply their own configuration. The library defaults and the Timed Meadow control still use time-funded births. Their historical trajectories and the change in graphical defaults are tracked in `bd-lmk6`.
 - **Explicit food-funded experiment:** select `--scenario scenarios/food_funded_meadow_v1.scenario.toml` to make both reproduction rates exactly zero. Grazing and spiked-carcass rewards must earn the seven progress units required for a birth; elapsed ticks contribute nothing. This closed scenario has no population-floor or scheduled injections, no random food respawn, regrowth `0.0005`, and a parent debit equal to the child's `0.25` starting energy. Its declared 10,000-tick envelope across seeds 11/42/137 is an acceptance study awaiting execution, permits extinction, and makes no equilibrium claim. Five production core tests cover earned births, food-free waiting, carcass eligibility, newborn reset, separate injection accounting and unchanged timed arithmetic. Custom configurations must set both diet rates to zero or both positive; mixed zero/positive pairs are rejected. Existing defaults and the original meadow remain unchanged.
 - There is no C++ oracle harness yet, so parity beyond the transcribed pieces is not measured.
 

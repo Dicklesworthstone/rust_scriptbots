@@ -6,6 +6,8 @@ const count = new Intl.NumberFormat();
 const decimal = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const format = (value, integer = false) => value == null ? "—" : (integer ? count : decimal).format(value);
 const text = (error) => error?.message || String(error);
+// Counts arrive as exact integer strings.
+const tally = (value, one, many) => count.format(BigInt(value)) + " " + (BigInt(value) === 1n ? one : many);
 
 // The main number for each action that has one, remembered per action while the page is open.
 // Health tops out at 2, so a meteor that removes 2 kills every creature it hits.
@@ -24,6 +26,12 @@ const DESCRIPTIONS = {
     + "Health tops out at 2, so 2 kills every creature hit.",
   close: "Stops arrivals. From the next tick only births add creatures.",
   open: "Restores arrivals: newcomers below the population floor and at the world’s interval.",
+};
+// Effect-history kinds that read badly as written; the rest read as their kind with spaces.
+const EFFECT_NAMES = {
+  "expiry:drought": "drought ended",
+  "expiry:embargo": "embargo ended",
+  set_closed_world: "closed-world setting",
 };
 
 export function labExperiments(request, worker, selection = () => null) {
@@ -100,8 +108,11 @@ export function labExperiments(request, worker, selection = () => null) {
     let note = DESCRIPTIONS[action.value];
     if (!byId("region-field").hidden && where.value === "selected") {
       const center = target();
+      // The map's size gives the radius a scale.
+      const { width, height } = frame?.snapshot.world ?? {};
       note += center?.position ? " Centered on creature " + center.uid + " at "
-        + center.position.map((coordinate) => count.format(Math.round(coordinate))).join(", ") + "."
+        + center.position.map((coordinate) => count.format(Math.round(coordinate))).join(", ")
+        + (width ? " on the " + count.format(width) + " × " + count.format(height) + " map." : ".")
         : " " + missing(center) + " to center the region on it.";
     }
     const description = byId("action-description");
@@ -119,9 +130,9 @@ export function labExperiments(request, worker, selection = () => null) {
         ? "Stage the action, then Step or Run to apply it." : "Pause the world to stage an action or capture a comparison.");
     const last = controller.historyPage?.records.at(-1);
     byId("intervention-effect").textContent = controller.historyError || (last
-      ? "Observed effect at tick " + count.format(BigInt(last.tick)) + " · " + last.kind.replaceAll("_", " ")
-        + " · " + count.format(BigInt(last.cellsAffected)) + " cells, " + count.format(BigInt(last.agentsAffected))
-        + " creatures" + (controller.historyPage.hasMore ? " · More retained effects" : "")
+      ? "Observed effect at tick " + count.format(BigInt(last.tick)) + " · " + (EFFECT_NAMES[last.kind] ?? last.kind.replaceAll("_", " "))
+        + " · " + tally(last.cellsAffected, "cell", "cells") + ", " + tally(last.agentsAffected, "creature", "creatures")
+        + (controller.historyPage.hasMore ? " · More retained effects" : "")
       : "");
     schedulePausedRead();
   }

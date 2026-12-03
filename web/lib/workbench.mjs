@@ -2,7 +2,7 @@ import { observatory } from "./observatory.mjs";
 import { labExperiments } from "./lab-experiments.mjs";
 import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
-import { presets } from "../assets/presets/catalog.mjs";
+import { presets, startupPreset } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
 import { genomePanel } from "./genome-panel.mjs";
 
@@ -500,12 +500,16 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     byId("preset-description").textContent = shippedPresets.get(preset.value)?.description
       ?? "A world saved in this browser.";
   }
-  function fetchPreset({ id }) {
+  function fetchPreset({ id, sha256 }, options) {
     if (!shippedBuffers.has(id)) {
-      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url))
-        .then((response) => {
+      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url), options)
+        .then(async (response) => {
           if (!response.ok) throw new Error("The evolved preset could not be downloaded.");
-          return response.arrayBuffer();
+          const bytes = await response.arrayBuffer();
+          const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+          const actual = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+          if (actual !== sha256) throw new Error("The evolved preset download is damaged. Open it again to retry.");
+          return bytes;
         })
         .catch((error) => {
           shippedBuffers.delete(id);
@@ -527,7 +531,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     const label = shipped?.name ?? local.name;
     // A built-in buffer stays ready for repeated opens. Transfer its copy.
     const bytes = shipped ? (await fetchPreset(shipped)).slice(0) : local.bytes.buffer;
-    const restored = await request("restore", { scientific: true, bytes, label }, [bytes], worldId);
+    const restored = await request("restore", { scientific: true, bytes, label, presetId: shipped?.id }, [bytes], worldId);
     // The worker replies before it publishes the restored world's first frame.
     presetFocus = shipped?.focusUid ? { worldId: restored.worldId, uid: shipped.focusUid } : undefined;
     indicate(label + " opened at tick " + count.format(BigInt(restored.value.tick)) + ".");
@@ -575,8 +579,12 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
 
   return {
+    loadStartupPreset() {
+      // A stuck checkpoint download must leave a route to the ordinary Meadow.
+      return fetchPreset(startupPreset, { signal: AbortSignal.timeout(15_000) });
+    },
     async prewarmPresets() {
-      const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map(fetchPreset));
+      const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map((item) => fetchPreset(item)));
       return results.every(({ status }) => status === "fulfilled");
     },
     enable(value) {
@@ -588,7 +596,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     },
     show,
     openLink: (link) => share.open(link),
-    frame(frame) {
+    frame(frame, initialLink) {
       if (latest && latest.world.id !== frame.world.id) {
         sampled = "";
         dashboard.clear();
@@ -601,7 +609,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
         if (frame.world.id === worldId) follow(uid);
       }
       experiments.frame(frame);
-      share.frame(frame);
+      share.frame(frame, initialLink);
       genome.frame(frame);
       if (active === "lab") observeTimeline(frame);
       updateLab();
