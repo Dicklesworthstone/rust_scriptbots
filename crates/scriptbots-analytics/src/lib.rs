@@ -1839,9 +1839,12 @@ struct ChangepointRow {
     metric: String,
     /// The tick at which the selected new regime begins.
     change_tick: u64,
+    /// Difference between the means of the full segments on each side of the split.
     shift: f64,
     before_mean: f64,
     after_mean: f64,
+    /// Difference between the two fixed windows used for the confidence interval.
+    window_shift: f64,
     p_value: f64,
     ci_lower: f64,
     ci_upper: f64,
@@ -1963,16 +1966,21 @@ fn render_changepoints_markdown(machine: &ChangepointsMachine) -> String {
 
     let _ = writeln!(
         md,
-        "| metric | tick | shift | block p | 95% block CI | d | δ | BH threshold? |"
+        "Split shift uses all observations on either side. Window shift and its interval use the adjacent windows.\n"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|");
+    let _ = writeln!(
+        md,
+        "| metric | tick | Split shift | Window shift | block p | 95% block CI | d | δ | BH threshold? |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|");
     for row in &machine.changepoints {
         let _ = writeln!(
             md,
-            "| {} | {} | {:+.4} | {:.4} | [{:.3}, {:.3}] | {:.3} | {:.3} | {} |",
+            "| {} | {} | {:+.4} | {:+.4} | {:.4} | [{:.3}, {:.3}] | {:.3} | {:.3} | {} |",
             row.metric,
             row.change_tick,
             row.shift,
+            row.window_shift,
             row.p_value,
             row.ci_lower,
             row.ci_upper,
@@ -2026,6 +2034,7 @@ impl Report for MetricChangepoints {
                 shift: candidate.shift,
                 before_mean: candidate.before_mean,
                 after_mean: candidate.after_mean,
+                window_shift: candidate.certification.shift_ci.point,
                 p_value: candidate.certification.p_value,
                 ci_lower: candidate.certification.shift_ci.lower,
                 ci_upper: candidate.certification.shift_ci.upper,

@@ -124,6 +124,51 @@ fn a_real_regime_shift_is_located_and_certified() {
 }
 
 #[test]
+fn separates_the_selected_split_from_the_shift_estimated_in_local_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir
+        .path()
+        .join("paired-windows.sqlite")
+        .display()
+        .to_string();
+    let mut storage = Storage::create_unattributed_file(&path).expect("create run");
+    for tick in 1..=80 {
+        let value = match tick {
+            1..=30 => 0.0,
+            31..=40 => 4.0,
+            _ => 10.0,
+        };
+        storage
+            .persist(&batch(tick, vec![MetricSample::new("population", value)]))
+            .expect("persist sample");
+    }
+    storage.flush().expect("flush");
+    storage.close().expect("close");
+
+    let params = ReportParams::from_pairs([
+        "window=10".to_owned(),
+        "resamples=64".to_owned(),
+        "permutations=64".to_owned(),
+    ])
+    .expect("params");
+    let cx = ReaderCtx::open(&path).expect("open reader");
+    let out = Registry::builtin()
+        .run("metric-changepoints", &cx, &params)
+        .expect("change-point report");
+    let change = row(&out.machine, "population").expect("population change");
+
+    assert_eq!(change["change_tick"], 41);
+    assert_eq!(change["shift"], 9.0, "whole-series selection estimate");
+    assert_eq!(
+        change["window_shift"], 6.0,
+        "only ticks 31–50 feed inference"
+    );
+    assert_eq!(change["ci_lower"], 6.0);
+    assert_eq!(change["ci_upper"], 6.0);
+    assert!(out.human_md.contains("| Split shift | Window shift |"));
+}
+
+#[test]
 fn the_report_is_deterministic_and_registered() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = fixture(&dir);

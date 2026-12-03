@@ -44,7 +44,7 @@ pub struct ChangePoint {
 #[must_use]
 pub fn largest_shift(series: &[f64], min_segment: usize) -> Option<ChangePoint> {
     let n = series.len();
-    if min_segment == 0 || n < 2 * min_segment {
+    if min_segment == 0 || min_segment > n / 2 {
         return None;
     }
 
@@ -159,6 +159,12 @@ mod tests {
             largest_shift(&[1.0, 2.0, 3.0, 4.0], 2).is_some(),
             "n=4 == 2*min_segment is admissible"
         );
+    }
+
+    #[test]
+    fn rejects_segment_sizes_that_cannot_fit_without_overflowing() {
+        assert_eq!(largest_shift(&[1.0, 2.0], usize::MAX), None);
+        assert_eq!(largest_shift(&[1.0, 2.0], usize::MAX / 2 + 1), None);
     }
 
     #[test]
