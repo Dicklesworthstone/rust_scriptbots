@@ -36411,6 +36411,217 @@ mod tests {
         }
     }
 
+    fn captured_legacy_rows() -> Vec<serde_json::Value> {
+        let path = std::env::var_os("SCRIPTBOTS_LEGACY_TRACE").expect("captured C++ trace path");
+        std::fs::read_to_string(path)
+            .expect("read captured C++ trace")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid trace row"))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "DSR-only differential check against the headless C++ trace"]
+    fn legacy_locomotion_matches_captured_cpp_trace() {
+        #[derive(serde::Deserialize)]
+        struct Source {
+            schema: String,
+            seed: u64,
+            width: f32,
+            height: f32,
+            radius: f32,
+            speed: f32,
+            boost: f32,
+            brain: String,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Movement {
+            case: String,
+            input: [f32; 6],
+            result: [f32; 3],
+        }
+
+        let mut rows = captured_legacy_rows().into_iter();
+        let source: Source =
+            serde_json::from_value(rows.next().expect("trace header")).expect("valid trace header");
+        assert_eq!(source.schema, "scriptbots.legacy-mechanics.v1");
+        assert_eq!(source.seed, 42);
+        assert_eq!(source.brain, "MLP");
+        assert_eq!(
+            [
+                source.width,
+                source.height,
+                source.radius,
+                source.speed,
+                source.boost
+            ]
+            .map(f32::to_bits),
+            [6000.0_f32, 3000.0, 10.0, 0.3, 2.0].map(f32::to_bits)
+        );
+        let movements: Vec<Movement> = rows
+            .filter(|row| row["mechanic"] == "locomotion")
+            .map(|row| serde_json::from_value(row).expect("locomotion row"))
+            .collect();
+        let expected = [
+            ("equal", [100.0, 100.0, 0.0, 1.0, 1.0, 0.0]),
+            ("counter", [100.0, 100.0, 0.0, 1.0, -1.0, 0.0]),
+            (
+                "arc",
+                [500.0, 200.0, std::f32::consts::FRAC_PI_4, 0.5, 1.0, 0.0],
+            ),
+            (
+                "boost",
+                [5999.0, 100.0, std::f32::consts::FRAC_PI_2, 0.0, 1.0, 1.0],
+            ),
+            ("wrap", [5999.5, 100.0, 0.0, 1.0, 1.0, 0.0]),
+        ];
+        assert_eq!(movements.len(), expected.len());
+        for (movement, (label, input)) in movements.into_iter().zip(expected) {
+            assert_eq!(movement.case, label);
+            assert_eq!(movement.input.map(f32::to_bits), input.map(f32::to_bits));
+            let [x, y, heading, left, right, boosting] = movement.input;
+            let multiplier = if boosting > 0.0 { source.boost } else { 1.0 };
+            let step = WorldState::legacy_locomotion_step(
+                Position::new(x, y),
+                heading,
+                source.speed * left * multiplier,
+                source.speed * right * multiplier,
+                source.radius,
+            );
+            let actual = [
+                WorldState::wrap_position(step.position.x, source.width),
+                WorldState::wrap_position(step.position.y, source.height),
+                step.heading,
+            ];
+            println!(
+                "{}",
+                serde_json::json!({"case": label, "cpp": movement.result, "rust": actual})
+            );
+            // The position tolerance covers two rounding steps near the 6,000-unit
+            // seam. Heading uses a separate bound in radians. This is a one-tick
+            // comparison, so a long-run trajectory is never accepted by tolerance.
+            for ((field, tolerance), (cpp, rust)) in
+                [("x", 0.001), ("y", 0.001), ("heading", 2.0e-6)]
+                    .into_iter()
+                    .zip(movement.result.into_iter().zip(actual))
+            {
+                assert!(
+                    (cpp - rust).abs() <= tolerance,
+                    "{label}.{field}: C++ {cpp:.9}, Rust {rust:.9}, tolerance {tolerance}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "DSR-only differential check against the headless C++ trace"]
+    fn legacy_sensing_matches_captured_cpp_trace() {
+        #[derive(serde::Deserialize)]
+        struct Sensing {
+            case: String,
+            focal_x: f32,
+            neighbor_x: f32,
+            tick: u64,
+            inputs: [f32; INPUT_SIZE],
+        }
+
+        let cases: Vec<Sensing> = captured_legacy_rows()
+            .into_iter()
+            .filter(|row| row["mechanic"] == "sensing")
+            .map(|row| serde_json::from_value(row).expect("sensing row"))
+            .collect();
+        let expected = [
+            ("isolated", 100.0_f32, -1.0_f32, 2),
+            ("in-range", 100.0, 170.0, 2),
+            ("across-seam", 2.0, 5998.0, 0),
+        ];
+        assert_eq!(cases.len(), expected.len());
+        for (case, (label, x, neighbor_x, food_column)) in cases.into_iter().zip(expected) {
+            assert_eq!(case.case, label);
+            assert_eq!(case.focal_x.to_bits(), x.to_bits());
+            assert_eq!(case.neighbor_x.to_bits(), neighbor_x.to_bits());
+            assert_eq!(case.tick, 7);
+            let mut world = WorldState::new(ScriptBotsConfig {
+                world_width: 6000,
+                world_height: 3000,
+                food_cell_size: 50,
+                initial_food: 0.0,
+                food_max: 0.5,
+                sense_radius: 150.0,
+                rng_seed: Some(42),
+                ..ScriptBotsConfig::default()
+            })
+            .expect("reference sensing world");
+            world.tick = Tick(6);
+            world.food.cells_mut()[2 * 120 + food_column] = 0.25;
+            let observer = world
+                .try_spawn_agent_with(
+                    AgentData {
+                        position: Position::new(x, 100.0),
+                        heading: 0.0,
+                        health: 1.0,
+                        ..AgentData::default()
+                    },
+                    |runtime| {
+                        runtime.eye_direction = [0.0, 1.0, 2.0, 3.0];
+                        runtime.eye_fov = [0.75; NUM_EYES];
+                        runtime.trait_modifiers = TraitModifiers {
+                            eye: 1.0,
+                            smell: 1.0,
+                            sound: 1.0,
+                            hearing: 1.0,
+                            blood: 1.0,
+                        };
+                        runtime.clocks = [10.0, 20.0];
+                        runtime.temperature_preference = 0.25;
+                    },
+                )
+                .expect("observer");
+            if neighbor_x >= 0.0 {
+                world
+                    .try_spawn_agent_with(
+                        AgentData {
+                            position: Position::new(neighbor_x, 100.0),
+                            health: 0.5,
+                            color: [0.75, 0.5, 0.25],
+                            ..AgentData::default()
+                        },
+                        |runtime| {
+                            runtime.sound_multiplier = 0.25;
+                            runtime.outputs[OutputChannel::WheelLeft.index()] = 0.5;
+                        },
+                    )
+                    .expect("neighbor");
+            }
+            world.stage_sense();
+            let actual = world
+                .agent_runtime(observer)
+                .expect("visible observer")
+                .sensors;
+            println!(
+                "{}",
+                serde_json::json!({"case": label, "cpp": case.inputs, "rust": actual})
+            );
+            // Fixed-point accumulation and its angle approximation already use this
+            // sensor-domain tolerance in the isolated single-neighbor oracle.
+            for (channel, (cpp, rust)) in case.inputs.into_iter().zip(actual).enumerate() {
+                if label == "across-seam" && ![4, 11, 16, 17, 20].contains(&channel) {
+                    assert_eq!(cpp.to_bits(), 0.0_f32.to_bits(), "{label}.input[{channel}]");
+                } else {
+                    assert!(
+                        (cpp - rust).abs() <= 2.0e-5,
+                        "{label}.input[{channel}]: C++ {cpp:.9}, Rust {rust:.9}"
+                    );
+                }
+            }
+            if label == "across-seam" {
+                assert!((actual[10] - (146.0 / 150.0)).abs() <= 2.0e-5);
+                assert!(actual[22] > 0.0, "the left eye should see across the seam");
+            }
+        }
+    }
+
     #[test]
     fn production_actuation_routes_simd_chunks_remainder_and_scalar_through_legacy_model() {
         #[derive(Clone, Copy)]
