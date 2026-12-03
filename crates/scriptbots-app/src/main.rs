@@ -4289,7 +4289,7 @@ fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
         }
     })?;
     configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
-    let mut world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
+    let world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
     let follow_uid = built_in.and_then(|preset| preset.follow_uid);
     if let Some(uid) = follow_uid {
         ensure!(
