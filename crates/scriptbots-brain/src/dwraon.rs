@@ -187,11 +187,10 @@ impl DwraonBrain {
         }
     }
 
+    /// The workspace's portable Box-Muller sampler, so a mutated genome is identical natively and
+    /// in the browser (bd-wasm-dwraon-mutation-zfki).
     fn gaussian(rng: &mut dyn RandomStream) -> f32 {
-        const TWO_PI: f32 = std::f32::consts::TAU;
-        let u1 = (rng.random::<f32>()).clamp(f32::MIN_POSITIVE, 1.0);
-        let u2 = rng.random::<f32>();
-        (-2.0 * u1.ln()).sqrt() * (TWO_PI * u2).cos()
+        scriptbots_core::standard_normal(rng)
     }
 
     fn source_output(&self, index: usize) -> f32 {
