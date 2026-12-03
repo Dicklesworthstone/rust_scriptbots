@@ -166,12 +166,11 @@ Source release (GitHub Release notes, same venue as v0.4.0; no prebuilt binaries
 - RUSTSEC-2026-0194 and RUSTSEC-2026-0195 (quick-xml 0.39.4) are still reachable through fnx-readwrite 0.2.2.
 - No reader for journal archives from earlier releases ([#6](https://github.com/Dicklesworthstone/rust_scriptbots/issues/6)); see Compatibility.
 - Two scriptbots-app checkpoint tests fail: `renderer::timeline_tests::native_lab_checkpoint_retry_preserves_the_real_cut_after_a_lost_receipt` (it panics on `verified saved receipt`) and `servers::tests::checkpoint_branch_rest_and_mcp_share_identity_schema_and_observed_completion` (its JSON-RPC call returns the error `checkpoint branch key reused with a different request`).
-- `every_catalog_scenario_satisfies_its_envelope_on_every_cohort_seed_and_replays_identically` (scriptbots-app `scenario_catalog`) fails: for `food_funded_meadow_v1` seed 11 the run simulates fewer ticks than the envelope horizon.
+- Scenario catalog qualification remains open (`bd-du9o`). The closed `food_funded_meadow_v1` seed 11 now runs all 10,000 ticks and records a final digest. Its population goes extinct at tick 5,001 with zero births, below the declared minimum of one.
 - Two scriptbots-app terminal end-to-end tests fail: `live_frankentui_pty_routes_and_restores_terminal` (its PTY probe exits with status 1) and `live_palette_shutdown_serializes_its_durable_receipt_before_restoration` (its palette Shutdown probe exits with status 1; tracked in bd-2z0.6.8).
 - `bevy_scene_cpu_surrogate_raster_matches_semantic_golden` (scriptbots-bevy `snapshot`) fails: its mean channel difference from the semantic golden is 62.63, which the test rejects as too high.
 - Eleven scriptbots-render map sandbox tests fail (`command_characterization_tests::map_sandbox_*`): eight cannot read their map draft (`invalid type: map, expected f32`), and in three the first map cell is not fully inside the 480 by 1400 test window.
 - `lab_workflows::tests::gpui_lab_buttons_compare_and_review_checkpoint_without_advancing_live_owner` (scriptbots-render) fails: the native Lab result does not arrive.
-- Two scriptbots-web library tests fail under `cargo test`: `launch::tests::browser_forks_preserve_full_recipe_and_restart_at_tick_zero` (an equality assertion in `launch.rs`) and `tests::browser_checkpoint_refuses_cross_family_registry_substitution` (the browser owner is not checkpointable at that boundary).
 
 ---
 

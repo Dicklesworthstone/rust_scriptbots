@@ -1,4 +1,5 @@
-//! Typed, bounded commands for the live native view. No command enters the science owner.
+//! Typed, bounded commands for the live native view. Fast-forward uses the dock's
+//! existing playback command to the science owner.
 
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +96,8 @@ pub struct NativeViewUpdate {
     pub diagnostics: Option<bool>,
     /// Show or hide the native display settings drawer.
     pub settings: Option<bool>,
+    /// Apply the dock's Fast-forward or Show field action on the live owner.
+    pub fast_forward: Option<bool>,
     /// Set individual controls in the native sound mixer.
     pub sound: Option<NativeSoundUpdate>,
     /// Adjust the live display settings.
@@ -248,6 +251,8 @@ pub struct NativeViewState {
     pub diagnostics: bool,
     /// Whether display settings are visible.
     pub settings: bool,
+    /// Whether the 3D field is suspended for fast-forward.
+    pub fast_forward: bool,
     /// Last admitted request actually consumed by the view.
     pub applied_request: u64,
     /// Current replay identity, when reviewing a replay.
@@ -427,6 +432,7 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
         && update.frame.is_none()
         && update.diagnostics.is_none()
         && update.settings.is_none()
+        && update.fast_forward.is_none()
         && update.sound.is_none()
         && update.display.is_none()
     {
@@ -437,7 +443,7 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
 
 pub(super) fn install(app: &mut App, control: NativeViewControl) {
     let apply = apply
-        .after(super::lab_workflows::update)
+        .after(super::handle_fast_forward)
         .before(super::sync_world)
         .before(super::observatory::interact)
         .before(super::handle_display_settings)
@@ -467,6 +473,7 @@ fn apply(
     mut dashboard: ResMut<super::observatory::PanelState>,
     mut diagnostics: ResMut<super::HudDiagnostics>,
     mut settings: ResMut<super::HudDisplaySettings>,
+    mut fast_forward: super::FastForwardControls,
     mut effective: ResMut<super::EffectiveRenderSettings>,
     mut adaptive: ResMut<super::AdaptiveQualityGovernor>,
     mut accessibility: ResMut<super::AccessibilityState>,
@@ -521,15 +528,38 @@ fn apply(
         return;
     }
     #[cfg(feature = "audio")]
-    if let Some(update) = &update.sound {
-        if update.enabled == Some(true) && soundscape.failure.is_some() {
+    if update.sound.as_ref().and_then(|sound| sound.enabled) == Some(true)
+        && soundscape.failure.is_some()
+    {
+        complete(
+            &control,
+            id,
+            Err("the audio device failed; restart the renderer to retry"),
+        );
+        return;
+    }
+    if let Some(active) = update.fast_forward {
+        // An update may first return from a review and then start the live field.
+        let live = match update.page {
+            Some(NativePage::World | NativePage::Observatory) => true,
+            None => lab.world_controls_allowed(),
+            _ => false,
+        };
+        if active && !live {
             complete(
                 &control,
                 id,
-                Err("the audio device failed; restart the renderer to retry"),
+                Err("return to the live field before starting fast-forward"),
             );
             return;
         }
+        if let Err(reason) = fast_forward.set_active(active) {
+            complete(&control, id, Err(reason));
+            return;
+        }
+    }
+    #[cfg(feature = "audio")]
+    if let Some(update) = &update.sound {
         if let Some(value) = update.enabled {
             sound.enabled = value;
         }
@@ -697,6 +727,7 @@ fn publish(
     dashboard: Res<super::observatory::PanelState>,
     diagnostics: Res<super::HudDiagnostics>,
     settings: Res<super::HudDisplaySettings>,
+    fast_forward: Res<super::FastForwardMode>,
     effective: Res<super::EffectiveRenderSettings>,
     accessibility: Res<super::AccessibilityState>,
     tonemapping: Res<super::TonemappingState>,
@@ -742,6 +773,7 @@ fn publish(
         framing_pending: rig.pending_fit.is_some(),
         diagnostics: diagnostics.0,
         settings: settings.0,
+        fast_forward: fast_forward.return_speed.is_some(),
         applied_request: exchange.applied,
         replay: lab.replay_summary().map(|summary| NativeReplayState {
             checkpoint_id: summary.checkpoint.checkpoint_id.clone(),
@@ -853,6 +885,19 @@ mod tests {
                 ..default()
             })
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn fast_forward_accepts_absolute_boolean_commands_without_other_view_updates() {
+        for enabled in [true, false] {
+            let update =
+                serde_json::from_value(serde_json::json!({"fast_forward": enabled})).unwrap();
+            assert!(validate(&update).is_ok());
+        }
+        assert!(
+            serde_json::from_value::<NativeViewUpdate>(serde_json::json!({"fast_forward": "on"}))
+                .is_err()
         );
     }
 }

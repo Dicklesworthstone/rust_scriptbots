@@ -1123,10 +1123,28 @@ fn wrap_signed_angle(mut angle: f32) -> f32 {
 /// freezable in tests and keeps one sampler convention across the workspace. Both are exact
 /// standard-normal samplers, so the distribution is unaffected by the choice.
 fn normal_deviate(rng: &mut dyn RandomStream, sigma: f32) -> f32 {
+    standard_normal(rng) * sigma
+}
+
+/// One standard-normal deviate from exactly two uniform draws (Box-Muller), identical on every target.
+///
+/// This is the workspace's single mutation sampler: core trait mutation ([`normal_deviate`]) and
+/// the MLP and DWRAON brain families all call it, so a newborn's genome and traits come out
+/// bit-for-bit the same natively and in the browser.
+///
+/// It uses the `libm` crate rather than `f32::ln` and `f32::cos`. Native `std` hands those to the
+/// platform's C library, while `wasm32-unknown-unknown` `std` uses Rust's `libm` port, and the two
+/// round differently. Measured exhaustively over the `StandardUniform` lattice (`n / 2^24`) on
+/// Apple Silicon (bd-wasm-dwraon-mutation-zfki): Apple `logf` differs from `libm::logf` for
+/// 1,211,815 of the 2^24 `u1` values (616,981 radii differ after the square root) and Apple `cosf`
+/// for 216,633 `u2` values, while the browser build matches `libm` on every one. Routing both
+/// targets through `libm` keeps the browser's results unchanged and moves native onto them. The
+/// operation order is the one the samplers always used: `sqrt(-2 ln u1) * cos(TAU * u2)`.
+pub fn standard_normal(rng: &mut dyn RandomStream) -> f32 {
     let u1 = rng.random::<f32>().clamp(f32::MIN_POSITIVE, 1.0);
     let u2 = rng.random::<f32>();
-    let magnitude = (-2.0 * u1.ln()).sqrt();
-    magnitude * (std::f32::consts::TAU * u2).cos() * sigma
+    let magnitude = (-2.0 * libm::logf(u1)).sqrt();
+    magnitude * libm::cosf(std::f32::consts::TAU * u2)
 }
 
 /// Mutation spread for `herbivore_tendency`, from C++ `Agent.cpp:111` (bd-hgxt).
@@ -1327,11 +1345,13 @@ fn carcass_maturity_multiplier(age: u32, maturity_age: u32) -> f32 {
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "preserve the established f32 powf path through 2^24; larger populations use deterministic libm f64 arithmetic and narrow once into the existing f32 reward schema"
+    reason = "keep the f32 powf path through 2^24; larger populations use deterministic libm f64 arithmetic and narrow once into the existing f32 reward schema"
 )]
 fn carcass_neighbor_normalizer(count: usize, exponent: f32) -> f32 {
     if count <= MAX_EXACT_F32_INTEGER_USIZE {
-        (count as f32).powf(exponent)
+        // `libm::powf`, not `f32::powf`: native std uses the platform's powf, which differs from
+        // the browser's libm for about 10% of neighbour counts at the default exponent 1.25.
+        libm::powf(count as f32, exponent)
     } else {
         libm::pow(count as f64, f64::from(exponent)) as f32
     }
@@ -1849,7 +1869,8 @@ fn sample_temperature(config: &ScriptBotsConfig, x: f32) -> f32 {
     let normalized = (x / width).rem_euclid(1.0);
     let distance = ((normalized - 0.5).abs() * 2.0).clamp(0.0, 1.0);
     let exponent = config.temperature_gradient_exponent.max(f32::EPSILON);
-    distance.powf(exponent).clamp(0.0, 1.0)
+    // Portable powf, so native and browser temperatures agree for every gradient exponent.
+    libm::powf(distance, exponent).clamp(0.0, 1.0)
 }
 
 fn sample_temperature_with_field(
@@ -1954,7 +1975,7 @@ fn summarize_signal(values: &[f32]) -> (f64, f64, f64) {
     for &value in values {
         let weight = f64::from(value.abs()) / positive_sum;
         if weight > 0.0 {
-            entropy -= weight * weight.ln();
+            entropy -= weight * libm::log(weight);
         }
     }
     (mean, peak, entropy)
@@ -2117,13 +2138,13 @@ pub enum DietClass {
 }
 
 impl DietClass {
-    /// Classify an herbivore tendency into a coarse diet class.
+    /// Classify plant preference. A low tendency favors meat.
     #[must_use]
     pub const fn from_tendency(tendency: f32) -> Self {
         if tendency <= 0.33 {
-            Self::Herbivore
-        } else if tendency >= 0.66 {
             Self::Carnivore
+        } else if tendency >= 0.66 {
+            Self::Herbivore
         } else {
             Self::Omnivore
         }
@@ -22598,8 +22619,6 @@ pub struct WorldState {
     work_sound_emitters: Vec<f32>,
     work_positions: Vec<Position>,
     work_headings: Vec<f32>,
-    work_heading_dir_x: Vec<f32>,
-    work_heading_dir_y: Vec<f32>,
     work_spike_lengths: Vec<f32>,
     work_peak_wheel_outputs: Vec<f32>,
     work_combat_views: Vec<CombatAgentView>,
@@ -23608,8 +23627,6 @@ impl WorldState {
             work_sound_emitters: Vec::new(),
             work_positions: Vec::new(),
             work_headings: Vec::new(),
-            work_heading_dir_x: Vec::new(),
-            work_heading_dir_y: Vec::new(),
             work_spike_lengths: Vec::new(),
             work_peak_wheel_outputs: Vec::new(),
             work_combat_views: Vec::new(),
@@ -24658,7 +24675,7 @@ impl WorldState {
                 sensors[3] = clamp01(eye_b[0]);
                 let food_sensor = if self.config.food_requires_stillness {
                     let v = velocities[idx];
-                    let speed = v.vx.hypot(v.vy);
+                    let speed = libm::hypotf(v.vx, v.vy);
                     if speed > self.config.stillness_speed_threshold {
                         0.0
                     } else {
@@ -24679,8 +24696,10 @@ impl WorldState {
                 sensors[13] = clamp01(eye_r[2]);
                 sensors[14] = clamp01(eye_g[2]);
                 sensors[15] = clamp01(eye_b[2]);
-                sensors[16] = (tick_value / clocks[idx][0].max(1.0)).sin().abs();
-                sensors[17] = (tick_value / clocks[idx][1].max(1.0)).sin().abs();
+                // A tiny difference in a clock input feeds back through the
+                // recurrent brain and becomes measurable trajectory drift.
+                sensors[16] = libm::sinf(tick_value / clocks[idx][0].max(1.0)).abs();
+                sensors[17] = libm::sinf(tick_value / clocks[idx][1].max(1.0)).abs();
                 sensors[18] = clamp01(hearing_channel);
                 sensors[19] = clamp01(blood);
                 let env_temperature =
@@ -24909,7 +24928,7 @@ impl WorldState {
 
         let food_sensor = if self.config.food_requires_stillness {
             let v = columns.velocities()[idx];
-            let speed = v.vx.hypot(v.vy);
+            let speed = libm::hypotf(v.vx, v.vy);
             if speed > self.config.stillness_speed_threshold {
                 0.0
             } else {
@@ -24936,8 +24955,8 @@ impl WorldState {
         raw[13] = eye_r[2];
         raw[14] = eye_g[2];
         raw[15] = eye_b[2];
-        raw[16] = (tick_value / clocks[0].max(1.0)).sin().abs();
-        raw[17] = (tick_value / clocks[1].max(1.0)).sin().abs();
+        raw[16] = libm::sinf(tick_value / clocks[0].max(1.0)).abs();
+        raw[17] = libm::sinf(tick_value / clocks[1].max(1.0)).abs();
         raw[18] = hearing_channel;
         raw[19] = blood;
         raw[20] = discomfort;
@@ -25452,8 +25471,8 @@ impl WorldState {
         reason = "rotation preserves the established separate multiply and add sequence used by scientific digests"
     )]
     fn rotate_vector_ccw(x: f32, y: f32, angle: f32) -> (f32, f32) {
-        let cosine = angle.cos();
-        let sine = angle.sin();
+        let cosine = libm::cosf(angle);
+        let sine = libm::sinf(angle);
         (x * cosine - y * sine, x * sine + y * cosine)
     }
 
@@ -25542,7 +25561,8 @@ impl WorldState {
         if params.topography_enabled && params.cell_size > 0.0 {
             let (gradient_x, gradient_y) =
                 terrain.gradient_world(position.x, position.y, params.cell_size);
-            slope_along = gradient_x * steering_heading.cos() + gradient_y * steering_heading.sin();
+            slope_along = gradient_x * libm::cosf(steering_heading)
+                + gradient_y * libm::sinf(steering_heading);
             if params.topography_speed_gain > 0.0 {
                 let downhill = (-slope_along).max(0.0);
                 let uphill = slope_along.max(0.0);
@@ -25570,8 +25590,8 @@ impl WorldState {
             LocomotionModel::Differential => {
                 let linear = (left_speed + right_speed) * 0.5;
                 let velocity = Velocity::new(
-                    steering_heading.cos() * linear,
-                    steering_heading.sin() * linear,
+                    libm::cosf(steering_heading) * linear,
+                    libm::sinf(steering_heading) * linear,
                 );
                 LocomotionStep {
                     heading: steering_heading,
@@ -25682,16 +25702,6 @@ impl WorldState {
         self.work_spike_lengths.clear();
         self.work_positions.extend_from_slice(columns.positions());
         self.work_headings.extend_from_slice(columns.headings());
-        self.work_heading_dir_x.clear();
-        self.work_heading_dir_y.clear();
-        self.work_heading_dir_x
-            .resize(self.work_headings.len(), 0.0);
-        self.work_heading_dir_y
-            .resize(self.work_headings.len(), 0.0);
-        for (i, &h) in self.work_headings.iter().enumerate() {
-            self.work_heading_dir_x[i] = h.cos();
-            self.work_heading_dir_y[i] = h.sin();
-        }
         self.work_spike_lengths
             .extend_from_slice(columns.spike_lengths());
         let positions_snapshot = &self.work_positions;
@@ -26133,7 +26143,7 @@ impl WorldState {
             for (idx, uid, boost_magnitude, is_spike) in visual_boosts_and_spikes {
                 let pos = positions[idx];
                 let heading = headings[idx];
-                let heading_dir = [heading.cos(), heading.sin()];
+                let heading_dir = [libm::cosf(heading), libm::sinf(heading)];
                 if let Some(magnitude) = boost_magnitude {
                     events.push((
                         Some(uid),
@@ -26190,6 +26200,15 @@ impl WorldState {
         self.work_penalties.resize(handles.len(), 0.0);
         let penalties = &mut self.work_penalties;
         let temperature_field = self.temperature.as_ref();
+        // Apply the same power and rounding to SIMD lanes and scalar tails.
+        let scaled_penalty = |value: f32| {
+            let power = if exponent.to_bits() == 2.0_f32.to_bits() {
+                value * value
+            } else {
+                libm::powf(value, exponent)
+            };
+            rate * power
+        };
 
         #[cfg(feature = "simd_wide")]
         {
@@ -26250,13 +26269,7 @@ impl WorldState {
                 for lane in 0..4 {
                     let a = above[lane];
                     if a > 0.0 {
-                        // Fast path for exponent ~ 2
-                        let val = if (exponent - 2.0).abs() < 1e-6 {
-                            a * a
-                        } else {
-                            a.powf(exponent)
-                        };
-                        pen[lane] = rate * val;
+                        pen[lane] = scaled_penalty(a);
                     }
                 }
                 // Store penalties back
@@ -26284,7 +26297,7 @@ impl WorldState {
                     continue;
                 }
                 discomfort = (discomfort - comfort_band).max(0.0);
-                let penalty = rate * discomfort.powf(exponent);
+                let penalty = scaled_penalty(discomfort);
                 if penalty > 0.0 {
                     penalties[idx] = penalty;
                 }
@@ -26307,7 +26320,7 @@ impl WorldState {
                 continue;
             }
             discomfort = (discomfort - comfort_band).max(0.0);
-            let penalty = rate * discomfort.powf(exponent);
+            let penalty = scaled_penalty(discomfort);
             if penalty > 0.0 {
                 penalties[idx] = penalty;
             }
@@ -26371,7 +26384,7 @@ impl WorldState {
             let Some(runtime) = self.runtime.get(handle) else {
                 continue;
             };
-            let speed = data.velocity.vx.hypot(data.velocity.vy);
+            let speed = libm::hypotf(data.velocity.vx, data.velocity.vy);
             let stats = self.agent_stats.entry(identity.uid).or_default();
             stats.record_tick(
                 speed,
@@ -26854,8 +26867,8 @@ impl WorldState {
                 let angle = rng.random::<f32>() * std::f32::consts::TAU;
                 let distance = radius * rng.random::<f32>().sqrt();
                 Position::new(
-                    (x + distance * angle.cos()).rem_euclid(world_width),
-                    (y + distance * angle.sin()).rem_euclid(world_height),
+                    (x + distance * libm::cosf(angle)).rem_euclid(world_width),
+                    (y + distance * libm::sinf(angle)).rem_euclid(world_height),
                 )
             }
             Region::Rect { x, y, w, h } => Position::new(
@@ -27800,7 +27813,7 @@ impl WorldState {
                     let health_gate = healths[idx] < 2.0;
                     let stillness_gate = if self.config.food_requires_stillness {
                         let v = velocities[idx];
-                        let speed = v.vx.hypot(v.vy);
+                        let speed = libm::hypotf(v.vx, v.vy);
                         speed <= self.config.stillness_speed_threshold
                     } else {
                         true
@@ -27871,7 +27884,7 @@ impl WorldState {
                                         visual_eats.push((
                                             uid,
                                             pos,
-                                            [heading.cos(), heading.sin()],
+                                            [libm::cosf(heading), libm::sinf(heading)],
                                             intake,
                                         ));
                                     }
@@ -28912,7 +28925,7 @@ impl WorldState {
         }
         self.pending_birth_records.push(record);
         if record_tick > Tick::zero() {
-            let heading_dir = [data.heading.cos(), data.heading.sin()];
+            let heading_dir = [libm::cosf(data.heading), libm::sinf(data.heading)];
             self.push_visual_event(
                 record_tick,
                 Some(identity.uid),
@@ -29037,7 +29050,7 @@ impl WorldState {
             let reach = (spike_radius + spike_length).max(1.0);
             let reach_sq = reach * reach;
             let heading = headings[idx];
-            let facing = (heading.cos(), heading.sin());
+            let facing = (libm::cosf(heading), libm::sinf(heading));
             let wheel_effort = attacker_runtime.outputs.peak_wheel_output();
             // Rust preserves its named binary boost-damage policy. The legacy
             // C++ computes a boost multiplier here but accidentally never uses
@@ -29233,7 +29246,7 @@ impl WorldState {
                     attacker,
                     target,
                     positions[hit.target_idx],
-                    [heading.cos(), heading.sin()],
+                    [libm::cosf(heading), libm::sinf(heading)],
                     hit.damage,
                 ));
                 if interaction_events.len() >= interaction_slots {
@@ -29770,7 +29783,7 @@ impl WorldState {
                     .zip(death_records.iter())
                     .map(|((idx, _), record)| {
                         let data = columns.snapshot(*idx);
-                        let heading_dir = [data.heading.cos(), data.heading.sin()];
+                        let heading_dir = [libm::cosf(data.heading), libm::sinf(data.heading)];
                         (record.agent_uid, data.position, heading_dir, record.cause)
                     })
                     .collect()
@@ -30292,7 +30305,7 @@ impl WorldState {
                 let columns = self.agents.columns();
                 let parent_pos = columns.positions()[parent_idx];
                 let parent_heading = columns.headings()[parent_idx];
-                let heading_dir = [parent_heading.cos(), parent_heading.sin()];
+                let heading_dir = [libm::cosf(parent_heading), libm::sinf(parent_heading)];
                 self.push_visual_event(
                     tick,
                     Some(order.parent_uid),
@@ -30338,8 +30351,8 @@ impl WorldState {
         };
         let mut child = *parent;
         let heading = parent.heading;
-        let backstep_x = -heading.cos() * back_offset;
-        let backstep_y = -heading.sin() * back_offset;
+        let backstep_x = -libm::cosf(heading) * back_offset;
+        let backstep_y = -libm::sinf(heading) * back_offset;
         let jitter_x = if jitter > 0.0 {
             population_rng.random_range(-jitter..jitter)
         } else {
@@ -34157,7 +34170,7 @@ impl WorldState {
             records.push((
                 id,
                 data.position,
-                [data.heading.cos(), data.heading.sin()],
+                [libm::cosf(data.heading), libm::sinf(data.heading)],
                 DeathRecord {
                     tick: self.tick,
                     agent_uid: uid,
@@ -54417,6 +54430,7 @@ reproduction_child_energy = 0.25
 
         let selected = world.agent_debug_view(AgentDebugQuery {
             selection: Some(SelectionState::Selected),
+            diet: Some(DietClass::Herbivore),
             ..AgentDebugQuery::default()
         });
         assert_eq!(selected.len(), 1);
@@ -54428,7 +54442,7 @@ reproduction_child_energy = 0.25
             ..AgentDebugQuery::default()
         });
         assert_eq!(carnivores.len(), 1);
-        assert_eq!(carnivores[0].agent_id, id_a.data().as_ffi());
+        assert_eq!(carnivores[0].agent_id, id_b.data().as_ffi());
 
         let specific = world.agent_debug_view(AgentDebugQuery {
             ids: Some(vec![id_b.data().as_ffi()]),
@@ -56720,6 +56734,73 @@ reproduction_child_energy = 0.25
         );
     }
 
+    /// Native and browser runs must agree bit for bit (bd-wasm-dwraon-mutation-zfki). Each expected
+    /// value was read from the `wasm32-unknown-unknown` build, whose `std` math is Rust's `libm`, at
+    /// an input where Apple's C library rounds differently; Apple's value is in the comment. If one
+    /// of these paths goes back to `f32::ln`, `cos` or `powf`, this fails on any native target whose
+    /// C library disagrees there. The inline heading `sin`/`cos` and speed `hypot` sites have no
+    /// helper to call; they use `libm` for the same reason.
+    #[test]
+    fn simulation_math_matches_the_browser_build_bit_for_bit() {
+        struct Scripted(Vec<u32>);
+
+        impl RngCore for Scripted {
+            fn next_u32(&mut self) -> u32 {
+                self.0.remove(0)
+            }
+
+            fn next_u64(&mut self) -> u64 {
+                u64::from(self.next_u32())
+            }
+
+            fn fill_bytes(&mut self, destination: &mut [u8]) {
+                for byte in destination {
+                    *byte = self.next_u32() as u8;
+                }
+            }
+        }
+
+        impl RandomStream for Scripted {
+            fn algorithm_id(&self) -> &'static str {
+                "test.scripted-u32"
+            }
+
+            fn checkpoint(&self) -> RandomStreamState {
+                RandomStreamState {
+                    version: RANDOM_STREAM_STATE_VERSION,
+                    algorithm: self.algorithm_id().to_owned(),
+                    codec_version: 1,
+                    state: Vec::new(),
+                }
+            }
+        }
+
+        // A `StandardUniform` f32 is the top 24 bits of one u32, so `n << 8` draws exactly n / 2^24.
+        let lattice = |n: u32| n << 8;
+        assert_eq!(
+            Scripted(vec![lattice(230)]).random::<f32>(),
+            230.0 / 16_777_216.0
+        );
+        // Box-Muller: Apple gives 0x4097_476f and 0x4090_100d.
+        for (n1, n2, browser) in [(230, 120_974, 0x4097_476e), (640, 168_052, 0x4090_100c)] {
+            let mut rng = Scripted(vec![lattice(n1), lattice(n2)]);
+            assert_eq!(
+                standard_normal(&mut rng).to_bits(),
+                browser,
+                "Box-Muller at u1 = {n1} / 2^24, u2 = {n2} / 2^24"
+            );
+        }
+        // Carcass sharing among 15 neighbours at the default exponent: Apple gives 0x41ec_28a5.
+        assert_eq!(carcass_neighbor_normalizer(15, 1.25).to_bits(), 0x41ec_28a4);
+        // Temperature at gradient distance exactly 3/1024 with exponent 1.5: Apple gives 0x3926_46e1.
+        let config = ScriptBotsConfig {
+            world_width: 2048,
+            temperature_gradient_exponent: 1.5,
+            ..ScriptBotsConfig::default()
+        };
+        assert_eq!(sample_temperature(&config, 1027.0).to_bits(), 0x3926_46e2);
+    }
+
     #[test]
     fn numeric_boundary_helpers_preserve_common_paths_and_widen_large_inputs() {
         assert_eq!(
@@ -56732,7 +56813,7 @@ reproduction_child_energy = 0.25
         );
         assert_eq!(
             carcass_neighbor_normalizer(3, 1.25).to_bits(),
-            3.0_f32.powf(1.25).to_bits()
+            libm::powf(3.0, 1.25).to_bits()
         );
 
         assert_eq!(

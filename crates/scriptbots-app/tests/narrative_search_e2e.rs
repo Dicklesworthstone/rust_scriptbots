@@ -324,7 +324,7 @@ fn setup_population_fixture() -> NarrativeFixture {
             batch.summary.agent_count = count + island;
             batch.summary.births = island;
             batch.summary.deaths = 2;
-            batch.summary.total_energy = 10.0 * batch.summary.agent_count as f64;
+            batch.summary.total_energy = 10.0 * batch.summary.agent_count as f32;
             batch.summary.average_health = if island == 0 { 0.5 } else { 0.75 };
             batch
         });
