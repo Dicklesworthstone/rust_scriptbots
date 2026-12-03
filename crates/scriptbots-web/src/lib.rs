@@ -2653,8 +2653,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Newborn genomes, food and every random stream must come out bit for bit as the browser
-    /// computes them (bd-wasm-dwraon-mutation-zfki). By tick 200 this mixed-brain world holds 685
+    /// A native build must evolve this world's whole science digest bit for bit as the browser does
+    /// (bd-wasm-dwraon-mutation-zfki, bd-hbf6). By tick 200 this mixed-brain world holds 685
     /// creatures after 230 MLP, 212 DWRAON and 204 Assembly births, so hundreds of mutated genomes,
     /// trait mutations and birth placements pass through the portable `libm` math. The expected
     /// lanes were recorded in Node from this crate's own `wasm32-unknown-unknown` package
@@ -2663,12 +2663,9 @@ mod tests {
     /// gave them. A deliberate science change moves them: record new values from the wasm32 build,
     /// never from a native run, or this test stops checking anything.
     ///
-    /// The `agents` lane, and so `overall`, are not compared yet. On Apple Silicon `f32::max` and
-    /// `f32::min` order -0 below +0, while the browser build returns the second operand when the
-    /// arguments are equal, so `(+0.0).max(-0.0)` is +0 natively and -0 in the browser. At tick 175
-    /// of this world that leaves one stored creature float -0 in the browser and +0 natively; the
-    /// values are equal and nothing else moves through tick 200, but the digest hashes bits.
-    /// x86-64 Linux matches the browser in every lane here. bd-hbf6 tracks it.
+    /// Every lane and the overall digest are compared. Creature 406's spike length is where the
+    /// signed-zero `max` tie showed (bd-hbf6): before the portable `max`/`min`, it was -0 in the
+    /// browser and +0 on Apple Silicon from tick 175.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn mixed_brain_births_match_the_browser_build_bit_for_bit() {
@@ -2705,6 +2702,8 @@ mod tests {
         let digest = simulation.core.scientific_digest_v1().unwrap();
         assert_eq!(digest.tick.0, 200);
         let lanes = [
+            ("overall", digest.overall.as_str(), "7019dd04e81f4d5d"),
+            ("agents", digest.agents.as_str(), "1b44e2bfb3733c12"),
             ("brains", digest.brains.as_str(), "56ec39402dfd716f"),
             ("food", digest.food.as_str(), "8e0b9238eabc00d2"),
             ("terrain", digest.terrain.as_str(), "1697953e73ab089b"),
@@ -6671,19 +6670,23 @@ mod tests {
             first, second,
             "fixture generation is not deterministic; refusing to write"
         );
-        let path = if let Some(output) = std::env::var_os("SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT") {
-            let path = std::path::PathBuf::from(output);
-            let mut file = std::fs::File::create_new(&path).expect("reserve fresh fixture path");
-            std::io::Write::write_all(&mut file, &first).expect("write staged fixture");
-            path
-        } else {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/native_parity_v2.postcard");
-            std::fs::create_dir_all(path.parent().expect("fixture parent"))
-                .expect("create fixture directory");
-            std::fs::write(&path, &first).expect("write fixture");
-            path
-        };
+        let path = std::env::var_os("SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT").map_or_else(
+            || {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/native_parity_v2.postcard");
+                std::fs::create_dir_all(path.parent().expect("fixture parent"))
+                    .expect("create fixture directory");
+                std::fs::write(&path, &first).expect("write fixture");
+                path
+            },
+            |output| {
+                let path = std::path::PathBuf::from(output);
+                let mut file =
+                    std::fs::File::create_new(&path).expect("reserve fresh fixture path");
+                std::io::Write::write_all(&mut file, &first).expect("write staged fixture");
+                path
+            },
+        );
         eprintln!(
             "wrote {} ({} bytes, schema {PARITY_FIXTURE_SCHEMA})",
             path.display(),
