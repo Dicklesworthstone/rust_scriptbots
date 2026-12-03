@@ -208,6 +208,14 @@ Data flows left-to-right; control surfaces are orthogonal and non-invasive:
 
 ## Current status
 - Workspace scaffolding, shared lints, and profiles are in place.
+- The autonomous Lab can correct a rejected experiment proposal up to twice. Each
+  correction receives the exact rejected arguments, complete canonical validation
+  errors, and remaining run/tick budgets; no scientific work starts until the
+  replacement passes validation. Corrections consume the ordinary token and
+  iteration budgets. Provider failures remain terminal at this layer, with any
+  reported partial token usage charged. Partial-report write failures preserve
+  both errors instead of advertising a notebook that was not written. This is
+  proposal repair; the broader Decide/refine/expand research loop remains open.
 - `scriptbots-core`: World state, agent runtime, staged tick, reproduction/combat hooks, history summaries, and brain registry integration are implemented; parity tasks are tracked in the plan doc.
 - `scriptbots-runtime`: the protocol boundary, typed command/revision/status domains, schema-v1 lifecycle evidence, opaque client ports, cursors, manual-drive contract, sole-owner `HostCore`, pure fixed-deadline driver, and optional current-thread Asupersync lifecycle are implemented. The app uses `HostCore` through its owner thread and channel ports. The `bd-2z0.5.2` lifecycle work and the `bd-pcfj` frontend cutover are closed.
 - `scriptbots-render`: GPUI World + tabbed Lab windows with camera controls, selection highlights, scrollable diagnostics, and optional `kira` audio.
