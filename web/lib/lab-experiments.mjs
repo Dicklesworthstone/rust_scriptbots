@@ -131,7 +131,9 @@ export function labExperiments(request, worker, selection = () => null) {
     const last = controller.historyPage?.records.at(-1);
     byId("intervention-effect").textContent = controller.historyError || (last
       ? "Observed effect at tick " + count.format(BigInt(last.tick)) + " · " + (EFFECT_NAMES[last.kind] ?? last.kind.replaceAll("_", " "))
-        + " · " + tally(last.cellsAffected, "cell", "cells") + ", " + tally(last.agentsAffected, "creature", "creatures")
+        // An expiry row records the end of an effect, not a new one, so its counts are always zero.
+        + (last.kind.startsWith("expiry:") ? ""
+          : " · " + tally(last.cellsAffected, "cell", "cells") + ", " + tally(last.agentsAffected, "creature", "creatures"))
         + (controller.historyPage.hasMore ? " · More retained effects" : "")
       : "");
     schedulePausedRead();
