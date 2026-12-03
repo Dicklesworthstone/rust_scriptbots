@@ -275,6 +275,12 @@ function handleMessage({ data }) {
     return;
   }
   try {
+    // A replacement can be live while the previous world's frame still awaits its ACK.
+    // Controls must name the displayed world before they can mutate the current owner.
+    if (["speed", "fast-forward", "step", "reset"].includes(data.type) && data.worldId !== world.id) {
+      postMessage({ type: "notice", message: "This control belongs to a previous world. Wait for the current world and try again." });
+      return;
+    }
     if (data.type === "ack") {
       awaitingAck = false;
       pump();

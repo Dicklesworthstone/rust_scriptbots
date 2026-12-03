@@ -521,7 +521,7 @@ async function start(frame) {
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
   worker.postMessage({ type: "ack" });
-  worker.postMessage({ type: "speed", value: Number(speed.value) });
+  worker.postMessage({ type: "speed", value: Number(speed.value), worldId: latest.world.id });
   await renderer.setAnimationLoop(animateScene);
 }
 
@@ -544,20 +544,20 @@ function bindControls() {
     }
   });
   run.addEventListener("click", () => {
-    worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
+    worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0, worldId: latest.world.id });
   });
-  byId("step").addEventListener("click", () => worker.postMessage({ type: "step" }));
+  byId("step").addEventListener("click", () => worker.postMessage({ type: "step", worldId: latest.world.id }));
   speed.addEventListener("change", () => {
-    if (!fastForward && !latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+    if (!fastForward && !latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value), worldId: latest.world.id });
   });
   fastForwardButton.addEventListener("click", () => {
     if (requestedFastForward !== null) return;
     if (!fastForward) desk.show("world", true);
     requestedFastForward = !fastForward;
     fastForwardButton.disabled = true;
-    worker.postMessage({ type: "fast-forward", enabled: requestedFastForward, speed: Number(speed.value) });
+    worker.postMessage({ type: "fast-forward", enabled: requestedFastForward, speed: Number(speed.value), worldId: latest.world.id });
   });
-  byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
+  byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset", worldId: latest.world.id }));
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
   new ResizeObserver(([entry]) => {

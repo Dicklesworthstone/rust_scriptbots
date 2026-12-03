@@ -2,6 +2,25 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**World-bound public playground controls (2026-12-03):**
+[Source-reviewed repair and regression cases — Codex; contribution to
+`bd-2z0.12.3`; DSR and packaged-browser qualification remain open]
+
+Run/Pause, Step, speed selection, Fast-forward and Reset now carry the displayed
+world identity. The worker refuses stale or missing identities with a visible
+notice before any owner mutation. This prevents a queued control from advancing
+or resetting a newly opened world while the previous frame still awaits its
+acknowledgment. Frame acknowledgment and presentation pacing remain independent.
+
+Five authored `web/playground.test.mjs` cases link the actual public Lab and both
+workers to the canonical study modules. Controlled owner/DOM fixtures cover
+immediate and delayed comparisons, malformed captures, obsolete results and
+replacement-world controls, including subsequent acknowledgment and valid input.
+These are module/protocol regressions, not native ecology or packaged-WASM proof.
+The unavailable executor prevented execution. Run them inside DSR with
+`node --experimental-vm-modules --test web/playground.test.mjs`; no test pass or
+parent-bead completion is claimed.
+
 **Public playground comparison recovery (2026-12-03):**
 [Source-reviewed repair — Codex; contribution to `bd-2z0.12.3`;
 DSR execution and packaged-browser qualification remain open]
