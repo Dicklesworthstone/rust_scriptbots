@@ -83,6 +83,14 @@ html.field-expanded, html.field-expanded body { overflow: hidden; overscroll-beh
 #scene-title { font-weight: 700; font-size: 1.4rem; letter-spacing: -.025em; margin-bottom: 8px; }
 #scene-detail { color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
 #fast-forward-title { font-weight: 700; font-size: 1.4rem; margin-bottom: 8px; }
+/* A notice about a world link: top right, under the live badge, clear of the World panel and the controls. */
+.field-notice {
+  position: absolute; inset: 64px 16px auto auto; z-index: 4; width: min(calc(100% - 32px), 440px);
+  display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px;
+  background: rgb(4 12 7 / .94); border: 1px solid #965b53; border-radius: 14px; box-shadow: 0 18px 44px -18px #000;
+}
+.field-notice p { flex: 1; margin: 0; font-size: .86rem; line-height: 1.45; overflow-wrap: anywhere; }
+.field-notice button { flex: none; }
 #fast-forward-generation { margin-top: 12px; color: #8fd9a8; font-variant-numeric: tabular-nums; }
 .field[data-fast-forward="true"] :is(#scene, #world-panel, #camera-menu) { visibility: hidden; }
 .field[data-fast-forward="true"] .view-tools { display: none; }
@@ -245,7 +253,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .telemetry dd { margin: 0; color: #fff; font: 500 .8rem var(--mono); font-variant-numeric: tabular-nums; }
 .playback, .view-tools, .tabs, .dock-end, .inline-actions, .segments { display: flex; gap: 5px; align-items: center; }
 .inline-actions, .segments { flex-wrap: wrap; }
-#preset-name {
+#preset-name, #fork-value {
   min-width: min(100%, 12rem); max-width: 100%; min-height: 38px;
   border: 1px solid var(--line); border-radius: 8px; background: rgb(255 255 255 / .04); padding: 6px 8px;
 }
@@ -341,6 +349,12 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .experiment-form label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: .76rem; }
 .experiment-form input, .experiment-form select { min-width: 0; width: 100%; min-height: 38px; border: 1px solid var(--line); border-radius: 8px; background: rgb(255 255 255 / .04); padding: 6px 8px; }
 .experiment-form .inline-actions { grid-column: 1 / -1; }
+/* An explicit width keeps "Open the fork" beside the value, as in the field guide's Lab capture. */
+#fork-value { width: 10rem; min-width: 0; }
+.share-link {
+  width: 100%; margin-top: 8px; resize: vertical; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+  background: rgb(255 255 255 / .04); color: inherit; font: 500 .72rem/1.4 var(--mono, ui-monospace, monospace); word-break: break-all;
+}
 .lab-receipt { padding: 9px 10px; border-radius: 10px; border: 1px solid rgb(74 222 128 / .2); background: rgb(74 222 128 / .08); margin-top: 9px; font-size: .83rem; }
 .lab-receipt[data-tone="error"] { border-color: #965b53; background: rgb(237 152 146 / .08); color: #ffd6ce; }
 .study-result { margin: 10px 0; border-top: 1px solid var(--line); padding-top: 9px; }

@@ -45,6 +45,10 @@
         <p>3D drawing is suspended.</p>
         <p id="fast-forward-generation"></p>
       </div>
+      <div class="field-notice" id="field-notice" role="status" hidden>
+        <p id="field-notice-text"></p>
+        <button type="button" id="field-notice-close" aria-label="Dismiss this notice">Dismiss</button>
+      </div>
     </div>
     <div class="field-bar">
       <p class="field-badge"><i aria-hidden="true"></i>Live · simulated in this tab</p>
@@ -258,6 +262,20 @@
                 <input id="preset-name" type="text" maxlength="60" placeholder="For example, Riverbank hunters" disabled>
                 <button type="button" id="save-preset" disabled>Save as preset</button>
               </div>
+            </section>
+            <section class="instrument" aria-labelledby="share-title">
+              <div class="instrument-heading"><h4 id="share-title">Share and fork</h4></div>
+              <p class="subtle">A link rebuilds this world at tick zero with the same seed, settings and founders, checked by a checksum. The creatures alive now are not part of it.</p>
+              <button type="button" id="copy-world-link" disabled>Copy link to this world</button>
+              <textarea id="share-link-text" class="share-link" rows="3" readonly hidden aria-label="Link to this world"></textarea>
+              <label for="fork-setting">Fork with one setting changed</label>
+              <select id="fork-setting" disabled></select>
+              <p id="fork-current" class="subtle"></p>
+              <div class="inline-actions">
+                <input id="fork-value" type="number" step="any" inputmode="decimal" aria-label="New value" aria-describedby="fork-current" disabled>
+                <button type="button" id="fork-world" disabled>Open the fork</button>
+              </div>
+              <p id="share-lineage" class="subtle"></p>
             </section>
           </div>
           <p id="lab-receipt" class="lab-receipt" role="status" hidden></p>
