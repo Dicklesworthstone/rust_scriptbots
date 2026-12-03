@@ -215,6 +215,25 @@ function openLink(link, playbackSpeed = 0, keepFastForward = false) {
   return info;
 }
 
+// A link records the build inputs of the Wasm that made it. Another build opens it with the same
+// seed, settings and founders but may simulate them differently, and the Wasm only logs that to
+// the console, so tell the reader. Call this only when a link opens a new world, not on Reset.
+function noteLinkBuild(link) {
+  let status;
+  try {
+    status = owner.check_build_match(link).status;
+  } catch {
+    // init_from_permalink accepted this link moments ago, so this decode does not fail in practice;
+    // a failed check must not undo a world that opened.
+    return;
+  }
+  if (status === "recorded_match") return;
+  postMessage({ type: "notice", message: (status === "mismatch"
+    ? "This world link was made by a different build of the simulation."
+    : "This world link does not record which build of the simulation made it.")
+    + " It starts from the same seed, settings and founders, but the run may not match the one its sender saw." });
+}
+
 function handleRequest(data) {
   switch (data.action) {
     case "inspect": return sim.inspectAgent(data.uid);
@@ -268,6 +287,7 @@ function handleRequest(data) {
     case "openLink": {
       const unchanged = data.keepIfOpen && world.linked && data.link === worldLink;
       const info = unchanged ? sim.launchInfo() : openLink(data.link);
+      if (!unchanged) noteLinkBuild(data.link);
       return { info, tick: sim.ownerStatus().identity.tick, unchanged };
     }
     default: throw new Error("Unknown workbench request.");
@@ -352,6 +372,7 @@ async function boot({ module, fast, threads: poolSize, link, checkpoint } = {}) 
   if (link) {
     try {
       openLink(link);
+      noteLinkBuild(link);
     } catch (error) {
       postMessage({ type: "notice", message: "The world link in this address could not be opened ("
         + (error?.message || String(error)) + "). A link that was cut short, edited or made by an incompatible "

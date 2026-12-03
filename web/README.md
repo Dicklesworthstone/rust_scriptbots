@@ -86,8 +86,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   setting's allowed range for the open world, `lib/share.mjs` repeats the
   cross-setting rules of `ScriptBotsConfig::validate` and the link bounds in
   `scriptbots-web`'s `launch.rs`; change it when they change. A later build
-  opens a link only if it re-encodes it byte for byte, and then logs that
-  replay equivalence is not established.
+  opens a link only if it re-encodes it byte for byte. The worker then asks
+  `check_build_match` whether the link's recorded build inputs match its own,
+  and when they differ or are missing the page says the run may not match the
+  one the sender saw. `test-live.mjs` opens `test-fixtures/world-link-476c02a0.txt`,
+  a link from an older build, to check that notice.
 
 With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
