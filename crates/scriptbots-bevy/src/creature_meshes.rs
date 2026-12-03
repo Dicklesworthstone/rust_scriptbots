@@ -18,7 +18,24 @@
 //! tests validate the raw buffers directly.
 
 use bevy::render::render_resource::VertexFormat;
-use bevy_mesh::{Indices, Mesh, MeshVertexAttribute};
+use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, Meshable, VertexAttributeValues};
+
+/// Shared sculpted chin tuft with a forward curl and shallow ridges.
+pub(crate) fn creature_beard_mesh() -> Mesh {
+    let mut mesh = bevy::prelude::Sphere::new(0.5).mesh().uv(24, 16);
+    if let Some(VertexAttributeValues::Float32x3(vertices)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for [x, y, z] in vertices {
+            let down = (0.5 - *y).clamp(0.0, 1.0);
+            let ridges = (*z * 34.0 + 1.5 * down).cos();
+            *x += 0.58 * down * down + (*x).max(0.0) * 0.14 * ridges;
+            *z *= 1.0 - 0.69 * down;
+        }
+    }
+    mesh.compute_smooth_normals();
+    mesh
+}
 
 /// Custom per-vertex attribute carrying the [`CreaturePart::tag`] of each
 /// vertex into the instance shader (id chosen far from the built-ins).

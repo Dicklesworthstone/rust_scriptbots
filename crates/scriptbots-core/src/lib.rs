@@ -3747,6 +3747,9 @@ pub struct DynamicAgentVisuals {
     pub eye_direction: [f32; NUM_EYES],
     /// Per-eye field-of-view angle.
     pub eye_fov: [f32; NUM_EYES],
+    /// Brain inputs used for visible eye and nose activity.
+    #[serde(default, skip_serializing_if = "visual::CreatureSenses::is_quiet")]
+    pub senses: visual::CreatureSenses,
     /// Raw boost actuator output, independently of the historical agent column
     /// carried by `DynamicAgentSnapshot`.
     pub boost_output: f32,
@@ -3786,6 +3789,7 @@ impl DynamicAgentVisuals {
             trait_blood: runtime.trait_modifiers.blood,
             eye_direction: runtime.eye_direction,
             eye_fov: runtime.eye_fov,
+            senses: visual::CreatureSenses::capture(&runtime.sensors),
             boost_output: runtime.outputs.channel(OutputChannel::Boost),
             // The renderer has always read the COMMANDED spike channel rather
             // than the realized `spike_length` column, and this projection
@@ -28931,7 +28935,11 @@ impl WorldState {
         clippy::suboptimal_flops,
         reason = "carcass reward allocation preserves established ordered f32 reductions and replay digests"
     )]
-    fn distribute_carcass_rewards(&mut self, dead: &[(usize, AgentId)]) -> ResourceAmounts {
+    fn distribute_carcass_rewards(
+        &mut self,
+        dead: &[(usize, AgentId)],
+        tick: Tick,
+    ) -> ResourceAmounts {
         let mut rejected = ResourceAmounts::default();
         if dead.is_empty() {
             return rejected;
@@ -29186,11 +29194,13 @@ impl WorldState {
         if health_add.iter().any(|v| *v > 0.0) {
             let columns = self.agents.columns_mut();
             let healths_mut = columns.health_mut();
-            for (idx, add) in health_add.iter().enumerate() {
+            for (idx, add) in health_add.iter_mut().enumerate() {
                 if *add > 0.0 {
                     let before = healths_mut[idx];
                     healths_mut[idx] = (healths_mut[idx] + *add).min(2.0);
-                    rejected.health += f64::from((*add - (healths_mut[idx] - before)).max(0.0));
+                    let accepted = healths_mut[idx] - before;
+                    rejected.health += f64::from((*add - accepted).max(0.0));
+                    *add = accepted;
                 }
             }
         }
@@ -29205,12 +29215,16 @@ impl WorldState {
                     if energy > 0.0 {
                         let before = runtime.energy;
                         runtime.energy = (runtime.energy + energy).min(2.0);
-                        rejected.energy += f64::from((energy - (runtime.energy - before)).max(0.0));
+                        let accepted = runtime.energy - before;
+                        rejected.energy += f64::from((energy - accepted).max(0.0));
+                        energy_add[idx] = accepted;
                         runtime.food_delta += energy;
                     }
                     let repro = reproduction_bonus[idx];
                     if repro > 0.0 {
+                        let before = runtime.reproduction_counter;
                         runtime.reproduction_counter += repro;
+                        reproduction_bonus[idx] = runtime.reproduction_counter - before;
                     }
                     let indicator_bonus = indicator_add[idx];
                     if indicator_bonus > 0.0 {
@@ -29219,6 +29233,26 @@ impl WorldState {
                         runtime.indicator.color = [1.0, 1.0, 1.0];
                     }
                 }
+            }
+        }
+        // One cue per recipient at this boundary, after the real resource clamps.
+        for (idx, &agent_id) in handles.iter().enumerate() {
+            let amount = health_add[idx]
+                .max(energy_add[idx])
+                .max(reproduction_bonus[idx]);
+            if amount.is_finite()
+                && amount > 0.0
+                && let Some(uid) = self.agent_uid(agent_id)
+            {
+                let heading = self.agents.columns().headings()[idx];
+                self.push_visual_event(
+                    tick,
+                    Some(uid),
+                    None,
+                    positions[idx],
+                    [libm::cosf(heading), libm::sinf(heading)],
+                    visual::WorldVisualEvent::CarcassFeed { amount },
+                );
             }
         }
         rejected
@@ -29354,7 +29388,7 @@ impl WorldState {
         }
 
         let before_carcass = self.capture_resource_amounts();
-        let rejected = self.distribute_carcass_rewards(&dead);
+        let rejected = self.distribute_carcass_rewards(&dead, tick);
         let after_carcass = before_carcass.map(|_| self.resource_amounts());
         let before_removal = after_carcass;
         let dead_ids: HashSet<AgentId> = dead.iter().map(|(_, id)| *id).collect();
@@ -52835,7 +52869,7 @@ mod tests {
             .reproduction_counter;
         let dead = [corpse, faulty, faulty_tail]
             .map(|agent| (world.agents.index_of(agent).expect("index"), agent));
-        let _ = world.distribute_carcass_rewards(&dead);
+        let _ = world.distribute_carcass_rewards(&dead, Tick::zero());
         for agent in [faulty, faulty_tail] {
             assert_eq!(
                 world.agents.snapshot(agent).expect("faulty row").health,
@@ -52944,6 +52978,61 @@ mod tests {
         assert!(
             (world.carcass_reproduction_bonus - 2.0).abs() < 1e-6,
             "carcass reproduction totals should track distributed amount"
+        );
+        let meals: Vec<_> = world
+            .visual_events()
+            .iter()
+            .filter(|event| matches!(event.event, visual::WorldVisualEvent::CarcassFeed { .. }))
+            .collect();
+        assert_eq!(meals.len(), 1);
+        assert_eq!(meals[0].source, world.agent_uid(neighbor));
+        assert_eq!(meals[0].position, Position::new(12.0, 10.0));
+        assert_eq!(
+            meals[0].event,
+            visual::WorldVisualEvent::CarcassFeed { amount: 2.0 }
+        );
+    }
+
+    #[test]
+    fn carcass_feeding_cue_requires_a_realized_reward() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            carcass_distribution_radius: 50.0,
+            carcass_health_reward: 1.0,
+            carcass_reproduction_reward: 0.0,
+            carcass_energy_share_rate: 1.0,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("world");
+        let victim = world.spawn_agent(AgentData {
+            position: Position::new(10.0, 10.0),
+            age: 10,
+            ..AgentData::default()
+        });
+        let receiver = world.spawn_agent(AgentData {
+            position: Position::new(12.0, 10.0),
+            health: 2.0,
+            ..AgentData::default()
+        });
+        let runtime = world.agent_runtime_mut(receiver).unwrap();
+        runtime.herbivore_tendency = 0.0;
+        runtime.energy = 2.0;
+        let victim_index = world.agents().index_of(victim).unwrap();
+        world.agents_mut().columns_mut().health_mut()[victim_index] = 0.0;
+        world.agent_runtime_mut(victim).unwrap().spiked = true;
+
+        world.stage_death_cleanup(Tick::zero(), &BTreeMap::new());
+
+        assert!(
+            world
+                .visual_events()
+                .iter()
+                .any(|event| matches!(event.event, visual::WorldVisualEvent::Death { .. }))
+        );
+        assert!(
+            world
+                .visual_events()
+                .iter()
+                .all(|event| !matches!(event.event, visual::WorldVisualEvent::CarcassFeed { .. }))
         );
     }
 
@@ -53159,7 +53248,7 @@ mod tests {
                 }
                 let before_rng = indexed.random_streams_checkpoint();
                 let expected = full_scan_carcass_reward_reference(&mut reference, &reference_dead);
-                let actual = indexed.distribute_carcass_rewards(&dead);
+                let actual = indexed.distribute_carcass_rewards(&dead, Tick::zero());
                 assert_eq!(
                     [actual.food, actual.energy, actual.health].map(f64::to_bits),
                     [expected.food, expected.energy, expected.health].map(f64::to_bits),
@@ -53307,7 +53396,7 @@ mod tests {
                 assert_eq!((radius * radius).to_bits(), 0);
                 assert_eq!((dx * dx).to_bits(), 0);
             }
-            let _ = world.distribute_carcass_rewards(&dead);
+            let _ = world.distribute_carcass_rewards(&dead, Tick::zero());
             assert_eq!(
                 world.work_position_pairs.len(),
                 world.agent_count(),
@@ -53365,7 +53454,7 @@ mod tests {
                 world.work_position_pairs = vec![(1234.0, 5678.0)];
             }
             let expected = full_scan_carcass_reward_reference(&mut reference, &reference_dead);
-            let actual = indexed.distribute_carcass_rewards(&dead);
+            let actual = indexed.distribute_carcass_rewards(&dead, Tick::zero());
             assert_eq!(
                 indexed.work_position_pairs,
                 [(1234.0, 5678.0)],
@@ -53391,7 +53480,7 @@ mod tests {
         world.work_position_pairs = vec![(1234.0, 5678.0)];
         let before = world.world_digest_v1().expect("before digest");
         assert_eq!(
-            world.distribute_carcass_rewards(&dead),
+            world.distribute_carcass_rewards(&dead, Tick::zero()),
             ResourceAmounts::default()
         );
         assert_eq!(world.work_position_pairs, [(1234.0, 5678.0)]);
