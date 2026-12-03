@@ -45,6 +45,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   the camera. On touch screens, drag, pan with two fingers, or pinch.
   Click a creature to follow it and read its vitals, nine outputs,
   25 inputs, inherited traits and available recorded brain activity.
+  Brain genome pages through its canonical genome (`inspectGenome`, 64 genes
+  and 32 parent differences a page, checked by the crate's `genome.js`) and
+  compares it with its first brain parent while that parent lives. The World
+  panel counts the living in each brain family from each creature's
+  `brainKey` and the world's `brainFamilies`.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose
@@ -54,10 +59,15 @@ Run, Pause, Step, speed and Reset are available in all three views.
   layer. Follow a living example from the condition map or lineage and
   anomaly reports.
 - **Lab.** Start Evolution Meadow, the closed Food-funded Meadow, or the
-  historical Timed Meadow. Open an evolved population in Presets or save
+  historical Timed Meadow, with mixed founders or all on one brain family
+  (`registerBrain`, which keeps the settings and seed; Reset and the world's
+  link keep the choice). Open an evolved population in Presets or save
   the current world by name. Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
-  control and treatment from one saved cut. Comparison arms run in a
+  control and treatment from one saved cut. Bloom, drought, feeding
+  embargo and meteor act on the whole map or on a disc around the
+  selected creature (a `disc` region from its position in the newest
+  frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
   local files. Share and fork copies a `#world=sbb1.…` link that rebuilds

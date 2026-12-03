@@ -282,6 +282,16 @@ try {
   await waitRead(() => document.querySelectorAll("#sensors .signal").length === 9);
   await waitRead(() => Boolean(document.querySelector("#brain-activity p")?.textContent.trim()));
   assert(await page.locator("#brain-activity p").isVisible(), "The recorded brain read did not report a typed outcome");
+  assert.match(await page.locator("#brain-model").textContent(), /^(MLP|DWRAON|Assembly) brain$/);
+  // The genome is read on demand, a checked page at a time.
+  await page.locator("#genome-details summary").click();
+  await waitRead(() => !document.getElementById("genome-content").hidden);
+  assert.match(await page.locator("#genome-status").textContent(), /^(MLP|DWRAON|Assembly) brain · generation \d+ · (3,000|200) genes$/);
+  assert.equal(await page.locator("#genome-loci tr").count(), 64);
+  await page.locator("#genome-locus-next").click();
+  await waitRead(() => document.getElementById("genome-locus-page").textContent.startsWith("65–128 of "));
+  assert.equal(await page.locator("#genome-loci tr").first().locator("td").first().textContent(), "64");
+  await page.locator("#genome-details summary").click();
   await waitRead(() => {
     const { scenarioAssets, studyReady, presets } = document.getElementById("field").dataset;
     return scenarioAssets === "ready" && studyReady === "true" && presets === "ready";
@@ -440,6 +450,27 @@ try {
   await page.locator("#checkpoint-file").setInputFiles(await science.path());
   await waitRead((tick) => document.getElementById("field-title").textContent === "Imported world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  // A meteor centered on the oldest creature strikes it, and only the disc around it.
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await page.getByRole("button", { name: "Follow oldest creature" }).click();
+  await waitRead(() => /^Creature \d+/.test(document.getElementById("creature-title").textContent));
+  const struck = (await page.locator("#creature-title").textContent()).match(/\d+/)[0];
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.locator("#intervention-kind").selectOption("meteor");
+  await page.locator("#effect-region").selectOption("selected");
+  assert.match(await page.locator("#action-description").textContent(), new RegExp("Centered on creature " + struck + " at "));
+  assert(Number(await page.locator("#effect-radius").getAttribute("max")) >= 200, "The default radius exceeds half the map");
+  const living = Number((await page.locator("#population").textContent()).replaceAll(",", ""));
+  await page.getByRole("button", { name: "Stage action" }).click();
+  await waitRead(() => /Queued at completed tick/.test(document.getElementById("intervention-receipt").textContent));
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => /Observed effect at tick .* meteor · [\d,]+ cells, [1-9][\d,]* creatures/
+    .test(document.getElementById("intervention-effect").textContent));
+  const strike = await page.locator("#intervention-effect").textContent();
+  assert(Number(strike.match(/([\d,]+) creatures/)[1].replaceAll(",", "")) < living, "The meteor struck the whole map: " + strike);
+  console.log("A meteor centered on creature " + struck + " of " + living + " struck " + strike.split(" · ").at(-1));
+  await page.locator("#intervention-kind").selectOption("bloom");
+  await page.locator("#effect-region").selectOption("all");
   await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"
@@ -606,15 +637,36 @@ try {
     && /could not be opened/.test(document.getElementById("field-notice-text").textContent));
   assert.equal(await page.locator("#field").getAttribute("data-world"), forkWorld, "A damaged link replaced the open world");
   await page.getByRole("button", { name: "Dismiss this notice" }).click();
+  // Founders on one brain family keep the scenario's settings and seed, and Reset keeps the family.
+  const brainCensus = () => page.evaluate(() => ["mlp", "dwraon", "assembly"]
+    .map((family) => document.getElementById("brains-" + family).textContent).join("/"));
   await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
+  await page.getByLabel("Founder brains").selectOption("assembly");
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow (Assembly only)"
+    && location.hash === "");
+  await stepTo(2n);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "0"
+    && document.getElementById("field-title").textContent === "Evolution Meadow (Assembly only)");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await waitRead(() => document.getElementById("brains-assembly").textContent === "64");
+  assert.equal(await brainCensus(), "0/0/64", "An Assembly-only world has other brain families");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Founder brains").selectOption("mixed");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow" && location.hash === "");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await waitRead(() => document.getElementById("brains-assembly").textContent === "21");
+  assert.equal(await brainCensus(), "22/21/21", "Evolution Meadow's founders are not split 22/21/21 among MLP, DWRAON and Assembly");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
   // Following a link is a navigation, which leaves the full window like Back does; restore it.
   if (await page.locator("#field").getAttribute("data-expanded") !== "true") {
     await page.getByRole("button", { name: "Full window", exact: true }).click();
     await waitRead(() => document.getElementById("field").dataset.expanded === "true");
   }
-  console.log("World links rebuilt the same world, a fork changed one setting and survived Reset, and a damaged link was refused");
+  console.log("World links rebuilt the same world, a fork changed one setting and survived Reset, a damaged link was refused, "
+    + "and an Assembly-only world kept its family through Reset");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
 

@@ -216,6 +216,18 @@ function showDietMix(now) {
     track.children[index].style.flexGrow = diets[index];
     byId(id).textContent = tickFormat.format(diets[index]);
   });
+  // brainKey indexes the open world's brain families, which a single-family world narrows to one.
+  const families = latest.world.families ?? [];
+  const brains = { mlp: 0, dwraon: 0, assembly: 0 };
+  for (const { brainKey } of agents) {
+    const family = families[brainKey];
+    if (Object.hasOwn(brains, family)) brains[family]++;
+  }
+  const brainTrack = document.querySelector(".brain-census .diet-track");
+  Object.entries(brains).forEach(([family, living], index) => {
+    brainTrack.children[index].style.flexGrow = living;
+    byId("brains-" + family).textContent = tickFormat.format(living);
+  });
   const pulse = byId("population-pulse");
   const peak = Math.max(1, ...populationPulse.map(({ living }) => living));
   while (pulse.children.length < populationPulse.length) pulse.append(document.createElement("span"));
