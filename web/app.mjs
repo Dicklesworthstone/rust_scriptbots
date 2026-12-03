@@ -102,11 +102,9 @@ function fail(error) {
 // A shared world in the address bar (#world=sbb1.…) opens instead of the default scenario.
 const startupLink = linkFromHash();
 
-function showNotice(text, tone = "error") {
-  const notice = byId("field-notice");
+function showNotice(text) {
   byId("field-notice-text").textContent = text;
-  notice.dataset.tone = tone;
-  notice.hidden = !text;
+  byId("field-notice").hidden = !text;
 }
 
 function request(action, params, transfer = [], worldId = latest?.world.id) {
@@ -528,7 +526,10 @@ function bindControls() {
     if (!link || !ready || failed) return;
     showNotice("");
     const error = await desk.openLink(link);
-    if (error) showNotice("The shared world could not be opened (" + error + "). The world you had open is unchanged.");
+    if (error) {
+      showNotice("The world link could not be opened (" + error + "). A link that was cut short, edited or made by "
+        + "an incompatible release will not open. The world you had open is unchanged.");
+    }
   });
   run.addEventListener("click", () => {
     worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });

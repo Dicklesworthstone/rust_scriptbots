@@ -561,6 +561,32 @@ try {
     && document.getElementById("field").dataset.tick === "0");
   await stepTo(5n);
   assert.equal(await scienceDigest(), sourceDigest, "A shared link did not rebuild the same world");
+  // Back to the open world's own address (as after following a page anchor) keeps it running. The
+  // page posts its open request in its hashchange listener, ahead of the Step that follows.
+  const sharedWorld = await page.locator("#field").getAttribute("data-world");
+  await page.evaluate(() => { location.hash = "#faq"; });
+  await page.evaluate(() => new Promise((resolve) => {
+    addEventListener("hashchange", resolve, { once: true });
+    history.back();
+  }));
+  assert.equal(await page.evaluate(() => location.hash), sharedHash, "Back did not return to the world link");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "6");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), sharedWorld, "Back to an open world's link rebuilt it");
+  // The card states the limits that hold in this world, and refuses values outside them in words.
+  const forkSetting = page.getByLabel("Fork with one setting changed");
+  const refused = async (key, value, pattern) => {
+    await forkSetting.selectOption(key);
+    await page.getByLabel("New value").fill(value);
+    await page.getByRole("button", { name: "Open the fork" }).click();
+    await waitRead((source) => new RegExp(source).test(document.getElementById("lab-receipt").textContent), pattern.source);
+    assert.equal(await page.locator("#field").getAttribute("data-world"), sharedWorld, `A refused ${key} fork replaced the world`);
+  };
+  await forkSetting.selectOption("food_max");
+  await waitRead(() => document.getElementById("fork-current").textContent
+    === "Now 0.5. Allowed 0.5 to 100; no less than the food a random refill adds (0.5).");
+  await refused("food_max", "0.3", /^Most food a cell can hold: allowed 0\.5 to 100;/);
+  await refused("world_width", "6010", /^World width: allowed 32 to 20,000, whole numbers; a multiple of the food cell size \(50\)\.$/);
   await page.getByLabel("Fork with one setting changed").selectOption("food_growth_rate");
   await waitRead(() => /^Now 0\.0002\. Allowed 0 to 1\.$/.test(document.getElementById("fork-current").textContent));
   await page.getByLabel("New value").fill("0.001");

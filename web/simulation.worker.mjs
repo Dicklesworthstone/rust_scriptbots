@@ -159,10 +159,11 @@ function openScenario(id, playbackSpeed = 0, keepFastForward = false) {
 }
 
 // A browser launch link (sbb1.) rebuilds a world's founders and settings at tick zero. The Wasm
-// validates the link before allocating anything, so a corrupted or hostile link throws here and
-// leaves the current world untouched.
+// checks the link's size, checksum and canonical form before it builds a world, so a damaged or
+// hostile link throws here and leaves the current world untouched.
 function openLink(link, playbackSpeed = 0, keepFastForward = false) {
-  if (typeof link !== "string" || !link.startsWith("sbb1.") || link.length > 65536) {
+  // The Wasm's own bound is 87,406 characters; this one only keeps a huge address out of it.
+  if (typeof link !== "string" || !link.startsWith("sbb1.") || link.length > 100_000) {
     throw new Error("This is not a ScriptBots world link.");
   }
   const next = owner.init_from_permalink(link);
@@ -214,15 +215,20 @@ function handleRequest(data) {
       return null;
     case "share": {
       const info = sim.launchInfo();
-      if (!info.shareable) throw new Error(info.kind === "scientific_checkpoint"
-        ? "A world opened from a preset or a scientific cut cannot be shared as a link. Save it as a file instead, or start a scenario."
-        : "A restored continuation cannot be shared as a link. Save it as a checkpoint file instead, or start a scenario.");
+      if (!info.shareable) {
+        throw new Error(info.kind === "scientific_checkpoint"
+          ? "A world opened from a preset or a scientific cut cannot be shared as a link. Save it as a file instead, or start a scenario."
+          : info.kind === "checkpoint_continuation"
+            ? "A restored continuation cannot be shared as a link. Save it as a checkpoint file instead, or start a scenario."
+            : info.reason || "This world cannot be shared as a link.");
+      }
       return { link: sim.permalinkOf(), info };
     }
     case "fork": return sim.fork(data.patch);
     case "openLink": {
-      const info = openLink(data.link);
-      return { info, tick: sim.ownerStatus().identity.tick };
+      const unchanged = data.keepIfOpen && world.linked && data.link === worldLink;
+      const info = unchanged ? sim.launchInfo() : openLink(data.link);
+      return { info, tick: sim.ownerStatus().identity.tick, unchanged };
     }
     default: throw new Error("Unknown workbench request.");
   }
@@ -305,8 +311,9 @@ async function boot(module, fast, poolSize, link) {
     try {
       openLink(link);
     } catch (error) {
-      postMessage({ type: "notice", message: "The shared world could not be opened ("
-        + (error?.message || String(error)) + "). Showing " + scenarios[defaultScenario].label + " instead." });
+      postMessage({ type: "notice", message: "The world link in this address could not be opened ("
+        + (error?.message || String(error)) + "). A link that was cut short, edited or made by an incompatible "
+        + "release will not open. Showing " + scenarios[defaultScenario].label + " instead." });
     }
   }
   if (!sim) openScenario(defaultScenario);
