@@ -53,6 +53,12 @@ fn test_db_backed_lineage_locus_tracing_e2e() -> Result<(), Box<dyn std::error::
         initial_food: 0.5,
         food_max: 1.0,
         persistence_interval: 1,
+        // Fit natural births into the 30-tick fixture, with no arrivals to mask them.
+        reproduction_energy_threshold: 0.5,
+        reproduction_cooldown: 15,
+        reproduction_attempt_interval: 15,
+        reproduction_attempt_chance: 1.0,
+        closed: true,
         rng_seed: Some(0x10c0_ffee),
         ..ScriptBotsConfig::default()
     };
@@ -173,8 +179,8 @@ fn test_db_backed_lineage_locus_tracing_e2e() -> Result<(), Box<dyn std::error::
     }
 
     assert!(
-        !longest_path.is_empty(),
-        "Must find at least one lineage path, found {}",
+        longest_path.len() >= 2,
+        "The persisted lineage must contain a parent and child, found {} member(s)",
         longest_path.len()
     );
 
