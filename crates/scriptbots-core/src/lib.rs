@@ -23255,7 +23255,7 @@ impl WorldState {
     /// Maximum number of visual events retained within a single simulation tick.
     pub const MAX_TICK_VISUAL_EVENTS: usize = 1024;
 
-    /// Push a located visual event for the current tick, capping at [`Self::MAX_TICK_VISUAL_EVENTS`].
+    /// Push a located visual event, reserving capacity for late combat and feeding outcomes.
     pub fn push_visual_event(
         &mut self,
         tick: Tick,
@@ -23265,7 +23265,18 @@ impl WorldState {
         direction: [f32; 2],
         event: visual::WorldVisualEvent,
     ) {
-        if self.visual_events.len() < Self::MAX_TICK_VISUAL_EVENTS {
+        // Routine cues and hits are emitted before death cleanup. Give each
+        // later priority level room without replacing already published ordinals.
+        const PRIORITY_RESERVE: usize = 64;
+        let limit = match event {
+            visual::WorldVisualEvent::Death { .. }
+            | visual::WorldVisualEvent::CarcassFeed { .. } => Self::MAX_TICK_VISUAL_EVENTS,
+            visual::WorldVisualEvent::CombatHit { .. } | visual::WorldVisualEvent::Birth { .. } => {
+                Self::MAX_TICK_VISUAL_EVENTS - PRIORITY_RESERVE
+            }
+            _ => Self::MAX_TICK_VISUAL_EVENTS - 2 * PRIORITY_RESERVE,
+        };
+        if self.visual_events.len() < limit {
             let ordinal = u32::try_from(self.visual_events.len()).unwrap_or(u32::MAX);
             self.visual_events.push(visual::LocatedWorldVisualEvent {
                 tick,
@@ -52990,6 +53001,55 @@ mod tests {
         assert_eq!(
             meals[0].event,
             visual::WorldVisualEvent::CarcassFeed { amount: 2.0 }
+        );
+    }
+
+    #[test]
+    fn visual_event_storm_leaves_room_for_combat_outcomes() {
+        use visual::WorldVisualEvent;
+
+        let mut world = WorldState::new(ScriptBotsConfig::default()).expect("test world");
+        let mut emit = |kind| {
+            world.push_visual_event(
+                Tick::zero(),
+                None,
+                None,
+                Position::new(30.0, 30.0),
+                [1.0, 0.0],
+                kind,
+            );
+        };
+        for _ in 0..WorldState::MAX_TICK_VISUAL_EVENTS {
+            emit(WorldVisualEvent::Eat { amount: 0.2 });
+        }
+        for _ in 0..WorldState::MAX_TICK_VISUAL_EVENTS {
+            emit(WorldVisualEvent::CombatHit { damage: 0.25 });
+        }
+        let kill = WorldVisualEvent::Death {
+            cause: DeathCause::CombatCarnivore,
+        };
+        let meal = WorldVisualEvent::CarcassFeed { amount: 0.4 };
+        emit(kill);
+        emit(meal);
+
+        let events = world.visual_events();
+        assert!(events.iter().any(|event| event.event == kill));
+        assert!(events.iter().any(|event| event.event == meal));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.event, WorldVisualEvent::CombatHit { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .enumerate()
+                .all(|(index, event)| usize::try_from(event.ordinal) == Ok(index))
+        );
+        assert!(events.len() <= WorldState::MAX_TICK_VISUAL_EVENTS);
+        assert_eq!(
+            world.visual_dropped_events_this_tick(),
+            u64::try_from(2 * WorldState::MAX_TICK_VISUAL_EVENTS + 2 - events.len()).unwrap()
         );
     }
 

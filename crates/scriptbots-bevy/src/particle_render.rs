@@ -298,7 +298,6 @@ impl ParticleScene {
             self.stats.source_resets = self.stats.source_resets.saturating_add(1);
             changed = true;
         }
-        changed |= self.resize_pool(limit.min(self.max_rows).min(MAX_PARTICLES));
         if self.last_tick != Some(snapshot.tick) {
             if let Some(previous) = self.last_tick {
                 self.stats.skipped_boundaries = self
@@ -313,6 +312,9 @@ impl ParticleScene {
             self.pool.expire(snapshot.tick);
             changed = true;
         }
+        // On a quality change, expired particles must not compete for the
+        // smaller pool, even when they had a higher priority while alive.
+        changed |= self.resize_pool(limit.min(self.max_rows).min(MAX_PARTICLES));
         self.last_publication = publication;
         self.stats.producer_dropped_events = self.stats.producer_dropped_events.saturating_add(
             snapshot
@@ -331,8 +333,17 @@ impl ParticleScene {
                 .filter(|event| self.last_ordinal.is_none_or(|last| event.ordinal > last)),
         );
         self.last_ordinal = snapshot.visual.events.last().map(|event| event.ordinal);
-        self.pending
-            .sort_unstable_by_key(|event| (Reverse(event_priority(event.event)), event.ordinal));
+        self.pending.sort_unstable_by_key(|event| {
+            let outcome = matches!(
+                event.event,
+                WorldVisualEvent::Death { .. } | WorldVisualEvent::CarcassFeed { .. }
+            );
+            (
+                Reverse(event_priority(event.event)),
+                Reverse(outcome),
+                event.ordinal,
+            )
+        });
         let scheduler = CueScheduler::new(source.seed);
         for event in &self.pending {
             let priority = event_priority(event.event);
@@ -1011,6 +1022,75 @@ mod tests {
         assert_eq!(actual.velocity, expected.particles[0].velocity);
         assert_eq!(actual.rotation, expected.particles[0].rotation);
         assert_eq!(scene.stats.accepted_cues, 8);
+    }
+
+    #[test]
+    fn quality_shrink_keeps_unexpired_particles() {
+        let mut scene = ParticleScene::default();
+        observe(&mut scene, &frame(10, &[]), 2);
+        let cue = visual_cue_for_event(&birth());
+        let scheduled = CueScheduler::new(731).schedule(10, 0, &cue, [0.0; 3]);
+        let expired = Particle {
+            priority: ParticlePriority::Critical,
+            duration_ticks: 2,
+            ..scheduled.particles[0]
+        };
+        let surviving = Particle {
+            priority: ParticlePriority::Ambient,
+            duration_ticks: 10,
+            ..expired
+        };
+        assert!(scene.pool.spawn(expired).is_some());
+        assert!(scene.pool.spawn(surviving).is_some());
+
+        observe(&mut scene, &frame(12, &[]), 1);
+
+        assert_eq!(scene.rows.len(), 1);
+        assert_eq!(scene.stats.tier_dropped_particles, 0);
+        scene
+            .pool
+            .for_each_live(|particle| assert_eq!(*particle, surviving));
+    }
+
+    #[test]
+    fn combat_outcomes_survive_saturated_particle_cue_classes() {
+        let death = WorldVisualEvent::Death {
+            cause: DeathCause::CombatCarnivore,
+        };
+        let meal = WorldVisualEvent::CarcassFeed { amount: 0.4 };
+        let mut events = vec![WorldVisualEvent::CombatHit { damage: 0.2 }; CUES_PER_CLASS];
+        events.extend(std::iter::repeat_n(
+            WorldVisualEvent::SpikeExtend,
+            CUES_PER_CLASS,
+        ));
+        events.extend([death, meal]);
+
+        let snapshot = frame(12, &events);
+        let mut scene = ParticleScene::default();
+        observe(&mut scene, &snapshot, MAX_PARTICLES);
+        assert_eq!(scene.stats.accepted_cues, (2 * CUES_PER_CLASS) as u64);
+        assert_eq!(scene.stats.budget_dropped_cues, 2);
+
+        let mut blood = 0;
+        let mut feeding = 0;
+        scene.pool.for_each_live(|particle| {
+            if particle.sprite == SpriteKind::Mote {
+                match particle.priority {
+                    ParticlePriority::Critical => blood += 1,
+                    ParticlePriority::Standard => feeding += 1,
+                    ParticlePriority::Ambient => {}
+                }
+            }
+        });
+        let scheduler = CueScheduler::new(snapshot.visual.seed);
+        assert_eq!(
+            blood,
+            scheduler.count_for_cue(&visual_cue_for_event(&death))
+        );
+        assert_eq!(
+            feeding,
+            scheduler.count_for_cue(&visual_cue_for_event(&meal))
+        );
     }
 
     #[test]

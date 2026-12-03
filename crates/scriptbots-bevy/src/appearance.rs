@@ -889,6 +889,46 @@ mod tests {
     }
 
     #[test]
+    fn appearance_reserves_rows_for_creatures_aging_together() {
+        let mut snapshot = fixture();
+        let founder = snapshot.agents[0].clone();
+        snapshot.agents = (1..=25)
+            .map(|uid| {
+                let mut agent = founder.clone();
+                agent.uid = AgentUid(uid);
+                agent
+            })
+            .collect();
+        let mut app = scene(true, snapshot);
+        app.update();
+        let table = app.world().resource::<AppearanceTable>();
+        assert!(table.error().is_none());
+        let initial_buffer = table.buffer.clone();
+        let fixed_rows = 25 * (AGENT_FIXED_PARTS + 2 * NUM_EYES);
+        assert_eq!(table.rows.len(), fixed_rows);
+
+        let mut state = app.world_mut().resource_mut::<SnapshotState>();
+        let snapshot = state.latest.as_mut().unwrap();
+        snapshot.revision += 1;
+        for agent in &mut snapshot.agents {
+            agent.senior_appearance = 1.0;
+        }
+        app.update();
+
+        let table = app.world().resource::<AppearanceTable>();
+        assert!(table.error().is_none(), "{:?}", table.error());
+        assert_ne!(table.buffer, initial_buffer);
+        assert_eq!(table.rows.len(), fixed_rows + 25);
+        assert!(
+            app.world()
+                .resource::<AgentRegistry>()
+                .records
+                .values()
+                .all(|record| record.beard.is_some())
+        );
+    }
+
+    #[test]
     fn appearance_population_turnover_reuses_rows_and_capacity_refusal_is_visible() {
         let mut app = scene(true, fixture());
         app.update();

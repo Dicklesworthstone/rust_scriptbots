@@ -1527,7 +1527,7 @@ enum AgentMaterialAccess<'a> {
 }
 
 impl AgentMaterialAccess<'_> {
-    fn reserve_population(&mut self, population: usize) -> Result<()> {
+    fn reserve_population(&mut self, population: usize, beards: usize) -> Result<()> {
         if let Self::Shared {
             table,
             materials,
@@ -1536,6 +1536,7 @@ impl AgentMaterialAccess<'_> {
         {
             let rows = population
                 .checked_mul(AGENT_FIXED_PARTS + 2 * NUM_EYES)
+                .and_then(|fixed| fixed.checked_add(beards))
                 .ok_or_else(|| anyhow!("creature appearance population overflow"))?;
             table.reserve(rows, materials, buffers)?;
         }
@@ -31628,8 +31629,23 @@ fn sync_agents(
     materials: &mut AgentMaterialAccess<'_>,
     palette: ColorPaletteMode,
 ) -> Result<()> {
-    materials.reserve_population(snapshot.agents.len())?;
-    let seen: HashSet<AgentUid> = snapshot.agents.iter().map(|agent| agent.uid).collect();
+    let mut beards = 0;
+    let seen: HashSet<_> = snapshot
+        .agents
+        .iter()
+        .map(|agent| {
+            // A beard keeps its row when an age policy change hides it.
+            beards += usize::from(
+                agent.senior_appearance > 0.0
+                    || registry
+                        .records
+                        .get(&agent.uid)
+                        .is_some_and(|record| record.beard.is_some()),
+            );
+            agent.uid
+        })
+        .collect();
+    materials.reserve_population(snapshot.agents.len(), beards)?;
     let stale: Vec<AgentUid> = registry
         .records
         .keys()
