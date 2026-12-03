@@ -4271,7 +4271,8 @@ fn run_renderless_world(
     ensure!(world.tick().0 == end, "world stopped before tick {end}");
     let final_digest = world.world_digest_v1()?.overall;
     if let Some((path, mut stage)) = staged_output {
-        stage.write_all(&world.checkpoint_v1()?.encode()?)?;
+        let checkpoint = world.capture_checkpoint_quiescent()?;
+        stage.write_all(&checkpoint.encode()?)?;
         stage.as_file().sync_all()?;
         stage
             .persist_noclobber(path)

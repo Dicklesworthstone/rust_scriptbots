@@ -38,8 +38,8 @@ Start a fresh experiment and save its final world with the same renderless path.
 This runs the production scenario from founding with no graphics or journal.
 The requested tick count must finish after every scheduled config patch.
 The command prints the seed, completed tick, births, deaths, highest living
-generation and world digest. The output can be opened in Bevy or imported
-through the browser's Lab.
+generation and world digest. Bevy opens the output directly. The browser's
+Lab imports worlds whose brain families are supported by its engine.
 
 ```sh
 scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \

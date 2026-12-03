@@ -220,7 +220,9 @@ fn renderless_scenario_saves_the_same_drought_boundary_as_the_terminal() {
     );
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).expect("summary");
     let bytes = std::fs::read(&cut).expect("portable cut exists");
-    scriptbots_core::WorldCheckpointV1::decode(&bytes).expect("the published cut validates");
+    let checkpoint =
+        scriptbots_core::WorldCheckpointV1::decode(&bytes).expect("the published cut validates");
+    assert_eq!(checkpoint.config().persistence_interval, 0);
 
     let terminal = run_cohort(&scenario, seed, ticks);
     assert_eq!(summary["start_tick"], 0);
