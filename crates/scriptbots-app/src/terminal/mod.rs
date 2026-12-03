@@ -38,8 +38,9 @@ use ratatui::{
 use scriptbots_core::{AgentId, ControlDisposition, TerrainLayer, WorldState};
 use scriptbots_core::{
     BrainActivations, BrainInspectionClientId, BrainInspectionRevision, ControlCommand,
-    ControlSettings, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode, SelectionState,
-    SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind, TickSummary,
+    ControlSettings, DietClass, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode,
+    SelectionState, SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind,
+    TickSummary,
     attribution::{AttributionMethod, EffectiveOutput, OutputExplanation, explain_outputs},
     narrative::{
         EventKind as NarrativeEventKind, EventRecord as NarrativeEventRecord, FocusResolution,
@@ -3347,7 +3348,6 @@ impl TerminalRenderer {
                 app.host.request_replay_world_digest()?;
             }
             let step_result = app.submit_and_wait(ControlCommand::Step);
-            app.refresh_snapshot();
             // A completed Step can be Applied while its scientific boundary
             // carries a fault. The immutable publication survives ingress
             // closure, so preserve that cause before any consequent transport
@@ -3366,9 +3366,15 @@ impl TerminalRenderer {
             // separate fixed bound, so a long study cannot be silently shortened
             // to the visual capture limit or accumulate an unbounded report.
             if !budget.capture_after_tick(tick_index) {
-                report.record(app.snapshot(), None)?;
+                let snapshot = Arc::clone(&app.retained_render);
+                let stats = FrameStats::from_publication(&snapshot);
+                app.ingest_tick_history(&stats);
+                app.report_scheduled_patches(&snapshot);
+                report.record(stats)?;
+                app.record_canvas_frame(snapshot);
                 continue;
             }
+            app.refresh_snapshot();
             terminal.draw(|frame| app.draw(frame))?;
             let backend_buffer = terminal.backend().buffer();
             // The layout is read back from the app AFTER the draw, so the regions
@@ -3380,20 +3386,31 @@ impl TerminalRenderer {
             // headless+REST deployments rather than refusing there. The buffer is
             // already in hand for the evidence pass above.
             app.publish_presented_frame(Some(backend_buffer.clone()));
-            report.record(app.snapshot(), Some(evidence))?;
+            report.record(FrameStats::from_snapshot(app.snapshot(), Some(evidence)))?;
         }
+        // The capture schedule always includes the final tick. Its narrative
+        // ring is the report's final observation.
+        report
+            .narrative_events
+            .clone_from(&app.snapshot().narrative);
+        report.narrative_dropped_events = app.snapshot().narrative_dropped;
 
+        // A paused Step can leave a partial batch or an unacknowledged journal
+        // append. Settle this exact boundary without taking another step.
+        let final_revisions = app.retained_render.revisions;
+        let flush = CommandEnvelope::new(app.next_command_id(), HostCommand::FlushPersistence);
+        app.submit_envelope_and_wait(flush)?;
         let world_digest = match app.host.scientific_digest_cut() {
             Ok(cut) => {
                 ensure!(
                     cut.digest.tick.0 == report.summary.final_tick
-                        && cut.session_id == app.retained_render.session_id
-                        && cut.scientific_revision == app.retained_render.revisions.scientific
-                        && cut.config_revision == app.retained_render.revisions.config,
+                        && cut.session_id == session_id
+                        && cut.scientific_revision == final_revisions.scientific
+                        && cut.config_revision == final_revisions.config,
                     "headless final digest does not match the observed scientific boundary"
                 );
                 tracing::info!(
-                    tick = app.snapshot().tick,
+                    tick = cut.digest.tick.0,
                     world_digest = %cut.digest.overall,
                     "captured final world digest for the replay stream"
                 );
@@ -3574,6 +3591,7 @@ struct TerminalApp<'a> {
     intervention_watermark: u64,
     scheduled_patch_watermark: u64,
     last_event_tick: u64,
+    last_event_census: (u64, usize),
     snapshot: Snapshot,
     canvas_history: VecDeque<Arc<RenderSnapshot>>,
     /// A separate visual projection: live controls/read models never read this.
@@ -3798,6 +3816,7 @@ impl<'a> TerminalApp<'a> {
             intervention_watermark: 0,
             scheduled_patch_watermark: 0,
             last_event_tick: 0,
+            last_event_census: (0, 0),
             snapshot: Snapshot::default(),
             canvas_history: VecDeque::with_capacity(MAX_CANVAS_HISTORY_FRAMES),
             canvas_review: None,
@@ -4781,19 +4800,24 @@ impl<'a> TerminalApp<'a> {
         }
     }
 
-    /// Explicit batch-mode command barrier. Repainting never invokes this;
-    /// only a requested headless science step waits for its own receipt.
+    /// Apply a headless Step and wait for its scientific boundary.
     fn submit_and_wait(&mut self, command: ControlCommand) -> Result<()> {
+        let envelope = self
+            .prepare_envelope(command, None)
+            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
+        self.submit_envelope_and_wait(envelope)
+    }
+
+    /// Wait for application and, for a final persistence flush, journal commitment.
+    fn submit_envelope_and_wait(&mut self, envelope: CommandEnvelope) -> Result<()> {
         let timeout_secs = std::env::var("SCRIPTBOTS_COMMAND_BARRIER_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(120);
         let timeout = Duration::from_secs(timeout_secs);
         let deadline = Instant::now() + timeout;
-        let envelope = self
-            .prepare_envelope(command, None)
-            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
         let command_id = envelope.command_id;
+        let flush = matches!(&envelope.command, HostCommand::FlushPersistence);
         // A durable claim may finish after its acknowledgement times out. Keep
         // the exact identity/payload so retry cannot apply a second Step.
         loop {
@@ -4850,6 +4874,15 @@ impl<'a> TerminalApp<'a> {
                 })?;
             match status.application() {
                 ApplicationState::Applied(applied) => {
+                    if flush {
+                        if let JournalState::Failed(cause) = status.journal() {
+                            anyhow::bail!("headless final persistence failed: {cause:?}");
+                        }
+                        if !self.host.command_status_is_settled(&status)? {
+                            std::thread::park_timeout(Duration::from_millis(1));
+                            continue;
+                        }
+                    }
                     if let Some(polled) =
                         self.client.poll_snapshot(&mut self.snapshot_subscription)?
                     {
@@ -9501,12 +9534,10 @@ impl<'a> TerminalApp<'a> {
                 self.palette.header_style(),
             ));
 
-        let diet_desc = if tooltip.diet < 0.33 {
-            "Plant"
-        } else if tooltip.diet > 0.66 {
-            "Meat"
-        } else {
-            "Omni"
+        let diet_desc = match DietClass::from_tendency(tooltip.diet) {
+            DietClass::Herbivore => "Plant",
+            DietClass::Omnivore => "Omni",
+            DietClass::Carnivore => "Meat",
         };
         let brain_label = tooltip
             .brain_key
@@ -10182,21 +10213,8 @@ impl<'a> TerminalApp<'a> {
         if request_issued {
             self.brain_inspection_revision = next_request_revision;
         }
-        self.ingest_events(&snap);
+        self.ingest_tick_history(&FrameStats::from_snapshot(&snap, None));
         self.snapshot = snap;
-
-        // Ingest science chart time-series samples (bd-2z0.14.2.3)
-        let chart_sample = science_widgets::ChartSample {
-            tick: self.snapshot.tick,
-            population: self.snapshot.agent_count as u64,
-            avg_energy: self.snapshot.avg_energy,
-            births: self.snapshot.births as u32,
-            deaths: self.snapshot.deaths as u32,
-        };
-        self.science_chart
-            .push_sample(chart_sample.clone(), self.snapshot.tick);
-        self.frankentui
-            .ingest_chart_sample(chart_sample, self.snapshot.tick);
 
         // Update 2D brain activation grid view (bd-2z0.14.2.3)
         let brain_grid_data = {
@@ -10321,48 +10339,57 @@ impl<'a> TerminalApp<'a> {
         );
     }
 
-    fn ingest_events(&mut self, new_snapshot: &Snapshot) {
-        if new_snapshot.tick <= self.last_event_tick && new_snapshot.tick <= self.snapshot.tick {
+    fn ingest_tick_history(&mut self, stats: &FrameStats) {
+        self.ingest_events(stats);
+        let sample = science_widgets::ChartSample {
+            tick: stats.tick,
+            population: stats.agent_count as u64,
+            avg_energy: stats.avg_energy,
+            births: stats.births as u32,
+            deaths: stats.deaths as u32,
+        };
+        self.science_chart.push_sample(sample.clone(), stats.tick);
+        self.frankentui.ingest_chart_sample(sample, stats.tick);
+    }
+
+    fn ingest_events(&mut self, stats: &FrameStats) {
+        let (previous_tick, previous_population) =
+            std::mem::replace(&mut self.last_event_census, (stats.tick, stats.agent_count));
+        if stats.tick <= self.last_event_tick && stats.tick <= previous_tick {
             return;
         }
 
-        if new_snapshot.tick > self.last_event_tick {
-            if new_snapshot.births > 0 {
-                let plural = if new_snapshot.births == 1 { "" } else { "s" };
+        if stats.tick > self.last_event_tick {
+            if stats.births > 0 {
+                let plural = if stats.births == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Birth,
-                    format!("{} birth{}", new_snapshot.births, plural),
+                    format!("{} birth{}", stats.births, plural),
                 );
             }
-            if new_snapshot.deaths > 0 {
-                let plural = if new_snapshot.deaths == 1 { "" } else { "s" };
+            if stats.deaths > 0 {
+                let plural = if stats.deaths == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Death,
-                    format!("{} death{}", new_snapshot.deaths, plural),
+                    format!("{} death{}", stats.deaths, plural),
                 );
             }
         }
 
-        if new_snapshot.tick > self.snapshot.tick {
-            let delta = new_snapshot.agent_count as i64 - self.snapshot.agent_count as i64;
-            if delta > 0 {
+        if stats.tick > previous_tick {
+            let delta = stats.agent_count as i64 - previous_population as i64;
+            if delta != 0 {
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Population,
-                    format!("Population +{}", delta),
-                );
-            } else if delta < 0 {
-                self.push_event(
-                    new_snapshot.tick,
-                    EventKind::Population,
-                    format!("Population {}", delta),
+                    format!("Population {delta:+}"),
                 );
             }
         }
 
-        self.last_event_tick = new_snapshot.tick;
+        self.last_event_tick = stats.tick;
     }
 
     fn push_event(&mut self, tick: u64, kind: EventKind, message: impl Into<String>) {
@@ -10833,25 +10860,6 @@ impl DietSplit {
             DietClass::Herbivore => self.herbivores += 1,
             DietClass::Omnivore => self.omnivores += 1,
             DietClass::Carnivore => self.carnivores += 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum DietClass {
-    Herbivore,
-    Omnivore,
-    Carnivore,
-}
-
-impl DietClass {
-    fn from_tendency(tendency: f32) -> Self {
-        if tendency <= 0.33 {
-            DietClass::Herbivore
-        } else if tendency >= 0.66 {
-            DietClass::Carnivore
-        } else {
-            DietClass::Omnivore
         }
     }
 }
@@ -11648,11 +11656,7 @@ impl HeadlessReport {
         }
     }
 
-    fn record(
-        &mut self,
-        snapshot: &Snapshot,
-        buffer: Option<HeadlessBufferEvidence>,
-    ) -> Result<()> {
+    fn record(&mut self, snapshot: FrameStats) -> Result<()> {
         ensure!(
             Some(snapshot.tick) == self.summary.final_tick.checked_add(1),
             "headless Step must publish exactly one next tick: expected tick {:?}, observed tick {}",
@@ -11664,7 +11668,7 @@ impl HeadlessReport {
             "headless report exceeded its requested tick budget"
         );
         ensure!(
-            buffer.is_none() || self.frames.len() < self.budget.frame_limit,
+            snapshot.buffer.is_none() || self.frames.len() < self.budget.frame_limit,
             "headless report exceeded its capture budget"
         );
         let total_births = self
@@ -11688,10 +11692,6 @@ impl HeadlessReport {
             "headless energy aggregate is not finite"
         );
 
-        if buffer.is_some() {
-            self.frames
-                .push(FrameStats::from_snapshot(snapshot, buffer));
-        }
         if self.summary.ticks_simulated == 0 {
             self.summary.avg_energy_min = snapshot.avg_energy;
             self.summary.avg_energy_max = snapshot.avg_energy;
@@ -11700,7 +11700,6 @@ impl HeadlessReport {
             self.summary.avg_energy_max = self.summary.avg_energy_max.max(snapshot.avg_energy);
         }
         self.energy_sum = energy_sum;
-        self.summary.frame_count = self.frames.len();
         self.summary.ticks_simulated += 1;
         self.summary.final_tick = snapshot.tick;
         self.summary.final_epoch = snapshot.epoch;
@@ -11708,8 +11707,10 @@ impl HeadlessReport {
         self.summary.total_births = total_births;
         self.summary.total_deaths = total_deaths;
         self.summary.total_spike_hits = total_spike_hits;
-        self.narrative_events.clone_from(&snapshot.narrative);
-        self.narrative_dropped_events = snapshot.narrative_dropped;
+        if snapshot.buffer.is_some() {
+            self.frames.push(snapshot);
+        }
+        self.summary.frame_count = self.frames.len();
         Ok(())
     }
 
@@ -11767,6 +11768,20 @@ struct FrameStats {
 }
 
 impl FrameStats {
+    fn from_publication(snapshot: &RenderSnapshot) -> Self {
+        let summary = snapshot.completed_summary.as_ref();
+        Self {
+            tick: summary.map_or(snapshot.world.tick, |summary| summary.tick.0),
+            epoch: snapshot.world.epoch,
+            agent_count: snapshot.world.agents.len(),
+            births: summary.map_or(0, |summary| summary.births),
+            deaths: summary.map_or(0, |summary| summary.deaths),
+            spike_hits: summary.map_or(0, |summary| summary.spike_hits),
+            avg_energy: summary.map_or(0.0, |summary| summary.average_energy),
+            buffer: None,
+        }
+    }
+
     fn from_snapshot(snapshot: &Snapshot, buffer: Option<HeadlessBufferEvidence>) -> Self {
         Self {
             tick: snapshot.tick,
@@ -28172,16 +28187,17 @@ for case in ('panic', 'subscription', 'renderer'):
             avg_energy: 0.25,
             ..Snapshot::default()
         };
-        report.record(&first, None).expect("uncaptured tick");
+        let first = FrameStats::from_snapshot(&first, None);
+        report.record(first.clone()).expect("uncaptured tick");
         assert!(report.finalize(Some("premature".to_owned())).is_err());
         let before = serde_json::to_value(&report).unwrap();
         let mut invalid = first.clone();
-        assert!(report.record(&invalid, None).is_err(), "repeated tick");
+        assert!(report.record(invalid.clone()).is_err(), "repeated tick");
         invalid.tick = 10;
-        assert!(report.record(&invalid, None).is_err(), "missing tick");
+        assert!(report.record(invalid.clone()).is_err(), "missing tick");
         invalid.tick = 9;
         invalid.avg_energy = f32::NAN;
-        assert!(report.record(&invalid, None).is_err(), "invalid aggregate");
+        assert!(report.record(invalid).is_err(), "invalid aggregate");
         assert_eq!(serde_json::to_value(&report).unwrap(), before);
         assert_eq!(report.energy_sum.to_bits(), 0.25_f64.to_bits());
 
@@ -28196,7 +28212,7 @@ for case in ('panic', 'subscription', 'renderer'):
             ..Snapshot::default()
         };
         report
-            .record(&second, None)
+            .record(FrameStats::from_snapshot(&second, None))
             .expect("second uncaptured tick");
         assert_eq!(report.summary.ticks_simulated, 2);
         assert_eq!(report.summary.frame_count, 0);
@@ -28412,6 +28428,52 @@ for case in ('panic', 'subscription', 'renderer'):
             observed[0].summary.avg_energy_mean.to_bits(),
             observed[1].summary.avg_energy_mean.to_bits()
         );
+    }
+
+    #[test]
+    fn headless_sparse_capture_retains_population_events_between_frames() {
+        let renderer = TerminalRenderer::default();
+        let capture_events = |frames| {
+            let world = command_characterization_world();
+            {
+                let mut world = world.lock().expect("prepare population-change world");
+                let config = ScriptBotsConfig {
+                    closed: false,
+                    population_spawn_interval: 4,
+                    population_spawn_count: 1,
+                    ..world.config().clone()
+                };
+                world
+                    .apply_config_update(config)
+                    .expect("spawn at tick four");
+                crate::install_brains(&mut world, crate::BrainPreset::Mlp)
+                    .expect("install the production MLP family");
+            }
+            let host = TerminalTestHost::take(world);
+            let (runtime, _) = ControlRuntime::dummy();
+            let report = renderer
+                .run_headless_budget(
+                    host.context(&runtime),
+                    HeadlessBudget::new(6, frames).unwrap(),
+                )
+                .expect("run with periodic owner-created population change");
+            assert_eq!(report.summary.final_agent_count, 1);
+            let frame = report.frames.last().expect("capture at tick six");
+            assert_eq!(frame.tick, 6);
+            let evidence = frame.buffer.as_ref().expect("render the final frame");
+            let events = evidence
+                .regions
+                .iter()
+                .find(|region| region.name == "events")
+                .expect("paint the events pane");
+            let presented = runtime.presented_frame_slot().load_full().unwrap();
+            assert!(
+                export::buffer_to_plain_text(&presented.buffer).contains("Population +1"),
+                "the owner-created arrival must appear in the rendered event history"
+            );
+            events.fnv1a64.clone()
+        };
+        assert_eq!(capture_events(2), capture_events(6));
     }
 
     #[test]

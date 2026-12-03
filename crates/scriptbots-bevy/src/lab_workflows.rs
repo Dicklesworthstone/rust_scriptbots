@@ -540,7 +540,7 @@ impl LabPresentation {
         self.source.is_some() && self.review.is_none()
     }
 
-    fn world_controls_allowed(&self) -> bool {
+    pub(super) fn world_controls_allowed(&self) -> bool {
         self.panel == LabPanel::Inactive && self.review.is_none() && !self.keyboard_captured
     }
 

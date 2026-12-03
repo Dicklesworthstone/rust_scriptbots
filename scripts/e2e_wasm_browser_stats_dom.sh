@@ -7,7 +7,8 @@
 #   2. Consumes production camelCase snapshot contract after the 500ms stats boundary.
 #   3. Asserts population, average energy, average health, and TPS text on production DOM IDs.
 #   4. Accumulates >= 2 tick/time windows so TPS is proven derived from deltas.
-#   5. Snake_case negative control proves unhandled exception and loop freeze on legacy contract.
+#   5. Snake_case negative control proves presentation reports the invalid contract
+#      and recovers on the same owner once a valid snapshot arrives.
 #   6. Scheduling-path negative control proves stats do not fire before 500ms.
 #   7. Retains browser console logs and emits structured JSON evidence.
 #   8. Loads actual generated package glue/WASM and refuses corrupt WASM at bootstrap.
@@ -29,12 +30,9 @@ cd "$repo_root"
 
 printf 'wasm-browser-stats-dom-e2e: executing real-browser DOM stats refresh proof...\n'
 
-if [[ -n "${SCRIPTBOTS_WASM_PROOF_DIR:-}" ]]; then
-  [[ -d "$SCRIPTBOTS_WASM_PROOF_DIR" ]] || fail "SCRIPTBOTS_WASM_PROOF_DIR must be an existing proof directory"
-  log_file="$(mktemp "$SCRIPTBOTS_WASM_PROOF_DIR/browser-stats.XXXXXX.log")"
-else
-  log_file="$(mktemp -t scriptbots_dom_stats_XXXXXX.log)"
-fi
+proof_dir="${SCRIPTBOTS_WASM_PROOF_DIR:-${TMPDIR:-/tmp}}"
+[[ -d "$proof_dir" ]] || fail "proof directory must exist: $proof_dir"
+log_file="$(mktemp "$proof_dir/browser-stats.log.XXXXXX")"
 printf 'wasm-browser-stats-dom-e2e: retained raw log: %s\n' "$log_file"
 
 bun crates/scriptbots-web/web/tests/stats_dom.test.js 2>&1 | tee "$log_file"
@@ -65,6 +63,9 @@ jq -e '
         .observations.schedulingNegative, .observations.realPackage] as $cases
        | .cases_passed == ($cases | length) and all($cases[]; .passed == true))
   and .observations.camelCasePositive.deltaTicksWindow2 > 0
+  and (.observations.snakeCaseNegative
+       | .popRemainedPlaceholder == true and .failedTick > 0
+       and .recoveredTick > .failedTick and .recoveredPopulation == "256")
   and (.observations.realPackage.loadedFiles | length == 2 and all(.[]; .status == 200 and .bytes > 0))
   and .observations.realPackage.corruptedWasmNegative.passed == true
   and .observations.realPackage.corruptedWasmNegative.requests == 1

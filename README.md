@@ -21,15 +21,39 @@ Use **Fast-forward** in the browser or Bevy control dock to suspend 3D
 drawing and run at up to 32×. **Pause** still holds the current tick.
 **Show field** resumes drawing the same world at the normal playback speed.
 The fast-forward view shows the highest living generation separately from
-the completed tick.
+the completed tick. For the Bevy window, use FastMCP's `set_native_view` with
+`fast_forward: true` or `false`. `get_native_view` reports the applied mode.
 
-Open **Lab › Presets** in the browser or **Presets** in the Bevy dock for
-meadows grown to tick 500,000. The snapshots carry living genomes and their
-world state. The browser can also save a paused world as a named local preset.
-Bevy opens a preset in a new paused window. To open a portable scientific
-world cut from a file, use `scriptbots-app open-preset path/to/world.sbworld`.
+Open **Lab › Presets** in the browser or **Presets** in the Bevy dock to
+continue an evolved population. Closed Basin and Closed Meadow restart at
+ticks 1,000,000 and 350,000. The two-sided hunt opens following hunter 24631
+at tick 400,574. Step through 400,594 and 400,602 to see the two strikes.
+Bevy opens presets in new paused windows. The browser can also save a paused
+world as a named local preset. To open a portable scientific world cut from a
+file, use `scriptbots-app open-preset path/to/world.sbworld`.
 To continue a cut without a window and keep the result, run
 `scriptbots-app open-preset evolved-meadow-42 --headless-ticks 100000 --output evolved-next.sbworld`.
+
+Start a fresh experiment and save its final world with the same renderless path.
+This runs the production scenario from founding with no graphics or journal.
+The requested tick count must finish after every scheduled config patch.
+The command prints the seed, completed tick, births, deaths, highest living
+generation and world digest. Bevy opens the output directly. The browser's
+Lab imports worlds whose brain families are supported by its engine.
+
+```sh
+scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
+  --rng-seed 42 --ticks 100000 --output meadow-42.sbworld
+scriptbots-app open-preset meadow-42.sbworld
+```
+
+For a Mixed-brain world you plan to import in the browser, add
+`--config browser-world.toml` to `evolve` with these settings.
+
+```toml
+[neuroflow]
+enabled = false
+```
 
 ### First-run Lab guide
 

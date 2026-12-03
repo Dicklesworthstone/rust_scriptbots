@@ -180,6 +180,66 @@ fn assert_envelope(id: &str, seed: u64, envelope: &ScenarioEnvelopeV1, run: &Coh
     }
 }
 
+fn launch_renderless(
+    scenario: &Path,
+    seed: u64,
+    ticks: u64,
+    output: &Path,
+) -> std::process::Output {
+    Command::new(binary())
+        .args(["evolve", "--scenario"])
+        .arg(scenario)
+        .args(["--threads", "2", "--rng-seed", &seed.to_string()])
+        .args(["--ticks", &ticks.to_string(), "--output"])
+        .arg(output)
+        .output()
+        .expect("renderless scenario runs")
+}
+
+#[test]
+fn renderless_scenario_saves_the_same_drought_boundary_as_the_terminal() {
+    let scenario = catalog_dir().join("drought_recovery.scenario.toml");
+    let seed = 42;
+    let ticks = 300;
+    let directory = tempfile::tempdir().expect("independent checkpoint directory");
+    let cut = directory.path().join("restored-meadow.sbworld");
+
+    let invalid = launch_renderless(&scenario, seed, 220, &cut);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("the patch at tick 220"));
+    assert!(
+        !cut.exists(),
+        "an omitted scheduled patch must leave no cut"
+    );
+
+    let result = launch_renderless(&scenario, seed, ticks, &cut);
+    assert!(
+        result.status.success(),
+        "renderless run failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).expect("summary");
+    let bytes = std::fs::read(&cut).expect("portable cut exists");
+    let checkpoint =
+        scriptbots_core::WorldCheckpointV1::decode(&bytes).expect("the published cut validates");
+    assert_eq!(checkpoint.config().persistence_interval, 0);
+
+    let terminal = run_cohort(&scenario, seed, ticks);
+    assert_eq!(summary["start_tick"], 0);
+    assert_eq!(summary["end_tick"], ticks);
+    assert_eq!(summary["seed"], seed);
+    assert_eq!(summary["final_digest"], terminal.world_digest);
+    assert_eq!(summary["living"], terminal.summary.final_agent_count);
+    assert_eq!(summary["births"], terminal.summary.total_births);
+    assert_eq!(summary["deaths"], terminal.summary.total_deaths);
+    assert_eq!(summary["spike_hits"], terminal.summary.total_spike_hits);
+
+    let duplicate = launch_renderless(&scenario, seed + 1, ticks, &cut);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("world output already exists"));
+    assert_eq!(std::fs::read(&cut).expect("original cut remains"), bytes);
+}
+
 #[test]
 fn food_funded_meadow_uses_the_production_config_resolver_without_population_subsidies() {
     let bytes = std::fs::read(catalog_dir().join("food_funded_meadow_v1.scenario.toml"))

@@ -127,6 +127,8 @@ const camelCaseWasmModule = `
 const snakeCaseWasmModule = `
   export default async function initWasm() { return {}; }
   export function version() { return "0.1.0-snake-case-control"; }
+  let useCamelCase = false;
+  export function restoreContract() { useCamelCase = true; }
   export function checkpoint_byte_limit() { return 1024; }
   export function default_init_options() { return { world_width: 1280, world_height: 720 }; }
   export function init_sim(opts) {
@@ -162,7 +164,14 @@ const snakeCaseWasmModule = `
           tick: tick,
           epoch: "0",
           world: { width: 1280, height: 720, closed: true },
-          summary: {
+          summary: useCamelCase ? {
+            agentCount: 256,
+            births: 10,
+            deaths: 2,
+            totalEnergy: 384,
+            averageEnergy: 1.5,
+            averageHealth: 0.85
+          } : {
             agent_count: 256,
             births: 10,
             deaths: 2,
@@ -2544,9 +2553,6 @@ async function runTests() {
       await installPausedClock(context);
       const page = await context.newPage();
 
-      const pageErrors = [];
-      page.on("pageerror", (err) => pageErrors.push(err.message));
-
       await page.route("**/pkg/scriptbots_web.js", (route) =>
         route.fulfill({
           status: 200,
@@ -2556,56 +2562,49 @@ async function runTests() {
       );
 
       await page.goto(`${baseUrl}/`);
-
-      // Run clock past 500ms boundary so updateStats executes with snake_case fields.
-      // In Playwright, clock.runFor rejects directly when an unhandled timer/RAF error occurs.
-      let clockError = null;
-      try {
-        await context.clock.runFor(600);
-      } catch (err) {
-        clockError = err;
+      const version = await page.textContent("#version");
+      if (version !== "0.1.0-snake-case-control") {
+        throw new Error(`Expected the legacy contract control, got '${version}'`);
       }
 
-      const allErrors = [...(clockError ? [clockError.message] : []), ...pageErrors];
-
-      // Expect an unhandled TypeError because agentCount is undefined:
-      // snapshot.summary.agentCount.toLocaleString() throws TypeError
-      const expectedTypeError = allErrors.find(
-        (err) =>
-          err.includes("Cannot read properties of undefined (reading 'toLocaleString')") ||
-          err.includes(
-            "undefined is not an object (evaluating 'snapshot.summary.agentCount.toLocaleString')",
-          ),
-      );
-
-      if (!expectedTypeError) {
-        throw new Error(
-          `Snake_case negative control failed to catch contract violation! Errors: ${JSON.stringify(allErrors)}`,
-        );
+      // The first invalid stats window is caught by the real presentation error handler.
+      const rendererStatus = page.locator("#renderer-status");
+      await context.clock.runFor(600);
+      // A later paint can clear the transient status between stats windows.
+      const errorLog = await page.textContent("#log");
+      const expectedError = "Presentation interrupted: Cannot read properties of undefined (reading 'toLocaleString')";
+      const failure = errorLog.split("\n").find((line) => line.includes(expectedError));
+      if (!failure) {
+        throw new Error(`Snake_case negative control failed to report the missing agentCount: ${errorLog}`);
       }
 
-      // Verify the DOM stayed unpopulated and the presentation loop froze.
-      // The independent science timer is not stopped by a paint contract error.
-      const popAfterCrash = await page.textContent("#metric-population");
-      if (popAfterCrash !== "–") {
-        throw new Error(
-          `Population was populated despite snake_case contract error: ${popAfterCrash}`,
-        );
+      const popAfterFailure = await page.textContent("#metric-population");
+      const failedSession = await rendererStatus.getAttribute("data-session-id");
+      const failedTick = Number(await rendererStatus.getAttribute("data-snapshot-tick"));
+      if (popAfterFailure !== "–" || failedSession !== "1002"
+          || !Number.isSafeInteger(failedTick) || failedTick <= 0) {
+        throw new Error(`Invalid population metric was published or the owner stalled: population=${popAfterFailure}, tick=${failedTick}`);
       }
-
-      // Advancing time must NOT present more frames after the fatal paint error.
-      const tickBefore = await page.textContent("#metric-tick");
-      await context.clock.runFor(500);
-      const tickAfter = await page.textContent("#metric-tick");
-      if (tickBefore !== tickAfter) {
-        throw new Error("Loop continued running after fatal contract error");
+      await page.evaluate(async () => {
+        const control = await import("/pkg/scriptbots_web.js");
+        control.restoreContract();
+      });
+      await context.clock.runFor(600);
+      const recoveredTick = Number(await rendererStatus.getAttribute("data-snapshot-tick"));
+      const recoveredPopulation = await page.textContent("#metric-population");
+      if (!Number.isSafeInteger(recoveredTick) || recoveredTick <= failedTick || recoveredPopulation !== "256"
+          || await rendererStatus.getAttribute("data-session-id") !== failedSession
+          || await rendererStatus.getAttribute("data-presentation-state") !== null) {
+        throw new Error(`Presentation failed to recover on the same owner: population=${recoveredPopulation}, tick=${recoveredTick}`);
       }
 
       observations.snakeCaseNegative = {
         passed: true,
-        caughtError: expectedTypeError,
-        popRemainedPlaceholder: popAfterCrash === "–",
-        loopFrozen: tickBefore === tickAfter,
+        caughtError: failure,
+        popRemainedPlaceholder: popAfterFailure === "–",
+        failedTick,
+        recoveredTick,
+        recoveredPopulation,
       };
 
       await context.close();
@@ -2780,8 +2779,7 @@ async function runTests() {
             throw new Error("Packaged initialization admitted invalid food-grid geometry");
           } catch (error) {
             invalidGeometryError = error.message;
-            if (!invalidGeometryError.includes("failed to initialize ScriptBots world state")
-                || !invalidGeometryError.includes("world_width must be divisible by food_cell_size")) {
+            if (invalidGeometryError !== "invalid configuration: world_width must be divisible by food_cell_size") {
               throw error;
             }
           }

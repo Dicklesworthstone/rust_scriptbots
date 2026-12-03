@@ -38,7 +38,7 @@ use scriptbots_brain::{AssemblyBrain, DwraonBrain, MlpBrain};
 use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::sense_fixed::SenseProvider;
 use scriptbots_core::{
-    LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
+    AgentUid, LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
     PersistenceAdmissionSession, RenderQuality, RenderTonemapMode, ReplayEventKind,
     ReplayInteractionKind, RuleBasedMapGenerator, ScriptBotsConfig, TickSummary, WorldDigestV1,
     WorldPersistence, WorldState, default_tileset_spec, map_legacy_render_env,
@@ -501,7 +501,7 @@ fn main() -> Result<()> {
             &input.scenario.interventions,
         );
     }
-    let (cli, requested_brain) = {
+    let (mut cli, requested_brain) = {
         let mut matches = AppCli::command().get_matches();
         // Fresh worlds default to Mixed. Only an operator-supplied preset constrains a restore.
         let brain_supplied = matches!(
@@ -524,6 +524,13 @@ fn main() -> Result<()> {
 
     if let Some(AppSubcommand::OpenPreset(args)) = &cli.subcommand {
         return open_scientific_preset(&cli, args);
+    }
+
+    if let Some(AppSubcommand::Evolve(args)) = cli
+        .subcommand
+        .take_if(|command| matches!(command, AppSubcommand::Evolve(_)))
+    {
+        return evolve_scenario(cli, args);
     }
 
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
@@ -4074,6 +4081,8 @@ enum AppSubcommand {
     Replay(ReplayArgs),
     /// Open a portable scientific world or a built-in evolved population.
     OpenPreset(OpenPresetArgs),
+    /// Run a fresh scenario without a renderer and save its final scientific world.
+    Evolve(EvolveArgs),
     /// Headless highlight reel montage exporter (ASCII/GIF) (bd-16g.9.2).
     Reel(ReelArgs),
     /// Deterministic offline soundtrack render for reels + tick-rate impact gate (bd-16g.14.2).
@@ -4111,17 +4120,75 @@ struct OpenPresetArgs {
     control: bool,
 }
 
-const EVOLVED_PRESETS: [(&str, &str, &[u8]); 2] = [
-    (
-        "evolved-meadow-42",
-        "Evolved Meadow · Seed 42",
-        include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
-    ),
-    (
-        "evolved-meadow-137",
-        "Evolved Meadow · Seed 137",
-        include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
-    ),
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+struct EvolveArgs {
+    /// Versioned scenario document (TOML or RON).
+    #[arg(long, value_name = "FILE")]
+    scenario: PathBuf,
+    /// Configuration overrides layered on top of the scenario.
+    #[arg(long = "config", value_name = "FILE", value_delimiter = ';')]
+    config_layers: Vec<PathBuf>,
+    /// RNG seed override for reproducible runs.
+    #[arg(long, value_name = "SEED")]
+    rng_seed: Option<u64>,
+    /// Simulation worker budget.
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    /// Brain-family preset for founders and later population injection.
+    #[arg(long, value_enum)]
+    brain: Option<BrainPreset>,
+    /// Total number of scientific ticks from founding.
+    #[arg(long)]
+    ticks: u64,
+    /// New .sbworld file for the final world.
+    #[arg(long)]
+    output: PathBuf,
+}
+
+struct ScientificPreset {
+    id: &'static str,
+    name: &'static str,
+    bytes: &'static [u8],
+    follow_uid: Option<AgentUid>,
+}
+
+const EVOLVED_PRESETS: &[ScientificPreset] = &[
+    ScientificPreset {
+        id: "evolved-meadow-42",
+        name: "Evolved Meadow · Seed 42",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "evolved-meadow-137",
+        name: "Evolved Meadow · Seed 137",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "deep-meadow-137",
+        name: "Deep Meadow · Generation 20,000",
+        bytes: include_bytes!("../../../web/presets/deep-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-million",
+        name: "Closed Basin · 1,000,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-basin-million.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-hunt",
+        name: "Closed Basin · Two-sided hunt",
+        bytes: include_bytes!("../../../web/presets/closed-basin-hunt.sbworld"),
+        follow_uid: Some(AgentUid(24631)),
+    },
+    ScientificPreset {
+        id: "closed-meadow-350k",
+        name: "Closed Meadow · 350,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-meadow-350k.sbworld"),
+        follow_uid: None,
+    },
 ];
 
 fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
@@ -4152,62 +4219,147 @@ fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn evolve_scenario(mut cli: AppCli, args: EvolveArgs) -> Result<()> {
+    cli.scenario = Some(args.scenario);
+    if !args.config_layers.is_empty() {
+        cli.config_layers = args.config_layers;
+    }
+    cli.rng_seed = args.rng_seed;
+    cli.threads = args.threads;
+    cli.brain = args.brain.unwrap_or(cli.brain);
+    let (mut config, scenario, _) = compose_config_with_scenario(&cli)?;
+    if let Some(patch) = scenario
+        .interventions
+        .iter()
+        .find(|patch| patch.tick >= args.ticks)
+    {
+        let tick = patch.tick;
+        bail!(
+            "the patch at tick {tick} requires --ticks greater than {tick}. A saved world cannot carry future scenario patches."
+        );
+    }
+    let founders = founder_recipe_of(&scenario)?;
+    configure_simulation_parallelism(launch_thread_policy(&cli, None).threads)?;
+    materialize_run_seed(&mut config);
+    let (mut world, persistence) = WorldState::with_persistence(config, Box::new(NullPersistence))?;
+    let brain_keys = install_brains(&mut world, cli.brain)?.population;
+    seed_agents(&mut world, &brain_keys, founders)?;
+    run_renderless_world(
+        world,
+        persistence,
+        args.ticks,
+        &scenario.interventions,
+        Some(&args.output),
+    )
+}
+
+fn run_renderless_world(
+    mut world: WorldState,
+    mut persistence: PersistenceAdmissionSession,
+    ticks: u64,
+    interventions: &[ScenarioInterventionV1],
+    output: Option<&Path>,
+) -> Result<()> {
+    let start = world.tick().0;
+    let end = start
+        .checked_add(ticks)
+        .context("world tick would overflow")?;
+    let staged_output = output
+        .map(|path| -> Result<_> {
+            match path.symlink_metadata() {
+                Ok(_) => bail!("world output already exists at {}", path.display()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check world output path"),
+            }
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stage = tempfile::NamedTempFile::new_in(directory)
+                .with_context(|| format!("stage world output in {}", directory.display()))?;
+            Ok((path, stage))
+        })
+        .transpose()?;
+    let source_digest = world.world_digest_v1()?.overall;
+    let elapsed = Instant::now();
+    let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
+    let mut current_config = JsonValue::Null;
+    for _ in 0..ticks {
+        if !interventions.is_empty() {
+            let boundary = world.tick().0;
+            apply_scenario_interventions(&mut world, &mut current_config, interventions, boundary)?;
+        }
+        let completion = persistence.step_outcome(&mut world)?;
+        persistence.admit_pending(&mut world)?;
+        if let Some(fault) = completion.fault {
+            return Err(fault.into());
+        }
+        births = births.saturating_add(completion.outcome.summary.births as u64);
+        deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
+        spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
+    }
+    persistence.finalize(&mut world)?;
+    ensure!(world.tick().0 == end, "world stopped before tick {end}");
+    let final_digest = world.world_digest_v1()?.overall;
+    if let Some((path, mut stage)) = staged_output {
+        let checkpoint = world.capture_checkpoint_quiescent()?;
+        stage.write_all(&checkpoint.encode()?)?;
+        stage.as_file().sync_all()?;
+        stage
+            .persist_noclobber(path)
+            .with_context(|| format!("publish world to {}", path.display()))?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "start_tick": start, "end_tick": end, "living": world.agent_count(),
+            "seed": world.config().rng_seed,
+            "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
+            "births": births, "deaths": deaths, "spike_hits": spike_hits,
+            "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
+            "source_digest": source_digest, "final_digest": final_digest,
+        })
+    );
+    Ok(())
+}
+
 fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
     let built_in = EVOLVED_PRESETS
         .iter()
-        .find(|(id, _, _)| args.source == Path::new(id));
+        .find(|preset| args.source == Path::new(preset.id));
     let owned;
-    let bytes = if let Some((_, _, bytes)) = built_in {
-        *bytes
+    let bytes = if let Some(preset) = built_in {
+        preset.bytes
     } else {
         owned = read_scientific_preset(&args.source)?;
         &owned
     };
-    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes)?;
+    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes).with_context(|| {
+        if let Some(preset) = built_in {
+            format!("Decode the {} preset", preset.name)
+        } else {
+            format!("Decode world checkpoint {}", args.source.display())
+        }
+    })?;
     configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
-    let mut world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
-    let mut persistence = world.bind_persistence(Box::new(NullPersistence))?;
-    let start = world.tick().0;
-    let source_digest = world.world_digest_v1()?.overall;
-    if let Some(ticks) = args.headless_ticks {
-        let elapsed = Instant::now();
-        let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
-        for _ in 0..ticks {
-            let completion = persistence.step_outcome(&mut world)?;
-            persistence.admit_pending(&mut world)?;
-            if let Some(fault) = completion.fault {
-                return Err(fault.into());
-            }
-            births = births.saturating_add(completion.outcome.summary.births as u64);
-            deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
-            spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
-        }
-        persistence.finalize(&mut world)?;
-        if let Some(path) = &args.output {
-            let checkpoint = world.checkpoint_v1()?.encode()?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            file.write_all(&checkpoint)?;
-            file.sync_all()?;
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "start_tick": start, "end_tick": world.tick().0, "living": world.agent_count(),
-                "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
-                "births": births, "deaths": deaths, "spike_hits": spike_hits,
-                "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
-                "source_digest": source_digest, "final_digest": world.world_digest_v1()?.overall,
-            })
+    let world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
+    let follow_uid = built_in.and_then(|preset| preset.follow_uid);
+    if let Some(uid) = follow_uid {
+        ensure!(
+            world.find_agent_by_uid(uid).is_some(),
+            "Preset follow target {uid} is missing from the saved world"
         );
-        return Ok(());
+    }
+    let persistence = world.bind_persistence(Box::new(NullPersistence))?;
+    if let Some(ticks) = args.headless_ticks {
+        return run_renderless_world(world, persistence, ticks, &[], args.output.as_deref());
     }
     #[cfg(feature = "bevy_render")]
     {
+        let start = world.tick().0;
+        let source_digest = world.world_digest_v1()?.overall;
         info!(tick = start, digest = %source_digest, "Opening preset at verified scientific boundary");
-        return open_preset_window(world, persistence, args.control);
+        return open_preset_window(world, persistence, args.control, follow_uid);
     }
     #[cfg(not(feature = "bevy_render"))]
     {
@@ -4219,10 +4371,28 @@ fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
 
 #[cfg(feature = "bevy_render")]
 fn open_preset_window(
-    world: WorldState,
+    mut world: WorldState,
     persistence: PersistenceAdmissionSession,
     control: bool,
+    follow_uid: Option<AgentUid>,
 ) -> Result<()> {
+    use scriptbots_core::{SelectionMode, SelectionState, SelectionUpdate};
+    use slotmap::Key as _;
+
+    if let Some(uid) = follow_uid {
+        let agent = world
+            .find_agent_by_uid(uid)
+            .with_context(|| format!("Preset follow target {uid} is missing"))?;
+        let result = world.apply_selection_update(SelectionUpdate {
+            mode: SelectionMode::Replace,
+            agent_ids: vec![agent.data().as_ffi()],
+            state: SelectionState::Selected,
+        });
+        ensure!(
+            result.remaining_selected == 1,
+            "Could not select preset follow target {uid}"
+        );
+    }
     let mut config = if control {
         ControlServerConfig::try_from_env()?
     } else {
@@ -4259,7 +4429,7 @@ fn open_preset_window(
     let result = reservation.launch(host.port(), false);
     let result = match result {
         Ok((runtime, commands)) => {
-            let view = run_bevy_window(host.port(), &runtime, commands);
+            let view = run_bevy_window(host.port(), &runtime, commands, follow_uid.is_some());
             view.and(runtime.shutdown())
         }
         Err(error) => Err(error),
@@ -5967,7 +6137,7 @@ impl Renderer for BevyRenderer {
     }
 
     fn run(&self, ctx: RendererContext<'_>) -> Result<()> {
-        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit)
+        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit, false)
     }
 }
 
@@ -5976,6 +6146,7 @@ fn run_bevy_window(
     host: scriptbots_runtime::channel::ChannelHostPort,
     control: &scriptbots_app::ControlRuntime,
     commands: scriptbots_app::CommandSubmit,
+    follow_selection: bool,
 ) -> Result<()> {
     prepare_linux_gui_backend();
     let control_health: scriptbots_bevy::ControlHealthFn = Arc::new(control.health_probe());
@@ -5995,7 +6166,8 @@ fn run_bevy_window(
     };
     let presets = EVOLVED_PRESETS
         .iter()
-        .map(|&(id, name, _)| {
+        .map(|preset| {
+            let ScientificPreset { id, name, .. } = *preset;
             let open = Arc::new(move || {
                 let mut child = Command::new(std::env::current_exe()?)
                     .args(["open-preset", id])
@@ -6012,7 +6184,12 @@ fn run_bevy_window(
             scriptbots_bevy::NativePreset { name, open }
         })
         .collect();
-    let result = scriptbots_bevy::run_renderer_with_presets(bevy_ctx, Some(native_view), presets);
+    let result = scriptbots_bevy::run_renderer_with_presets(
+        bevy_ctx,
+        Some(native_view),
+        presets,
+        follow_selection,
+    );
     result.and(lab_control.attach_native_view(None).map_err(Into::into))
 }
 
