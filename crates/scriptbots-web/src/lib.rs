@@ -2653,6 +2653,85 @@ mod tests {
         .unwrap()
     }
 
+    /// Newborn genomes, food and every random stream must come out bit for bit as the browser
+    /// computes them (bd-wasm-dwraon-mutation-zfki). By tick 200 this mixed-brain world holds 685
+    /// creatures after 230 MLP, 212 DWRAON and 204 Assembly births, so hundreds of mutated genomes,
+    /// trait mutations and birth placements pass through the portable `libm` math. The expected
+    /// lanes were recorded in Node from this crate's own `wasm32-unknown-unknown` package
+    /// (`wasm-pack build --target web`), built from the same options JSON the browser's `init_sim`
+    /// receives; one `tick(200)`, 200 single ticks and 200 ticks with a snapshot read after each all
+    /// gave them. A deliberate science change moves them: record new values from the wasm32 build,
+    /// never from a native run, or this test stops checking anything.
+    ///
+    /// The `agents` lane, and so `overall`, are not compared yet. On Apple Silicon `f32::max` and
+    /// `f32::min` order -0 below +0, while the browser build returns the second operand when the
+    /// arguments are equal, so `(+0.0).max(-0.0)` is +0 natively and -0 in the browser. At tick 175
+    /// of this world that leaves one stored creature float -0 in the browser and +0 natively; the
+    /// values are equal and nothing else moves through tick 200, but the digest hashes bits.
+    /// x86-64 Linux matches the browser in every lane here. bd-hbf6 tracks it.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn mixed_brain_births_match_the_browser_build_bit_for_bit() {
+        let mut config = serde_json::to_value(ScriptBotsConfig::default()).unwrap();
+        for (key, value) in [
+            ("world_width", serde_json::json!(1000)),
+            ("world_height", serde_json::json!(1000)),
+            ("food_cell_size", serde_json::json!(50)),
+            ("persistence_interval", serde_json::json!(0)),
+            ("reproduction_cooldown", serde_json::json!(20)),
+            ("reproduction_attempt_chance", serde_json::json!(0.5)),
+            ("temperature_gradient_exponent", serde_json::json!(1.5)),
+            ("locomotion_model", serde_json::json!("solid")),
+        ] {
+            config[key] = value;
+        }
+        let options: InitOptions = serde_json::from_value(serde_json::json!({
+            "seed": 7,
+            "population": 48,
+            "config": config,
+            "mixed_brains": true,
+            "preserve_population_config": true,
+        }))
+        .unwrap();
+        let mut simulation = Simulation::new(options.into_spec()).unwrap();
+        // Tick zero first: a match here means both targets built the same world, so a later
+        // mismatch is divergence while it runs rather than a different configuration or founders.
+        let founded = simulation.core.scientific_digest_v1().unwrap();
+        assert_eq!(
+            founded.overall, "887cefaf9118bebe",
+            "this build founded a different world than the browser build; lanes: {founded:#?}"
+        );
+        simulation.tick(200).unwrap();
+        let digest = simulation.core.scientific_digest_v1().unwrap();
+        assert_eq!(digest.tick.0, 200);
+        let lanes = [
+            ("brains", digest.brains.as_str(), "56ec39402dfd716f"),
+            ("food", digest.food.as_str(), "8e0b9238eabc00d2"),
+            ("terrain", digest.terrain.as_str(), "1697953e73ab089b"),
+            ("rng", digest.rng.overall.as_str(), "2f47ca73b5083457"),
+            ("counters", digest.counters.as_str(), "c4774950472c0da3"),
+            (
+                "brain_registry",
+                digest.brain_registry.as_str(),
+                "7d3bb0c7b33e0864",
+            ),
+            ("config", digest.config.as_str(), "f3ed6d477123cd1a"),
+            ("effects", digest.effects.as_str(), "9c1f7094202ae5c9"),
+            (
+                "derived_transition",
+                digest.derived_transition.as_str(),
+                "a63d800f019c4151",
+            ),
+            ("origins", digest.origins.as_str(), "233af83e1f16c8da"),
+        ];
+        for (lane, native, browser) in lanes {
+            assert_eq!(
+                native, browser,
+                "the {lane} lane differs from the browser build's; lanes: {digest:#?}"
+            );
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn browser_default_creates_versioned_mlp_genomes_and_can_continue() {
