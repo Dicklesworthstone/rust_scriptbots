@@ -398,7 +398,7 @@ output += damping × (target − output)</code></pre>
               <li>
                 <span class="step-num">03.1</span>
                 <h3>Follow a creature</h3>
-                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. The camera stays with it until you press F, pan, pick a camera view or clear the selection.</p>
+                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. Open Brain genome to page through every number its brain was built from and see which differ from its first parent’s, if that parent is alive. The camera stays with it until you press F, pan, pick a camera view or clear the selection.</p>
                 <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
               </li>
               <li>
@@ -455,7 +455,7 @@ output += damping × (target − output)</code></pre>
           </div>
           <div class="split">
             <dl class="ledger">
-              <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero.</dd></div>
+              <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero, with founders split among the three brain families or all on one: MLP, DWRAON or Assembly. The World panel counts the living in each family.</dd></div>
               <div><dt>Presets</dt><dd>Explore two open populations at 500,000 ticks, Deep Meadow at generation 20,000 after 68,083,500 ticks, or two closed worlds that kept hunters and grazers with no arrivals: Closed Basin at 1,000,000 ticks and Closed Meadow at 350,000. A sixth preset opens paused just before two hunters strike one grazer. You can also save your paused world by name.</dd></div>
               <div><dt>Share and fork</dt><dd>Copy a link that rebuilds the open world at tick zero with the same seed, settings and founders, checked by a checksum. Or change one of 28 settings and open the fork; its link replaces the address, and Reset reopens it. A link carries no creatures alive now, so presets and restored worlds are shared as files.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
@@ -1349,7 +1349,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>Do the creatures learn during their lives?</summary>
-            <div><p>No. A creature’s brain genome is fixed from birth to death. It changes only between generations, through mutation and, within one brain family, crossover. Any improvement comes from selection: creatures whose brains keep them fed leave more children.</p></div>
+            <div><p>No. A creature’s brain genome is fixed from birth to death. It changes only between generations, through mutation and, within one brain family, crossover. Any improvement comes from selection: creatures whose brains keep them fed leave more children. To see one generation’s change, select a creature whose first parent is still alive and open Brain genome: it lists every gene that differs.</p></div>
           </details>
           <details>
             <summary>What keeps the population in check?</summary>
@@ -1402,6 +1402,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Generation</dt><dd>How many births separate a creature from a founder: one more than its parent, or one more than the higher generation of its two parents.</dd></div>
             <div><dt>Lineage</dt><dd>A founder and its descendants, traced through first parents by stable creature IDs.</dd></div>
             <div><dt>Brain family</dt><dd>The kind of brain a creature has: MLP, DWRAON or Assembly in the browser, plus NeuroFlow and FtBrain on desktop. Brains cross only within a family.</dd></div>
+            <div><dt>Brain genome</dt><dd>The numbers a brain is built from, fixed at birth. An MLP or DWRAON genome has 3,000 genes: each node’s bias and damping, an MLP node’s gain or a DWRAON node’s AND/OR operator, and each input’s weight, source node and kind. An Assembly genome is its 200 starting cells. The creature panel pages through them and, while its first parent lives, lists the genes that differ from that parent’s.</dd></div>
             <div><dt>Diet</dt><dd>A heritable number from 0, meat only, to 1, plants only. Below 0.5 a creature’s spike does damage. The Observatory calls diet below ⅓ a hunter and above ⅔ a grazer.</dd></div>
             <div><dt>Health</dt><dd>Up to 2. Every tick’s drain takes from it, only meat puts it back, and a creature dies when it runs out.</dd></div>
             <div><dt>Reserve</dt><dd>Energy, up to 2. The drain takes from it, eating refills it, a birth needs at least 0.65, and in Evolution and Food-funded Meadow the parent gives 0.25 to the child. A creature cannot sense its own reserve.</dd></div>

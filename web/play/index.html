@@ -79,6 +79,15 @@
                     <div><dt>Grazers</dt><dd id="diet-grazers">—</dd></div>
                   </dl>
                 </div>
+        <div class="diet-census brain-census">
+          <h4>Living brain families</h4>
+          <div class="diet-track" aria-hidden="true"><span></span><span></span><span></span></div>
+          <dl>
+            <div><dt>MLP</dt><dd id="brains-mlp">—</dd></div>
+            <div><dt>DWRAON</dt><dd id="brains-dwraon">—</dd></div>
+            <div><dt>Assembly</dt><dd id="brains-assembly">—</dd></div>
+          </dl>
+        </div>
         <button id="follow-oldest" type="button" disabled>Follow oldest creature</button>
       </aside>
       <aside class="specimen floating" id="specimen" aria-labelledby="creature-title" data-expanded="false" hidden>
@@ -119,6 +128,20 @@
         <details>
           <summary>Inherited traits</summary>
           <dl id="inherited-traits" class="ruled-data"></dl>
+        </details>
+        <details id="genome-details">
+          <summary>Brain genome</summary>
+          <p id="genome-status" class="genome-note">Open to read the selected creature’s brain genome.</p>
+          <div id="genome-content" hidden>
+            <p id="genome-provenance" class="genome-note"></p>
+            <p id="genome-parent" class="genome-note"></p>
+            <div id="genome-changes">
+              <div class="genome-pager"><h4>Changed from that parent</h4><span id="genome-delta-page"></span><button type="button" id="genome-delta-prev" aria-label="Previous changes">‹</button><button type="button" id="genome-delta-next" aria-label="Next changes">›</button></div>
+              <table class="genome-table"><thead><tr><th scope="col" class="gene">Gene</th><th scope="col">Parent</th><th scope="col">This creature</th></tr></thead><tbody id="genome-deltas"></tbody></table>
+            </div>
+            <div class="genome-pager"><h4>Every gene</h4><span id="genome-locus-page"></span><button type="button" id="genome-locus-prev" aria-label="Previous genes">‹</button><button type="button" id="genome-locus-next" aria-label="Next genes">›</button></div>
+            <table class="genome-table"><thead><tr><th scope="col" class="index">#</th><th scope="col" class="gene">Gene</th><th scope="col">Value</th></tr></thead><tbody id="genome-loci"></tbody></table>
+          </div>
         </details>
         </div>
       </aside>
@@ -237,6 +260,9 @@
               <label for="scenario">Scenario</label>
               <select id="scenario"><option value="evolution_meadow_v1">Evolution Meadow</option><option value="food_funded_meadow_v1">Food-funded Meadow</option><option value="meadow">Timed Meadow</option></select>
               <p id="scenario-description" class="subtle">An open world where grazing and hunting pay for offspring.</p>
+              <label for="founder-brains">Founder brains</label>
+              <select id="founder-brains" aria-describedby="founder-brains-description"><option value="mixed">Mixed: MLP, DWRAON and Assembly</option><option value="mlp">MLP only</option><option value="dwraon">DWRAON only</option><option value="assembly">Assembly only</option></select>
+              <p id="founder-brains-description" class="subtle">Founders split among the three brain families, which then compete.</p>
               <button type="button" id="start-scenario" class="secondary-action" disabled>Start scenario</button>
             </section>
             <section class="instrument" aria-labelledby="checkpoint-title">
