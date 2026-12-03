@@ -259,7 +259,7 @@ impl PointerGestureState {
 
     /// Update pointer position during movement.
     ///
-    /// Transitions from `Down` to `Dragging` if the movement exceeds [`DRAG_THRESHOLD_CELLS`].
+    /// Movement reaching [`DRAG_THRESHOLD_CELLS`] starts a supported drag or cancels the click.
     pub fn on_move(
         &mut self,
         col: u16,
@@ -274,20 +274,24 @@ impl PointerGestureState {
                 region,
                 ..
             } => {
-                let dx = (col as i32 - start_col as i32).abs();
-                let dy = (row as i32 - start_row as i32).abs();
-                if (dx >= DRAG_THRESHOLD_CELLS as i32 || dy >= DRAG_THRESHOLD_CELLS as i32)
-                    && let Some(target) = default_target_resolver(region)
+                if col.abs_diff(start_col) < DRAG_THRESHOLD_CELLS
+                    && row.abs_diff(start_row) < DRAG_THRESHOLD_CELLS
                 {
-                    *self = Self::Dragging {
+                    return;
+                }
+                *self = match default_target_resolver(region) {
+                    Some(target) => Self::Dragging {
                         start_col,
                         start_row,
                         current_col: col,
                         current_row: row,
                         button,
                         target,
-                    };
-                }
+                    },
+                    None => Self::Cancelled {
+                        reason: "movement started on a non-draggable region",
+                    },
+                };
             }
             Self::Dragging {
                 start_col,
@@ -754,6 +758,33 @@ mod tests {
             PointerGestureState::Cancelled {
                 reason: "user escape"
             }
+        );
+    }
+
+    #[test]
+    fn moving_off_a_button_cancels_its_pending_click() {
+        let mut gesture = PointerGestureState::default();
+        let region = HitRegion::Header(Some(HeaderHitTarget::PauseToggle));
+        let now = Instant::now();
+        gesture.on_down(50, 10, MouseButton::Left, region, now);
+        gesture.on_move(55, 10, |_| None);
+        assert_eq!(
+            gesture.on_up(),
+            None,
+            "dragging a button must not activate it"
+        );
+
+        gesture.on_down(50, 10, MouseButton::Left, region, now);
+        gesture.on_move(50, 10, |_| None);
+        assert_eq!(
+            gesture.on_up(),
+            Some(PointerClickEvent {
+                col: 50,
+                row: 10,
+                button: MouseButton::Left,
+                region,
+            }),
+            "a stationary click still activates the button"
         );
     }
 
