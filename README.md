@@ -42,8 +42,8 @@ generation and world digest. The output can be opened in Bevy or imported
 through the browser's Lab.
 
 ```sh
-scriptbots-app --scenario scenarios/evolution_meadow_v1.scenario.toml --rng-seed 42 \
-  evolve --ticks 100000 --output meadow-42.sbworld
+scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
+  --rng-seed 42 --ticks 100000 --output meadow-42.sbworld
 scriptbots-app open-preset meadow-42.sbworld
 ```
 

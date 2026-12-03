@@ -187,10 +187,10 @@ fn launch_renderless(
     output: &Path,
 ) -> std::process::Output {
     Command::new(binary())
-        .arg("--scenario")
+        .args(["evolve", "--scenario"])
         .arg(scenario)
         .args(["--threads", "2", "--rng-seed", &seed.to_string()])
-        .args(["evolve", "--ticks", &ticks.to_string(), "--output"])
+        .args(["--ticks", &ticks.to_string(), "--output"])
         .arg(output)
         .output()
         .expect("renderless scenario runs")

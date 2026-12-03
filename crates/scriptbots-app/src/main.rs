@@ -501,7 +501,7 @@ fn main() -> Result<()> {
             &input.scenario.interventions,
         );
     }
-    let (cli, requested_brain) = {
+    let (mut cli, requested_brain) = {
         let mut matches = AppCli::command().get_matches();
         // Fresh worlds default to Mixed. Only an operator-supplied preset constrains a restore.
         let brain_supplied = matches!(
@@ -526,8 +526,11 @@ fn main() -> Result<()> {
         return open_scientific_preset(&cli, args);
     }
 
-    if let Some(AppSubcommand::Evolve(args)) = &cli.subcommand {
-        return evolve_scenario(&cli, args);
+    if let Some(AppSubcommand::Evolve(args)) = cli
+        .subcommand
+        .take_if(|command| matches!(command, AppSubcommand::Evolve(_)))
+    {
+        return evolve_scenario(cli, args);
     }
 
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
@@ -4047,7 +4050,7 @@ enum AppSubcommand {
     Replay(ReplayArgs),
     /// Open a portable scientific world or a built-in evolved population.
     OpenPreset(OpenPresetArgs),
-    /// Run a fresh --scenario without a renderer and save its final scientific world.
+    /// Run a fresh scenario without a renderer and save its final scientific world.
     Evolve(EvolveArgs),
     /// Headless highlight reel montage exporter (ASCII/GIF) (bd-16g.9.2).
     Reel(ReelArgs),
@@ -4088,6 +4091,21 @@ struct OpenPresetArgs {
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 struct EvolveArgs {
+    /// Versioned scenario document (TOML or RON).
+    #[arg(long, value_name = "FILE")]
+    scenario: PathBuf,
+    /// Configuration overrides layered on top of the scenario.
+    #[arg(long = "config", value_name = "FILE", value_delimiter = ';')]
+    config_layers: Vec<PathBuf>,
+    /// RNG seed override for reproducible runs.
+    #[arg(long, value_name = "SEED")]
+    rng_seed: Option<u64>,
+    /// Simulation worker budget.
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    /// Brain-family preset for founders and later population injection.
+    #[arg(long, value_enum)]
+    brain: Option<BrainPreset>,
     /// Total number of scientific ticks from founding.
     #[arg(long)]
     ticks: u64,
@@ -4170,12 +4188,15 @@ fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn evolve_scenario(cli: &AppCli, args: &EvolveArgs) -> Result<()> {
-    ensure!(
-        cli.scenario.is_some(),
-        "supply --scenario FILE before the evolve subcommand"
-    );
-    let (mut config, scenario, _) = compose_config_with_scenario(cli)?;
+fn evolve_scenario(mut cli: AppCli, args: EvolveArgs) -> Result<()> {
+    cli.scenario = Some(args.scenario);
+    if !args.config_layers.is_empty() {
+        cli.config_layers = args.config_layers;
+    }
+    cli.rng_seed = args.rng_seed;
+    cli.threads = args.threads;
+    cli.brain = args.brain.unwrap_or(cli.brain);
+    let (mut config, scenario, _) = compose_config_with_scenario(&cli)?;
     if let Some(patch) = scenario
         .interventions
         .iter()
@@ -4187,7 +4208,7 @@ fn evolve_scenario(cli: &AppCli, args: &EvolveArgs) -> Result<()> {
         );
     }
     let founders = founder_recipe_of(&scenario)?;
-    configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
+    configure_simulation_parallelism(launch_thread_policy(&cli, None).threads)?;
     materialize_run_seed(&mut config);
     let (mut world, persistence) = WorldState::with_persistence(config, Box::new(NullPersistence))?;
     let brain_keys = install_brains(&mut world, cli.brain)?.population;
