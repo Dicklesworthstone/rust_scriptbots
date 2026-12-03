@@ -291,16 +291,57 @@ pub fn export_locus_trace_csv(samples: &[LocusSample], locus: Locus) -> String {
     out
 }
 
-/// Export a locus trace as an SVG chart string.
-#[must_use]
+struct LocusTracePoint {
+    x: f64,
+    y: Option<f64>,
+    gap: bool,
+}
+
+fn finite_trace_scalar(sample: &LocusSample) -> Option<f64> {
+    sample.value?.scalar().filter(|value| value.is_finite())
+}
+
+/// Scale the horizontal axis over the whole lineage and the vertical axis over
+/// finite scalar observations. Keep a point for each sample so a gap breaks the line.
 #[expect(
     clippy::suboptimal_flops,
-    reason = "SVG projection preserves separate arithmetic rounding before decimal formatting"
+    reason = "chart projection preserves separate arithmetic rounding between exporters"
 )]
+fn locus_trace_points(samples: &[LocusSample]) -> Vec<LocusTracePoint> {
+    let mut min_generation = u32::MAX;
+    let mut max_generation = u32::MIN;
+    let mut min_value = f64::INFINITY;
+    let mut max_value = f64::NEG_INFINITY;
+    for sample in samples {
+        min_generation = min_generation.min(sample.generation);
+        max_generation = max_generation.max(sample.generation);
+        if let Some(value) = finite_trace_scalar(sample) {
+            min_value = min_value.min(value);
+            max_value = max_value.max(value);
+        }
+    }
+    let generation_span = f64::from(max_generation.saturating_sub(min_generation)).max(1.0);
+    samples
+        .iter()
+        .map(|sample| LocusTracePoint {
+            x: f64::from(TRACE_PADDING)
+                + f64::from(sample.generation - min_generation) / generation_span
+                    * f64::from(TRACE_WIDTH - 2 * TRACE_PADDING),
+            y: finite_trace_scalar(sample).map(|value| {
+                f64::from(TRACE_HEIGHT - TRACE_PADDING)
+                    - trace_fraction(value, min_value, max_value)
+                        * f64::from(TRACE_HEIGHT - 2 * TRACE_PADDING)
+            }),
+            gap: sample.value.is_none_or(|value| !value.is_finite()),
+        })
+        .collect()
+}
+
+/// Export a locus trace as an SVG chart string.
+#[must_use]
 pub fn export_locus_trace_svg(samples: &[LocusSample], locus: Locus) -> String {
-    let width = 600.0;
-    let height = 300.0;
-    let padding = 40.0;
+    let width = f64::from(TRACE_WIDTH);
+    let height = f64::from(TRACE_HEIGHT);
 
     let mut svg = String::new();
     let _ = write!(
@@ -315,49 +356,36 @@ pub fn export_locus_trace_svg(samples: &[LocusSample], locus: Locus) -> String {
         locus.human()
     );
 
-    let valid_scalars: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| {
-            let value = s.value?.scalar()?;
-            value
-                .is_finite()
-                .then_some((f64::from(s.generation), value))
-        })
-        .collect();
-
-    if valid_scalars.len() >= 2 {
-        let min_gen = valid_scalars
+    let points = locus_trace_points(samples);
+    for segment in points.split(|point| point.y.is_none()) {
+        let mut coordinates = segment
             .iter()
-            .map(|(g, _)| *g)
-            .fold(f64::INFINITY, f64::min);
-        let max_gen = valid_scalars
-            .iter()
-            .map(|(g, _)| *g)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_val = valid_scalars
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f64::INFINITY, f64::min);
-        let max_val = valid_scalars
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        let gen_span = (max_gen - min_gen).max(1.0);
-
-        let mut points = String::new();
-        for (g, v) in &valid_scalars {
-            let x = padding + (g - min_gen) / gen_span * (width - 2.0 * padding);
-            let y =
-                height - padding - trace_fraction(*v, min_val, max_val) * (height - 2.0 * padding);
-            if !points.is_empty() {
-                points.push(' ');
-            }
-            let _ = write!(points, "{x:.1},{y:.1}");
+            .filter_map(|point| point.y.map(|y| (point.x, y)));
+        let Some((x, y)) = coordinates.next() else {
+            continue;
+        };
+        if segment.len() == 1 {
+            let _ = write!(
+                svg,
+                r##"<circle cx="{x:.1}" cy="{y:.1}" r="3" fill="#cdd6f4"/>"##
+            );
+            continue;
         }
         let _ = write!(
             svg,
-            "<polyline fill=\"none\" stroke=\"#89b4fa\" stroke-width=\"2\" points=\"{points}\"/>"
+            r##"<polyline fill="none" stroke="#89b4fa" stroke-width="2" points="{x:.1},{y:.1}"##
+        );
+        for (x, y) in coordinates {
+            let _ = write!(svg, " {x:.1},{y:.1}");
+        }
+        svg.push_str("\"/>");
+    }
+    let gap_top = f64::from(TRACE_HEIGHT - TRACE_PADDING) - 4.0;
+    for point in points.iter().filter(|point| point.gap) {
+        let left = point.x - 4.0;
+        let _ = write!(
+            svg,
+            r##"<path d="M {left:.1} {gap_top:.1} l 8 8 m -8 0 l 8 -8" fill="none" stroke="#f38ba8"/>"##
         );
     }
 
@@ -537,75 +565,38 @@ fn draw_trace_frame(pixels: &mut [u8]) {
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::suboptimal_flops,
-    reason = "PNG projection preserves separate arithmetic rounding and round-then-saturating i32 pixel conversion"
+    reason = "chart coordinates are bounded by the fixed canvas before rounding to pixels"
 )]
 pub fn export_locus_trace_png(samples: &[LocusSample], _locus: Locus) -> Vec<u8> {
     let mut pixels =
         [30u8, 30u8, 46u8, 255u8].repeat(usize::from(TRACE_WIDTH) * usize::from(TRACE_HEIGHT));
     draw_trace_frame(&mut pixels);
 
-    let valid_scalars: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| {
-            let value = s.value?.scalar()?;
-            value
-                .is_finite()
-                .then_some((f64::from(s.generation), value))
-        })
-        .collect();
-
-    if !valid_scalars.is_empty() {
-        let min_gen = valid_scalars
-            .iter()
-            .map(|(g, _)| *g)
-            .fold(f64::INFINITY, f64::min);
-        let max_gen = valid_scalars
-            .iter()
-            .map(|(g, _)| *g)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_val = valid_scalars
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f64::INFINITY, f64::min);
-        let max_val = valid_scalars
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        let gen_span = (max_gen - min_gen).max(1.0);
-
-        let mut prev_pt: Option<(i32, i32)> = None;
-        let line_color = [137, 180, 250, 255]; // Catppuccin blue
-        let dot_color = [205, 214, 244, 255]; // Catppuccin text
-
-        for (g, v) in &valid_scalars {
-            let x = (f64::from(TRACE_PADDING)
-                + (g - min_gen) / gen_span * f64::from(TRACE_WIDTH - 2 * TRACE_PADDING))
-            .round() as i32;
-            let y = (f64::from(TRACE_HEIGHT - TRACE_PADDING)
-                - trace_fraction(*v, min_val, max_val)
-                    * f64::from(TRACE_HEIGHT - 2 * TRACE_PADDING))
-            .round() as i32;
-            if let Some((px, py)) = prev_pt {
-                draw_trace_line(&mut pixels, px, py, x, y, line_color);
-            }
-            draw_trace_dot(&mut pixels, x, y, 3, dot_color);
-            prev_pt = Some((x, y));
+    let points = locus_trace_points(samples);
+    let line_color = [137, 180, 250, 255];
+    let dot_color = [205, 214, 244, 255];
+    let mut previous = None;
+    for point in &points {
+        let Some(y) = point.y else {
+            previous = None;
+            continue;
+        };
+        let x = point.x.round() as i32;
+        let y = y.round() as i32;
+        if let Some((px, py)) = previous {
+            draw_trace_line(&mut pixels, px, py, x, y, line_color);
         }
-
-        // Draw gaps as crosses on bottom axis
-        let gap_color = [243, 139, 168, 255]; // Catppuccin red
-        for s in samples {
-            if s.value.is_none() {
-                let g = f64::from(s.generation);
-                let x = (f64::from(TRACE_PADDING)
-                    + (g - min_gen) / gen_span * f64::from(TRACE_WIDTH - 2 * TRACE_PADDING))
-                .round() as i32;
-                let y = i32::from(TRACE_HEIGHT - TRACE_PADDING);
-                draw_trace_cross(&mut pixels, x, y, 4, gap_color);
-            }
-        }
+        draw_trace_dot(&mut pixels, x, y, 3, dot_color);
+        previous = Some((x, y));
+    }
+    for point in points.iter().filter(|point| point.gap) {
+        draw_trace_cross(
+            &mut pixels,
+            point.x.round() as i32,
+            i32::from(TRACE_HEIGHT - TRACE_PADDING),
+            4,
+            [243, 139, 168, 255],
+        );
     }
 
     encode_rgba_png(u32::from(TRACE_WIDTH), u32::from(TRACE_HEIGHT), &pixels)
@@ -1061,5 +1052,59 @@ mod tests {
             &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
         );
         assert!(png.len() > 100);
+    }
+
+    #[test]
+    fn trace_charts_keep_edge_gaps_and_do_not_connect_missing_observations() {
+        fn scanlines(samples: &[LocusSample], locus: Locus) -> Vec<u8> {
+            let png = export_locus_trace_png(samples, locus);
+            // The encoder writes a 13-byte IHDR followed by a single IDAT.
+            let idat = &png[33..];
+            assert_eq!(&idat[4..8], b"IDAT");
+            let length = u32::from_be_bytes(idat[..4].try_into().unwrap()) as usize;
+            miniz_oxide::inflate::decompress_to_vec_zlib(&idat[8..8 + length]).unwrap()
+        }
+        fn pixel(scanlines: &[u8], x: usize, y: usize) -> &[u8] {
+            let offset = y * (1 + usize::from(TRACE_WIDTH) * 4) + 1 + x * 4;
+            &scanlines[offset..offset + 4]
+        }
+
+        let locus = Locus::NodeBias(0);
+        let samples: Vec<_> = (1_u32..=5)
+            .zip([
+                None,
+                Some(LocusValue::Scalar(2.0)),
+                None,
+                Some(LocusValue::Scalar(4.0)),
+                None,
+            ])
+            .map(|(generation, value)| LocusSample {
+                generation,
+                agent_uid: AgentUid(u64::from(generation)),
+                tick: Tick(u64::from(generation)),
+                value,
+            })
+            .collect();
+        let rows = scanlines(&samples, locus);
+        let svg = export_locus_trace_svg(&samples, locus);
+        let gap = [243, 139, 168, 255];
+        let sample = [205, 214, 244, 255];
+        let background = [30, 30, 46, 255];
+        assert_eq!(pixel(&rows, 170, 260), sample);
+        assert_eq!(pixel(&rows, 430, 40), sample);
+        assert_eq!(pixel(&rows, 300, 150), background);
+        for x in [40, 300, 560] {
+            assert_eq!(pixel(&rows, x, 260), gap, "missing generation at x={x}");
+        }
+        assert!(!svg.contains("<polyline"));
+        assert!(svg.contains(r#"<circle cx="170.0" cy="260.0""#));
+        assert!(svg.contains(r#"<circle cx="430.0" cy="40.0""#));
+        assert_eq!(svg.matches(r##"stroke="#f38ba8""##).count(), 3);
+
+        let all_missing = [samples[0].clone(), samples[4].clone()];
+        let rows = scanlines(&all_missing, locus);
+        assert_eq!(pixel(&rows, 40, 260), gap);
+        assert_eq!(pixel(&rows, 560, 260), gap);
+        assert!(!export_locus_trace_svg(&all_missing, locus).contains("<circle"));
     }
 }
