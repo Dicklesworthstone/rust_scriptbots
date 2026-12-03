@@ -464,11 +464,13 @@ try {
   await page.getByRole("button", { name: "Stage action" }).click();
   await waitRead(() => /Queued at completed tick/.test(document.getElementById("intervention-receipt").textContent));
   await page.getByRole("button", { name: "Step", exact: true }).click();
-  await waitRead(() => /Observed effect at tick .* meteor · [\d,]+ cells, [1-9][\d,]* creatures/
+  await waitRead(() => /Observed effect at tick .* meteor · [\d,]+ cells?, [1-9][\d,]* creatures?( ·|$)/
     .test(document.getElementById("intervention-effect").textContent));
   const strike = await page.locator("#intervention-effect").textContent();
-  assert(Number(strike.match(/([\d,]+) creatures/)[1].replaceAll(",", "")) < living, "The meteor struck the whole map: " + strike);
-  console.log("A meteor centered on creature " + struck + " of " + living + " struck " + strike.split(" · ").at(-1));
+  const [, cells, hit] = strike.match(/meteor · ([\d,]+ cells?), ([\d,]+) creatures?( ·|$)/);
+  assert(Number(hit.replaceAll(",", "")) < living, "The meteor struck the whole map: " + strike);
+  console.log("A meteor centered on creature " + struck + " of " + living + " struck " + cells + " and " + hit
+    + (hit === "1" ? " creature" : " creatures"));
   await page.locator("#intervention-kind").selectOption("bloom");
   await page.locator("#effect-region").selectOption("all");
   await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
