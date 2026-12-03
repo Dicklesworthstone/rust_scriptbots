@@ -66,6 +66,7 @@ use scriptbots_runtime::remote_subscription::{
     RemoteSubscription, RemoteSubscriptionError, RemoteSubscriptionRequest,
 };
 use scriptbots_runtime::{RenderSnapshot, SnapshotWatcher};
+use scriptbots_storage::StorageError;
 // keep image out of servers unless needed
 
 /// Application-owned configuration submission with exact owner revision guards.
@@ -7194,6 +7195,12 @@ fn map_control_error(err: ControlError) -> McpError {
             crate::narrative_search::NarrativeSearchError::StorageUnavailable(msg) => {
                 McpError::new(McpErrorCode::InternalError, msg)
             }
+            crate::narrative_search::NarrativeSearchError::Storage(
+                StorageError::RunSelectionRequired,
+            ) => McpError::invalid_params("database contains multiple runs; supply run_id"),
+            crate::narrative_search::NarrativeSearchError::Storage(StorageError::RunNotFound(
+                run_id,
+            )) => McpError::invalid_params(format!("run {run_id} does not exist")),
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
             }
@@ -7216,6 +7223,19 @@ mod tests {
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn narrative_database_errors_remain_masked() {
+        let storage_error = StorageError::InvalidData {
+            context: "runs.run_id",
+            reason: "database metadata is corrupt".into(),
+        };
+        let error = map_control_error(
+            crate::narrative_search::NarrativeSearchError::Storage(storage_error).into(),
+        );
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.masked(true).message, "Internal server error");
+    }
 
     /// Reject statement-style receipt discards in production transport code.
     ///

@@ -30,9 +30,9 @@ use scriptbots_core::{
     narrative::{EventKind, EventRecord},
 };
 use scriptbots_runtime::{
-    HostCoreOptions, HostSessionId, VolatileJournal, channel::ChannelHostOptions,
+    HostCoreOptions, HostSessionId, RunId, VolatileJournal, channel::ChannelHostOptions,
 };
-use scriptbots_storage::{RunId, RunManifestRecord, StoragePipeline, StorageReader};
+use scriptbots_storage::{RunManifestRecord, StoragePipeline, StorageReader};
 use serde_json::Value;
 use serial_test::serial;
 
@@ -994,7 +994,11 @@ fn assert_refused_narrative_surfaces(
     );
     // Malformed values may be refused by MCP's schema before the service validator.
     if expected_status != 400 {
-        assert!(response.to_string().contains(expected_reason), "{response}");
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let message = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("a rejected tool call includes a reason");
+        assert!(message.contains(expected_reason), "{response}");
     }
     for local in [true, false] {
         let output = run_selection_cli(fixture, search, run_id, local);
