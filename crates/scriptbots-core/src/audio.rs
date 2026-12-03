@@ -1574,16 +1574,13 @@ pub const WAVETABLE_SIZE: usize = 4096;
 /// Compile-time polynomial sine evaluation for the wavetable generator.
 ///
 /// Computes a degree-13 Taylor expansion around 0 after normalizing `x` to `[-PI, PI]`.
-/// Guaranteed to be bit-exact across compilation targets.
+/// Uses bounded range reduction. Nonfinite angles return NaN.
 #[must_use]
-#[expect(clippy::while_float, reason = "const fn range reduction")]
-pub const fn const_sin(mut x: f32) -> f32 {
+pub const fn const_sin(x: f32) -> f32 {
     let two_pi = 2.0 * std::f32::consts::PI;
-    while x < 0.0 {
+    let mut x = x % two_pi;
+    if x < 0.0 {
         x += two_pi;
-    }
-    while x >= two_pi {
-        x -= two_pi;
     }
     if x > std::f32::consts::PI {
         x -= two_pi;
@@ -1644,13 +1641,13 @@ pub fn deterministic_sin(phase: u32) -> f32 {
 /// Computes `round(T * sample_rate / ticks_per_second)` using exact integer arithmetic:
 /// `(2 * T * sample_rate + ticks_per_second) / (2 * ticks_per_second)`.
 ///
-/// Guarantees at most 1 sample onset error and exactly zero cumulative A/V drift across
-/// arbitrary durations.
+/// The clock has zero cumulative A/V drift within its representable range and
+/// saturates at `u64::MAX` if the rounded sample index exceeds that range.
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "audio timeline samples fit in u64"
+    reason = "the wide sample index is checked before narrowing"
 )]
 pub const fn tick_to_sample(tick: u64, sample_rate: u32, ticks_per_second: u64) -> u64 {
     if ticks_per_second == 0 {
@@ -1659,7 +1656,12 @@ pub const fn tick_to_sample(tick: u64, sample_rate: u32, ticks_per_second: u64) 
     let t = tick as u128;
     let sr = sample_rate as u128;
     let tps = ticks_per_second as u128;
-    ((2 * t * sr + tps) / (2 * tps)) as u64
+    let samples = (2 * t * sr + tps) / (2 * tps);
+    if samples > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        samples as u64
+    }
 }
 
 /// Compute SHA-256 digest over an arbitrary byte slice.
@@ -1843,14 +1845,18 @@ pub fn compute_pcm_sha256(samples: &[f32]) -> [u8; 32] {
     compute_sha256_bytes(&bytes)
 }
 
-/// Canonical 48-kHz 32-bit float mono WAV writer.
+/// Canonical 32-bit float mono WAV writer.
 ///
 /// Writes an exact 44-byte RIFF/WAVE header followed by little-endian 32-bit float samples.
 /// Metadata is strictly timestamp-free.
 ///
 /// # Errors
-/// Returns an I/O error if creating or writing to `path` fails, or sample count overflows u32.
+/// Returns an I/O error on a write failure or an unrepresentable RIFF size or byte rate.
 pub fn write_canonical_wav(path: &Path, samples: &[f32], sample_rate: u32) -> io::Result<[u8; 32]> {
+    let byte_rate = sample_rate
+        .checked_mul(4)
+        .filter(|&rate| rate != 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid WAV byte rate"))?;
     let data_bytes_len = u64::try_from(samples.len())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         * 4;
@@ -1871,7 +1877,7 @@ pub fn write_canonical_wav(path: &Path, samples: &[f32], sample_rate: u32) -> io
     header[20..22].copy_from_slice(&3u16.to_le_bytes()); // 3 = IEEE Float
     header[22..24].copy_from_slice(&1u16.to_le_bytes()); // 1 channel
     header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
-    header[28..32].copy_from_slice(&(sample_rate * 4).to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
     header[32..34].copy_from_slice(&4u16.to_le_bytes()); // block align
     header[34..36].copy_from_slice(&32u16.to_le_bytes()); // 32 bits per sample
     header[36..40].copy_from_slice(b"data");
@@ -1919,8 +1925,8 @@ pub enum WavParseError {
     /// Missing 'WAVE' signature.
     #[error("missing 'WAVE' format")]
     InvalidWave,
-    /// Missing 'fmt ' chunk.
-    #[error("missing 'fmt ' subchunk")]
+    /// Missing or malformed 'fmt ' chunk.
+    #[error("missing or invalid 'fmt ' subchunk")]
     InvalidFmt,
     /// Audio format other than IEEE float (3) or PCM (1).
     #[error("unsupported audio format {0}; expected 3 (IEEE float) or 1 (PCM)")]
@@ -1933,10 +1939,14 @@ pub enum WavParseError {
     InvalidData,
 }
 
-/// Read and validate a canonical WAV file, extracting IEEE float samples and data chunk digest.
+/// Read 32-bit mono float or signed PCM WAV samples and hash the raw data chunk.
 ///
 /// # Errors
 /// Returns a typed error if reading fails or headers are malformed.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "converting signed 32-bit PCM to normalized f32 rounds to the destination precision"
+)]
 pub fn read_canonical_wav(path: &Path) -> Result<ParsedWav, WavParseError> {
     let bytes = std::fs::read(path)?;
     if bytes.len() < 44 {
@@ -1948,7 +1958,13 @@ pub fn read_canonical_wav(path: &Path) -> Result<ParsedWav, WavParseError> {
     if &bytes[8..12] != b"WAVE" {
         return Err(WavParseError::InvalidWave);
     }
-    if &bytes[12..16] != b"fmt " {
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let riff_end = riff_size.checked_add(8).ok_or(WavParseError::InvalidData)?;
+    let bytes = bytes
+        .get(..riff_end)
+        .filter(|riff| riff.len() >= 44)
+        .ok_or(WavParseError::InvalidData)?;
+    if &bytes[12..16] != b"fmt " || bytes[16..20] != 16u32.to_le_bytes() {
         return Err(WavParseError::InvalidFmt);
     }
     let format_tag = u16::from_le_bytes([bytes[20], bytes[21]]);
@@ -1960,45 +1976,53 @@ pub fn read_canonical_wav(path: &Path) -> Result<ParsedWav, WavParseError> {
         return Err(WavParseError::InvalidChannels(channels));
     }
     let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let byte_rate = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let block_align = u16::from_le_bytes([bytes[32], bytes[33]]);
     let bits_per_sample = u16::from_le_bytes([bytes[34], bytes[35]]);
+    if bits_per_sample != 32
+        || block_align != 4
+        || sample_rate == 0
+        || sample_rate.checked_mul(4) != Some(byte_rate)
+    {
+        return Err(WavParseError::InvalidFmt);
+    }
 
-    // Locate 'data' chunk
+    // A chunk's size excludes the padding byte required by odd RIFF chunks.
     let mut pos = 36;
-    let mut data_start = None;
-    let mut data_len = 0;
-    while pos + 8 <= bytes.len() {
-        let chunk_id = &bytes[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        if chunk_id == b"data" {
-            data_start = Some(pos + 8);
-            data_len = chunk_size.min(bytes.len().saturating_sub(pos + 8));
-            break;
+    let data_bytes = loop {
+        let (header, body) = bytes
+            .get(pos..)
+            .and_then(|remaining| remaining.split_at_checked(8))
+            .ok_or(WavParseError::InvalidData)?;
+        let chunk_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let (chunk, rest) = body
+            .split_at_checked(chunk_size)
+            .ok_or(WavParseError::InvalidData)?;
+        if &header[..4] == b"data" {
+            break chunk;
         }
-        pos += 8 + chunk_size;
-    }
+        pos = bytes.len() - rest.len() + chunk_size % 2;
+    };
 
-    let start = data_start.ok_or(WavParseError::InvalidData)?;
-    let data_bytes = &bytes[start..start + data_len];
-    let pcm_data_sha256 = compute_sha256_bytes(data_bytes);
-
-    let samples_count = data_len / 4;
-    let mut samples = Vec::with_capacity(samples_count);
-    for chunk in data_bytes.as_chunks::<4>().0 {
-        let s = f32::from_le_bytes(*chunk);
-        samples.push(s);
+    let (words, tail) = data_bytes.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(WavParseError::InvalidData);
     }
+    let samples = if format_tag == 3 {
+        words.iter().copied().map(f32::from_le_bytes).collect()
+    } else {
+        words
+            .iter()
+            .map(|word| i32::from_le_bytes(*word) as f32 / 2_147_483_648.0)
+            .collect()
+    };
 
     Ok(ParsedWav {
         sample_rate,
         channels,
         bits_per_sample,
         samples,
-        pcm_data_sha256,
+        pcm_data_sha256: compute_sha256_bytes(data_bytes),
     })
 }
 
@@ -2239,8 +2263,20 @@ pub fn render_deterministic_offline_with_jitter(
     }
     let _ = pcm_sample_count(frames.len(), samples_per_tick as u64)?;
 
-    let total_samples =
-        tick_to_sample(frames.len() as u64, config.sample_rate, ticks_per_second) as usize;
+    let total_samples = usize::try_from(tick_to_sample(
+        frames.len() as u64,
+        config.sample_rate,
+        ticks_per_second,
+    ))
+    .map_err(|_| AudioRenderError::SampleCountOverflow {
+        frames: frames.len(),
+        samples_per_tick: u64::from(config.sample_rate).div_ceil(ticks_per_second),
+    })?;
+    std::alloc::Layout::array::<f32>(total_samples).map_err(|_| {
+        AudioRenderError::CapacityExceeded {
+            samples: total_samples,
+        }
+    })?;
     let mut pcm = Vec::new();
     pcm.try_reserve_exact(total_samples)
         .map_err(|source| AudioRenderError::AllocationFailed {
@@ -3266,6 +3302,86 @@ mod tests {
         for (a, b) in samples.iter().zip(parsed.samples.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn canonical_wav_rejects_truncated_or_partial_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "scriptbots-truncated-pcm-{}.wav",
+            std::process::id()
+        ));
+        write_canonical_wav(&path, &[0.25, -0.5], 48_000).expect("write fixture");
+        let mut bytes = std::fs::read(&path).expect("read fixture");
+        let last_sample_byte = bytes.len() - 1;
+        std::fs::write(&path, &bytes[..last_sample_byte]).expect("write truncated audio");
+        assert!(matches!(
+            read_canonical_wav(&path),
+            Err(WavParseError::InvalidData)
+        ));
+
+        // The RIFF container includes a pad byte, but seven data bytes still
+        // cannot contain a whole number of 32-bit samples.
+        bytes[40..44].copy_from_slice(&7u32.to_le_bytes());
+        std::fs::write(&path, bytes).expect("write partial sample and padding");
+        assert!(matches!(
+            read_canonical_wav(&path),
+            Err(WavParseError::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn canonical_wav_reads_signed_pcm_after_odd_metadata() {
+        let path =
+            std::env::temp_dir().join(format!("scriptbots-signed-pcm-{}.wav", std::process::id()));
+        let words = [i32::MIN.to_le_bytes(), (1_i32 << 30).to_le_bytes()];
+        let samples_as_bits = words.map(f32::from_le_bytes);
+        let expected_digest =
+            write_canonical_wav(&path, &samples_as_bits, 48_000).expect("write fixture");
+        let bytes = std::fs::read(&path).expect("read fixture");
+        let mut pcm = bytes[..36].to_vec();
+        pcm[20..22].copy_from_slice(&1u16.to_le_bytes());
+        pcm.extend_from_slice(b"JUNK\x01\x00\x00\x00x\x00");
+        pcm.extend_from_slice(&bytes[36..]);
+        let riff_len = u32::try_from(pcm.len() - 8).expect("small RIFF fixture");
+        pcm[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        std::fs::write(&path, pcm).expect("write signed PCM and padding");
+
+        let parsed = read_canonical_wav(&path).expect("read signed PCM");
+        assert_eq!(parsed.samples, [-1.0, 0.5]);
+        assert_eq!(parsed.pcm_data_sha256, expected_digest);
+    }
+
+    #[test]
+    fn invalid_wav_byte_rate_preserves_the_destination() {
+        let path = std::env::temp_dir().join(format!(
+            "scriptbots-invalid-rate-{}.wav",
+            std::process::id()
+        ));
+        let original = b"previous recording";
+        std::fs::write(&path, original).expect("write fixture");
+        let error = write_canonical_wav(&path, &[], u32::MAX).expect_err("impossible byte rate");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).expect("read fixture"), original);
+    }
+
+    #[test]
+    fn sample_clock_never_wraps_backwards() {
+        let first_unrepresentable = u64::MAX / 800 + 1;
+        let final_exact = first_unrepresentable - 1;
+        assert_eq!(tick_to_sample(final_exact, 48_000, 60), final_exact * 800);
+        assert_eq!(tick_to_sample(first_unrepresentable, 48_000, 60), u64::MAX);
+        assert_eq!(tick_to_sample(u64::MAX, 48_000, 60), u64::MAX);
+    }
+
+    #[test]
+    fn sine_range_reduction_handles_large_and_nonfinite_angles() {
+        for angle in [f32::MAX, f32::MIN] {
+            assert!(const_sin(angle).abs() <= 1.001);
+        }
+        for angle in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(const_sin(angle).is_nan());
+        }
+        assert!((const_sin(0.5) - 0.5_f32.sin()).abs() < 1.0e-6);
     }
 
     #[test]

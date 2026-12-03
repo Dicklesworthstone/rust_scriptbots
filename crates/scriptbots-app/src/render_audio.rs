@@ -13,7 +13,7 @@ use scriptbots_core::audio::{
     AudioConfig, AudioFrame, DEFAULT_SAMPLE_RATE, OfflineRenderReport, read_canonical_wav,
     render_deterministic_offline, write_canonical_wav, write_telemetry_csv,
 };
-use scriptbots_storage::{StorageError, StorageReader};
+use scriptbots_storage::{STORAGE_SIDECAR_SUFFIXES, StorageError, StorageReader};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -86,8 +86,7 @@ pub enum RenderAudioError {
 
 /// Execute the `render-audio` CLI subcommand.
 ///
-/// Ensures atomic file production: if an error occurs at any point before completion,
-/// temporary files are cleaned up and no partial artifacts are left on disk.
+/// Stages and validates both artifacts before publishing each with an atomic rename.
 pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderAudioError> {
     info!(
         target: AUDIO_RENDER_LOG_TARGET,
@@ -111,6 +110,11 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
     if args.sample_rate == 0 {
         return Err(RenderAudioError::Audio(
             "sample rate must be greater than zero".into(),
+        ));
+    }
+    if args.sample_rate.checked_mul(4).is_none() {
+        return Err(RenderAudioError::Audio(
+            "sample rate exceeds the WAV byte-rate field".into(),
         ));
     }
 
@@ -142,6 +146,29 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
             "database file does not exist: {}",
             args.run.display()
         )));
+    }
+
+    let wav = destination_entry(&args.out)?;
+    let csv = destination_entry(&stats_path)?;
+    if same_destination(&wav, &csv) {
+        return Err(RenderAudioError::Path(
+            "WAV and telemetry outputs must use distinct paths".into(),
+        ));
+    }
+    let database_paths = [destination_entry(&args.run)?, fs::canonicalize(&args.run)?];
+    if database_paths.iter().any(|database| {
+        [&wav, &csv].into_iter().any(|output| {
+            same_destination(output, database)
+                || STORAGE_SIDECAR_SUFFIXES.iter().any(|suffix| {
+                    let mut sidecar = database.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    same_destination(output, Path::new(&sidecar))
+                })
+        })
+    }) {
+        return Err(RenderAudioError::Path(
+            "audio output refers to the input database or one of its sidecars".into(),
+        ));
     }
 
     let reader = StorageReader::open(db_str).map_err(RenderAudioError::Storage)?;
@@ -187,6 +214,11 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
                 parsed.samples.len()
             )));
         }
+        if parsed.pcm_data_sha256 != report.pcm_data_sha256 {
+            return Err(RenderAudioError::Audio(
+                "written WAV data differs from the rendered PCM".into(),
+            ));
+        }
 
         // Atomically replace target files
         fs::rename(&tmp_wav, &args.out)?;
@@ -196,13 +228,13 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
     })();
 
     if let Err(e) = write_result {
-        // Clean up temporary files on any failure to guarantee no partial artifacts
+        // Clean up any staging files that remain after the failure.
         let _ = fs::remove_file(&tmp_wav);
         let _ = fs::remove_file(&tmp_csv);
         error!(
             target: AUDIO_RENDER_LOG_TARGET,
             error = %e,
-            "deterministic offline audio render failed; partial artifacts removed"
+            "deterministic offline audio render failed"
         );
         return Err(e);
     }
@@ -257,6 +289,29 @@ pub fn render_soundtrack_for_frames(
     };
     render_deterministic_offline(frames, &config, tick_rate)
         .map_err(|e| RenderAudioError::Audio(e.to_string()))
+}
+
+fn destination_entry(path: &Path) -> Result<PathBuf, RenderAudioError> {
+    let name = path.file_name().ok_or_else(|| {
+        RenderAudioError::Path(format!(
+            "artifact path has no file name: {}",
+            path.display()
+        ))
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Rename replaces the final directory entry, including a symlink at that entry.
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn same_destination(left: &Path, right: &Path) -> bool {
+    // Default Mac and Windows volumes fold case, including for paths we have yet to create.
+    left == right
+        || (cfg!(any(target_os = "macos", windows))
+            && left.as_os_str().to_string_lossy().to_lowercase()
+                == right.as_os_str().to_string_lossy().to_lowercase())
 }
 
 /// Helper to generate a unique temporary file path adjacent to the destination file.
@@ -440,6 +495,120 @@ mod tests {
         assert!(result.is_err());
         assert!(!wav_path.exists(), "no partial WAV file should remain");
         assert!(!csv_path.exists(), "no partial CSV file should remain");
+    }
+
+    #[test]
+    fn invalid_wav_rate_fails_before_creating_output_directories() {
+        let dir = temp_test_dir("audio_invalid_rate");
+        let output_dir = dir.join("uncreated");
+        let args = RenderAudioArgs {
+            run: dir.join("never-opened.db"),
+            from: 0,
+            to: 0,
+            out: output_dir.join("out.wav"),
+            stats: None,
+            sample_rate: u32::MAX,
+            gate_check: false,
+        };
+
+        let error = run_render_audio_subcommand(&args).expect_err("invalid WAV byte rate");
+        assert!(matches!(error, RenderAudioError::Audio(_)));
+        assert!(!output_dir.exists());
+    }
+
+    #[test]
+    fn audio_export_preserves_existing_input_and_distinct_destinations() {
+        let dir = temp_test_dir("audio_output_collision");
+        let database = dir.join("input.db");
+        let sidecar = dir.join("input.db-wal");
+        let wav = dir.join("output.wav");
+        let input = b"untouched input";
+        fs::write(&database, input).expect("write fixture");
+        fs::write(&sidecar, input).expect("write sidecar fixture");
+        for (out, stats, message) in [
+            (wav.clone(), dir.join("nested/../output.wav"), "distinct"),
+            (database.clone(), wav.clone(), "input database"),
+            (wav.clone(), sidecar.clone(), "sidecars"),
+        ] {
+            let args = RenderAudioArgs {
+                run: database.clone(),
+                from: 0,
+                to: 0,
+                out,
+                stats: Some(stats),
+                sample_rate: 48_000,
+                gate_check: false,
+            };
+            let error = run_render_audio_subcommand(&args).expect_err("audio path collision");
+            assert!(
+                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message)),
+                "{error}"
+            );
+            assert_eq!(fs::read(&database).expect("read fixture"), input);
+            assert_eq!(fs::read(&sidecar).expect("read sidecar"), input);
+            assert!(!wav.exists());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn audio_export_rejects_case_aliases_before_opening_storage() {
+        let dir = temp_test_dir("audio_case_alias");
+        let database = dir.join("input.db");
+        let wav = dir.join("out.wav");
+        fs::write(&database, b"input fixture").expect("write fixture");
+        for (out, stats, message) in [
+            (wav.clone(), dir.join("OUT.WAV"), "distinct"),
+            (dir.join("INPUT.DB"), wav.clone(), "input database"),
+            (wav, dir.join("INPUT.DB-WAL"), "sidecars"),
+        ] {
+            let args = RenderAudioArgs {
+                run: database.clone(),
+                from: 0,
+                to: 0,
+                out,
+                stats: Some(stats),
+                sample_rate: 48_000,
+                gate_check: false,
+            };
+            let error = run_render_audio_subcommand(&args).expect_err("audio case alias");
+            assert!(
+                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message)),
+                "{error}"
+            );
+        }
+        assert_eq!(fs::read(&database).expect("read fixture"), b"input fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audio_export_keeps_a_symlinked_input_sidecar() {
+        let dir = temp_test_dir("audio_sidecar_symlink");
+        let database = dir.join("input.db");
+        let sidecar = dir.join("input.db-wal");
+        let sidecar_data = dir.join("sidecar-data");
+        fs::write(&database, b"input fixture").expect("write fixture");
+        fs::write(&sidecar_data, b"sidecar fixture").expect("write sidecar fixture");
+        std::os::unix::fs::symlink(&sidecar_data, &sidecar).expect("link sidecar");
+        let args = RenderAudioArgs {
+            run: database,
+            from: 0,
+            to: 0,
+            out: sidecar.clone(),
+            stats: Some(dir.join("out.csv")),
+            sample_rate: 48_000,
+            gate_check: false,
+        };
+
+        let error = run_render_audio_subcommand(&args).expect_err("sidecar collision");
+        assert!(
+            matches!(error, RenderAudioError::Path(ref detail) if detail.contains("sidecars")),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_link(&sidecar).expect("resolve sidecar link"),
+            sidecar_data
+        );
     }
 
     #[test]
