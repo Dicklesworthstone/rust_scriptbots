@@ -30632,7 +30632,6 @@ impl WorldState {
         let columns = self.agents.columns();
         let healths = columns.health();
         let ages = columns.ages();
-        let boosts = columns.boosts();
         let positions = columns.positions();
         let generations = columns.generations();
 
@@ -30676,9 +30675,6 @@ impl WorldState {
                     age_max = age;
                 }
             }
-            if boosts.get(idx).copied().unwrap_or(false) {
-                boost_count += 1;
-            }
             if let Some(runtime) = self.runtime.get(*agent_id) {
                 energy_sum.push(runtime.energy);
 
@@ -30706,6 +30702,9 @@ impl WorldState {
                 }
 
                 if macro_enabled {
+                    // Event reset leaves the completed tick's actuator outputs available
+                    // when finalization forces a partial cadence batch.
+                    boost_count += usize::from(runtime.outputs.boost_engaged());
                     let herb = clamp01(runtime.herbivore_tendency);
                     herbivore_tendency_stats.update(f64::from(herb));
                     if runtime.hybrid {
@@ -57158,6 +57157,122 @@ mod tests {
             names.len()
         );
         drop(batches);
+    }
+
+    #[test]
+    fn persisted_boost_metrics_follow_live_commands_at_both_boundaries() {
+        struct BoostFixture {
+            kind: &'static str,
+            command: f32,
+        }
+
+        impl BrainRunner for BoostFixture {
+            fn kind(&self) -> &str {
+                self.kind
+            }
+
+            fn tick(&mut self, _: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+                let mut outputs = [0.0; OUTPUT_SIZE];
+                outputs[OutputChannel::Boost.index()] = self.command;
+                outputs
+            }
+
+            fn state_digest(&self) -> Option<u64> {
+                Some(u64::from(self.command.to_bits()))
+            }
+        }
+
+        let commands = [
+            ("test.boost.zero", true, 0.0),
+            ("test.boost.below", true, BOOST_THRESHOLD.next_down()),
+            ("test.boost.threshold", true, BOOST_THRESHOLD),
+            ("test.boost.above", false, BOOST_THRESHOLD.next_up()),
+            ("test.boost.full", false, 1.0),
+        ];
+        let [scheduled, final_batch] = [1, 2].map(|persistence_interval| {
+            let sink = SpyPersistence::default();
+            let logs = Arc::clone(&sink.logs);
+            let (mut world, mut session) = world_with_session(
+                ScriptBotsConfig {
+                    world_width: 200,
+                    world_height: 200,
+                    closed: true,
+                    population_minimum: 0,
+                    persistence_interval,
+                    analytics_stride: AnalyticsStride {
+                        macro_metrics: 1,
+                        behavior_metrics: 1,
+                        lifecycle_events: 1,
+                    },
+                    rng_seed: Some(0x3553),
+                    ..ScriptBotsConfig::default()
+                },
+                sink,
+            );
+            for (index, (kind, historical, command)) in commands.into_iter().enumerate() {
+                let key = world
+                    .brain_registry_mut()
+                    .unwrap()
+                    .register_with_state_digest(kind, u64::from(command.to_bits()), move |_| {
+                        Ok(Box::new(BoostFixture { kind, command }))
+                    });
+                let agent = world
+                    .try_spawn_agent(AgentData {
+                        position: Position::new(20.0 + 30.0 * index as f32, 20.0),
+                        boost: historical,
+                        ..sample_agent(0)
+                    })
+                    .expect("separated fixture agent");
+                assert!(
+                    world
+                        .bind_agent_brain(agent, key)
+                        .expect("boost fixture brain")
+                );
+            }
+
+            session.step(&mut world).expect("completed tick");
+            assert_eq!(
+                session.finalize(&mut world).unwrap(),
+                persistence_interval == 2
+            );
+            let batches = logs.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].summary.tick, Tick(1));
+            let samples: Vec<_> = batches[0]
+                .agents
+                .iter()
+                .map(|agent| {
+                    (
+                        agent.data.boost,
+                        agent.runtime.outputs[OutputChannel::Boost.index()],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                samples,
+                commands.map(|(_, historical, command)| (historical, command))
+            );
+            let metrics: Vec<_> = batches[0]
+                .metrics
+                .iter()
+                .filter(|metric| metric.name.starts_with("behavior.boost."))
+                .map(|metric| (metric.name.to_string(), metric.value))
+                .collect();
+            let digest = world.world_digest_v1().expect("science digest");
+            eprintln!(
+                "boost cadence={persistence_interval} science={}",
+                digest.overall
+            );
+            (digest, metrics)
+        });
+
+        assert_eq!(scheduled.0, final_batch.0);
+        let expected = [
+            ("behavior.boost.count".to_owned(), 2.0),
+            ("behavior.boost.ratio".to_owned(), 0.4),
+        ];
+        assert_eq!(scheduled.1, expected, "scheduled persistence");
+        assert_eq!(final_batch.1, expected, "forced final persistence");
     }
 
     /// bd-mv2j: byte-level capture of every projected batch over a deterministic run.
