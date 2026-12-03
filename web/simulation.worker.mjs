@@ -29,6 +29,9 @@ let fastForward = false;
 let scenarioId = defaultScenario;
 let worldId = 0;
 let world;
+// The share link a world was opened from, so Reset rebuilds the same world. It stays out of
+// `world`, which every frame carries, because a link is about 14 KB.
+let worldLink = null;
 
 function driveDelay() {
   // Leave room for timer jitter before the next turn would exceed its step limit.
@@ -138,7 +141,8 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   }
   sim?.free();
   sim = next;
-  world = { id: ++worldId, label, seed };
+  world = { id: ++worldId, label, seed, linked: false };
+  worldLink = null;
   speed = playbackSpeed;
   fastForward = keepFastForward && fastForward;
   resetDriveClock();
@@ -152,6 +156,29 @@ function openScenario(id, playbackSpeed = 0, keepFastForward = false) {
   const { label, seed } = scenarios[id];
   replaceOwner(next, label, seed, playbackSpeed, keepFastForward);
   scenarioId = id;
+}
+
+// A browser launch link (sbb1.) rebuilds a world's founders and settings at tick zero. The Wasm
+// checks the link's size, checksum and canonical form before it builds a world, so a damaged or
+// hostile link throws here and leaves the current world untouched.
+function openLink(link, playbackSpeed = 0, keepFastForward = false) {
+  // The Wasm's own bound is 87,406 characters; this one only keeps a huge address out of it.
+  if (typeof link !== "string" || !link.startsWith("sbb1.") || link.length > 100_000) {
+    throw new Error("This is not a ScriptBots world link.");
+  }
+  const next = owner.init_from_permalink(link);
+  let info;
+  try {
+    info = next.launchInfo();
+  } catch (error) {
+    next.free();
+    throw error;
+  }
+  const seed = Number(info.seed);
+  replaceOwner(next, "Shared world", Number.isSafeInteger(seed) ? seed : null, playbackSpeed, keepFastForward);
+  world.linked = true;
+  worldLink = link;
+  return info;
 }
 
 function handleRequest(data) {
@@ -186,6 +213,23 @@ function handleRequest(data) {
     case "scenario":
       openScenario(data.scenario);
       return null;
+    case "share": {
+      const info = sim.launchInfo();
+      if (!info.shareable) {
+        throw new Error(info.kind === "scientific_checkpoint"
+          ? "A world opened from a preset or a scientific cut cannot be shared as a link. Save it as a file instead, or start a scenario."
+          : info.kind === "checkpoint_continuation"
+            ? "A restored continuation cannot be shared as a link. Save it as a checkpoint file instead, or start a scenario."
+            : info.reason || "This world cannot be shared as a link.");
+      }
+      return { link: sim.permalinkOf(), info };
+    }
+    case "fork": return sim.fork(data.patch);
+    case "openLink": {
+      const unchanged = data.keepIfOpen && world.linked && data.link === worldLink;
+      const info = unchanged ? sim.launchInfo() : openLink(data.link);
+      return { info, tick: sim.ownerStatus().identity.tick, unchanged };
+    }
     default: throw new Error("Unknown workbench request.");
   }
 }
@@ -228,7 +272,9 @@ function handleMessage({ data }) {
       sim.tick(1);
     }
     if (data.type === "reset") {
-      if (world.seed == null) {
+      if (worldLink) {
+        openLink(worldLink, speed, true);
+      } else if (world.seed == null) {
         openScenario(scenarioId, speed, true);
       } else {
         // The same seed and configuration can reuse the existing terrain.
@@ -246,7 +292,7 @@ function handleMessage({ data }) {
   }
 }
 
-async function boot(module, fast, poolSize) {
+async function boot(module, fast, poolSize, link) {
   onmessage = null;
   onmessageerror = null;
   if (poolSize) {
@@ -261,12 +307,21 @@ async function boot(module, fast, poolSize) {
     await owner.default(module ? { module_or_path: module } : undefined);
   }
   frameInterval = fast ? FAST_FRAME_INTERVAL : FRAME_INTERVAL;
-  openScenario(defaultScenario);
+  if (link) {
+    try {
+      openLink(link);
+    } catch (error) {
+      postMessage({ type: "notice", message: "The world link in this address could not be opened ("
+        + (error?.message || String(error)) + "). A link that was cut short, edited or made by an incompatible "
+        + "release will not open. Showing " + scenarios[defaultScenario].label + " instead." });
+    }
+  }
+  if (!sim) openScenario(defaultScenario);
   onmessage = handleMessage;
   pump();
 }
 
 onmessage = ({ data }) => {
-  if (data.type === "init") boot(data.module, data.fast, data.threads).catch(fail);
+  if (data.type === "init") boot(data.module, data.fast, data.threads, data.link).catch(fail);
 };
 onmessageerror = () => boot().catch(fail);

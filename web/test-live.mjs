@@ -1,5 +1,6 @@
 // Run with DSR against a staged directory or the deployed HTTPS site.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -529,6 +530,91 @@ try {
   await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow");
+
+  // A world link rebuilds the same world byte for byte, a fork changes exactly one setting and
+  // Reset reopens it, and a damaged link is refused without touching the open world. Offline.
+  const stepTo = async (target) => {
+    for (let next = await tick() + 1n; next <= target; next++) {
+      await page.getByRole("button", { name: "Step", exact: true }).click();
+      await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(next));
+    }
+  };
+  const scienceDigest = async () => {
+    await page.getByLabel("File format").selectOption("science");
+    const [cut] = await Promise.all([
+      page.waitForEvent("download", { timeout: 12000 }),
+      page.getByRole("button", { name: "Save checkpoint" }).click(),
+    ]);
+    return createHash("sha256").update(await readFile(await cut.path())).digest("hex");
+  };
+  await waitRead(() => !document.getElementById("copy-world-link").disabled);
+  await page.getByRole("button", { name: "Copy link to this world" }).click();
+  await waitRead(() => /^(Link copied|Copy the link below)/.test(document.getElementById("lab-receipt").textContent));
+  const sharedUrl = await page.evaluate(async () => document.getElementById("share-link-text").value
+    || await navigator.clipboard.readText());
+  const sharedHash = new URL(sharedUrl).hash;
+  assert.match(sharedHash, /^#world=sbb1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{16}$/, "The copied address is not a world link");
+  await stepTo(5n);
+  const sourceDigest = await scienceDigest();
+  await page.evaluate((hash) => { location.hash = hash; }, sharedHash);
+  await waitRead(() => document.getElementById("field-title").textContent === "Shared world"
+    && document.getElementById("field").dataset.tick === "0");
+  await stepTo(5n);
+  assert.equal(await scienceDigest(), sourceDigest, "A shared link did not rebuild the same world");
+  // Back to the open world's own address (as after following a page anchor) keeps it running. The
+  // page posts its open request in its hashchange listener, ahead of the Step that follows.
+  const sharedWorld = await page.locator("#field").getAttribute("data-world");
+  await page.evaluate(() => { location.hash = "#faq"; });
+  await page.evaluate(() => new Promise((resolve) => {
+    addEventListener("hashchange", resolve, { once: true });
+    history.back();
+  }));
+  assert.equal(await page.evaluate(() => location.hash), sharedHash, "Back did not return to the world link");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "6");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), sharedWorld, "Back to an open world's link rebuilt it");
+  // The card states the limits that hold in this world, and refuses values outside them in words.
+  const forkSetting = page.getByLabel("Fork with one setting changed");
+  const refused = async (key, value, pattern) => {
+    await forkSetting.selectOption(key);
+    await page.getByLabel("New value").fill(value);
+    await page.getByRole("button", { name: "Open the fork" }).click();
+    await waitRead((source) => new RegExp(source).test(document.getElementById("lab-receipt").textContent), pattern.source);
+    assert.equal(await page.locator("#field").getAttribute("data-world"), sharedWorld, `A refused ${key} fork replaced the world`);
+  };
+  await forkSetting.selectOption("food_max");
+  await waitRead(() => document.getElementById("fork-current").textContent
+    === "Now 0.5. Allowed 0.5 to 100; no less than the food a random refill adds (0.5).");
+  await refused("food_max", "0.3", /^Most food a cell can hold: allowed 0\.5 to 100;/);
+  await refused("world_width", "6010", /^World width: allowed 32 to 20,000, whole numbers; a multiple of the food cell size \(50\)\.$/);
+  await page.getByLabel("Fork with one setting changed").selectOption("food_growth_rate");
+  await waitRead(() => /^Now 0\.0002\. Allowed 0 to 1\.$/.test(document.getElementById("fork-current").textContent));
+  await page.getByLabel("New value").fill("0.001");
+  await page.getByRole("button", { name: "Open the fork" }).click();
+  await waitRead(() => document.getElementById("share-lineage").textContent
+    === "Changed from its source: Regrowth rate 0.0002 → 0.001."
+    && document.getElementById("field").dataset.tick === "0");
+  const forkHash = await page.evaluate(() => location.hash);
+  assert(forkHash.startsWith("#world=sbb1.") && forkHash !== sharedHash, "The fork's link is not in the address bar");
+  await stepTo(3n);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "0"
+    && document.getElementById("share-lineage").textContent.includes("Regrowth rate 0.0002 → 0.001"));
+  const forkWorld = await page.locator("#field").getAttribute("data-world");
+  await page.evaluate(() => { location.hash = "#world=sbb1.AAAA.0000000000000000"; });
+  await waitRead(() => !document.getElementById("field-notice").hidden
+    && /could not be opened/.test(document.getElementById("field-notice-text").textContent));
+  assert.equal(await page.locator("#field").getAttribute("data-world"), forkWorld, "A damaged link replaced the open world");
+  await page.getByRole("button", { name: "Dismiss this notice" }).click();
+  await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow" && location.hash === "");
+  // Following a link is a navigation, which leaves the full window like Back does; restore it.
+  if (await page.locator("#field").getAttribute("data-expanded") !== "true") {
+    await page.getByRole("button", { name: "Full window", exact: true }).click();
+    await waitRead(() => document.getElementById("field").dataset.expanded === "true");
+  }
+  console.log("World links rebuilt the same world, a fork changed one setting and survived Reset, and a damaged link was refused");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
 

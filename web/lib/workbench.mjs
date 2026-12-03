@@ -3,6 +3,7 @@ import { labExperiments } from "./lab-experiments.mjs";
 import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
 import { presets } from "../assets/presets/catalog.mjs";
+import { shareCard } from "./share.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -145,6 +146,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
   const experiments = labExperiments(request, studyWorker);
+  const share = shareCard({ request, labAction, indicate });
   let active = "world";
   let enabled = false;
   let busy = false;
@@ -382,6 +384,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     preset.disabled = openPreset.disabled = busy || !enabled;
     presetName.disabled = busy || !enabled || !latest?.playback.paused;
     savePreset.disabled = presetName.disabled || !presetName.value.trim();
+    share.update(busy || !enabled);
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
   }
@@ -568,6 +571,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
       updateLab();
     },
     show,
+    openLink: (link) => share.open(link),
     frame(frame) {
       if (latest && latest.world.id !== frame.world.id) {
         sampled = "";
@@ -581,6 +585,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
         if (frame.world.id === worldId) follow(uid);
       }
       experiments.frame(frame);
+      share.frame(frame);
       if (active === "lab") observeTimeline(frame);
       updateLab();
       void refresh();
