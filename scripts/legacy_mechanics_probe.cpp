@@ -14,7 +14,20 @@
 #define private public
 #include "World.h"
 #undef private
+
+// The original hard-codes this configuration value to zero. Route only that
+// constant's lookup through a fixture setting so World::update can also be
+// observed with the original formula enabled.
+namespace conf {
+float probe_temperature_rate = TEMPERATURE_DISCOMFORT;
+}
+#define TEMPERATURE_DISCOMFORT probe_temperature_rate
 #include "World.cpp"
+#undef TEMPERATURE_DISCOMFORT
+
+#ifndef SCRIPTBOTS_LEGACY_SOURCE_TREE
+#define SCRIPTBOTS_LEGACY_SOURCE_TREE "unbound"
+#endif
 
 // The original frontend keeps its World alive until process exit.
 World::~World() = default;
@@ -91,7 +104,8 @@ void sensing(World& world, const char* name, float x, float neighbor_x) {
     std::cout << "]}\n";
 }
 
-void set_controls(Agent& agent, bool drive = false, bool spike = false, bool boost = false) {
+void set_controls(Agent& agent, bool drive = false, bool spike = false, bool boost = false,
+                  bool give = false) {
     for (MLPBox& node : agent.brain.boxes) {
         std::fill(node.w.begin(), node.w.end(), 0.0f);
         node.bias = -120.0f;
@@ -103,6 +117,7 @@ void set_controls(Agent& agent, bool drive = false, bool spike = false, bool boo
     agent.brain.boxes[BRAINSIZE - 2].bias = drive ? 120.0f : -120.0f;
     agent.brain.boxes[BRAINSIZE - 6].bias = spike ? 120.0f : -120.0f;
     agent.brain.boxes[BRAINSIZE - 7].bias = boost ? 120.0f : -120.0f;
+    agent.brain.boxes[BRAINSIZE - 9].bias = give ? 120.0f : -120.0f;
 }
 
 void metabolism(World& world) {
@@ -115,16 +130,69 @@ void metabolism(World& world) {
               << ",\"boosted_health\":" << world.agents[1].health << "}\n";
 }
 
-void combat(World& world, const char* name, int tick, int age, bool natural_death) {
+void temperature(World& world) {
+    reset(world);
+    constexpr float rate = 0.005f;
+    conf::probe_temperature_rate = rate;
+    set_controls(add(world, 3000, 100));
+    Agent& cold = add(world, 3000, 300);
+    cold.temperature_preference = 0.8f;
+    set_controls(cold);
+    world.update();
+    conf::probe_temperature_rate = conf::TEMPERATURE_DISCOMFORT;
+    std::cout << "{\"mechanic\":\"temperature\",\"tick\":" << world.modcounter
+              << ",\"x\":3000,\"rate\":" << rate << ",\"preferences\":[0.25,0.8]"
+              << ",\"health\":[" << world.agents[0].health << ',' << world.agents[1].health
+              << "]}\n";
+}
+
+void grazing(World& world, const char* name, float wheel, float initial_health) {
+    reset(world, 1);
+    Agent& agent = add(world, 110, 110);
+    agent.health = initial_health;
+    agent.out[0] = agent.out[1] = wheel;
+    world.food[2][2] = 0.2f;
+    world.processOutputs();
+    std::cout << "{\"mechanic\":\"grazing\",\"case\":\"" << name
+              << "\",\"wheel\":" << wheel << ",\"initial_health\":" << initial_health
+              << ",\"initial_food\":0.2,\"health\":" << agent.health
+              << ",\"reproduction_counter\":" << agent.repcounter
+              << ",\"food\":" << world.food[2][2] << "}\n";
+}
+
+void sharing(World& world, const char* name, float donor_x, float recipient_x,
+             float recipient_health) {
+    reset(world, 1);
+    add(world, donor_x, 100).out[8] = 1.0f;
+    add(world, recipient_x, 100).health = recipient_health;
+    world.processOutputs();
+    std::cout << "{\"mechanic\":\"sharing\",\"case\":\"" << name
+              << "\",\"input\":[" << donor_x << ',' << recipient_x << ',' << recipient_health
+              << "],\"health\":[" << world.agents[0].health << ',' << world.agents[1].health
+              << "]}\n";
+}
+
+void open_world(World& world) {
+    reset(world);
+    world.setClosed(false);
+    set_controls(add(world, 100, 100));
+    world.update();
+    std::cout << "{\"mechanic\":\"open-population-floor\",\"tick\":" << world.modcounter
+              << ",\"before\":1,\"floor\":" << conf::NUMBOTS
+              << ",\"after\":" << world.numAgents() << "}\n";
+}
+
+void combat(World& world, const char* name, int tick, int age, float prey_x = 114,
+            float prey_health = 0.3f, bool natural_death = false) {
     reset(world, tick - 1);
     Agent& hunter = add(world, 100, 100);
     hunter.herbivore = 0.0f;
     hunter.spikeLength = natural_death ? 0.0f : 0.75f;
     hunter.health = 0.5f;
     set_controls(hunter, !natural_death, !natural_death);
-    Agent& prey = add(world, 114, 100);
+    Agent& prey = add(world, prey_x, 100);
     prey.age = age;
-    prey.health = natural_death ? -0.1f : 0.3f;
+    prey.health = prey_health;
     set_controls(prey);
     Agent& bystander = add(world, 145, 100);
     bystander.herbivore = 0.5f;
@@ -134,7 +202,9 @@ void combat(World& world, const char* name, int tick, int age, bool natural_deat
     const Agent& witness = world.agents.back();
     std::cout << "{\"mechanic\":\"combat-and-carcass\",\"case\":\"" << name
               << "\",\"tick\":" << tick << ",\"prey_age\":" << age
+              << ",\"prey_x\":" << prey_x << ",\"prey_initial_health\":" << prey_health
               << ",\"living\":" << world.numAgents() << ",\"spike\":" << survivor.spikeLength
+              << ",\"prey_health\":" << (world.numAgents() == 3 ? world.agents[1].health : 0.0f)
               << ",\"hunter_health\":" << survivor.health
               << ",\"bystander_health\":" << witness.health
               << ",\"bystander_reproduction_counter\":" << witness.repcounter << "}\n";
@@ -170,17 +240,22 @@ int changed_nodes(const MLPBrain& parent, const MLPBrain& child) {
     return changed;
 }
 
-void birth(World& world, const char* name, float mutation_rate) {
+void birth(World& world, const char* name, float mutation_rate, bool with_neighbor = false) {
     reset(world, 15);
     Agent& parent = add(world, 600, 300);
     parent.gencount = 4;
+    if (with_neighbor) {
+        add(world, 625, 300).age = 25;
+    }
+    const std::size_t first_child = world.agents.size();
     world.reproduce(0, mutation_rate, 0.1f);
     std::cout << "{\"mechanic\":\"asexual-mlp-birth\",\"case\":\"" << name
               << "\",\"mutation_rate\":" << mutation_rate
-              << ",\"children\":" << world.numAgents() - 1 << ",\"offspring\":[";
-    for (std::size_t i = 1; i < world.agents.size(); ++i) {
+              << ",\"founders\":" << first_child
+              << ",\"children\":" << world.agents.size() - first_child << ",\"offspring\":[";
+    for (std::size_t i = first_child; i < world.agents.size(); ++i) {
         const Agent& child = world.agents[i];
-        std::cout << (i == 1 ? "" : ",") << "{\"id\":" << child.id
+        std::cout << (i == first_child ? "" : ",") << "{\"id\":" << child.id
                   << ",\"generation\":" << child.gencount << ",\"hybrid\":" << child.hybrid
                   << ",\"changed_nodes\":"
                   << changed_nodes(world.agents.front().brain, child.brain) << '}';
@@ -199,7 +274,9 @@ int main() {
               << "{\"schema\":\"scriptbots.legacy-mechanics.v1\",\"seed\":" << seed
               << ",\"width\":" << conf::WIDTH << ",\"height\":" << conf::HEIGHT
               << ",\"radius\":" << conf::BOTRADIUS << ",\"speed\":" << conf::BOTSPEED
-              << ",\"boost\":" << conf::BOOSTSIZEMULT << ",\"brain\":\"MLP\"}\n";
+              << ",\"boost\":" << conf::BOOSTSIZEMULT << ",\"brain\":\"MLP\""
+              << ",\"fixtures\":\"ecology-v2\",\"rng\":\"libc-rand-seed42-polar\",\"original_tree\":\""
+              << SCRIPTBOTS_LEGACY_SOURCE_TREE << "\"}\n";
     locomotion(world, "equal", 100, 100, 0, 1, 1, false);
     locomotion(world, "counter", 100, 100, 0, 1, -1, false);
     locomotion(world, "arc", 500, 200, half_pi / 2, 0.5f, 1, false);
@@ -209,11 +286,23 @@ int main() {
     sensing(world, "in-range", 100, 170);
     sensing(world, "across-seam", 2, 5998);
     metabolism(world);
-    combat(world, "odd", 1, 5, false);
-    combat(world, "young-kill", 2, 2, false);
-    combat(world, "mature-kill", 2, 5, false);
-    combat(world, "natural-death", 2, 5, true);
+    combat(world, "odd", 1, 5);
+    combat(world, "young-kill", 2, 2);
+    combat(world, "mature-kill", 2, 5);
+    combat(world, "natural-death", 2, 5, 114, 0.0001f, true);
     food(world);
     birth(world, "clone", 0.0f);
     birth(world, "mutate", 0.08f);
+    birth(world, "neighbor-present", 0.0f, true);
+    temperature(world);
+    grazing(world, "still", 0.0f, 1.0f);
+    grazing(world, "moving", 1.0f, 1.0f);
+    grazing(world, "full", 0.0f, 2.0f);
+    sharing(world, "interior", 100, 125, 1.0f);
+    sharing(world, "saturated", 100, 125, 2.0f);
+    sharing(world, "across-seam", 2, 5998, 1.0f);
+    sharing(world, "radius-equality", 100, 150, 1.0f);
+    open_world(world);
+    combat(world, "long-reach", 2, 5, 130);
+    combat(world, "damage", 2, 5, 114, 2.0f);
 }
