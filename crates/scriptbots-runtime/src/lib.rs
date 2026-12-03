@@ -1265,9 +1265,10 @@ const fn projection_source_key(snapshot: &RenderSnapshot) -> ProjectionSourceKey
     }
 }
 
-fn projection_wrap_offset(position: f32, center: f32, wrapped_delta: f32) -> f64 {
+fn nearest_wrapped_delta(position: f32, center: f32, extent: f32) -> (f32, f64) {
     let raw = f64::from(position) - f64::from(center);
-    canonical_f64(f64::from(wrapped_delta) - raw)
+    let wrapped = toroidal_delta(position, center, extent);
+    (wrapped, canonical_f64(f64::from(wrapped) - raw))
 }
 
 const fn canonical_f64(value: f64) -> f64 {
@@ -1411,14 +1412,14 @@ fn project_normalized_snapshot(
             }
         }
 
-        let delta_x = toroidal_delta(agent.position[0], request.camera.center[0], world_width);
-        let delta_y = toroidal_delta(agent.position[1], request.camera.center[1], world_height);
+        let (delta_x, wrap_x) =
+            nearest_wrapped_delta(agent.position[0], request.camera.center[0], world_width);
+        let (delta_y, wrap_y) =
+            nearest_wrapped_delta(agent.position[1], request.camera.center[1], world_height);
         let canvas_x =
             f64::from(delta_x).mul_add(f64::from(scale), f64::from(viewport_width) * 0.5);
         let canvas_y =
             f64::from(delta_y).mul_add(f64::from(scale), f64::from(viewport_height) * 0.5);
-        let is_visible = (0.0..f64::from(viewport_width)).contains(&canvas_x)
-            && (0.0..f64::from(viewport_height)).contains(&canvas_y);
         let world_selected = snapshot.agent_selection(index) == SelectionState::Selected;
         let client_selected = selected.binary_search(&agent.uid).is_ok();
         let is_selected = match request.selection.source {
@@ -1427,18 +1428,12 @@ fn project_normalized_snapshot(
             ProjectionSelectionSource::WorldOnly => world_selected,
         };
         let is_focused = request.selection.focused == Some(agent.uid);
-        if !is_visible && !is_selected && !is_focused {
-            continue;
-        }
         let projected = ProjectedAgent {
             uid: agent.uid,
             handle: agent.id,
             world_position: agent.position,
             canvas_position: [canvas_x, canvas_y],
-            wrap_offset: [
-                projection_wrap_offset(agent.position[0], request.camera.center[0], delta_x),
-                projection_wrap_offset(agent.position[1], request.camera.center[1], delta_y),
-            ],
+            wrap_offset: [wrap_x, wrap_y],
             color: agent.color,
             selected: is_selected,
             world_selected,
@@ -1452,7 +1447,9 @@ fn project_normalized_snapshot(
         if is_selected {
             selected_agents.push(projected.clone());
         }
-        if !is_visible {
+        if !(0.0..f64::from(viewport_width)).contains(&canvas_x)
+            || !(0.0..f64::from(viewport_height)).contains(&canvas_y)
+        {
             continue;
         }
         if visible_agents.len() >= usize::try_from(limits.max_visible_agents).unwrap_or(usize::MAX)

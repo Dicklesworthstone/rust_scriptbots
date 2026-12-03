@@ -10074,13 +10074,16 @@ mod tests {
             .expect("projection matrix host");
             let source = core.latest_snapshot();
             let source_before = source.as_ref().clone();
-            let digest_before = core.scientific_digest_v1().expect("projection matrix digest");
+            let digest_before = core
+                .scientific_digest_v1()
+                .expect("projection matrix digest");
             for clients in [0, 1, 32, 128] {
                 assert_projection_clients(&source, clients, agent_count);
             }
             assert_eq!(core.latest_snapshot().as_ref(), &source_before);
             assert_eq!(
-                core.scientific_digest_v1().expect("post-projection matrix digest"),
+                core.scientific_digest_v1()
+                    .expect("post-projection matrix digest"),
                 digest_before
             );
         }
@@ -10985,6 +10988,310 @@ mod tests {
             .saturating_sub(1)
             .min(ordered.len().saturating_sub(1));
         ordered[rank]
+    }
+
+    const SCALING_WARMUPS: usize = 10;
+    const SCALING_SAMPLES: usize = 100;
+
+    mod scaling_allocations {
+        #![allow(
+            unsafe_code,
+            reason = "test-only observation delegates to the system allocator"
+        )]
+
+        use serde::Serialize;
+        use std::{
+            alloc::{GlobalAlloc, Layout, System},
+            cell::Cell,
+        };
+
+        #[derive(Clone, Copy, Default, Serialize)]
+        pub(super) struct HeapObservation {
+            requests: usize,
+            requested_bytes: usize,
+            released_bytes: usize,
+            peak_live_growth_bytes: usize,
+        }
+
+        thread_local! {
+            static WINDOW: Cell<Option<HeapObservation>> = const { Cell::new(None) };
+        }
+
+        fn record(released: usize, requested: usize) {
+            let _ = WINDOW.try_with(|window| {
+                if let Some(mut counts) = window.get() {
+                    counts.requests += usize::from(requested != 0);
+                    counts.requested_bytes += requested;
+                    counts.released_bytes += released;
+                    counts.peak_live_growth_bytes = counts
+                        .peak_live_growth_bytes
+                        .max(counts.requested_bytes.saturating_sub(counts.released_bytes));
+                    window.set(Some(counts));
+                }
+            });
+        }
+
+        struct ObservedSystem;
+
+        // SAFETY: Each method forwards the unchanged contract to System and records
+        // byte counts without dereferencing pointers or allocating.
+        unsafe impl GlobalAlloc for ObservedSystem {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                // SAFETY: The caller provides a valid allocation layout.
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    record(0, layout.size());
+                }
+                ptr
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                // SAFETY: The caller provides a valid allocation layout.
+                let ptr = unsafe { System.alloc_zeroed(layout) };
+                if !ptr.is_null() {
+                    record(0, layout.size());
+                }
+                ptr
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                // SAFETY: The caller supplies a matching System allocation and nonzero size.
+                let resized = unsafe { System.realloc(ptr, layout, size) };
+                if !resized.is_null() {
+                    record(layout.size(), size);
+                }
+                resized
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: The caller supplies a matching System allocation and layout.
+                unsafe { System.dealloc(ptr, layout) };
+                record(layout.size(), 0);
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: ObservedSystem = ObservedSystem;
+
+        pub(super) fn observe<T>(workload: impl FnOnce() -> T) -> (T, HeapObservation) {
+            WINDOW.with(|window| {
+                assert!(window.replace(Some(HeapObservation::default())).is_none());
+                let result = workload();
+                (result, window.take().expect("measurement window started"))
+            })
+        }
+    }
+
+    fn scaling_samples(mut workload: impl FnMut(), p95_budget_ns: u64) -> serde_json::Value {
+        let mut raw_ns = Vec::with_capacity(SCALING_SAMPLES);
+        for sample in 0..SCALING_WARMUPS + SCALING_SAMPLES {
+            let start = Instant::now();
+            workload();
+            let elapsed = u64::try_from(start.elapsed().as_nanos()).expect("bounded sample");
+            if sample >= SCALING_WARMUPS {
+                raw_ns.push(elapsed);
+            }
+        }
+        let p95_ns = nearest_rank(&raw_ns, 95);
+        assert!(
+            p95_ns < p95_budget_ns,
+            "{p95_ns}ns exceeds {p95_budget_ns}ns"
+        );
+        serde_json::json!({
+            "p50_ns": nearest_rank(&raw_ns, 50),
+            "p95_ns": p95_ns,
+            "p99_ns": nearest_rank(&raw_ns, 99),
+            "p95_budget_ns": p95_budget_ns,
+            "raw_ns": raw_ns,
+        })
+    }
+
+    fn fill_projection_cache(source: &RenderSnapshot, clients: u16, broker: &mut ProjectionBroker) {
+        for client in 0..clients {
+            let projection = broker
+                .project(
+                    source,
+                    &projection_matrix_request(client),
+                    ProjectionLimits::default(),
+                )
+                .expect("projection fanout client");
+            black_box(projection);
+        }
+    }
+
+    fn projection_scaling_cell(source: &RenderSnapshot, clients: u16) -> serde_json::Value {
+        const CACHE_ENTRIES: usize = 128;
+        const CACHE_BYTES: usize = 256 * 1024 * 1024;
+        let new_cache = || {
+            ProjectionBroker::with_byte_capacity(CACHE_ENTRIES, CACHE_BYTES)
+                .expect("projection measurement cache")
+        };
+        let cold = scaling_samples(
+            || fill_projection_cache(source, clients, &mut new_cache()),
+            250_000_000,
+        );
+        let (mut cache, cold_allocations) = scaling_allocations::observe(|| {
+            let mut cache = new_cache();
+            fill_projection_cache(source, clients, &mut cache);
+            cache
+        });
+        let warm = scaling_samples(
+            || fill_projection_cache(source, clients, &mut cache),
+            20_000_000,
+        );
+        let (_, warm_allocations) =
+            scaling_allocations::observe(|| fill_projection_cache(source, clients, &mut cache));
+        assert_eq!(cache.len(), usize::from(clients));
+        assert_eq!(cache.misses(), u64::from(clients));
+        assert_eq!(
+            cache.hits(),
+            u64::from(clients) * (SCALING_WARMUPS + SCALING_SAMPLES + 1) as u64
+        );
+
+        let mut pressure = ProjectionBroker::with_byte_capacity(16, 8 * 1024 * 1024)
+            .expect("bounded pressure cache");
+        let mut output_bytes = Vec::with_capacity(usize::from(clients));
+        for client in 0..clients {
+            let request = projection_matrix_request(client);
+            let projection = pressure
+                .project(source, &request, ProjectionLimits::default())
+                .expect("projection under cache pressure");
+            assert_eq!(projection.cells.len(), 80 * 45);
+            assert_eq!(projection.top_agents.len(), usize::from(request.top_k));
+            output_bytes.push(projection.build.output_capacity_bytes);
+        }
+        assert_eq!(
+            output_bytes.iter().sum::<usize>(),
+            cache.retained_output_capacity_bytes()
+        );
+        assert_eq!(pressure.uncached_oversize(), 0);
+
+        serde_json::json!({
+            "cold": cold,
+            "warm": warm,
+            "cold_allocations": cold_allocations,
+            "warm_allocations": warm_allocations,
+            "retained": cache.len(),
+            "retained_bytes": cache.retained_output_capacity_bytes(),
+            "capacity_bytes": CACHE_BYTES,
+            "hits": cache.hits(),
+            "misses": cache.misses(),
+            "output_bytes": output_bytes,
+            "pressure_retained": pressure.len(),
+            "pressure_retained_bytes": pressure.retained_output_capacity_bytes(),
+            "pressure_entry_capacity": 16,
+            "pressure_byte_capacity": pressure.byte_capacity(),
+            "pressure_evicted": pressure.evictions(),
+        })
+    }
+
+    fn scientific_event_scaling_cell(core: &HostCore, clients: u16) -> serde_json::Value {
+        let hub = core.event_hub();
+        let slow = hub.subscribe();
+        let crate::EventPoll::Gap(gap) = hub.poll(slow, 1).expect("wrapped live ring") else {
+            unreachable!("the oldest scientific event is archived");
+        };
+        let crate::EventCatchUpState::Available(locator) = gap.catch_up else {
+            unreachable!("the missing prefix fits the live archive");
+        };
+        let hot_cursor = hub.resume_after(EventSequence::new(gap.latest.get() - 1));
+        let mut hot_workload = || {
+            for _ in 0..clients {
+                let crate::EventPoll::Contiguous(page) =
+                    black_box(hub.poll(hot_cursor, 1).expect("hot event poll"))
+                else {
+                    unreachable!("the latest event is retained");
+                };
+                assert_eq!(page.events.len(), 1);
+                assert_eq!(page.events[0].event.sequence, gap.latest);
+            }
+        };
+        let mut catch_up_workload = || {
+            for _ in 0..clients {
+                assert_eq!(
+                    black_box(hub.poll(slow, 1).expect("lagged event poll")),
+                    crate::EventPoll::Gap(gap)
+                );
+                let EventCatchUp::Contiguous(page) =
+                    black_box(hub.catch_up(locator, 1).expect("read live archive"))
+                else {
+                    unreachable!("catch-up remains available");
+                };
+                assert_eq!(page.events.len(), 1);
+                assert_eq!(page.events[0].event.sequence, gap.missing.first);
+            }
+        };
+        let hot = scaling_samples(&mut hot_workload, 5_000_000);
+        let catch_up = scaling_samples(&mut catch_up_workload, 5_000_000);
+        let (_, hot_allocations) = scaling_allocations::observe(hot_workload);
+        let (_, catch_up_allocations) = scaling_allocations::observe(catch_up_workload);
+        assert_eq!(hub.len(), hub.capacity());
+        assert_eq!(hub.pending_count(), 0);
+        serde_json::json!({
+            "hot": hot,
+            "catch_up": catch_up,
+            "hot_allocations": hot_allocations,
+            "catch_up_allocations": catch_up_allocations,
+            "hot_records": hub.len(),
+            "hot_capacity": hub.capacity(),
+            "published": hub.published_total(),
+            "hot_first": gap.hot_available.first.get(),
+            "hot_last": gap.hot_available.last.get(),
+            "missing_first": gap.missing.first.get(),
+            "missing_last": gap.missing.last.get(),
+            "polls_per_sample": clients,
+            "gaps_per_sample": clients,
+            "recovered_per_sample": clients,
+        })
+    }
+
+    #[test]
+    #[ignore = "DSR-only source-bound projection and event measurements"]
+    fn measure_projection_and_event_scaling_matrix() {
+        let run = std::env::var("SCRIPTBOTS_SCALING_RUN").expect("pinned DSR measurement run");
+        for agents in [1_000, 10_000] {
+            let mut options = options(true);
+            options.scientific_event_capacity = 4;
+            options.volatile_event_history_capacity = 16;
+            let mut core = HostCore::new(
+                HostSessionId::new(77),
+                snapshot_measurement_world(agents),
+                options,
+            )
+            .expect("matrix measurement host");
+            let mut port = core.local_port();
+            for id in 1..=8_u64 {
+                submit(&mut port, u128::from(id), HostCommand::Step);
+                core.drive(ManualInstant::from_nanos(id))
+                    .expect("fill the measured scientific event history");
+            }
+            core.drive(ManualInstant::from_nanos(9))
+                .expect("settle the last event receipt");
+            let source = core.latest_snapshot();
+            assert_eq!(source.world.agents.len(), agents);
+            let digest = core.scientific_digest_v1().expect("matrix source digest");
+            for clients in [0, 1, 32, 128] {
+                let projection = projection_scaling_cell(&source, clients);
+                let events = scientific_event_scaling_cell(&core, clients);
+                assert_eq!(
+                    core.scientific_digest_v1().expect("matrix end digest"),
+                    digest
+                );
+                let evidence = serde_json::json!({
+                    "schema": "scriptbots.projection-event.matrix.v1",
+                    "run": run,
+                    "agents": agents,
+                    "clients": clients,
+                    "warmups": SCALING_WARMUPS,
+                    "samples": SCALING_SAMPLES,
+                    "world_digest": digest.overall,
+                    "snapshot_revision": source.revision,
+                    "projection": projection,
+                    "events": events,
+                });
+                eprintln!("{evidence}");
+            }
+        }
     }
 
     fn projection_measurement_request(snapshot: &RenderSnapshot) -> ProjectionRequest {
@@ -15889,7 +16196,15 @@ mod tests {
                 let session_id = HostSessionId::new(sequence);
                 let mut core = HostCore::new(session_id, world(0), options(true))
                     .expect("real owner near lifecycle exhaustion");
-                assert!(core.journal.continuation_cut().is_none());
+                assert_eq!(
+                    core.journal.continuation_cut(),
+                    Some(HostJournalCutV1 {
+                        session_id,
+                        last_journal_sequence: 0,
+                        last_scientific_event_sequence: 0,
+                        commitment_requirement: ShutdownCommitRequirement::CommittedVolatile,
+                    })
+                );
                 settle_continuation_command(
                     &mut core,
                     CommandEnvelope::new(CommandId::new(1), HostCommand::Pause),
