@@ -1,11 +1,19 @@
 //! Live GPU probe for OffscreenCapture (debugging readback wedge).
-//! Optional first argument saves the observed frame as a new PNG file.
+//! Usage: capture_probe [--corrupt] [PNG_PATH]
+//! Prints the frame's provenance as JSON. A PNG path retains the observed pixels.
+//! The optional corruption flag changes the rendered terrain material.
 //! A software-adapter capture is smoke evidence, not hardware acceptance.
 use scriptbots_bevy::capture::{OffscreenCapture, OffscreenCaptureConfig};
 use scriptbots_core::{AgentData, RenderSettings, ScriptBotsConfig, WorldState};
 
 fn main() {
-    let output = std::env::args_os().nth(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let corrupt = args.next_if(|arg| arg == "--corrupt").is_some();
+    let output = args.next();
+    if args.next().is_some() {
+        eprintln!("usage: capture_probe [--corrupt] [PNG_PATH]");
+        std::process::exit(2);
+    }
     let mut world = WorldState::new(ScriptBotsConfig {
         rng_seed: Some(42),
         world_width: 600,
@@ -39,9 +47,9 @@ fn main() {
         viewport: (800, 600),
         render_settings: RenderSettings::default(),
         logging: scriptbots_bevy::LoggingOwnership::Renderer,
-        corrupt: false,
+        corrupt,
     };
-    let (w, h, len, adapter, backend, spread, first, center) =
+    let (w, h, len, provenance, spread, first, center) =
         OffscreenCapture::run(&config, |session| {
             eprintln!("session tier = {:?}", session.tier());
             session.set_camera_pose([0.0, 450.0, 450.0], [0.0, 0.0, 0.0], 55.0);
@@ -79,18 +87,24 @@ fn main() {
                 frame.width,
                 frame.height,
                 frame.rgba8.len(),
-                frame.provenance.adapter_name,
-                frame.provenance.backend,
+                frame.provenance,
                 spread,
                 first,
                 center,
             ))
         })
         .expect("render");
-    eprintln!("frame: {w}x{h} rgba8={len} adapter={adapter} backend={backend} spread={spread}");
+    eprintln!(
+        "frame: {w}x{h} rgba8={len} adapter={} backend={} spread={spread}",
+        provenance.adapter_name, provenance.backend
+    );
     eprintln!("first px = {first:?} center px = {center:?}");
     assert!(
         spread > 24,
         "frame must contain visual variance, got {spread}"
+    );
+    println!(
+        "{}",
+        serde_json::to_string(&provenance).expect("serialize capture provenance")
     );
 }
