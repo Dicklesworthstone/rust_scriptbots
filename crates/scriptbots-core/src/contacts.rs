@@ -294,7 +294,8 @@ impl ContactSpace {
             let normal = [contact[0] - hit.center[0], contact[1] - hit.center[1]];
             let mut remainder = travel.map(|component| component * (1.0 - hit.time));
             let impulse = dot(remainder, normal) * (1.0 + RESTITUTION) / dot(normal, normal);
-            remainder = offset(remainder, normal, -impulse.min(0.0));
+            // The portable min gives a -0 impulse the browser build's sign (bd-hbf6).
+            remainder = offset(remainder, normal, -crate::portable_min_f64(impulse, 0.0));
             // A reflection can redirect a long movement along a short world
             // dimension. Keep each swept leg inside a unique half-period.
             let reach = 1.0_f64
