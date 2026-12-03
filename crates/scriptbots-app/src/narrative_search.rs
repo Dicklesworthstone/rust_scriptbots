@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use scriptbots_core::narrative::EventRecord;
-use scriptbots_storage::{NarrativeHit, RunId, StorageError, StorageReader};
+use scriptbots_runtime::RunId;
+use scriptbots_storage::{NarrativeHit, StorageError, StorageReader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::{IntoParams, ToSchema};

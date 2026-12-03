@@ -5149,16 +5149,14 @@ pub mod renderer {
                 expected_generation,
             };
             let foreign = scriptbots_runtime::HostSessionId::new(source.get().wrapping_add(1));
-            assert!(
-                provider(request(foreign, failed.generation))
-                    .unwrap_err()
-                    .contains("owner session")
-            );
-            assert!(
-                provider(request(source, failed.generation + 1))
-                    .unwrap_err()
-                    .contains("generation changed")
-            );
+            assert!(matches!(
+                provider(request(foreign, failed.generation)),
+                Err(error) if error.contains("owner session")
+            ));
+            assert!(matches!(
+                provider(request(source, failed.generation + 1)),
+                Err(error) if error.contains("generation changed")
+            ));
             assert_eq!(std::fs::read(&state_file).unwrap(), original_status);
             let Response::Experiment(admitted) =
                 provider(request(source, failed.generation)).unwrap()

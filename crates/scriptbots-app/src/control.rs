@@ -8354,6 +8354,7 @@ fn knob_kind(value: &Value) -> KnobKind {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
     use slotmap::Key;
     use std::sync::{Arc, Mutex};
 

@@ -22655,7 +22655,7 @@ for case in ('panic', 'subscription', 'renderer'):
                         if corrupt.load(Ordering::SeqCst) {
                             report.source_world_digest = "f".repeat(16);
                         }
-                        LabWorkflowResponse::CheckpointBranchReport(report)
+                        LabWorkflowResponse::CheckpointBranchReport(Box::new(report))
                     }
                     _ => panic!("read-only Replay must not create or cancel science"),
                 })
@@ -22864,9 +22864,9 @@ for case in ('panic', 'subscription', 'renderer'):
                                     .recv_timeout(Duration::from_secs(10))
                                     .map_err(|error| error.to_string())?;
                             }
-                            LabWorkflowResponse::CheckpointBranchReport(
+                            LabWorkflowResponse::CheckpointBranchReport(Box::new(
                                 terminal_replay_fixture_report(&terminal_replay_fixture_branch(0)),
-                            )
+                            ))
                         }
                         _ => panic!("read-only Replay must not submit scientific work"),
                     })
