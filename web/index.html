@@ -410,7 +410,7 @@ output += damping × (target − output)</code></pre>
               <li>
                 <span class="step-num">03.3</span>
                 <h3>Change one condition</h3>
-                <p>In Lab, stage a food bloom or a drought, or compare a control and a treatment from one saved cut. Save the world to a file and bring it back later.</p>
+                <p>In Lab, stage a food bloom, a drought, a feeding embargo or a meteor strike, on the whole map or around the creature you selected, or compare a control and a treatment from one saved cut. Start a world whose founders all run one brain family. Save the world to a file and bring it back later.</p>
                 <button type="button" class="try" data-try="lab">Open the Lab <span aria-hidden="true">↑</span></button>
               </li>
             </ol>
@@ -1413,7 +1413,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
             <div><dt>World link</dt><dd>An address ending in <code>#world=sbb1.…</code> that rebuilds a world at tick zero from its seed, every setting and its founders, checked by a checksum. A fork’s link also records each change from its source. A later release opens a link if it still reads the same settings and founder recipe, but does not promise the same run.</dd></div>
             <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Deep Meadow or the closed, million-tick Closed Basin, or one you saved by name.</dd></div>
-            <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick and applied to the whole map: Food bloom, Drought, Close world or Open world.</dd></div>
+            <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick: Food bloom, Drought, Feeding embargo or Meteor strike, on the whole map or a disc around the selected creature, or Close world and Open world.</dd></div>
             <div><dt>Control and treatment</dt><dd>The two arms of a Lab comparison. Both start from the same paused cut and run the same number of ticks; only the treatment gets the intervention.</dd></div>
           </dl>
         </section>
