@@ -7991,13 +7991,11 @@ fn setup_scene(
         ..default()
     };
     let panel_text_layout = TextLayout::new_with_linebreak(bevy::text::LineBreak::WordOrCharacter);
-    let card_header = commands
+    let card_title_row = commands
         .spawn(Node {
-            display: Display::None,
             align_items: AlignItems::Center,
             column_gap: Val::Px(8.0),
             flex_shrink: 0.0,
-            padding: UiRect::right(Val::Px(8.0)),
             ..default()
         })
         .with_children(|heading| {
@@ -8041,6 +8039,17 @@ fn setup_scene(
                     ));
                 });
         })
+        .id();
+    let card_header = commands
+        .spawn(Node {
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(4.0),
+            flex_shrink: 0.0,
+            padding: UiRect::right(Val::Px(8.0)),
+            ..default()
+        })
+        .add_child(card_title_row)
         .id();
     let hud_body = commands
         .spawn(Node {
@@ -8190,6 +8199,97 @@ fn setup_scene(
                         }
                     });
             });
+    });
+    commands.entity(card_header).with_children(|header| {
+        card_context = header
+            .spawn((
+                Text::default(),
+                panel_text_layout,
+                ui_font(13.0),
+                TextColor(FIELD_MUTED),
+            ))
+            .id();
+        header
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|row| {
+                for (label, slot, vital) in [
+                    (
+                        "HEALTH / 2",
+                        &mut card_health,
+                        Some(CreatureVitalBar::Health),
+                    ),
+                    (
+                        "ENERGY / 2",
+                        &mut card_energy,
+                        Some(CreatureVitalBar::Energy),
+                    ),
+                    ("AGE CYCLES", &mut card_age, None),
+                    ("GEN", &mut card_generation, None),
+                ] {
+                    row.spawn((
+                        Node {
+                            min_width: Val::Px(72.0),
+                            flex_grow: 1.0,
+                            padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(2.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.13, 0.16, 0.18)),
+                        BorderRadius::all(Val::Px(5.0)),
+                    ))
+                    .with_children(|tile| {
+                        tile.spawn((
+                            Text::new(label),
+                            panel_text_layout,
+                            ui_font(10.0),
+                            TextColor(FIELD_MUTED),
+                        ));
+                        *slot = tile
+                            .spawn((
+                                Text::default(),
+                                panel_text_layout,
+                                ui_font(17.0),
+                                TextColor(FIELD_INK),
+                            ))
+                            .id();
+                        if let Some(vital) = vital {
+                            tile.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    height: Val::Px(4.0),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.24, 0.29, 0.31)),
+                                BorderRadius::all(Val::Px(2.0)),
+                            ))
+                            .with_children(|track| {
+                                track.spawn((
+                                    Node {
+                                        width: Val::Percent(0.0),
+                                        height: Val::Percent(100.0),
+                                        ..default()
+                                    },
+                                    BackgroundColor(match vital {
+                                        CreatureVitalBar::Health => Color::srgb(0.40, 0.82, 0.57),
+                                        CreatureVitalBar::Energy => Color::srgb(0.97, 0.73, 0.34),
+                                    }),
+                                    BorderRadius::all(Val::Px(2.0)),
+                                    vital,
+                                ));
+                            });
+                        }
+                    });
+                }
+            });
+    });
+    commands.entity(hud_content).with_children(|parent| {
         card_root = parent
             .spawn((Node {
                 display: Display::None,
@@ -8200,96 +8300,6 @@ fn setup_scene(
                 ..default()
             },))
             .with_children(|card| {
-                card_context = card
-                    .spawn((
-                        Text::default(),
-                        panel_text_layout,
-                        ui_font(13.0),
-                        TextColor(FIELD_MUTED),
-                    ))
-                    .id();
-                card.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(6.0),
-                    row_gap: Val::Px(6.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    for (label, slot, vital) in [
-                        (
-                            "HEALTH / 2",
-                            &mut card_health,
-                            Some(CreatureVitalBar::Health),
-                        ),
-                        (
-                            "ENERGY / 2",
-                            &mut card_energy,
-                            Some(CreatureVitalBar::Energy),
-                        ),
-                        ("AGE CYCLES", &mut card_age, None),
-                        ("GEN", &mut card_generation, None),
-                    ] {
-                        row.spawn((
-                            Node {
-                                min_width: Val::Px(72.0),
-                                flex_grow: 1.0,
-                                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
-                                flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(2.0),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgb(0.13, 0.16, 0.18)),
-                            BorderRadius::all(Val::Px(5.0)),
-                        ))
-                        .with_children(|tile| {
-                            tile.spawn((
-                                Text::new(label),
-                                panel_text_layout,
-                                ui_font(10.0),
-                                TextColor(FIELD_MUTED),
-                            ));
-                            *slot = tile
-                                .spawn((
-                                    Text::default(),
-                                    panel_text_layout,
-                                    ui_font(17.0),
-                                    TextColor(FIELD_INK),
-                                ))
-                                .id();
-                            if let Some(vital) = vital {
-                                tile.spawn((
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        height: Val::Px(4.0),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.24, 0.29, 0.31)),
-                                    BorderRadius::all(Val::Px(2.0)),
-                                ))
-                                .with_children(|track| {
-                                    track.spawn((
-                                        Node {
-                                            width: Val::Percent(0.0),
-                                            height: Val::Percent(100.0),
-                                            ..default()
-                                        },
-                                        BackgroundColor(match vital {
-                                            CreatureVitalBar::Health => {
-                                                Color::srgb(0.40, 0.82, 0.57)
-                                            }
-                                            CreatureVitalBar::Energy => {
-                                                Color::srgb(0.97, 0.73, 0.34)
-                                            }
-                                        }),
-                                        BorderRadius::all(Val::Px(2.0)),
-                                        vital,
-                                    ));
-                                });
-                            }
-                        });
-                    }
-                });
                 card.spawn((
                     Text::new("OWNER SAMPLE  ·  WAITING"),
                     panel_text_layout,
@@ -11550,6 +11560,7 @@ struct CreatureCardData<'w, 's> {
 fn update_creature_card(
     state: Res<SnapshotState>,
     (card, hud): (Option<Res<CreatureCardElements>>, Option<Res<HudElements>>),
+    mut previous_subject: Local<Option<(Option<scriptbots_runtime::HostSessionId>, AgentUid)>>,
     data: CreatureCardData,
 ) {
     let CreatureCardData {
@@ -11613,6 +11624,17 @@ fn update_creature_card(
         && body.display != display
     {
         body.display = display;
+    }
+    let subject = selected.filter(|_| inspecting).map(|agent| {
+        let session_id = state
+            .latest
+            .as_ref()
+            .and_then(|frame| frame.owner_source)
+            .map(|(source, _)| source.session_id);
+        (session_id, agent.uid)
+    });
+    if *previous_subject != subject {
+        *previous_subject = subject;
         if let Ok(mut position) = scroll.get_mut(card.panel)
             && position.0.y != 0.0
         {
@@ -20750,7 +20772,12 @@ mod owner_inspector_tests {
             .id();
         let panel = app
             .world_mut()
-            .spawn((Node::default(), Visibility::Visible, HudScenePanel))
+            .spawn((
+                Node::default(),
+                Visibility::Visible,
+                HudScenePanel,
+                ScrollPosition::default(),
+            ))
             .id();
         let header = app.world_mut().spawn(Node::default()).id();
         let root = app.world_mut().spawn(Node::default()).id();
@@ -20809,6 +20836,25 @@ mod owner_inspector_tests {
             app.world().get::<Node>(selection).unwrap().display,
             Display::None
         );
+        app.world_mut()
+            .get_mut::<ScrollPosition>(panel)
+            .unwrap()
+            .0
+            .y = 120.0;
+        app.world_mut()
+            .resource_mut::<SnapshotState>()
+            .latest
+            .as_mut()
+            .unwrap()
+            .tick += 1;
+        app.update();
+        let scroll_y = |app: &App| app.world().get::<ScrollPosition>(panel).unwrap().0.y;
+        assert_eq!(scroll_y(&app).to_bits(), 120.0_f32.to_bits());
+        let mut state = app.world_mut().resource_mut::<SnapshotState>();
+        let selected = &mut state.latest.as_mut().unwrap().agents[0];
+        selected.uid = AgentUid::new(selected.uid.get() + 1);
+        app.update();
+        assert_eq!(scroll_y(&app).to_bits(), 0.0_f32.to_bits());
         let resize = |app: &mut App, width| {
             app.world_mut()
                 .get_mut::<Window>(window)
@@ -23861,76 +23907,91 @@ struct FastForwardCameras<'w, 's> {
     hud: Query<'w, 's, &'static mut Camera, (With<Camera2d>, Without<PrimaryCamera>)>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct FastForwardControls<'w, 's> {
+    mode: ResMut<'w, FastForwardMode>,
+    controls: Res<'w, SimulationControl>,
+    submitter: Option<Res<'w, CommandSubmitter>>,
+    cameras: FastForwardCameras<'w, 's>,
+    labels: Query<'w, 's, &'static mut Text, With<FastForwardLabel>>,
+    panels:
+        Query<'w, 's, &'static mut Visibility, (With<FastForwardPanel>, Without<HudScenePanel>)>,
+}
+
+impl FastForwardControls<'_, '_> {
+    fn set_active(&mut self, active: bool) -> Result<(), &'static str> {
+        if active == self.mode.return_speed.is_some() {
+            return Ok(());
+        }
+        let before = self.controls.snapshot();
+        let speed = self.mode.return_speed.unwrap_or(FAST_FORWARD_SPEED);
+        let paused = !active && before.paused;
+        let command = SimulationCommand {
+            paused: Some(paused),
+            speed_multiplier: Some(speed),
+            step_once: false,
+        };
+        if self
+            .submitter
+            .as_ref()
+            .is_some_and(|submitter| !submit_simulation_command(submitter, command))
+        {
+            return Err("could not enqueue fast-forward playback");
+        }
+        if !self.controls.update(|state| {
+            state.paused = paused;
+            state.speed_multiplier = speed;
+            state.pending_steps = 0;
+            state.auto_pause_reason = None;
+        }) {
+            return Err("native playback controls are unavailable");
+        }
+        self.mode.return_speed = active.then_some(if before.speed_multiplier > MIN_SPEED {
+            before.speed_multiplier
+        } else {
+            1.0
+        });
+        for mut camera in &mut self.cameras.world {
+            camera.is_active = !active;
+        }
+        for mut camera in &mut self.cameras.hud {
+            if let bevy::camera::CameraOutputMode::Write { clear_color, .. } =
+                &mut camera.output_mode
+            {
+                *clear_color = if active {
+                    ClearColorConfig::Custom(Color::srgb(0.04, 0.09, 0.07))
+                } else {
+                    ClearColorConfig::None
+                };
+            }
+        }
+        for mut text in &mut self.labels {
+            let label = if active { "Show field" } else { "Fast-forward" };
+            set_hud_text_if_changed(&mut text, label.into());
+        }
+        for mut visibility in &mut self.panels {
+            *visibility = if active {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+        }
+        Ok(())
+    }
+}
+
 fn handle_fast_forward(
-    mut mode: ResMut<FastForwardMode>,
-    controls: Res<SimulationControl>,
-    submitter: Option<Res<CommandSubmitter>>,
     buttons: Query<&Interaction, (With<FastForwardButton>, Changed<Interaction>)>,
-    mut cameras: FastForwardCameras,
-    mut labels: Query<&mut Text, With<FastForwardLabel>>,
-    mut panels: Query<&mut Visibility, With<FastForwardPanel>>,
+    mut controls: FastForwardControls,
 ) {
-    if !buttons
+    if buttons
         .iter()
         .any(|interaction| *interaction == Interaction::Pressed)
     {
-        return;
-    }
-    let before = controls.snapshot();
-    let entering = mode.return_speed.is_none();
-    let speed = mode.return_speed.unwrap_or(FAST_FORWARD_SPEED);
-    let paused = !entering && before.paused;
-    let command = SimulationCommand {
-        paused: Some(paused),
-        speed_multiplier: Some(speed),
-        step_once: false,
-    };
-    if submitter
-        .as_ref()
-        .is_some_and(|submitter| !submit_simulation_command(submitter, command))
-    {
-        return;
-    }
-    controls.update(|state| {
-        state.paused = paused;
-        state.speed_multiplier = speed;
-        state.pending_steps = 0;
-        state.auto_pause_reason = None;
-    });
-    mode.return_speed = entering.then_some(if before.speed_multiplier > MIN_SPEED {
-        before.speed_multiplier
-    } else {
-        1.0
-    });
-    for mut camera in &mut cameras.world {
-        camera.is_active = !entering;
-    }
-    for mut camera in &mut cameras.hud {
-        if let bevy::camera::CameraOutputMode::Write { clear_color, .. } = &mut camera.output_mode {
-            *clear_color = if entering {
-                ClearColorConfig::Custom(Color::srgb(0.04, 0.09, 0.07))
-            } else {
-                ClearColorConfig::None
-            };
+        let active = controls.mode.return_speed.is_none();
+        if let Err(reason) = controls.set_active(active) {
+            warn!(reason, "Could not change the fast-forward view");
         }
-    }
-    for mut text in &mut labels {
-        set_hud_text_if_changed(
-            &mut text,
-            if entering {
-                "Show field"
-            } else {
-                "Fast-forward"
-            }
-            .into(),
-        );
-    }
-    for mut visibility in &mut panels {
-        *visibility = if entering {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
     }
 }
 
@@ -36051,6 +36112,8 @@ mod tests {
 
     #[test]
     fn fast_forward_suspends_the_world_camera_and_restores_paused_playback() {
+        use bevy::ecs::system::RunSystemOnce as _;
+
         let mut app = App::new();
         app.init_resource::<FastForwardMode>()
             .add_systems(Update, handle_fast_forward);
@@ -36074,6 +36137,14 @@ mod tests {
         assert!(!controls.snapshot().paused);
 
         controls.update(|state| state.paused = true);
+        app.world_mut()
+            .run_system_once(|mut fast_forward: FastForwardControls| fast_forward.set_active(true))
+            .unwrap()
+            .unwrap();
+        assert!(
+            controls.snapshot().paused,
+            "repeating fast-forward must keep Pause"
+        );
         app.world_mut().entity_mut(button).insert(Interaction::None);
         app.update();
         app.world_mut()
@@ -36086,6 +36157,32 @@ mod tests {
             2.0_f32.to_bits()
         );
         assert!(controls.snapshot().paused);
+    }
+
+    #[test]
+    fn fast_forward_refuses_to_hide_the_field_when_playback_submission_fails() {
+        use bevy::ecs::system::RunSystemOnce as _;
+
+        let mut app = App::new();
+        app.init_resource::<FastForwardMode>()
+            .insert_resource(SimulationControl::new())
+            .insert_resource(CommandSubmitter::new(Arc::new(|_| None)));
+        let camera = app
+            .world_mut()
+            .spawn((PrimaryCamera, Camera::default()))
+            .id();
+        let result = app
+            .world_mut()
+            .run_system_once(|mut fast_forward: FastForwardControls| fast_forward.set_active(true))
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            app.world()
+                .resource::<FastForwardMode>()
+                .return_speed
+                .is_none()
+        );
+        assert!(app.world().get::<Camera>(camera).unwrap().is_active);
     }
 
     #[test]

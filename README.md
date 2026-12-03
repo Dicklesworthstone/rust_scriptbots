@@ -21,7 +21,8 @@ Use **Fast-forward** in the browser or Bevy control dock to suspend 3D
 drawing and run at up to 32×. **Pause** still holds the current tick.
 **Show field** resumes drawing the same world at the normal playback speed.
 The fast-forward view shows the highest living generation separately from
-the completed tick.
+the completed tick. For the Bevy window, use FastMCP's `set_native_view` with
+`fast_forward: true` or `false`. `get_native_view` reports the applied mode.
 
 Open **Lab › Presets** in the browser or **Presets** in the Bevy dock to
 continue an evolved population. Closed Basin and Closed Meadow restart at

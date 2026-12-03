@@ -6134,13 +6134,13 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_native_view",
-            "Read the observed Bevy page, camera, Observatory range, display, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
+            "Read the observed Bevy page, camera, Observatory range, display, fast-forward, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
             json!({"type":"object","additionalProperties":false}),
             ControlToolKind::GetNativeView,
         ),
         (
             "set_native_view",
-            "Navigate the Bevy window or set its camera, overlays, display or audio. There is one pending request slot; poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
+            "Navigate the Bevy window or set its camera, overlays, display, fast-forward or audio. Set fast_forward=true to use the live dock's Fast-forward action, or false for Show field. Poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
@@ -6159,6 +6159,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                 "focus":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
                 "follow":{"enum":["off","selected","oldest"]},"frame":{"enum":["world","selection"]},
                 "diagnostics":{"type":"boolean"},"settings":{"type":"boolean"},
+                "fast_forward":{"type":"boolean"},
                 "display":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
                     "quality":{"enum":["potato","low","medium","high","ultra"]},
                     "palette":{"enum":["natural","deuteranopia","protanopia","tritanopia","high_contrast"]},
