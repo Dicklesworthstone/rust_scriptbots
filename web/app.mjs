@@ -520,6 +520,7 @@ async function start(frame, initialLink) {
   desk.enable(true);
   worker.postMessage({ type: "ack" });
   worker.postMessage({ type: "speed", value: Number(speed.value), worldId: latest.world.id });
+  if (linkFromHash() !== initialLink) void openAddressLink();
   await renderer.setAnimationLoop(animateScene);
 }
 
