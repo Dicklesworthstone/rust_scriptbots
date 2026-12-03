@@ -56459,7 +56459,11 @@ mod tests {
                 .expect("formatted StockGuard panic");
             assert!(message.starts_with("StockGuard: tick 1 books do not balance:"));
         }
-        let latest = world.resource_ledger().latest.as_ref().expect("tick report");
+        let latest = world
+            .resource_ledger()
+            .latest
+            .as_ref()
+            .expect("tick report");
         assert_eq!(latest.tick, Tick(1));
         assert!(!latest.reconciliation.reconciled);
         assert_eq!(
