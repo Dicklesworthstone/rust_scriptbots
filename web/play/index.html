@@ -309,14 +309,23 @@
             <div class="instrument-heading"><h4 id="intervention-title">Interventions and comparisons</h4></div>
             <p class="subtle">Stage a change for the next tick, or test it against a copy of the current world.</p>
             <form id="experiment-form" class="experiment-form">
-              <label>Action<select id="intervention-kind">
+              <label>Action<select id="intervention-kind" aria-describedby="action-description">
                 <option value="bloom">Food bloom</option>
                 <option value="drought">Drought</option>
+                <option value="embargo">Feeding embargo</option>
+                <option value="meteor">Meteor strike</option>
                 <option value="close">Close world</option>
                 <option value="open">Open world</option>
               </select></label>
+              <label id="region-field">Where<select id="effect-region" aria-describedby="action-description">
+                <option value="all">Whole map</option>
+                <option value="selected">Selected creature</option>
+              </select></label>
+              <label id="radius-field" hidden>Radius<input id="effect-radius" type="number" min="1" max="500" step="1" value="200" required></label>
               <label id="strength-field"><span id="strength-label">Food per cell</span><input id="effect-strength" type="number" min="0" max="1" step="0.01" value="0.2" required></label>
+              <label id="scorch-field" hidden>Food burned, 0 to 1<input id="effect-scorch" type="number" min="0" max="1" step="0.05" value="0.5" required></label>
               <label id="duration-field" hidden>Duration in ticks<input id="effect-duration" type="number" min="1" max="10000" value="60" required></label>
+              <p id="action-description" class="form-note subtle"></p>
               <label>Comparison ticks<input id="study-ticks" type="number" min="1" max="512" value="96" required></label>
               <label>Treatment delay<input id="study-delay" type="number" min="0" max="95" value="0" required></label>
               <div class="inline-actions">

@@ -450,6 +450,27 @@ try {
   await page.locator("#checkpoint-file").setInputFiles(await science.path());
   await waitRead((tick) => document.getElementById("field-title").textContent === "Imported world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  // A meteor centered on the oldest creature strikes it, and only the disc around it.
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await page.getByRole("button", { name: "Follow oldest creature" }).click();
+  await waitRead(() => /^Creature \d+/.test(document.getElementById("creature-title").textContent));
+  const struck = (await page.locator("#creature-title").textContent()).match(/\d+/)[0];
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.locator("#intervention-kind").selectOption("meteor");
+  await page.locator("#effect-region").selectOption("selected");
+  assert.match(await page.locator("#action-description").textContent(), new RegExp("Centered on creature " + struck + " at "));
+  assert(Number(await page.locator("#effect-radius").getAttribute("max")) >= 200, "The default radius exceeds half the map");
+  const living = Number((await page.locator("#population").textContent()).replaceAll(",", ""));
+  await page.getByRole("button", { name: "Stage action" }).click();
+  await waitRead(() => /Queued at completed tick/.test(document.getElementById("intervention-receipt").textContent));
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => /Observed effect at tick .* meteor · [\d,]+ cells, [1-9][\d,]* creatures/
+    .test(document.getElementById("intervention-effect").textContent));
+  const strike = await page.locator("#intervention-effect").textContent();
+  assert(Number(strike.match(/([\d,]+) creatures/)[1].replaceAll(",", "")) < living, "The meteor struck the whole map: " + strike);
+  console.log("A meteor centered on creature " + struck + " of " + living + " struck " + strike.split(" · ").at(-1));
+  await page.locator("#intervention-kind").selectOption("bloom");
+  await page.locator("#effect-region").selectOption("all");
   await page.getByLabel("Scenario", { exact: true }).selectOption("food_funded_meadow_v1");
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"

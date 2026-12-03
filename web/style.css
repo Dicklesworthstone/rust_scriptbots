@@ -363,7 +363,8 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .experiment-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 8px; align-items: end; margin: 11px 0; }
 .experiment-form label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: .76rem; }
 .experiment-form input, .experiment-form select { min-width: 0; width: 100%; min-height: 38px; border: 1px solid var(--line); border-radius: 8px; background: rgb(255 255 255 / .04); padding: 6px 8px; }
-.experiment-form .inline-actions { grid-column: 1 / -1; }
+.experiment-form .inline-actions, .experiment-form .form-note { grid-column: 1 / -1; }
+.experiment-form .form-note { margin: 0; }
 /* An explicit width keeps "Open the fork" beside the value, as in the field guide's Lab capture. */
 #fork-value { width: 10rem; min-width: 0; }
 .share-link {

@@ -210,7 +210,8 @@ function handleRequest(data) {
   switch (data.action) {
     case "inspect": return sim.inspectAgent(data.uid);
     case "brain": return sim.inspectBrain(data.uid);
-    case "genome": return sim.inspectGenome(data.uid, data.locusOffset, data.deltaOffset);
+    // The Wasm reads the uid as a string; a number would reach it as an invalid pointer.
+    case "genome": return sim.inspectGenome(String(data.uid), data.locusOffset, data.deltaOffset);
     case "observatory": return sim.observatory(data.window === 256 ? 256 : 120);
     case "timeline": return sim.narrativePage(data.after, data.session);
     case "intervene":

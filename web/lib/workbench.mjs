@@ -146,7 +146,9 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
-  const experiments = labExperiments(request, studyWorker);
+  // Declared before the Lab reads it: a browser that restores the form can ask at once.
+  let selected = null;
+  const experiments = labExperiments(request, studyWorker, () => selected);
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
   let active = "world";
@@ -154,7 +156,6 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   let busy = false;
   let latest;
   let presetFocus;
-  let selected = null;
   let inspectionUid = null;
   let inspectionRevision = 0;
   let windowSize = 120;
@@ -466,21 +467,23 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     experiments.enable(enabled && active === "lab" && !document.hidden);
     void refresh(true);
   });
-  scenario.addEventListener("change", () => {
+  const brains = byId("founder-brains");
+  function describeNewWorld() {
     const descriptions = {
       evolution_meadow_v1: "An open world where grazing and hunting pay for offspring.",
       food_funded_meadow_v1: "A closed world. Creatures earn reproductive progress through food and pay for each offspring.",
       meadow: "An open world where time also earns reproductive progress. Crowding can grow quickly.",
     };
     byId("scenario-description").textContent = descriptions[scenario.value];
-  });
-  const brains = byId("founder-brains");
-  brains.addEventListener("change", () => {
     byId("founder-brains-description").textContent = brains.value === "mixed"
       ? "Founders split among the three brain families, which then compete."
       : "Every founder and every later arrival runs " + brains.selectedOptions[0].textContent.replace(" only", "")
         + ". The world’s settings and seed are unchanged, and its link keeps the choice.";
-  });
+  }
+  scenario.addEventListener("change", describeNewWorld);
+  brains.addEventListener("change", describeNewWorld);
+  // A browser may restore the choices on reload; describe what is selected.
+  describeNewWorld();
   start.addEventListener("click", () => void labAction(async () => {
     const label = scenario.selectedOptions[0].textContent;
     await request("scenario", { scenario: scenario.value, brains: brains.value });
@@ -606,6 +609,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     },
     setSpecimen(uid, detailsVisible) {
       selected = uid;
+      experiments.selection();
       const nextInspectionUid = detailsVisible ? uid : null;
       genome.select(nextInspectionUid);
       if (nextInspectionUid === inspectionUid) return;

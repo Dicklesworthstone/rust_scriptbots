@@ -64,7 +64,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   link keep the choice). Open an evolved population in Presets or save
   the current world by name. Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
-  control and treatment from one saved cut. Comparison arms run in a
+  control and treatment from one saved cut. Bloom, drought, feeding
+  embargo and meteor act on the whole map or on a disc around the
+  selected creature (a `disc` region from its position in the newest
+  frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
   local files. Share and fork copies a `#world=sbb1.…` link that rebuilds
