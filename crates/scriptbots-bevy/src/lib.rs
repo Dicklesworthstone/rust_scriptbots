@@ -20852,7 +20852,7 @@ mod owner_inspector_tests {
         assert_eq!(scroll_y(&app).to_bits(), 120.0_f32.to_bits());
         let mut state = app.world_mut().resource_mut::<SnapshotState>();
         let selected = &mut state.latest.as_mut().unwrap().agents[0];
-        selected.uid = AgentUid::new(selected.uid.get() + 1);
+        selected.uid = AgentUid(selected.uid.get() + 1);
         app.update();
         assert_eq!(scroll_y(&app).to_bits(), 0.0_f32.to_bits());
         let resize = |app: &mut App, width| {

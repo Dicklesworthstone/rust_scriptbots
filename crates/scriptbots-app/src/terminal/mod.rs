@@ -3387,7 +3387,9 @@ impl TerminalRenderer {
         }
         // The capture schedule always includes the final tick. Its narrative
         // ring is the report's final observation.
-        report.narrative_events.clone_from(&app.snapshot().narrative);
+        report
+            .narrative_events
+            .clone_from(&app.snapshot().narrative);
         report.narrative_dropped_events = app.snapshot().narrative_dropped;
 
         // A paused Step can leave a partial batch or an unacknowledged journal
