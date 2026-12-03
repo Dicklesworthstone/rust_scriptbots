@@ -526,6 +526,10 @@ fn main() -> Result<()> {
         return open_scientific_preset(&cli, args);
     }
 
+    if let Some(AppSubcommand::Evolve(args)) = &cli.subcommand {
+        return evolve_scenario(&cli, args);
+    }
+
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
         run_lab_subcommand(lab_args)?;
         return Ok(());
@@ -4043,6 +4047,8 @@ enum AppSubcommand {
     Replay(ReplayArgs),
     /// Open a portable scientific world or a built-in evolved population.
     OpenPreset(OpenPresetArgs),
+    /// Run a fresh --scenario without a renderer and save its final scientific world.
+    Evolve(EvolveArgs),
     /// Headless highlight reel montage exporter (ASCII/GIF) (bd-16g.9.2).
     Reel(ReelArgs),
     /// Deterministic offline soundtrack render for reels + tick-rate impact gate (bd-16g.14.2).
@@ -4078,6 +4084,16 @@ struct OpenPresetArgs {
     /// Enable the configured local REST and MCP control servers for the new window.
     #[arg(long, conflicts_with = "headless_ticks")]
     control: bool,
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+struct EvolveArgs {
+    /// Total number of scientific ticks from founding.
+    #[arg(long)]
+    ticks: u64,
+    /// New .sbworld file for the final world.
+    #[arg(long)]
+    output: PathBuf,
 }
 
 struct ScientificPreset {
@@ -4154,6 +4170,106 @@ fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn evolve_scenario(cli: &AppCli, args: &EvolveArgs) -> Result<()> {
+    ensure!(
+        cli.scenario.is_some(),
+        "supply --scenario FILE before the evolve subcommand"
+    );
+    let (mut config, scenario, _) = compose_config_with_scenario(cli)?;
+    if let Some(patch) = scenario
+        .interventions
+        .iter()
+        .find(|patch| patch.tick >= args.ticks)
+    {
+        let tick = patch.tick;
+        bail!(
+            "the patch at tick {tick} requires --ticks greater than {tick}. A saved world cannot carry future scenario patches."
+        );
+    }
+    let founders = founder_recipe_of(&scenario)?;
+    configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
+    materialize_run_seed(&mut config);
+    let (mut world, persistence) = WorldState::with_persistence(config, Box::new(NullPersistence))?;
+    let brain_keys = install_brains(&mut world, cli.brain)?.population;
+    seed_agents(&mut world, &brain_keys, founders)?;
+    run_renderless_world(
+        world,
+        persistence,
+        args.ticks,
+        &scenario.interventions,
+        Some(&args.output),
+    )
+}
+
+fn run_renderless_world(
+    mut world: WorldState,
+    mut persistence: PersistenceAdmissionSession,
+    ticks: u64,
+    interventions: &[ScenarioInterventionV1],
+    output: Option<&Path>,
+) -> Result<()> {
+    let start = world.tick().0;
+    let end = start
+        .checked_add(ticks)
+        .context("world tick would overflow")?;
+    let staged_output = output
+        .map(|path| -> Result<_> {
+            match path.symlink_metadata() {
+                Ok(_) => bail!("world output already exists at {}", path.display()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check world output path"),
+            }
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stage = tempfile::NamedTempFile::new_in(directory)
+                .with_context(|| format!("stage world output in {}", directory.display()))?;
+            Ok((path, stage))
+        })
+        .transpose()?;
+    let source_digest = world.world_digest_v1()?.overall;
+    let elapsed = Instant::now();
+    let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
+    let mut current_config = JsonValue::Null;
+    for _ in 0..ticks {
+        if !interventions.is_empty() {
+            let boundary = world.tick().0;
+            apply_scenario_interventions(&mut world, &mut current_config, interventions, boundary)?;
+        }
+        let completion = persistence.step_outcome(&mut world)?;
+        persistence.admit_pending(&mut world)?;
+        if let Some(fault) = completion.fault {
+            return Err(fault.into());
+        }
+        births = births.saturating_add(completion.outcome.summary.births as u64);
+        deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
+        spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
+    }
+    persistence.finalize(&mut world)?;
+    ensure!(world.tick().0 == end, "world stopped before tick {end}");
+    let final_digest = world.world_digest_v1()?.overall;
+    if let Some((path, mut stage)) = staged_output {
+        stage.write_all(&world.checkpoint_v1()?.encode()?)?;
+        stage.as_file().sync_all()?;
+        stage
+            .persist_noclobber(path)
+            .with_context(|| format!("publish world to {}", path.display()))?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "start_tick": start, "end_tick": end, "living": world.agent_count(),
+            "seed": world.config().rng_seed,
+            "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
+            "births": births, "deaths": deaths, "spike_hits": spike_hits,
+            "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
+            "source_digest": source_digest, "final_digest": final_digest,
+        })
+    );
+    Ok(())
+}
+
 fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
     let built_in = EVOLVED_PRESETS
         .iter()
@@ -4181,46 +4297,14 @@ fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
             "Preset follow target {uid} is missing from the saved world"
         );
     }
-    let mut persistence = world.bind_persistence(Box::new(NullPersistence))?;
-    let start = world.tick().0;
-    let source_digest = world.world_digest_v1()?.overall;
+    let persistence = world.bind_persistence(Box::new(NullPersistence))?;
     if let Some(ticks) = args.headless_ticks {
-        let elapsed = Instant::now();
-        let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
-        for _ in 0..ticks {
-            let completion = persistence.step_outcome(&mut world)?;
-            persistence.admit_pending(&mut world)?;
-            if let Some(fault) = completion.fault {
-                return Err(fault.into());
-            }
-            births = births.saturating_add(completion.outcome.summary.births as u64);
-            deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
-            spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
-        }
-        persistence.finalize(&mut world)?;
-        if let Some(path) = &args.output {
-            let checkpoint = world.checkpoint_v1()?.encode()?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            file.write_all(&checkpoint)?;
-            file.sync_all()?;
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "start_tick": start, "end_tick": world.tick().0, "living": world.agent_count(),
-                "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
-                "births": births, "deaths": deaths, "spike_hits": spike_hits,
-                "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
-                "source_digest": source_digest, "final_digest": world.world_digest_v1()?.overall,
-            })
-        );
-        return Ok(());
+        return run_renderless_world(world, persistence, ticks, &[], args.output.as_deref());
     }
     #[cfg(feature = "bevy_render")]
     {
+        let start = world.tick().0;
+        let source_digest = world.world_digest_v1()?.overall;
         info!(tick = start, digest = %source_digest, "Opening preset at verified scientific boundary");
         return open_preset_window(world, persistence, args.control, follow_uid);
     }

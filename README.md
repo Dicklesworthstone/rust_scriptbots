@@ -34,6 +34,19 @@ file, use `scriptbots-app open-preset path/to/world.sbworld`.
 To continue a cut without a window and keep the result, run
 `scriptbots-app open-preset evolved-meadow-42 --headless-ticks 100000 --output evolved-next.sbworld`.
 
+Start a fresh experiment and save its final world with the same renderless path.
+This runs the production scenario from founding with no graphics or journal.
+The requested tick count must finish after every scheduled config patch.
+The command prints the seed, completed tick, births, deaths, highest living
+generation and world digest. The output can be opened in Bevy or imported
+through the browser's Lab.
+
+```sh
+scriptbots-app --scenario scenarios/evolution_meadow_v1.scenario.toml --rng-seed 42 \
+  evolve --ticks 100000 --output meadow-42.sbworld
+scriptbots-app open-preset meadow-42.sbworld
+```
+
 ### First-run Lab guide
 
 The terminal and GPUI open the Lab guide on the first interactive launch with a
