@@ -1,5 +1,6 @@
 import * as serial from "./assets/wasm/scriptbots_web.js";
 import { defaultScenario, scenarios } from "./assets/meadow.mjs";
+import { startupPreset } from "./assets/presets/catalog.mjs";
 import { captureLocalStudy } from "./lib/local-study.js";
 
 const FRAME_INTERVAL = 50;
@@ -33,6 +34,7 @@ let world;
 // The share link a world was opened from, so Reset rebuilds the same world. It stays out of
 // `world`, which every frame carries, because a link is about 14 KB.
 let worldLink = null;
+let startupCheckpoint = null;
 
 function driveDelay() {
   // Leave room for timer jitter before the next turn would exceed its step limit.
@@ -147,6 +149,7 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   sim = next;
   world = { id: ++worldId, label, seed, linked: false, families };
   worldLink = null;
+  startupCheckpoint = null;
   speed = playbackSpeed;
   fastForward = keepFastForward && fastForward;
   resetDriveClock();
@@ -180,6 +183,12 @@ function openScenario(id, playbackSpeed = 0, keepFastForward = false, brains = "
   replaceOwner(next, brainsLabel(label, brains), seed, playbackSpeed, keepFastForward);
   scenarioId = id;
   founderBrains = brains;
+}
+
+function openStartupCheckpoint(checkpoint, playbackSpeed = 0, keepFastForward = false) {
+  const next = owner.import_world_checkpoint(new Uint8Array(checkpoint));
+  replaceOwner(next, startupPreset.name, startupPreset.seed, playbackSpeed, keepFastForward);
+  startupCheckpoint = checkpoint;
 }
 
 // A browser launch link (sbb1.) rebuilds a world's founders and settings at tick zero. The Wasm
@@ -232,9 +241,13 @@ function handleRequest(data) {
       return { bytes, tick: sim.ownerStatus().identity.tick };
     }
     case "restore": {
-      const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
-      replaceOwner(resume(new Uint8Array(data.bytes)),
-        data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
+      if (data.scientific && data.presetId === startupPreset.id) {
+        openStartupCheckpoint(data.bytes);
+      } else {
+        const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
+        replaceOwner(resume(new Uint8Array(data.bytes)),
+          data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
+      }
       return { tick: sim.ownerStatus().identity.tick };
     }
     case "scenario":
@@ -301,6 +314,8 @@ function handleMessage({ data }) {
     if (data.type === "reset") {
       if (worldLink) {
         openLink(worldLink, speed, true);
+      } else if (startupCheckpoint) {
+        openStartupCheckpoint(startupCheckpoint, speed, true);
       } else if (world.seed == null) {
         openScenario(scenarioId, speed, true, founderBrains);
       } else {
@@ -319,7 +334,7 @@ function handleMessage({ data }) {
   }
 }
 
-async function boot(module, fast, poolSize, link) {
+async function boot({ module, fast, threads: poolSize, link, checkpoint } = {}) {
   onmessage = null;
   onmessageerror = null;
   if (poolSize) {
@@ -342,6 +357,16 @@ async function boot(module, fast, poolSize, link) {
         + (error?.message || String(error)) + "). A link that was cut short, edited or made by an incompatible "
         + "release will not open. Showing " + scenarios[defaultScenario].label + " instead." });
     }
+  } else if (checkpoint) {
+    try {
+      openStartupCheckpoint(checkpoint);
+    } catch {
+      // An incompatible scientific cut leaves the founder scenario available.
+    }
+  }
+  if (!sim && !link) {
+    postMessage({ type: "notice",
+      message: "The evolved starting world could not be opened. Showing " + scenarios[defaultScenario].label + " instead." });
   }
   if (!sim) openScenario(defaultScenario);
   onmessage = handleMessage;
@@ -349,6 +374,6 @@ async function boot(module, fast, poolSize, link) {
 }
 
 onmessage = ({ data }) => {
-  if (data.type === "init") boot(data.module, data.fast, data.threads, data.link).catch(fail);
+  if (data.type === "init") boot(data).catch(fail);
 };
 onmessageerror = () => boot().catch(fail);

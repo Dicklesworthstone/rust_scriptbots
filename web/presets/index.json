@@ -21,6 +21,8 @@
     "id": "closed-basin-million",
     "name": "Closed Basin · 1,000,000 ticks",
     "description": "45 specialist hunters, 108 specialist grazers and 14 generalists. Reproduction was food-funded, with zero immigration since founding.",
+    "startup": true,
+    "seed": 137,
     "prewarm": false,
     "desktopField": "field-closed-137",
     "sha256": "df944b9f8f49bd8e7615fc5bf3150e8bf80ed406d319b183214f4bf28faa5334"

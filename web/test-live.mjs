@@ -19,6 +19,9 @@ const mime = {
   ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
 };
 const alternateAsset = "/assets/native/field-11.bin.gz";
+const startupAsset = "/assets/presets/closed-basin-million.sbworld";
+const startupTick = 1_000_000n;
+const startupTitle = "Closed Basin · 1,000,000 ticks";
 
 async function serve(directory, alternateResponse) {
   const root = resolve(directory);
@@ -56,6 +59,7 @@ const { server, url } = hosted ? { url: new URL(target).href } : await serve(tar
 const errors = [];
 const requests = new Set();
 let alternateRequests = 0;
+let startupRequests = 0;
 const screenshots = [];
 let browser;
 let page;
@@ -132,28 +136,34 @@ try {
   page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
   context.on("request", (request) => {
     requests.add(request.url());
-    if (new URL(request.url()).pathname.endsWith(alternateAsset)) alternateRequests++;
+    const { pathname } = new URL(request.url());
+    if (pathname.endsWith(alternateAsset)) alternateRequests++;
+    if (pathname.endsWith(startupAsset)) startupRequests++;
   });
   const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
   assert.equal(response.status(), 200);
   entry = await page.locator('script[type=module][src$="/app.mjs"]').getAttribute("src");
   assert.match(entry, /^\/releases\/[a-f0-9]{40}\/app\.mjs$/);
-  await waitRead(() => {
+  await waitRead((start) => {
     const field = document.getElementById("field");
     const status = document.getElementById("status");
     if (status.dataset.tone === "error") throw Error(document.getElementById("scene-detail").textContent);
-    return field.dataset.renderer && BigInt(field.dataset.tick) >= 12n;
-  });
+    return field.dataset.renderer && BigInt(field.dataset.tick) >= BigInt(start) + 12n;
+  }, String(startupTick));
   if (!hosted) {
     assert.equal(await page.locator("#field").getAttribute("data-scenario-assets"), "loading",
       "Meadow must present and run while the alternate field response is held");
     releaseAlternate();
   }
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
-  assert.equal(await page.locator("#field-title").innerText(), "Evolution Meadow",
-    "The worker must launch the food-funded scenario on the landing page");
+  assert.equal(await page.locator("#field-title").innerText(), startupTitle,
+    "The landing page must continue the evolved population");
   assert.equal(await page.locator("#field").getAttribute("data-solid-bodies"), "true",
     "The landing page must use solid creature bodies");
+  const evolved = await observe();
+  assert.equal(evolved.surface, "desktop");
+  assert.deepEqual(evolved.grid, [64, 40]);
+  assert(evolved.visible.length > 0, "There must be creatures in view as soon as the basin opens");
   await save("scriptbots-site-desktop.png");
   await page.locator("#plate-image").evaluate((image) => image.decode());
   await page.getByRole("button", { name: "Creatures", exact: true }).click();
@@ -174,6 +184,34 @@ try {
   await page.evaluate(() => window.scrollTo(0, 0));
   await save("scriptbots-site-mobile.png");
   await page.setViewportSize({ width: 1440, height: 1000 });
+  await waitRead(() => {
+    const { scenarioAssets, presets } = document.getElementById("field").dataset;
+    return scenarioAssets === "ready" && presets === "ready";
+  });
+  await context.setOffline(true);
+  const evolvedBefore = await tick();
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(evolvedBefore));
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead((start) => document.getElementById("field").dataset.tick === start
+    && document.getElementById("population").textContent === "167", String(startupTick));
+  await waitRead(() => document.getElementById("diet-hunters").textContent === "45"
+    && document.getElementById("diet-grazers").textContent === "114");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead((next) => document.getElementById("field").dataset.tick === next, String(startupTick + 1n));
+  console.log("Closed Basin opened already evolved and running, continued offline, then reset to the exact saved census.");
+  await context.setOffline(false);
+
+  // Keep the original terrain and controls coverage on the explicit founder scenario.
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Scenario", { exact: true }).selectOption("evolution_meadow_v1");
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "0"
+    && document.getElementById("field-title").textContent === "Evolution Meadow");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await waitRead(() => BigInt(document.getElementById("field").dataset.tick) >= 12n);
   const initial = await observe();
   assert.equal(initial.route, "general-webgpu");
   assert.equal(initial.projection, "perspective");
@@ -528,8 +566,8 @@ try {
     && /^-?[0-9](?:\.\d+)?$/.test(document.getElementById("food-balance").textContent));
   assert.equal(await tick(), 68083500n, "Following the deepest descendant advanced scientific time");
   await save("workbench-deep-creature.png");
-  assert(![...requests].some((url) => /\/assets\/(?:presets\/closed-|native\/field-closed-)/.test(new URL(url).pathname)),
-    "Closed-world presets and their terrain must wait until opened before downloading");
+  assert(![...requests].some((url) => /\/assets\/(?:presets\/(?:closed-basin-hunt|closed-meadow-350k)|native\/field-closed-173)/.test(new URL(url).pathname)),
+    "Other closed-world presets and their terrain must wait until opened before downloading");
   async function openClosedPreset(id, expectedTick, expectedPopulation) {
     await page.getByRole("tab", { name: "Lab", exact: true }).click();
     await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:" + id);
@@ -545,6 +583,15 @@ try {
   await openClosedPreset("closed-basin-million", "1000000", "167");
   assert.equal((await observe()).selection, null, "A restored population kept an earlier world's selection");
   await save("workbench-closed-basin.png");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "1000001");
+  await context.setOffline(true);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "1000000"
+    && document.getElementById("population").textContent === "167");
+  assert.equal(await page.locator("#field-title").textContent(), startupTitle,
+    "Reopening Closed Basin in Lab must keep its evolved reset point");
+  await context.setOffline(false);
   await openClosedPreset("closed-meadow-350k", "350000", "292");
   await openClosedPreset("closed-basin-hunt", "400574");
   await page.getByRole("heading", { name: "Creature 24631", exact: true }).waitFor();
@@ -801,9 +848,11 @@ try {
   assert(runtimePaths.includes(prefix + "assets/wasm/scriptbots_web_bg.wasm"), "Chromium did not fetch the namespaced Wasm");
   assert(runtimePaths.every((path) => path.startsWith(prefix)), "Chromium loaded runtime assets from different release paths");
   assert.equal(alternateRequests, 1, "The alternate field must be fetched once and reused offline");
+  assert.equal(startupRequests, 1, "The starting checkpoint must be fetched once and reused by Reset and the Lab");
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
+    evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),

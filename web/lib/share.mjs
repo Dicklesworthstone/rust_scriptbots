@@ -299,7 +299,7 @@ export function shareCard({ request, labAction, indicate }) {
 
   return {
     /** Reflect the current world: what it records and whether it can be shared. */
-    frame(frame) {
+    frame(frame, addressLink = linkFromHash()) {
       if (frame.world.id === worldId) return;
       worldId = frame.world.id;
       recipe = null;
@@ -308,8 +308,9 @@ export function shareCard({ request, labAction, indicate }) {
       current.textContent = "";
       describeLineage();
       update();
-      // Drop a world link the open world no longer matches; leave ordinary anchors alone.
-      if (!frame.world.linked && linkFromHash()) showLinkInAddress(null);
+      // The first frame only owns the link it launched with. A link added while
+      // its scene was mounting belongs to the next world.
+      if (!frame.world.linked && addressLink && linkFromHash() === addressLink) showLinkInAddress(null);
       readWhenIdle();
     },
     /** Disable the card while another Lab action runs or the world is unavailable. */

@@ -5,6 +5,7 @@ import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
 import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
 import { linkFromHash } from "./lib/share.mjs";
+import { startupPreset } from "./assets/presets/catalog.mjs";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scene");
@@ -98,9 +99,6 @@ function fail(error) {
   message.hidden = false;
   console.error(error);
 }
-
-// A shared world in the address bar (#world=sbb1.…) opens instead of the default scenario.
-const startupLink = linkFromHash();
 
 function showNotice(text) {
   byId("field-notice-text").textContent = text;
@@ -291,7 +289,7 @@ function stopFollowing() {
   }
 }
 
-async function accept(frame, now) {
+async function accept(frame, now, initialLink) {
   const previous = latest;
   const wasFastForward = fastForward;
   const sameWorld = previous?.world.id === frame.world.id;
@@ -343,7 +341,7 @@ async function accept(frame, now) {
     }
     showDietMix(now);
   }
-  desk.frame(frame);
+  desk.frame(frame, initialLink);
 }
 
 function applyCreatures(now, interpolate) {
@@ -493,9 +491,9 @@ async function mountWorld(frame) {
   byId("perspective").setAttribute("aria-pressed", "true");
 }
 
-async function start(frame) {
+async function start(frame, initialLink) {
   if (!frame.terrain) throw new Error("The simulation did not publish its terrain.");
-  await accept(frame, performance.now());
+  await accept(frame, performance.now(), initialLink);
   layoutCreatures(performance.now());
   // Consume the first draw's invalidation before any newer one can arrive.
   dirty = false;
@@ -522,6 +520,7 @@ async function start(frame) {
   desk.enable(true);
   worker.postMessage({ type: "ack" });
   worker.postMessage({ type: "speed", value: Number(speed.value) });
+  if (linkFromHash() !== initialLink) void openAddressLink();
   await renderer.setAnimationLoop(animateScene);
 }
 
@@ -529,20 +528,21 @@ new ResizeObserver(([size]) => {
   field.style.setProperty("--dock-reserved", size.target.getBoundingClientRect().height + "px");
 }).observe(document.querySelector(".dock"));
 
+async function openAddressLink() {
+  const link = linkFromHash();
+  if (!link || !ready || failed) return;
+  showNotice("");
+  const error = await desk.openLink(link);
+  if (error) {
+    showNotice("The world link could not be opened (" + error + "). A link that was cut short, edited or made by "
+      + "an incompatible release will not open. The world you had open is unchanged.");
+  }
+}
+
 function bindControls() {
   byId("field-notice-close").addEventListener("click", () => showNotice(""));
-  // Pasting or following a world link into an open page opens that world. The page's own
-  // address updates use replaceState, which does not fire hashchange.
-  addEventListener("hashchange", async () => {
-    const link = linkFromHash();
-    if (!link || !ready || failed) return;
-    showNotice("");
-    const error = await desk.openLink(link);
-    if (error) {
-      showNotice("The world link could not be opened (" + error + "). A link that was cut short, edited or made by "
-        + "an incompatible release will not open. The world you had open is unchanged.");
-    }
-  });
+  // The page's own address updates use replaceState, which does not fire hashchange.
+  addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
     worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
   });
@@ -709,7 +709,8 @@ function initializeWorker(target, { module, ...options }) {
   }
 }
 
-function launchSimulation(rendererReady, module, threads = 0, fallback) {
+function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fallback) {
+  const link = linkFromHash();
   const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
   worker = target;
   fastPresentation = wantsFastPresentation();
@@ -746,7 +747,7 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
       published = true;
       clearTimeout(deadline);
       field.dataset.simulationThreads = String(data.threads ?? 1);
-      rendererReady.then(() => failed ? undefined : start(data)).catch(fail);
+      rendererReady.then(() => failed ? undefined : start(data, link)).catch(fail);
     } else {
       pending = data;
     }
@@ -755,7 +756,7 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
     deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
   }
   try {
-    initializeWorker(target, { module, fast: fastPresentation, threads, link: startupLink });
+    initializeWorker(target, { module, fast: fastPresentation, threads, link, checkpoint: link ? undefined : checkpoint });
   } catch (error) {
     onFailure(error);
   }
@@ -764,11 +765,16 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
 async function boot() {
   if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
   const wasmModule = compileSharedWasm();
+  const startsLinked = Boolean(linkFromHash());
+  let startupBytes;
+  const loadStartup = () => startupBytes ??= desk.loadStartupPreset().catch(() => undefined);
+  if (!startsLinked) void loadStartup();
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
   configureScene();
-  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; });
+  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; },
+    startsLinked ? undefined : startupPreset.desktopField);
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });
@@ -777,22 +783,15 @@ async function boot() {
   desktopDisplay.addEventListener("change", syncPresentation);
   document.addEventListener("visibilitychange", syncPresentation);
   bindControls();
-  const launchSerial = () => wasmModule.then((module) => {
-    if (!failed) launchSimulation(fieldReady, module);
-  });
+  const launch = async (module, threads, fallback) => {
+    const checkpoint = linkFromHash() ? undefined : await loadStartup();
+    if (!failed) launchSimulation(fieldReady, { module, checkpoint, threads }, fallback);
+  };
+  const launchSerial = () => wasmModule.then((module) => launch(module));
   // Keep the larger shared heap on desktops with explicit memory headroom.
   const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
     && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
-  let ownerStart;
-  if (parallel) {
-    try {
-      launchSimulation(fieldReady, undefined, 4, launchSerial);
-    } catch {
-      ownerStart = launchSerial();
-    }
-  } else {
-    ownerStart = launchSerial();
-  }
+  const ownerStart = parallel ? launch(undefined, 4, launchSerial).catch(launchSerial) : launchSerial();
   await Promise.all([fieldReady, ownerStart]);
 }
 

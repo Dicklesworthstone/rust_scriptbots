@@ -70,7 +70,7 @@
       <div class="hero-copy">
         <p class="kicker"><span class="orb" aria-hidden="true"></span>Artificial life · Rust · WebGPU</p>
         <h1 id="hero-title">Run an<br><span class="lit">evolving world</span>.</h1>
-        <p class="lede">Sixty-four founders with heritable brains graze, hunt and breed across a meadow drawn live in 3D. Follow one creature, read the whole population, or change the conditions and compare what happens.</p>
+        <p class="lede">Watch hunters and grazers in a closed ecosystem that has evolved for a million ticks. Follow one creature, read the whole population, or change the conditions and compare what happens.</p>
         <ul class="chips" aria-label="What this page runs">
           <li>Heritable brains</li>
           <li>Rust → Wasm worker</li>
@@ -91,7 +91,7 @@
 
     <div class="wrap">
       <dl class="stats" aria-label="The simulation in numbers">
-        <div><dt>Founders</dt><dd><b>64</b><span>Evolution Meadow at seed 42 opens with 22 MLP, 21 DWRAON and 21 Assembly brains.</span></dd></div>
+        <div><dt>Living at launch</dt><dd><b>167</b><span>Closed Basin evolved from seed 137. Every birth was funded by food, and no creatures arrived from outside.</span></dd></div>
         <div><dt>Senses → actions</dt><dd><b>25 → 9</b><span>Every tick, each brain turns 25 sensor values into 9 actions.</span></dd></div>
         <div><dt>Seeded streams</dt><dd><b>6</b><span>Environment, food, population, lineage, mutation and crossover each draw their own randomness.</span></dd></div>
         <div><dt>Server round-trips</dt><dd><b>0</b><span>The Rust simulation runs in a worker on your device.</span></dd></div>
@@ -1018,7 +1018,7 @@ seed 43
           </div>
           <ul class="cards">
             <li class="card">
-              <span class="tag on">Opens on load</span>
+              <span class="tag">In Lab</span>
               <h4>Evolution Meadow</h4>
               <p>“An open meadow where meals fund reproduction. Sparse food pulses and slower regrowth reward finding and using food.” Each birth needs 7 earned units and costs the parent the child’s 0.25 starting energy. Moving is cheap and boosting is not.</p>
               <p class="hypo"><b>Hypothesis</b> “Food-earned births and modest movement costs sustain a resident population with grazing and predation. Immigration below the population floor and periodic arrivals remain part of this open-world treatment.” In the browser build all three seeds stayed between 64 and 114 alive for 50,000 ticks, births overtook arrivals and hunters were still alive at the end. Kills were not counted: <a href="#em-results-title">05.1</a>.</p>
@@ -1396,7 +1396,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Seed</dt><dd>The number a world starts from. Six independent random streams are derived from it, so the same seed and settings give the same world.</dd></div>
             <div><dt>Scenario</dt><dd>A TOML file with a description, a hypothesis, declared seeds, the settings it changes from the Rust defaults and an envelope. The browser offers three; the repository has eight.</dd></div>
             <div><dt>Envelope</dt><dd>A scenario’s own check at a fixed tick: how many may be alive, and how many births and deaths there must have been.</dd></div>
-            <div><dt>Founder</dt><dd>A creature a world starts with: 64 in the browser, 16 in a desktop scenario run, 20 in a desktop window without a scenario. Founders are generation 0.</dd></div>
+            <div><dt>Founder</dt><dd>A creature seeded at generation 0. A new browser scenario starts with 64 founders, a desktop scenario run with 16, and a desktop window without a scenario with 20.</dd></div>
             <div><dt>Arrival</dt><dd>A creature added from outside, on the world’s schedule or to keep its floor. Some are bred from two living creatures. Arrivals are not counted as births.</dd></div>
             <div><dt>Floor</dt><dd>The fewest creatures an open world keeps alive by adding arrivals: 64 in Evolution Meadow, 24 in Timed Meadow. Closed worlds have none and may die out.</dd></div>
             <div><dt>Generation</dt><dd>How many births separate a creature from a founder: one more than its parent, or one more than the higher generation of its two parents.</dd></div>
