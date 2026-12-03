@@ -3348,7 +3348,6 @@ impl TerminalRenderer {
                 app.host.request_replay_world_digest()?;
             }
             let step_result = app.submit_and_wait(ControlCommand::Step);
-            app.refresh_snapshot();
             // A completed Step can be Applied while its scientific boundary
             // carries a fault. The immutable publication survives ingress
             // closure, so preserve that cause before any consequent transport
@@ -3367,9 +3366,12 @@ impl TerminalRenderer {
             // separate fixed bound, so a long study cannot be silently shortened
             // to the visual capture limit or accumulate an unbounded report.
             if !budget.capture_after_tick(tick_index) {
-                report.record(app.snapshot(), None)?;
+                let snapshot = Arc::clone(&app.retained_render);
+                report.record(FrameStats::from_publication(&snapshot))?;
+                app.record_canvas_frame(snapshot);
                 continue;
             }
+            app.refresh_snapshot();
             terminal.draw(|frame| app.draw(frame))?;
             let backend_buffer = terminal.backend().buffer();
             // The layout is read back from the app AFTER the draw, so the regions
@@ -3381,20 +3383,29 @@ impl TerminalRenderer {
             // headless+REST deployments rather than refusing there. The buffer is
             // already in hand for the evidence pass above.
             app.publish_presented_frame(Some(backend_buffer.clone()));
-            report.record(app.snapshot(), Some(evidence))?;
+            report.record(FrameStats::from_snapshot(app.snapshot(), Some(evidence)))?;
         }
+        // The capture schedule always includes the final tick. Its narrative
+        // ring is the report's final observation.
+        report.narrative_events.clone_from(&app.snapshot().narrative);
+        report.narrative_dropped_events = app.snapshot().narrative_dropped;
 
+        // A paused Step can leave a partial batch or an unacknowledged journal
+        // append. Settle this exact boundary without taking another step.
+        let final_revisions = app.retained_render.revisions;
+        let flush = CommandEnvelope::new(app.next_command_id(), HostCommand::FlushPersistence);
+        app.submit_envelope_and_wait(flush)?;
         let world_digest = match app.host.scientific_digest_cut() {
             Ok(cut) => {
                 ensure!(
                     cut.digest.tick.0 == report.summary.final_tick
-                        && cut.session_id == app.retained_render.session_id
-                        && cut.scientific_revision == app.retained_render.revisions.scientific
-                        && cut.config_revision == app.retained_render.revisions.config,
+                        && cut.session_id == session_id
+                        && cut.scientific_revision == final_revisions.scientific
+                        && cut.config_revision == final_revisions.config,
                     "headless final digest does not match the observed scientific boundary"
                 );
                 tracing::info!(
-                    tick = app.snapshot().tick,
+                    tick = cut.digest.tick.0,
                     world_digest = %cut.digest.overall,
                     "captured final world digest for the replay stream"
                 );
@@ -4782,19 +4793,24 @@ impl<'a> TerminalApp<'a> {
         }
     }
 
-    /// Explicit batch-mode command barrier. Repainting never invokes this;
-    /// only a requested headless science step waits for its own receipt.
+    /// Apply a headless Step and wait for its scientific boundary.
     fn submit_and_wait(&mut self, command: ControlCommand) -> Result<()> {
+        let envelope = self
+            .prepare_envelope(command, None)
+            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
+        self.submit_envelope_and_wait(envelope)
+    }
+
+    /// Wait for application and, for a final persistence flush, journal commitment.
+    fn submit_envelope_and_wait(&mut self, envelope: CommandEnvelope) -> Result<()> {
         let timeout_secs = std::env::var("SCRIPTBOTS_COMMAND_BARRIER_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(120);
         let timeout = Duration::from_secs(timeout_secs);
         let deadline = Instant::now() + timeout;
-        let envelope = self
-            .prepare_envelope(command, None)
-            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
         let command_id = envelope.command_id;
+        let flush = matches!(&envelope.command, HostCommand::FlushPersistence);
         // A durable claim may finish after its acknowledgement times out. Keep
         // the exact identity/payload so retry cannot apply a second Step.
         loop {
@@ -4851,6 +4867,15 @@ impl<'a> TerminalApp<'a> {
                 })?;
             match status.application() {
                 ApplicationState::Applied(applied) => {
+                    if flush {
+                        if let JournalState::Failed(cause) = status.journal() {
+                            anyhow::bail!("headless final persistence failed: {cause:?}");
+                        }
+                        if !self.host.command_status_is_settled(&status)? {
+                            std::thread::park_timeout(Duration::from_millis(1));
+                            continue;
+                        }
+                    }
                     if let Some(polled) =
                         self.client.poll_snapshot(&mut self.snapshot_subscription)?
                     {
@@ -11628,11 +11653,7 @@ impl HeadlessReport {
         }
     }
 
-    fn record(
-        &mut self,
-        snapshot: &Snapshot,
-        buffer: Option<HeadlessBufferEvidence>,
-    ) -> Result<()> {
+    fn record(&mut self, snapshot: FrameStats) -> Result<()> {
         ensure!(
             Some(snapshot.tick) == self.summary.final_tick.checked_add(1),
             "headless Step must publish exactly one next tick: expected tick {:?}, observed tick {}",
@@ -11644,7 +11665,7 @@ impl HeadlessReport {
             "headless report exceeded its requested tick budget"
         );
         ensure!(
-            buffer.is_none() || self.frames.len() < self.budget.frame_limit,
+            snapshot.buffer.is_none() || self.frames.len() < self.budget.frame_limit,
             "headless report exceeded its capture budget"
         );
         let total_births = self
@@ -11668,10 +11689,6 @@ impl HeadlessReport {
             "headless energy aggregate is not finite"
         );
 
-        if buffer.is_some() {
-            self.frames
-                .push(FrameStats::from_snapshot(snapshot, buffer));
-        }
         if self.summary.ticks_simulated == 0 {
             self.summary.avg_energy_min = snapshot.avg_energy;
             self.summary.avg_energy_max = snapshot.avg_energy;
@@ -11680,7 +11697,6 @@ impl HeadlessReport {
             self.summary.avg_energy_max = self.summary.avg_energy_max.max(snapshot.avg_energy);
         }
         self.energy_sum = energy_sum;
-        self.summary.frame_count = self.frames.len();
         self.summary.ticks_simulated += 1;
         self.summary.final_tick = snapshot.tick;
         self.summary.final_epoch = snapshot.epoch;
@@ -11688,8 +11704,10 @@ impl HeadlessReport {
         self.summary.total_births = total_births;
         self.summary.total_deaths = total_deaths;
         self.summary.total_spike_hits = total_spike_hits;
-        self.narrative_events.clone_from(&snapshot.narrative);
-        self.narrative_dropped_events = snapshot.narrative_dropped;
+        if snapshot.buffer.is_some() {
+            self.frames.push(snapshot);
+        }
+        self.summary.frame_count = self.frames.len();
         Ok(())
     }
 
@@ -11747,6 +11765,20 @@ struct FrameStats {
 }
 
 impl FrameStats {
+    fn from_publication(snapshot: &RenderSnapshot) -> Self {
+        let summary = snapshot.completed_summary.as_ref();
+        Self {
+            tick: summary.map_or(snapshot.world.tick, |summary| summary.tick.0),
+            epoch: snapshot.world.epoch,
+            agent_count: snapshot.world.agents.len(),
+            births: summary.map_or(0, |summary| summary.births),
+            deaths: summary.map_or(0, |summary| summary.deaths),
+            spike_hits: summary.map_or(0, |summary| summary.spike_hits),
+            avg_energy: summary.map_or(0.0, |summary| summary.average_energy),
+            buffer: None,
+        }
+    }
+
     fn from_snapshot(snapshot: &Snapshot, buffer: Option<HeadlessBufferEvidence>) -> Self {
         Self {
             tick: snapshot.tick,
@@ -28152,16 +28184,17 @@ for case in ('panic', 'subscription', 'renderer'):
             avg_energy: 0.25,
             ..Snapshot::default()
         };
-        report.record(&first, None).expect("uncaptured tick");
+        let first = FrameStats::from_snapshot(&first, None);
+        report.record(first.clone()).expect("uncaptured tick");
         assert!(report.finalize(Some("premature".to_owned())).is_err());
         let before = serde_json::to_value(&report).unwrap();
         let mut invalid = first.clone();
-        assert!(report.record(&invalid, None).is_err(), "repeated tick");
+        assert!(report.record(invalid.clone()).is_err(), "repeated tick");
         invalid.tick = 10;
-        assert!(report.record(&invalid, None).is_err(), "missing tick");
+        assert!(report.record(invalid.clone()).is_err(), "missing tick");
         invalid.tick = 9;
         invalid.avg_energy = f32::NAN;
-        assert!(report.record(&invalid, None).is_err(), "invalid aggregate");
+        assert!(report.record(invalid).is_err(), "invalid aggregate");
         assert_eq!(serde_json::to_value(&report).unwrap(), before);
         assert_eq!(report.energy_sum.to_bits(), 0.25_f64.to_bits());
 
@@ -28176,7 +28209,7 @@ for case in ('panic', 'subscription', 'renderer'):
             ..Snapshot::default()
         };
         report
-            .record(&second, None)
+            .record(FrameStats::from_snapshot(&second, None))
             .expect("second uncaptured tick");
         assert_eq!(report.summary.ticks_simulated, 2);
         assert_eq!(report.summary.frame_count, 0);
