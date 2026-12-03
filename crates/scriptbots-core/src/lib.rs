@@ -36553,7 +36553,6 @@ mod tests {
                 ..ScriptBotsConfig::default()
             })
             .expect("reference sensing world");
-            world.tick = Tick(6);
             world.food.cells_mut()[2 * 120 + food_column] = 0.25;
             let observer = world
                 .try_spawn_agent_with(
@@ -36594,6 +36593,7 @@ mod tests {
                     )
                     .expect("neighbor");
             }
+            world.tick = Tick(6);
             world.stage_sense();
             let actual = world
                 .agent_runtime(observer)
