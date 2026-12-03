@@ -9,6 +9,12 @@ container, so the console, inspector and the Observatory and Lab panels are
 laid out for the field's own size, framed or full. The
 [standalone workbench](https://scriptbots.org/play/) fills the viewport.
 
+Both pages open the live **Closed Basin** at tick 1,000,000, with 167 living
+creatures and no immigration since founding. The simulation starts as soon as
+the first scene is ready. **Reset** returns this world to the same evolved cut
+and keeps the current playback setting. An explicit world link opens its own
+world. An unavailable or incompatible startup cut falls back to Evolution Meadow.
+
 Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
 what each brain family computes), the field guide, the rules (the Evolution,
@@ -84,10 +90,12 @@ Run, Pause, Step, speed and Reset are available in all three views.
 With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
 
-The browser runs the Rust owner in a dedicated Wasm worker. It applies
+The browser runs the Rust owner in a dedicated Wasm worker. To start with
+founders, choose **Lab › Start scenario**. Evolution Meadow applies
 `scenarios/evolution_meadow_v1.scenario.toml` to the Rust defaults and seeds
-64 mixed-brain founders with the scenario's first seed. Meals earn progress
-toward reproduction and a parent pays the new creature's starting reserve.
+64 mixed-brain founders with the scenario's first seed. In that scenario and
+Closed Basin, meals earn progress toward reproduction and a parent pays the
+new creature's starting reserve.
 Fast-forward suspends 3D drawing while the same world continues. New browser worlds use swept solid
 body contact, as do default native desktop runs. Saved worlds retain the
 locomotion model they were created with so they can be replayed exactly.

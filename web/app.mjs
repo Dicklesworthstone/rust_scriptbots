@@ -5,6 +5,7 @@ import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
 import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
 import { linkFromHash } from "./lib/share.mjs";
+import { startupPreset } from "./assets/presets/catalog.mjs";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scene");
@@ -99,7 +100,7 @@ function fail(error) {
   console.error(error);
 }
 
-// A shared world in the address bar (#world=sbb1.…) opens instead of the default scenario.
+// A shared world in the address bar (#world=sbb1.…) takes priority over the saved ecosystem.
 const startupLink = linkFromHash();
 
 function showNotice(text) {
@@ -709,7 +710,7 @@ function initializeWorker(target, { module, ...options }) {
   }
 }
 
-function launchSimulation(rendererReady, module, threads = 0, fallback) {
+function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fallback) {
   const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
   worker = target;
   fastPresentation = wantsFastPresentation();
@@ -755,7 +756,7 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
     deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
   }
   try {
-    initializeWorker(target, { module, fast: fastPresentation, threads, link: startupLink });
+    initializeWorker(target, { module, fast: fastPresentation, threads, link: startupLink, checkpoint });
   } catch (error) {
     onFailure(error);
   }
@@ -764,11 +765,13 @@ function launchSimulation(rendererReady, module, threads = 0, fallback) {
 async function boot() {
   if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
   const wasmModule = compileSharedWasm();
+  const startupBytes = startupLink ? Promise.resolve() : desk.loadStartupPreset().catch(() => undefined);
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
   renderer.shadowMap.enabled = true;
   configureScene();
-  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; });
+  const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; },
+    startupLink ? undefined : startupPreset.desktopField);
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });
@@ -777,22 +780,24 @@ async function boot() {
   desktopDisplay.addEventListener("change", syncPresentation);
   document.addEventListener("visibilitychange", syncPresentation);
   bindControls();
-  const launchSerial = () => wasmModule.then((module) => {
-    if (!failed) launchSimulation(fieldReady, module);
-  });
-  // Keep the larger shared heap on desktops with explicit memory headroom.
-  const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
-    && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
-  let ownerStart;
-  if (parallel) {
-    try {
-      launchSimulation(fieldReady, undefined, 4, launchSerial);
-    } catch {
-      ownerStart = launchSerial();
+  const ownerStart = startupBytes.then((checkpoint) => {
+    if (failed) return;
+    // Keep the checkpoint cached in the page for both serial fallback and Lab opens.
+    const launchSerial = () => wasmModule.then((module) => {
+      if (!failed) launchSimulation(fieldReady, { module, checkpoint });
+    });
+    // Keep the larger shared heap on desktops with explicit memory headroom.
+    const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
+      && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
+    if (parallel) {
+      try {
+        return launchSimulation(fieldReady, { checkpoint, threads: 4 }, launchSerial);
+      } catch {
+        return launchSerial();
+      }
     }
-  } else {
-    ownerStart = launchSerial();
-  }
+    return launchSerial();
+  });
   await Promise.all([fieldReady, ownerStart]);
 }
 

@@ -1,5 +1,5 @@
 import * as THREE from "../assets/engine.mjs";
-import { defaultScenario, scenarios } from "../assets/meadow.mjs";
+import { scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
 
 export const WORLD_SCALE = 1 / 44;
@@ -46,7 +46,7 @@ async function unpack(blob, compact = false) {
   return meshes;
 }
 
-export async function loadDesktopScene(reportFieldStatus) {
+export async function loadDesktopScene(reportFieldStatus, startupField) {
   const maps = new Map(Object.entries(fields).map(([key, field]) => [key, { ...field }]));
   const byFile = new Map([...maps.values()].map((field) => [field.file, field]));
   const scenarioFields = [...maps.values()].filter(({ prewarm }) => prewarm !== false);
@@ -77,8 +77,9 @@ export async function loadDesktopScene(reportFieldStatus) {
     return field.request;
   }
 
-  const first = scenarioField(defaultScenario);
-  if (!first) throw new Error("Missing desktop Meadow geometry.");
+  // Start fetching the likely first map alongside the checkpoint. The owner
+  // still selects the mesh by its terrain fingerprint, including after fallback.
+  if (startupField) void loadField(byFile.get(startupField)).catch(() => {});
   const loader = new THREE.TextureLoader();
   const loadPhoto = async (name) => {
     const photo = await loader.loadAsync(asset(name + ".png").href);
@@ -90,7 +91,6 @@ export async function loadDesktopScene(reportFieldStatus) {
   const [creatures, photos] = await Promise.all([
     meshBuffer("creatures").then(unpack),
     Promise.all(["water", "grass", "rock"].map(loadPhoto)),
-    loadField(first),
   ]);
   return {
     creatures, photos, fields: maps, loadField,

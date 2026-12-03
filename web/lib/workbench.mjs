@@ -2,7 +2,7 @@ import { observatory } from "./observatory.mjs";
 import { labExperiments } from "./lab-experiments.mjs";
 import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
-import { presets } from "../assets/presets/catalog.mjs";
+import { presets, startupPreset } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
 import { genomePanel } from "./genome-panel.mjs";
 
@@ -500,9 +500,9 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     byId("preset-description").textContent = shippedPresets.get(preset.value)?.description
       ?? "A world saved in this browser.";
   }
-  function fetchPreset({ id }) {
+  function fetchPreset({ id }, options) {
     if (!shippedBuffers.has(id)) {
-      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url))
+      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url), options)
         .then((response) => {
           if (!response.ok) throw new Error("The evolved preset could not be downloaded.");
           return response.arrayBuffer();
@@ -575,8 +575,12 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
 
   return {
+    loadStartupPreset() {
+      // A stuck checkpoint download must leave a route to the ordinary Meadow.
+      return fetchPreset(startupPreset, { signal: AbortSignal.timeout(15_000) });
+    },
     async prewarmPresets() {
-      const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map(fetchPreset));
+      const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map((item) => fetchPreset(item)));
       return results.every(({ status }) => status === "fulfilled");
     },
     enable(value) {
