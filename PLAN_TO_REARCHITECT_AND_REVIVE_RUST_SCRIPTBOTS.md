@@ -3269,8 +3269,8 @@ pixels, throughput or the entire open program. Source and the closed tracker
 record are published through `22586dd2`; failed attempts and the written
 honesty disposition remain on the Bead. No independent verifier was available.
 
-**Capture corruption depth (2026-11-02):** [Verified local increment — GentleDuck;
-original `bd-2z0.14.3.10` remains open for hardware qualification; acceptance retained]
+**Capture corruption depth (2026-11-02 to 2026-12-03):** [Verified — GentleDuck
+material-path work and TanCove hardware qualification, `bd-2z0.14.3.10`]
 
 The operator-requested TODO gates this original capture remainder and retires
 as an active checklist after verified delivery. The observed defect is an
@@ -3298,8 +3298,7 @@ alarm without exercising terrain geometry or materials.
 - [x] Re-execute committed source in a fresh solo pass, record the original
   acceptance disposition and remaining host limitations, and publish reviewed
   source/tracker records without closing an unmet positive pixel requirement.
-- [ ] Qualify material-alarm pixels and repeatability on an admissible GPU lane;
-  retain this unmet original acceptance on `bd-2z0.14.3.10`.
+- [x] Qualify material-alarm pixels and repeatability on an admissible GPU lane.
 
 Candidate DSR `capture_corruption_validated/20261102T171619-1997823` passes
 all ten checks with unchanged source during execution. Capture's reported 42
@@ -3346,8 +3345,17 @@ not a hardware pixel comparison or an authoritative dirty-source digest.
 The operator selected `trj` for hardware qualification. A strict read-only
 SSH probe fails name resolution here; no matching SSH alias or Tailscale peer
 is configured. Its SSH address/user or DSR host configuration was requested.
-The original Bead retains the unmet hardware requirement; no duplicate task,
+The original Bead stayed open for hardware evidence. No duplicate task,
 golden promotion or software-admission change substitutes for it.
+
+DSR `scriptbots_bv_capture_hardware/20261203T054630-oEYJEjHK` qualifies the
+outstanding checks on Apple M4 Pro with Metal. The clean capture source
+`7f0f9c1296d053fe226463fff810f4871d70e065` passed all six checks, including
+ten focused tests. The probe retained three 800×600 `OffscreenLiveRenderer`
+captures with lock fingerprint `75a10b7e02d7be00` and world digest
+`fb9b17504ebe16f7`. The two honest PNGs are byte-identical. Material
+corruption changed 272,447 of 480,000 RGB pixels, with identical pixels in the
+80×60 upper-left background sample. The software lane is diagnostic.
 
 Concurrent source was retained through `302d5657`. Required gates first exposed
 the missing `boost_engaged` producer, fixed upstream at `39a8532a`. A real host
