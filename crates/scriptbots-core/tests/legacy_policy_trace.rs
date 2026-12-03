@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use scriptbots_brain::mlp::{MlpBrain, MlpBrainFamily};
 use scriptbots_core::{
-    AgentData, AgentId, AgentRuntime, BrainBinding, BrainRunner, Generation, INPUT_SIZE,
-    MutationRates, OUTPUT_SIZE, Position, ScriptBotsConfig, Tick, WorldState,
+    AgentData, AgentId, AgentRuntime, BrainBinding, BrainRunner, DynamicAgentVisuals, Generation,
+    INPUT_SIZE, MutationRates, OUTPUT_SIZE, Position, ScriptBotsConfig, Tick, WorldState,
     channels::OutputChannel, legacy_temperature_health_drain,
 };
 use serde_json::{Value, json};
@@ -190,11 +190,20 @@ fn metabolism(trace: &mut Trace) {
     for value in healths.into_iter().chain(reserves) {
         resource("Rust default basal debit", value, ordinary);
     }
-    assert!(world.agents().snapshot(boost).expect("boosted body").boost);
+    // AgentData::boost is the historical checkpoint field. Observe the live
+    // actuator output here, through the same projection a renderer receives.
+    let boost_outputs = [idle, boost].map(|id| {
+        let runtime = world.agent_runtime(id).expect("live agent");
+        DynamicAgentVisuals::capture(runtime).boost_output
+    });
+    resource("idle boost command", boost_outputs[0], 0.0);
+    resource("active boost command", boost_outputs[1], 1.0);
     record(
         cpp,
         "boost-policy",
-        json!({"health":healths, "energy":reserves}),
+        json!({
+            "health":healths,"energy":reserves,"boost_outputs":boost_outputs
+        }),
     );
 }
 
