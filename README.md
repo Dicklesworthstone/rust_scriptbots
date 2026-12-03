@@ -47,6 +47,14 @@ scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
 scriptbots-app open-preset meadow-42.sbworld
 ```
 
+For a Mixed-brain world you plan to import in the browser, add
+`--config browser-world.toml` to `evolve` with these settings.
+
+```toml
+[neuroflow]
+enabled = false
+```
+
 ### First-run Lab guide
 
 The terminal and GPUI open the Lab guide on the first interactive launch with a
