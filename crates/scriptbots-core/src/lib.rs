@@ -56419,15 +56419,16 @@ mod tests {
     }
 
     #[test]
-    fn stock_guard_fails_the_tick_a_mutation_has_no_posting() {
+    fn unposted_food_mutation_is_detected_at_the_current_tick() {
         // bd-16g.11.1 NEGATIVE (fault injection, proving the guard is not
         // decorative): mutate the food stock directly with NO matching posting —
         // the exact shape of the historical missing-`stage_actuation` bug — and
-        // the debug StockGuard must fail on that very tick.
+        // verify that reconciliation detects it at once in both profiles.
         let mut world = WorldState::new(ScriptBotsConfig {
             world_width: 200,
             world_height: 200,
             food_cell_size: 20,
+            initial_food: 0.25,
             rng_seed: Some(0x570C_6661),
             ..ScriptBotsConfig::default()
         })
@@ -56447,9 +56448,26 @@ mod tests {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             world.resource_ledger.finish_tick(closing);
         }));
-        assert!(
+        assert_eq!(
             outcome.is_err(),
-            "StockGuard must fail the tick a mutation has no posting"
+            cfg!(debug_assertions),
+            "StockGuard must panic exactly when debug assertions are enabled"
+        );
+        if let Err(payload) = outcome {
+            let message = payload
+                .downcast_ref::<String>()
+                .expect("formatted StockGuard panic");
+            assert!(message.starts_with("StockGuard: tick 1 books do not balance:"));
+        }
+        let latest = world.resource_ledger().latest.as_ref().expect("tick report");
+        assert_eq!(latest.tick, Tick(1));
+        assert!(!latest.reconciliation.reconciled);
+        assert_eq!(
+            latest.reconciliation.unexplained_delta,
+            ResourceAmounts {
+                food: 0.5,
+                ..ResourceAmounts::default()
+            }
         );
     }
 
