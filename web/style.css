@@ -173,6 +173,10 @@ html.field-expanded, html.field-expanded body { overflow: hidden; overscroll-beh
 .diet-track span:nth-child(3) { background: var(--green); }
 .diet-census dl { display: flex; justify-content: space-between; gap: 3px; margin: 6px 0 0; font-size: .68rem; color: var(--muted); }
 .diet-census dd { margin: 2px 0 0; color: var(--ink); font: 500 .78rem var(--mono); }
+/* The homepage charts' family colors. */
+.brain-census .diet-track span:nth-child(1) { background: #9887ef; }
+.brain-census .diet-track span:nth-child(2) { background: #e24d8b; }
+.brain-census .diet-track span:nth-child(3) { background: #d28e05; }
 .specimen-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .specimen-buttons { display: flex; gap: 5px; align-items: center; }
 #specimen-expand, #camera-menu { display: none; }
@@ -218,6 +222,17 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .ruled-data { margin: 0 0 8px; font-size: .75rem; }
 .ruled-data > div { display: flex; justify-content: space-between; gap: 9px; padding: 6px 0; border-top: 1px solid var(--line); }
 .ruled-data dd { margin: 0; color: var(--muted); }
+.genome-note { margin: 0 0 7px; font-size: .72rem; line-height: 1.45; color: var(--muted); }
+.genome-pager { display: flex; align-items: center; gap: 5px; margin: 10px 0 4px; }
+.genome-pager h4 { margin-right: auto; font-size: .72rem; font-weight: 600; color: var(--ink); }
+.genome-pager span { font: .68rem var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+.genome-pager button { min-height: 28px; min-width: 30px; padding: 0 7px; border-radius: 8px; }
+.genome-table { width: 100%; border-collapse: collapse; table-layout: fixed; font: .68rem/1.35 var(--mono); font-variant-numeric: tabular-nums; }
+.genome-table th { padding: 3px 4px; border-bottom: 1px solid var(--line); text-align: left; font: 600 9px/1.3 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.genome-table td { padding: 3px 4px; border-top: 1px solid rgb(187 247 208 / .06); overflow-wrap: anywhere; text-align: right; }
+.genome-table th:not(.gene) { text-align: right; }
+.genome-table .gene { width: 46%; text-align: left; }
+.genome-table .index { width: 3.4em; }
 .brain-activity { display: grid; gap: 6px; margin: 6px 0 0; }
 .brain-activity:empty { display: none; }
 .brain-activity p, .brain-activity h5 { font-size: .72rem; color: var(--muted); }
@@ -348,7 +363,8 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .experiment-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 8px; align-items: end; margin: 11px 0; }
 .experiment-form label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: .76rem; }
 .experiment-form input, .experiment-form select { min-width: 0; width: 100%; min-height: 38px; border: 1px solid var(--line); border-radius: 8px; background: rgb(255 255 255 / .04); padding: 6px 8px; }
-.experiment-form .inline-actions { grid-column: 1 / -1; }
+.experiment-form .inline-actions, .experiment-form .form-note { grid-column: 1 / -1; }
+.experiment-form .form-note { margin: 0; }
 /* An explicit width keeps "Open the fork" beside the value, as in the field guide's Lab capture. */
 #fork-value { width: 10rem; min-width: 0; }
 .share-link {
@@ -440,6 +456,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   .vital-grid output { font-size: 1.02rem; }
   #specimen-expand { display: inline-block; }
   .specimen[data-expanded="false"] #specimen-details { display: none; }
+  .genome-pager button { min-height: 38px; min-width: 42px; }
   #sensors, .signal-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .desktop-help { display: none; }
   .home .work-heading { padding-inline-end: 46px; }
@@ -459,6 +476,12 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   #sensors, .signal-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .vital-grid label, .vital-grid span { font-size: 9px; letter-spacing: .04em; }
   .vital-grid > div { padding-inline: 7px; }
+}
+/* A short frame, such as the homepage hero on a laptop, puts each census count beside its label. */
+@container field (max-height: 700px) {
+  .population-pulse, .diet-census { margin-top: 10px; }
+  .diet-census dl > div { display: flex; align-items: baseline; gap: 4px; }
+  .diet-census dd { margin: 0; }
 }
 @container field (max-height: 540px) {
   .dock { padding-block: 5px; gap: 4px 8px; }

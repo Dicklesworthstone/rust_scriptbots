@@ -27,6 +27,7 @@ let lastFrame = -Infinity;
 let frameInterval = FRAME_INTERVAL;
 let fastForward = false;
 let scenarioId = defaultScenario;
+let founderBrains = "mixed";
 let worldId = 0;
 let world;
 // The share link a world was opened from, so Reset rebuilds the same world. It stays out of
@@ -133,15 +134,18 @@ function scenarioOwner(id) {
 }
 
 function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = false) {
+  // Brain family names, indexed by each creature's brainKey.
+  let families;
   try {
     next.setSpeed(playbackSpeed);
+    families = next.brainFamilies();
   } catch (error) {
     next.free();
     throw error;
   }
   sim?.free();
   sim = next;
-  world = { id: ++worldId, label, seed, linked: false };
+  world = { id: ++worldId, label, seed, linked: false, families };
   worldLink = null;
   speed = playbackSpeed;
   fastForward = keepFastForward && fastForward;
@@ -151,11 +155,31 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   dirty = true;
 }
 
-function openScenario(id, playbackSpeed = 0, keepFastForward = false) {
+// Founder brain recipes a scenario can start with. "mixed" is the scenario as published: founders
+// split among the three families.
+const FOUNDER_BRAINS = { mixed: null, mlp: "MLP", dwraon: "DWRAON", assembly: "Assembly" };
+
+function brainsLabel(label, brains) {
+  return FOUNDER_BRAINS[brains] ? label + " (" + FOUNDER_BRAINS[brains] + " only)" : label;
+}
+
+function openScenario(id, playbackSpeed = 0, keepFastForward = false, brains = "mixed") {
+  if (!Object.hasOwn(FOUNDER_BRAINS, brains)) throw new Error("Choose a supported founder brain.");
   const next = scenarioOwner(id);
+  if (brains !== "mixed") {
+    // registerBrain rebuilds the world at tick zero with the same seed and settings and every
+    // founder on one brain family. Build it before replacing the open world.
+    try {
+      next.registerBrain(brains);
+    } catch (error) {
+      next.free();
+      throw error;
+    }
+  }
   const { label, seed } = scenarios[id];
-  replaceOwner(next, label, seed, playbackSpeed, keepFastForward);
+  replaceOwner(next, brainsLabel(label, brains), seed, playbackSpeed, keepFastForward);
   scenarioId = id;
+  founderBrains = brains;
 }
 
 // A browser launch link (sbb1.) rebuilds a world's founders and settings at tick zero. The Wasm
@@ -175,7 +199,8 @@ function openLink(link, playbackSpeed = 0, keepFastForward = false) {
     throw error;
   }
   const seed = Number(info.seed);
-  replaceOwner(next, "Shared world", Number.isSafeInteger(seed) ? seed : null, playbackSpeed, keepFastForward);
+  replaceOwner(next, brainsLabel("Shared world", info.brain_preset), Number.isSafeInteger(seed) ? seed : null,
+    playbackSpeed, keepFastForward);
   world.linked = true;
   worldLink = link;
   return info;
@@ -185,6 +210,8 @@ function handleRequest(data) {
   switch (data.action) {
     case "inspect": return sim.inspectAgent(data.uid);
     case "brain": return sim.inspectBrain(data.uid);
+    // The Wasm reads the uid as a string; a number would reach it as an invalid pointer.
+    case "genome": return sim.inspectGenome(String(data.uid), data.locusOffset, data.deltaOffset);
     case "observatory": return sim.observatory(data.window === 256 ? 256 : 120);
     case "timeline": return sim.narrativePage(data.after, data.session);
     case "intervene":
@@ -211,7 +238,7 @@ function handleRequest(data) {
       return { tick: sim.ownerStatus().identity.tick };
     }
     case "scenario":
-      openScenario(data.scenario);
+      openScenario(data.scenario, 0, false, data.brains ?? "mixed");
       return null;
     case "share": {
       const info = sim.launchInfo();
@@ -275,7 +302,7 @@ function handleMessage({ data }) {
       if (worldLink) {
         openLink(worldLink, speed, true);
       } else if (world.seed == null) {
-        openScenario(scenarioId, speed, true);
+        openScenario(scenarioId, speed, true, founderBrains);
       } else {
         // The same seed and configuration can reuse the existing terrain.
         sim.reset(world.seed);

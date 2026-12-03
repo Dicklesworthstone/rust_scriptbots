@@ -7,10 +7,32 @@ const decimal = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, max
 const format = (value, integer = false) => value == null ? "—" : (integer ? count : decimal).format(value);
 const text = (error) => error?.message || String(error);
 
-export function labExperiments(request, worker) {
+// The main number for each action that has one, remembered per action while the page is open.
+// Health tops out at 2, so a meteor that removes 2 kills every creature it hits.
+const STRENGTHS = {
+  bloom: { label: "Food per cell", max: "1", step: "0.01", value: "0.2" },
+  drought: { label: "Growth multiplier", max: "1", step: "0.01", value: "0.2" },
+  meteor: { label: "Health removed, 0 to 2", max: "2", step: "0.1", value: "1" },
+};
+const LASTING = new Set(["drought", "embargo"]);
+// What each action does, from scriptbots-core's intervention handlers.
+const DESCRIPTIONS = {
+  bloom: "Adds this much food to every cell in the region, up to the cell’s cap.",
+  drought: "Multiplies food regrowth in the region by this number for the duration. 0 stops regrowth.",
+  embargo: "Creatures in the region cannot graze for the duration. Meat from a kill still feeds them.",
+  meteor: "Every creature in the region loses this much health, and this share of the region’s food burns. "
+    + "Health tops out at 2, so 2 kills every creature hit.",
+  close: "Stops arrivals. From the next tick only births add creatures.",
+  open: "Restores arrivals: newcomers below the population floor and at the world’s interval.",
+};
+
+export function labExperiments(request, worker, selection = () => null) {
   const action = byId("intervention-kind");
   const strength = byId("effect-strength");
+  const scorch = byId("effect-scorch");
   const duration = byId("effect-duration");
+  const where = byId("effect-region");
+  const radius = byId("effect-radius");
   const ticks = byId("study-ticks");
   const delay = byId("study-delay");
   const stage = byId("stage-intervention");
@@ -38,11 +60,52 @@ export function labExperiments(request, worker) {
     if (action.value === "open" || action.value === "close") {
       return { kind: "set_closed_world", closed: action.value === "close" };
     }
+    const region = describeRegion();
+    if (LASTING.has(action.value) && !duration.reportValidity()) throw new Error("Enter a duration from 1 to 10,000 ticks.");
+    if (action.value === "embargo") return { kind: "embargo", region, ticks: duration.valueAsNumber };
     if (!strength.reportValidity()) throw new Error("Enter a valid strength.");
-    const region = { shape: "all" };
     if (action.value === "bloom") return { kind: "bloom", region, amount: strength.valueAsNumber };
-    if (!duration.reportValidity()) throw new Error("Enter a valid drought duration.");
+    if (action.value === "meteor") {
+      if (!scorch.reportValidity()) throw new Error("Enter the share of food burned, from 0 to 1.");
+      return { kind: "meteor", region, lethality: strength.valueAsNumber, scorch: scorch.valueAsNumber };
+    }
     return { kind: "drought", region, ticks: duration.valueAsNumber, growth_scale: strength.valueAsNumber };
+  }
+
+  // The selected creature and its position in the newest frame; position is null once it has died.
+  function target() {
+    const uid = selection();
+    if (uid == null) return null;
+    const agent = frame?.snapshot.agents.find((candidate) => candidate.uid === uid);
+    return { uid, position: agent?.position ?? null };
+  }
+
+  function missing(center) {
+    return center ? "Creature " + center.uid + " is no longer in the world. Select another on the field"
+      : "Select a creature on the field";
+  }
+
+  // A disc around the selected creature, which wraps across the map's edges like the creatures do.
+  function describeRegion() {
+    if (where.value === "all") return { shape: "all" };
+    const center = target();
+    if (!center?.position) throw new Error(missing(center) + ", or choose Whole map.");
+    if (!radius.reportValidity()) throw new Error("Enter a radius from 1 to " + count.format(Number(radius.max)) + ".");
+    const [x, y] = center.position;
+    return { shape: "disc", x, y, radius: radius.valueAsNumber };
+  }
+
+  // Say what the action does and where it lands.
+  function describe() {
+    let note = DESCRIPTIONS[action.value];
+    if (!byId("region-field").hidden && where.value === "selected") {
+      const center = target();
+      note += center?.position ? " Centered on creature " + center.uid + " at "
+        + center.position.map((coordinate) => count.format(Math.round(coordinate))).join(", ") + "."
+        : " " + missing(center) + " to center the region on it.";
+    }
+    const description = byId("action-description");
+    if (description.textContent !== note) description.textContent = note;
   }
 
   function render() {
@@ -181,14 +244,26 @@ export function labExperiments(request, worker) {
     } catch (error) { finish(job, text(error)); }
   });
 
+  let shownStrength;
   function fields() {
-    const scalar = action.value === "bloom" || action.value === "drought";
-    byId("strength-field").hidden = !scalar;
-    byId("strength-label").textContent = action.value === "bloom" ? "Food per cell" : "Growth multiplier";
-    byId("duration-field").hidden = action.value !== "drought";
+    if (STRENGTHS[shownStrength]) STRENGTHS[shownStrength].value = strength.value;
+    shownStrength = action.value;
+    const setting = STRENGTHS[action.value];
+    byId("strength-field").hidden = !setting;
+    if (setting) {
+      byId("strength-label").textContent = setting.label;
+      Object.assign(strength, { max: setting.max, step: setting.step, value: setting.value });
+    }
+    byId("scorch-field").hidden = action.value !== "meteor";
+    byId("duration-field").hidden = !LASTING.has(action.value);
+    const regional = action.value !== "open" && action.value !== "close";
+    byId("region-field").hidden = !regional;
+    byId("radius-field").hidden = !regional || where.value !== "selected";
+    describe();
   }
   byId("experiment-form").addEventListener("submit", (event) => event.preventDefault());
   action.addEventListener("change", fields);
+  where.addEventListener("change", fields);
   ticks.addEventListener("input", () => { delay.max = Math.max(0, (ticks.valueAsNumber || 1) - 1); });
   stage.addEventListener("click", async () => {
     try { await controller.stage(describeAction()); }
@@ -201,6 +276,8 @@ export function labExperiments(request, worker) {
   render();
 
   return {
+    /** The selection changed: a paused world sends no frame to say so. */
+    selection: describe,
     enable(value) {
       enabled = value;
       if (!value) {
@@ -220,6 +297,11 @@ export function labExperiments(request, worker) {
         byId("study-result").hidden = true;
       }
       frame = next;
+      // A disc may reach at most half the shorter side, so it never covers a point twice.
+      const { width, height } = frame.snapshot.world;
+      const reach = String(Math.max(1, Math.floor(Math.min(width, height) / 2)));
+      if (radius.max !== reach) radius.max = reach;
+      describe();
       if (enabled) controller.observe(frame, frame.world.id);
     },
   };

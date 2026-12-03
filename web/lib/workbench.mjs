@@ -4,6 +4,7 @@ import { validateBrainInspection, validateInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
 import { presets } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
+import { genomePanel } from "./genome-panel.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -145,14 +146,16 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const timelineList = byId("timeline");
   const timelineRefresh = byId("timeline-refresh");
   const dashboard = observatory({ follow, visit });
-  const experiments = labExperiments(request, studyWorker);
+  // Declared before the Lab reads it: a browser that restores the form can ask at once.
+  let selected = null;
+  const experiments = labExperiments(request, studyWorker, () => selected);
   const share = shareCard({ request, labAction, indicate });
+  const genome = genomePanel({ request });
   let active = "world";
   let enabled = false;
   let busy = false;
   let latest;
   let presetFocus;
-  let selected = null;
   let inspectionUid = null;
   let inspectionRevision = 0;
   let windowSize = 120;
@@ -231,7 +234,10 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     sample.textContent = "Owner sample · Tick " + count.format(BigInt(detail.source.tick));
     sample.dataset.tick = detail.source.tick;
     const model = byId("brain-model");
-    model.textContent = detail.brain.startsWith("registry:") ? "Heritable controller" : detail.brain;
+    // The frame's brainKey names the family; the inspection only says the brain is heritable.
+    const agent = latest?.snapshot.agents.find(({ uid }) => uid === detail.uid);
+    const family = { mlp: "MLP", dwraon: "DWRAON", assembly: "Assembly" }[latest?.world.families?.[agent?.brainKey]];
+    model.textContent = detail.brain.startsWith("registry:") ? (family ? family + " brain" : "Heritable controller") : detail.brain;
     model.title = detail.brain;
     signalRows(byId("actuators"), detail.outputs.filter(({ name }) => !name.startsWith("wheel_")));
     signalRows(byId("actions"), detail.outputs.filter(({ name }) => ["spike_target", "boost", "give_intent"].includes(name)));
@@ -461,18 +467,28 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     experiments.enable(enabled && active === "lab" && !document.hidden);
     void refresh(true);
   });
-  scenario.addEventListener("change", () => {
+  const brains = byId("founder-brains");
+  function describeNewWorld() {
     const descriptions = {
       evolution_meadow_v1: "An open world where grazing and hunting pay for offspring.",
       food_funded_meadow_v1: "A closed world. Creatures earn reproductive progress through food and pay for each offspring.",
       meadow: "An open world where time also earns reproductive progress. Crowding can grow quickly.",
     };
     byId("scenario-description").textContent = descriptions[scenario.value];
-  });
+    byId("founder-brains-description").textContent = brains.value === "mixed"
+      ? "Founders split among the three brain families, which then compete."
+      : "Every founder and every later arrival runs " + brains.selectedOptions[0].textContent.replace(" only", "")
+        + ". The world’s settings and seed are unchanged, and its link keeps the choice.";
+  }
+  scenario.addEventListener("change", describeNewWorld);
+  brains.addEventListener("change", describeNewWorld);
+  // A browser may restore the choices on reload; describe what is selected.
+  describeNewWorld();
   start.addEventListener("click", () => void labAction(async () => {
     const label = scenario.selectedOptions[0].textContent;
-    await request("scenario", { scenario: scenario.value });
-    indicate(label + " opened at tick zero. Press Run when you are ready.");
+    await request("scenario", { scenario: scenario.value, brains: brains.value });
+    indicate(label + (brains.value === "mixed" ? "" : " with " + brains.selectedOptions[0].textContent.replace(" only", "")
+      + " founders only") + " opened at tick zero. Press Run when you are ready.");
   }));
   function addPresetOption(value, label) {
     const option = document.createElement("option");
@@ -586,13 +602,16 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
       }
       experiments.frame(frame);
       share.frame(frame);
+      genome.frame(frame);
       if (active === "lab") observeTimeline(frame);
       updateLab();
       void refresh();
     },
     setSpecimen(uid, detailsVisible) {
       selected = uid;
+      experiments.selection();
       const nextInspectionUid = detailsVisible ? uid : null;
+      genome.select(nextInspectionUid);
       if (nextInspectionUid === inspectionUid) return;
       inspectionUid = nextInspectionUid;
       // Reopening the same selection needs a fresh read even at the same publication.
