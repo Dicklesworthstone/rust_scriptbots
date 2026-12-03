@@ -4,7 +4,7 @@
 //! The optional corruption flag changes the rendered terrain material.
 //! A software-adapter capture is smoke evidence, not hardware acceptance.
 use scriptbots_bevy::capture::{OffscreenCapture, OffscreenCaptureConfig};
-use scriptbots_core::{AgentData, RenderSettings, ScriptBotsConfig, WorldState};
+use scriptbots_core::{AgentData, OutputChannel, RenderSettings, ScriptBotsConfig, WorldState};
 
 fn main() {
     let mut args = std::env::args_os().skip(1).peekable();
@@ -39,7 +39,9 @@ fn main() {
     for id in boosted {
         assert!(
             world
-                .try_update_agent(id, |agent, _| agent.boost = true)
+                .try_update_agent_runtime(id, |runtime| {
+                    runtime.outputs[OutputChannel::Boost.index()] = 1.0;
+                })
                 .expect("set diagnostic boost")
         );
     }

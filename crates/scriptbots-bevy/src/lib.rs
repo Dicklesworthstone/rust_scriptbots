@@ -6550,7 +6550,8 @@ impl WorldSnapshot {
                 reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
                 senior_appearance: visual::senior_appearance(agent.age, config),
                 spike_length: agent.spike_length,
-                boost: if agent.boost { 1.0 } else { 0.0 },
+                // Match the live actuator threshold used by movement and GPUI.
+                boost: f32::from(visual.boost_output > scriptbots_core::BOOST_THRESHOLD),
                 wheel_left: visual.wheel_left,
                 wheel_right: visual.wheel_right,
                 herbivore_tendency: agent.herbivore_tendency,
@@ -6681,7 +6682,6 @@ impl WorldSnapshot {
         let ages = columns.ages();
         let headings = columns.headings();
         let spikes = columns.spike_lengths();
-        let boosts = columns.boosts();
         let generations = columns.generations();
         let runtime = world.runtime();
 
@@ -6765,7 +6765,7 @@ impl WorldSnapshot {
                 heading: headings[idx],
                 color: colors[idx],
                 spike_length: spikes[idx],
-                boost: if boosts[idx] { 1.0 } else { 0.0 },
+                boost: f32::from(runtime_entry.is_some_and(|rt| rt.outputs.boost_engaged())),
                 wheel_left,
                 wheel_right,
                 herbivore_tendency,
@@ -32504,6 +32504,106 @@ mod tests {
             newborn.position
         );
         assert_eq!(pair.pose(AgentUid(1), 0.5).unwrap().position, Vec2::ZERO);
+    }
+
+    #[test]
+    fn live_boost_drives_owned_and_host_snapshot_exhaust_and_hud() {
+        use scriptbots_core::{
+            AgentData, BOOST_THRESHOLD, BrainBinding, BrainRunner, INPUT_SIZE, OUTPUT_SIZE,
+            Position,
+        };
+        use scriptbots_runtime::{HostCore, HostCoreOptions, HostSessionId};
+
+        struct BoostCommand(f32);
+
+        impl BrainRunner for BoostCommand {
+            fn kind(&self) -> &str {
+                "bevy-boost-fixture"
+            }
+
+            fn tick(&mut self, _inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+                let mut outputs = [0.0; OUTPUT_SIZE];
+                outputs[OutputChannel::Boost.index()] = self.0;
+                outputs
+            }
+
+            fn state_digest(&self) -> Option<u64> {
+                Some(u64::from(self.0.to_bits()))
+            }
+        }
+
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            closed: true,
+            ..default()
+        })
+        .expect("boost fixture world");
+        let commands = [
+            (0.0, true, 100.0, 0.0_f32),
+            (BOOST_THRESHOLD, true, 200.0, 0.0),
+            (BOOST_THRESHOLD.next_up(), false, 300.0, 1.0),
+            (1.0, false, 400.0, 1.0),
+        ];
+        for (command, historical_boost, x, _) in commands {
+            world
+                .try_spawn_agent_with(
+                    AgentData {
+                        position: Position::new(x, 100.0),
+                        boost: historical_boost,
+                        ..default()
+                    },
+                    |runtime| {
+                        runtime.brain = BrainBinding::with_runner(Box::new(BoostCommand(command)))
+                    },
+                )
+                .expect("fixture creature");
+        }
+        let tick = world.step().expect("execute boost commands").tick;
+        let owned = WorldSnapshot::from_world(&world).expect("owned projection");
+        let host = HostCore::new(
+            HostSessionId::new(190),
+            world,
+            HostCoreOptions {
+                capture_agent_visuals: true,
+                ..default()
+            },
+        )
+        .expect("live drawing host");
+        let digest = host.scientific_digest_v1().expect("before projection");
+        let published = host.latest_snapshot();
+        assert_eq!(published.world.tick, tick.0);
+        assert_eq!(published.world.agents.len(), commands.len());
+        let projected = WorldSnapshot::from_snapshot(&published).expect("host projection");
+        for (index, (command, historical_boost, _, expected)) in commands.into_iter().enumerate() {
+            assert_eq!(published.world.agents[index].boost, historical_boost);
+            assert_eq!(
+                published
+                    .agent_visuals(index)
+                    .expect("live visuals")
+                    .boost_output
+                    .to_bits(),
+                command.to_bits()
+            );
+            for (name, agent) in [
+                ("host", &projected.agents[index]),
+                ("owned", &owned.agents[index]),
+            ] {
+                assert_eq!(
+                    agent.boost.to_bits(),
+                    expected.to_bits(),
+                    "{name} visual for command {command}"
+                );
+                assert_eq!(
+                    InspectorDetail::from_agent(agent, 0).boost.to_bits(),
+                    expected.to_bits(),
+                    "{name} HUD for command {command}"
+                );
+            }
+        }
+        assert_eq!(
+            host.scientific_digest_v1().expect("after projection"),
+            digest
+        );
     }
 
     #[test]
