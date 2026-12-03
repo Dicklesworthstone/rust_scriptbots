@@ -1128,7 +1128,7 @@ fn normal_deviate(rng: &mut dyn RandomStream, sigma: f32) -> f32 {
 
 /// One standard-normal deviate from exactly two uniform draws (Box-Muller), identical on every target.
 ///
-/// This is the workspace's single mutation sampler: core trait mutation ([`normal_deviate`]) and
+/// This is the workspace's single mutation sampler: core trait mutation (`normal_deviate`) and
 /// the MLP and DWRAON brain families all call it, so a newborn's genome and traits come out
 /// bit-for-bit the same natively and in the browser.
 ///
@@ -1235,6 +1235,49 @@ const fn clamp01(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
 
+/// `f32::max` with the browser build's rule for equal arguments, so science stores the same bits
+/// natively and in `wasm32-unknown-unknown` (bd-hbf6).
+///
+/// When `a` and `b` compare equal the result is `b`. Only zeros can tell: `std` leaves the sign of
+/// `max(+0.0, -0.0)` unspecified, and aarch64 returns +0 where the browser build returns -0, which
+/// put a -0 spike length in the browser and +0 natively (bd-wasm-dwraon-mutation-zfki). Against the
+/// wasm32 build's `std::f32::max` over every special value and about 12 million random pairs, this
+/// matched bit for bit; NaN is ignored as in `std`. Use it wherever both arguments can be zero.
+#[inline]
+#[must_use]
+pub(crate) fn portable_max(a: f32, b: f32) -> f32 {
+    if a > b || b.is_nan() { a } else { b }
+}
+
+/// `f32::min` with the browser build's rule for equal arguments: the result is `b`. See
+/// [`portable_max`]; natively `min(-0.0, +0.0)` is -0 on aarch64 and +0 in the browser build.
+#[inline]
+#[must_use]
+pub(crate) fn portable_min(a: f32, b: f32) -> f32 {
+    if a < b || b.is_nan() { a } else { b }
+}
+
+/// `f64::min` with the browser build's rule for equal arguments. See [`portable_max`].
+#[inline]
+#[must_use]
+pub(crate) fn portable_min_f64(a: f64, b: f64) -> f64 {
+    if a < b || b.is_nan() { a } else { b }
+}
+
+/// A food cell's value after a tick's diffusion, decay and growth, held between zero and its
+/// capacity. The capacity is the cell's own, raised to what the cell already holds and lowered to
+/// the global cap (also raised to the held value). The scalar and SIMD food paths both call this,
+/// so they store the same bits as the browser build, which runs the scalar path (bd-hbf6).
+fn clamp_food_cell(value: f32, previous_value: f32, cell_capacity: f32, food_max: f32) -> f32 {
+    let mut capacity = portable_max(cell_capacity, previous_value);
+    let global_cap = portable_max(food_max, previous_value);
+    if capacity > global_cap {
+        capacity = global_cap;
+    }
+    capacity = capacity.max(0.0);
+    value.clamp(0.0, capacity)
+}
+
 /// Largest integer for which every smaller non-negative integer is exactly representable in
 /// `f32`.
 const MAX_EXACT_F32_INTEGER: u32 = 1_u32 << f32::MANTISSA_DIGITS;
@@ -1320,9 +1363,9 @@ const fn telemetry_count_f64(value: usize) -> f64 {
 )]
 fn aging_decay_penalty(over: u32, rate: f32, max_penalty: f32) -> f32 {
     if over <= MAX_EXACT_F32_INTEGER {
-        ((over as f32) * rate).min(max_penalty)
+        portable_min((over as f32) * rate, max_penalty)
     } else {
-        (f64::from(over) * f64::from(rate)).min(f64::from(max_penalty)) as f32
+        portable_min_f64(f64::from(over) * f64::from(rate), f64::from(max_penalty)) as f32
     }
 }
 
@@ -1350,7 +1393,7 @@ fn carcass_maturity_multiplier(age: u32, maturity_age: u32) -> f32 {
 fn carcass_neighbor_normalizer(count: usize, exponent: f32) -> f32 {
     if count <= MAX_EXACT_F32_INTEGER_USIZE {
         // `libm::powf`, not `f32::powf`: native std uses the platform's powf, which differs from
-        // the browser's libm for about 10% of neighbour counts at the default exponent 1.25.
+        // the browser's libm for about 10% of neighbor counts at the default exponent 1.25.
         libm::powf(count as f32, exponent)
     } else {
         libm::pow(count as f64, f64::from(exponent)) as f32
@@ -24083,7 +24126,7 @@ impl WorldState {
             .get(idx)
             .map_or(self.config.food_max, |profile| profile.capacity);
         if let Some(cell) = self.food.get_mut(x, y) {
-            *cell = (*cell + self.config.food_respawn_amount).min(capacity);
+            *cell = portable_min(*cell + self.config.food_respawn_amount, capacity);
             Some((x, y))
         } else {
             None
@@ -24101,7 +24144,7 @@ impl WorldState {
                 .get(idx)
                 .map_or(self.config.food_max, |profile| profile.capacity);
             if let Some(cell) = self.food.get_mut(x, y) {
-                *cell = (*cell).min(capacity);
+                *cell = portable_min(*cell, capacity);
             }
         }
         respawned
@@ -24293,7 +24336,6 @@ impl WorldState {
                             let cap_arr = lane_profiles.map(|p| p.capacity);
                             let grow_arr = lane_profiles.map(|p| p.growth_multiplier);
                             let decay_arr = lane_profiles.map(|p| p.decay_multiplier);
-                            let cap_v = f32x4::new(cap_arr);
                             let grow_v = f32x4::new(grow_arr);
                             let decay_v = f32x4::new(decay_arr);
                             if decay > 0.0 {
@@ -24305,18 +24347,18 @@ impl WorldState {
                                     f32x4::splat(growth) * grow_v * (f32x4::splat(1.0) - norm);
                                 val_v += delta * f32x4::splat(food_max);
                             }
-                            // Clamp to capacity and global cap
-                            let prev_cap_v = prev_v; // previous_value for max with capacity floor
-                            let mut cap_eff_v = cap_v.max(prev_cap_v);
-                            let global_cap_v = f32x4::splat(food_max).max(prev_cap_v);
-                            // min(capacity, global_cap)
-                            cap_eff_v = cap_eff_v.min(global_cap_v).max(f32x4::splat(0.0));
-                            let out_v = val_v.max(f32x4::splat(0.0)).min(cap_eff_v);
-                            let out_arr = out_v.to_array();
-                            row[x] = out_arr[0];
-                            row[x + 1] = out_arr[1];
-                            row[x + 2] = out_arr[2];
-                            row[x + 3] = out_arr[3];
+                            // The capacity clamp runs per lane through the scalar path's function:
+                            // vector max/min order -0 and +0 differently from the browser build.
+                            let values = val_v.to_array();
+                            let previous_values = prev_v.to_array();
+                            for lane in 0..4 {
+                                row[x + lane] = clamp_food_cell(
+                                    values[lane],
+                                    previous_values[lane],
+                                    cap_arr[lane],
+                                    food_max,
+                                );
+                            }
                             x += 4;
                         }
                         // Remainder scalar
@@ -24350,13 +24392,8 @@ impl WorldState {
                                     growth * profile.growth_multiplier * (1.0 - normalized);
                                 value += growth_delta * food_max;
                             }
-                            let mut capacity = profile.capacity.max(previous_value);
-                            let global_cap = food_max.max(previous_value);
-                            if capacity > global_cap {
-                                capacity = global_cap;
-                            }
-                            capacity = capacity.max(0.0);
-                            row[x] = value.clamp(0.0, capacity);
+                            row[x] =
+                                clamp_food_cell(value, previous_value, profile.capacity, food_max);
                         }
                     }
                     #[cfg(not(feature = "simd_wide"))]
@@ -24393,13 +24430,7 @@ impl WorldState {
                             value += growth_delta * food_max;
                         }
 
-                        let mut capacity = profile.capacity.max(previous_value);
-                        let global_cap = food_max.max(previous_value);
-                        if capacity > global_cap {
-                            capacity = global_cap;
-                        }
-                        capacity = capacity.max(0.0);
-                        row[x] = value.clamp(0.0, capacity);
+                        row[x] = clamp_food_cell(value, previous_value, profile.capacity, food_max);
                     }
                 });
         }
@@ -24441,13 +24472,8 @@ impl WorldState {
                         value += growth_delta * food_max;
                     }
 
-                    let mut capacity = profile.capacity.max(previous_value);
-                    let global_cap = food_max.max(previous_value);
-                    if capacity > global_cap {
-                        capacity = global_cap;
-                    }
-                    capacity = capacity.max(0.0);
-                    cells_mut[idx] = value.clamp(0.0, capacity);
+                    cells_mut[idx] =
+                        clamp_food_cell(value, previous_value, profile.capacity, food_max);
                 }
             }
         }
@@ -25793,9 +25819,11 @@ impl WorldState {
 
                     let mut spike_length = spike_lengths_snapshot[idx];
                     if spike_length < decoded.spike_target {
-                        spike_length = (spike_length + spike_growth).min(decoded.spike_target);
+                        spike_length =
+                            portable_min(spike_length + spike_growth, decoded.spike_target);
                     } else if spike_length > decoded.spike_target {
-                        spike_length = (spike_length - spike_growth).max(decoded.spike_target);
+                        spike_length =
+                            portable_max(spike_length - spike_growth, decoded.spike_target);
                     }
                     results[idx] = ActuationResult {
                         delta: Some(ActuationDelta {
@@ -25871,9 +25899,9 @@ impl WorldState {
                 let energy = (runtime.energy - drain).max(0.0);
                 let mut spike_length = spike_lengths_snapshot[idx];
                 if spike_length < decoded.spike_target {
-                    spike_length = (spike_length + spike_growth).min(decoded.spike_target);
+                    spike_length = portable_min(spike_length + spike_growth, decoded.spike_target);
                 } else if spike_length > decoded.spike_target {
-                    spike_length = (spike_length - spike_growth).max(decoded.spike_target);
+                    spike_length = portable_max(spike_length - spike_growth, decoded.spike_target);
                 }
                 results[idx] = ActuationResult {
                     delta: Some(ActuationDelta {
@@ -25949,9 +25977,11 @@ impl WorldState {
 
                     let mut spike_length = spike_lengths_snapshot[idx];
                     if spike_length < decoded.spike_target {
-                        spike_length = (spike_length + spike_growth).min(decoded.spike_target);
+                        spike_length =
+                            portable_min(spike_length + spike_growth, decoded.spike_target);
                     } else if spike_length > decoded.spike_target {
-                        spike_length = (spike_length - spike_growth).max(decoded.spike_target);
+                        spike_length =
+                            portable_max(spike_length - spike_growth, decoded.spike_target);
                     }
                     ActuationResult {
                         delta: Some(ActuationDelta {
@@ -56799,6 +56829,26 @@ reproduction_child_energy = 0.25
             ..ScriptBotsConfig::default()
         };
         assert_eq!(sample_temperature(&config, 1027.0).to_bits(), 0x3926_46e2);
+    }
+
+    /// The signs below were read from the `wasm32-unknown-unknown` build's `std::f32::max`/`min`
+    /// (bd-hbf6); on aarch64 `std` gives the opposite sign for the first max and min rows.
+    #[test]
+    fn portable_max_and_min_give_zero_ties_the_browser_builds_sign() {
+        let sign = |value: f32| if value.is_sign_negative() { "-0" } else { "+0" };
+        assert_eq!(sign(portable_max(0.0, -0.0)), "-0");
+        assert_eq!(sign(portable_max(-0.0, 0.0)), "+0");
+        assert_eq!(sign(portable_min(-0.0, 0.0)), "+0");
+        assert_eq!(sign(portable_min(0.0, -0.0)), "-0");
+        assert!(portable_min_f64(-0.0, 0.0).is_sign_positive());
+        // NaN is ignored, as in std.
+        assert_eq!(portable_max(f32::NAN, 1.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(portable_max(1.0, f32::NAN).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(portable_min(f32::NAN, -1.0).to_bits(), (-1.0_f32).to_bits());
+        assert!(portable_max(f32::NAN, f32::NAN).is_nan());
+        // Unequal arguments behave like std.
+        assert_eq!(portable_max(2.0, 3.0).to_bits(), 3.0_f32.to_bits());
+        assert_eq!(portable_min(2.0, 3.0).to_bits(), 2.0_f32.to_bits());
     }
 
     #[test]
