@@ -581,6 +581,15 @@ try {
   await openClosedPreset("closed-basin-million", "1000000", "167");
   assert.equal((await observe()).selection, null, "A restored population kept an earlier world's selection");
   await save("workbench-closed-basin.png");
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "1000001");
+  await context.setOffline(true);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "1000000"
+    && document.getElementById("population").textContent === "167");
+  assert.equal(await page.locator("#field-title").textContent(), startupTitle,
+    "Reopening Closed Basin in Lab must keep its evolved reset point");
+  await context.setOffline(false);
   await openClosedPreset("closed-meadow-350k", "350000", "292");
   await openClosedPreset("closed-basin-hunt", "400574");
   await page.getByRole("heading", { name: "Creature 24631", exact: true }).waitFor();

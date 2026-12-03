@@ -12,8 +12,10 @@ laid out for the field's own size, framed or full. The
 Both pages open the live **Closed Basin** at tick 1,000,000, with 167 living
 creatures and no immigration since founding. The simulation starts as soon as
 the first scene is ready. **Reset** returns this world to the same evolved cut
-and keeps the current playback setting. An explicit world link opens its own
-world. An unavailable or incompatible startup cut falls back to Evolution Meadow.
+and keeps the current playback setting, including after reopening Closed Basin
+in Lab. An explicit world link opens its own world. An unavailable or incompatible
+startup cut falls back to Evolution Meadow. If the starting world's packaged terrain
+fails to load, the browser draws its terrain grid and keeps the simulation running.
 
 Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and

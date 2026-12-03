@@ -3,10 +3,11 @@ import { scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
 
 export const WORLD_SCALE = 1 / 44;
+const FIELD_LOAD_TIMEOUT_MS = 15_000;
 const asset = (file) => new URL("../assets/native/" + file, import.meta.url);
 
-async function meshBuffer(name) {
-  const response = await fetch(asset(name + ".bin.gz"));
+async function meshBuffer(name, signal) {
+  const response = await fetch(asset(name + ".bin.gz"), { signal });
   if (!response.ok) throw new Error("Could not load the desktop " + name + " geometry.");
   return response.blob();
 }
@@ -58,18 +59,21 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
       : scenarioFields.every(({ state }) => state === "ready") ? "ready" : "loading";
     reportFieldStatus?.(state);
   }
+  function invalidateField(field) {
+    field.state = "unavailable";
+    field.request = undefined;
+    reportFields();
+  }
   function loadField(field) {
     if (!field) return Promise.resolve();
     if (!field.request) {
       field.state = "loading";
-      field.request = meshBuffer(field.file).then((blob) => {
+      field.request = meshBuffer(field.file, AbortSignal.timeout(FIELD_LOAD_TIMEOUT_MS)).then((blob) => {
         field.state = "ready";
         reportFields();
         return blob;
       }, (error) => {
-        field.state = "unavailable";
-        field.request = undefined;
-        reportFields();
+        invalidateField(field);
         throw error;
       });
       reportFields();
@@ -93,7 +97,7 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
     Promise.all(["water", "grass", "rock"].map(loadPhoto)),
   ]);
   return {
-    creatures, photos, fields: maps, loadField,
+    creatures, photos, fields: maps, loadField, invalidateField,
     loadScenario(id) { return loadField(scenarioField(id)); },
     prewarm() { return Promise.allSettled(scenarioFields.map(loadField)); },
   };
@@ -204,7 +208,19 @@ export async function desktopTerrain(scene, visual, key, world) {
   // An imported world can identify its matching field only after the owner opens it.
   const blob = await visual.loadField(field).catch(() => undefined);
   if (!blob) return null;
-  const meshes = await unpack(blob, true);
+  const { columns, rows } = field;
+  let meshes;
+  try {
+    meshes = await unpack(blob, true);
+    const main = meshes.filter(({ type }) => type === 0);
+    if (main.length !== 1 || main[0].geometry.getAttribute("position").count !== (columns + 1) * (rows + 1)
+      || meshes.some(({ type }) => type > 3)) {
+      throw new Error("Invalid desktop field geometry.");
+    }
+  } catch {
+    visual.invalidateField(field);
+    return null;
+  }
   const land = landMaterial(visual.photos, world.width * WORLD_SCALE * 4 / field.columns);
   const grass = new THREE.MeshStandardNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97,
@@ -218,7 +234,6 @@ export async function desktopTerrain(scene, visual, key, world) {
   let mesh;
   let waterMesh;
   for (const { type, geometry } of meshes) {
-    if (!materials[type]) throw new Error("Unexpected desktop field layer.");
     const position = geometry.getAttribute("position");
     for (let index = 0; index < position.array.length; index++) position.array[index] *= WORLD_SCALE;
     const layer = new THREE.Mesh(geometry, materials[type]);
@@ -231,9 +246,7 @@ export async function desktopTerrain(scene, visual, key, world) {
     }
     scene.add(layer);
   }
-  const { columns, rows } = field;
-  const points = mesh?.geometry.getAttribute("position");
-  if (!points || points.count !== (columns + 1) * (rows + 1)) throw new Error("Invalid desktop height grid.");
+  const points = mesh.geometry.getAttribute("position");
   const sizeX = world.width * WORLD_SCALE;
   const sizeZ = world.height * WORLD_SCALE;
   const waterLevel = field.waterline * WORLD_SCALE;

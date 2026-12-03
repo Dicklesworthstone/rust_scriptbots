@@ -241,9 +241,13 @@ function handleRequest(data) {
       return { bytes, tick: sim.ownerStatus().identity.tick };
     }
     case "restore": {
-      const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
-      replaceOwner(resume(new Uint8Array(data.bytes)),
-        data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
+      if (data.scientific && data.presetId === startupPreset.id) {
+        openStartupCheckpoint(data.bytes);
+      } else {
+        const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
+        replaceOwner(resume(new Uint8Array(data.bytes)),
+          data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
+      }
       return { tick: sim.ownerStatus().identity.tick };
     }
     case "scenario":
