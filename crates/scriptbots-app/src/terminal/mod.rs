@@ -3367,7 +3367,10 @@ impl TerminalRenderer {
             // to the visual capture limit or accumulate an unbounded report.
             if !budget.capture_after_tick(tick_index) {
                 let snapshot = Arc::clone(&app.retained_render);
-                report.record(FrameStats::from_publication(&snapshot))?;
+                let stats = FrameStats::from_publication(&snapshot);
+                app.ingest_tick_history(&stats);
+                app.report_scheduled_patches(&snapshot);
+                report.record(stats)?;
                 app.record_canvas_frame(snapshot);
                 continue;
             }
@@ -3588,6 +3591,7 @@ struct TerminalApp<'a> {
     intervention_watermark: u64,
     scheduled_patch_watermark: u64,
     last_event_tick: u64,
+    last_event_census: (u64, usize),
     snapshot: Snapshot,
     canvas_history: VecDeque<Arc<RenderSnapshot>>,
     /// A separate visual projection: live controls/read models never read this.
@@ -3812,6 +3816,7 @@ impl<'a> TerminalApp<'a> {
             intervention_watermark: 0,
             scheduled_patch_watermark: 0,
             last_event_tick: 0,
+            last_event_census: (0, 0),
             snapshot: Snapshot::default(),
             canvas_history: VecDeque::with_capacity(MAX_CANVAS_HISTORY_FRAMES),
             canvas_review: None,
@@ -10208,21 +10213,8 @@ impl<'a> TerminalApp<'a> {
         if request_issued {
             self.brain_inspection_revision = next_request_revision;
         }
-        self.ingest_events(&snap);
+        self.ingest_tick_history(&FrameStats::from_snapshot(&snap, None));
         self.snapshot = snap;
-
-        // Ingest science chart time-series samples (bd-2z0.14.2.3)
-        let chart_sample = science_widgets::ChartSample {
-            tick: self.snapshot.tick,
-            population: self.snapshot.agent_count as u64,
-            avg_energy: self.snapshot.avg_energy,
-            births: self.snapshot.births as u32,
-            deaths: self.snapshot.deaths as u32,
-        };
-        self.science_chart
-            .push_sample(chart_sample.clone(), self.snapshot.tick);
-        self.frankentui
-            .ingest_chart_sample(chart_sample, self.snapshot.tick);
 
         // Update 2D brain activation grid view (bd-2z0.14.2.3)
         let brain_grid_data = {
@@ -10347,48 +10339,57 @@ impl<'a> TerminalApp<'a> {
         );
     }
 
-    fn ingest_events(&mut self, new_snapshot: &Snapshot) {
-        if new_snapshot.tick <= self.last_event_tick && new_snapshot.tick <= self.snapshot.tick {
+    fn ingest_tick_history(&mut self, stats: &FrameStats) {
+        self.ingest_events(stats);
+        let sample = science_widgets::ChartSample {
+            tick: stats.tick,
+            population: stats.agent_count as u64,
+            avg_energy: stats.avg_energy,
+            births: stats.births as u32,
+            deaths: stats.deaths as u32,
+        };
+        self.science_chart.push_sample(sample.clone(), stats.tick);
+        self.frankentui.ingest_chart_sample(sample, stats.tick);
+    }
+
+    fn ingest_events(&mut self, stats: &FrameStats) {
+        let (previous_tick, previous_population) =
+            std::mem::replace(&mut self.last_event_census, (stats.tick, stats.agent_count));
+        if stats.tick <= self.last_event_tick && stats.tick <= previous_tick {
             return;
         }
 
-        if new_snapshot.tick > self.last_event_tick {
-            if new_snapshot.births > 0 {
-                let plural = if new_snapshot.births == 1 { "" } else { "s" };
+        if stats.tick > self.last_event_tick {
+            if stats.births > 0 {
+                let plural = if stats.births == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Birth,
-                    format!("{} birth{}", new_snapshot.births, plural),
+                    format!("{} birth{}", stats.births, plural),
                 );
             }
-            if new_snapshot.deaths > 0 {
-                let plural = if new_snapshot.deaths == 1 { "" } else { "s" };
+            if stats.deaths > 0 {
+                let plural = if stats.deaths == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Death,
-                    format!("{} death{}", new_snapshot.deaths, plural),
+                    format!("{} death{}", stats.deaths, plural),
                 );
             }
         }
 
-        if new_snapshot.tick > self.snapshot.tick {
-            let delta = new_snapshot.agent_count as i64 - self.snapshot.agent_count as i64;
-            if delta > 0 {
+        if stats.tick > previous_tick {
+            let delta = stats.agent_count as i64 - previous_population as i64;
+            if delta != 0 {
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Population,
-                    format!("Population +{}", delta),
-                );
-            } else if delta < 0 {
-                self.push_event(
-                    new_snapshot.tick,
-                    EventKind::Population,
-                    format!("Population {}", delta),
+                    format!("Population {delta:+}"),
                 );
             }
         }
 
-        self.last_event_tick = new_snapshot.tick;
+        self.last_event_tick = stats.tick;
     }
 
     fn push_event(&mut self, tick: u64, kind: EventKind, message: impl Into<String>) {
@@ -28427,6 +28428,52 @@ for case in ('panic', 'subscription', 'renderer'):
             observed[0].summary.avg_energy_mean.to_bits(),
             observed[1].summary.avg_energy_mean.to_bits()
         );
+    }
+
+    #[test]
+    fn headless_sparse_capture_retains_population_events_between_frames() {
+        let renderer = TerminalRenderer::default();
+        let capture_events = |frames| {
+            let world = command_characterization_world();
+            {
+                let mut world = world.lock().expect("prepare population-change world");
+                let config = ScriptBotsConfig {
+                    closed: false,
+                    population_spawn_interval: 4,
+                    population_spawn_count: 1,
+                    ..world.config().clone()
+                };
+                world
+                    .apply_config_update(config)
+                    .expect("spawn at tick four");
+                crate::install_brains(&mut world, crate::BrainPreset::Mlp)
+                    .expect("install the production MLP family");
+            }
+            let host = TerminalTestHost::take(world);
+            let (runtime, _) = ControlRuntime::dummy();
+            let report = renderer
+                .run_headless_budget(
+                    host.context(&runtime),
+                    HeadlessBudget::new(6, frames).unwrap(),
+                )
+                .expect("run with periodic owner-created population change");
+            assert_eq!(report.summary.final_agent_count, 1);
+            let frame = report.frames.last().expect("capture at tick six");
+            assert_eq!(frame.tick, 6);
+            let evidence = frame.buffer.as_ref().expect("render the final frame");
+            let events = evidence
+                .regions
+                .iter()
+                .find(|region| region.name == "events")
+                .expect("paint the events pane");
+            let presented = runtime.presented_frame_slot().load_full().unwrap();
+            assert!(
+                export::buffer_to_plain_text(&presented.buffer).contains("Population +1"),
+                "the owner-created arrival must appear in the rendered event history"
+            );
+            events.fnv1a64.clone()
+        };
+        assert_eq!(capture_events(2), capture_events(6));
     }
 
     #[test]
