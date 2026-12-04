@@ -640,7 +640,7 @@ try {
   await page.setViewportSize({ width: 440, height: 763 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 440);
   await save("workbench-checkpoint-review-mobile.png", "#field");
-  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await review.getByRole("button", { name: "Return to live field" }).click();
   await waitRead(async ({ entry, grid }) => {
     const { observeMeadow } = await import(entry);
