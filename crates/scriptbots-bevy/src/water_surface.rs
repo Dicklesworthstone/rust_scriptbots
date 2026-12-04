@@ -5,6 +5,7 @@ use terrain_cover::smoothstep;
 
 // TerrainLayer::generate classifies elevations below this level as water.
 pub(super) const GENERATED_WATERLINE: f32 = 0.32;
+pub(super) const TRANSPARENT_SORT_BIAS: f32 = 0.25;
 const MIN_CLEARANCE: f32 = 0.08;
 
 pub(super) fn install(app: &mut App) {
@@ -115,7 +116,7 @@ fn sync(
                     alpha_mode: AlphaMode::Blend,
                     // Food decals also use world-space vertices and an identity
                     // transform. Sort the water over those decals consistently.
-                    depth_bias: 0.25,
+                    depth_bias: TRANSPARENT_SORT_BIAS,
                     ..default()
                 })
             });

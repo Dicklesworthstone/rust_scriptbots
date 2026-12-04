@@ -516,6 +516,13 @@ impl Material for ParticleMaterial {
     fn alpha_mode(&self) -> AlphaMode {
         AlphaMode::Premultiplied
     }
+
+    fn depth_bias(&self) -> f32 {
+        // The particle and water batches both sort at the world origin. Draw
+        // body-height effects after the water tint, still depth-tested against
+        // the solid terrain and creatures.
+        super::water_surface::TRANSPARENT_SORT_BIAS + 0.25
+    }
 }
 
 #[derive(Component)]
