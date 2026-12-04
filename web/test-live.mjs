@@ -692,12 +692,14 @@ try {
   const olderLink = (await readFile(new URL("./test-fixtures/world-link-476c02a0.txt", import.meta.url), "utf8"))
     .split("\n").find((line) => line.startsWith("sbb1."));
   await page.evaluate((link) => { location.hash = "#world=" + link; }, olderLink);
-  await waitRead(() => document.getElementById("field-title").textContent === "Shared world"
+  // The worker posts the notice before the new world's first frame, and the fork is also a shared
+  // world at tick 0, so wait for the field to show a different world too.
+  await waitRead((previous) => document.getElementById("field").dataset.world !== previous
+    && document.getElementById("field-title").textContent === "Shared world"
     && document.getElementById("field").dataset.tick === "0"
     && !document.getElementById("field-notice").hidden
     && /^This world link was made by a different build of the simulation\. It starts from the same seed, settings and founders, but the run may not match/
-      .test(document.getElementById("field-notice-text").textContent));
-  assert.notEqual(await page.locator("#field").getAttribute("data-world"), forkWorld, "A link from another build did not open");
+      .test(document.getElementById("field-notice-text").textContent), forkWorld);
   await page.getByRole("button", { name: "Dismiss this notice" }).click();
   // Founders on one brain family keep the scenario's settings and seed, and Reset keeps the family.
   const brainCensus = () => page.evaluate(() => ["mlp", "dwraon", "assembly"]
