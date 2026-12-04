@@ -34,6 +34,7 @@ pub fn export(directory: &Path, fields: Vec<scriptbots_core::ScriptBotsConfig>) 
         }),
         Mesh::from(Sphere::new(0.5)),
         selection_ring_mesh(),
+        creature_meshes::creature_beard_mesh(),
     ];
     let mut out = create_pack(&directory.join("creatures.bin"))?;
     for (kind, mesh) in (0..).zip(&geometry) {

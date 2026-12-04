@@ -87,12 +87,14 @@ class OwnerFixture {
         summary: { agentCount: 2, averageEnergy: this.state.energy, averageHealth: this.state.health } },
       playback: { paused: this.state.speed === 0 },
       environment: { width: 1, height: 1, cells: [{ elevation: 0 }] },
+      creatureCues: this.cuesEnabled ? { signals: Uint8Array.of(15, 31, 0, 0, 12, 35), events: [] } : undefined,
     };
   }
   canvasFrame() { return this.frame(); }
   ownerStatus() { return { identity: this.identity(), health: "healthy", lifecycle: "running" }; }
   brainFamilies() { return ["MLP"]; }
   terrainSceneKey() { return "fixture"; }
+  setCreatureCuesEnabled(enabled) { this.cuesEnabled = enabled; }
   automaticTickPeriodMs() { return 100; }
   maxAutomaticStepsPerDrive() { return 1; }
   setSpeed(value) {
@@ -400,4 +402,21 @@ test("field controls reject previous and missing world identities without stoppi
   assert.equal(owner.calls.reset, calls.reset + 1);
   assert.equal(owner.state.tick, 0);
   assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+});
+
+test("field frames transfer creature signals and restore them after fast-forward", async () => {
+  const { frame, messages, owners, send } = await createSimulationHarness();
+  assert.deepEqual(frame.creatureCues.signals, Uint8Array.of(15, 31, 0, 0, 12, 35));
+  send({ type: "ack" });
+  send({ type: "fast-forward", enabled: true, speed: 1, worldId: 1 });
+  assert.equal(owners[0].cuesEnabled, false);
+  assert.equal(messages.findLast(({ type }) => type === "frame").creatureCues, undefined);
+  send({ type: "ack" });
+  send({ type: "reset", worldId: 1 });
+  assert.equal(owners[0].cuesEnabled, false);
+  send({ type: "ack" });
+  send({ type: "fast-forward", enabled: false, speed: 1, worldId: 2 });
+  assert.equal(owners[0].cuesEnabled, true);
+  assert.deepEqual(messages.findLast(({ type }) => type === "frame").creatureCues.signals, frame.creatureCues.signals);
+  assert.equal(messages.some(({ type }) => type === "error"), false);
 });

@@ -370,7 +370,10 @@ function replayChanged(changedSource = false) {
   run.title = replay.current ? "Return to the live field and run" : "Space";
   updateRunLabel(latest.playback.paused);
   syncPresentation();
-  if (changedSource) select(null);
+  if (changedSource) {
+    creatures?.clearCues();
+    select(null);
+  }
   else if (selection !== null) {
     const agent = findAgent(selection);
     if (agent) {
@@ -409,6 +412,7 @@ async function accept(frame, now, initialLink) {
     creaturesNeedRefresh = true;
   }
   if (previous && !sameWorld) {
+    creatures?.clearCues();
     if (replay.current) {
       field.removeAttribute("data-replaying");
       run.title = "Space";
@@ -445,6 +449,7 @@ async function accept(frame, now, initialLink) {
     // interpolation still takes the usual path so pausing settles it immediately.
     if (viewportVisible && !creaturesNeedRefresh
         && (!sameWorld || frame.terrain || animate
+          || previous.playback.paused !== frame.playback.paused
           || previous.identity.scientificRevision !== frame.identity.scientificRevision
           || previous.identity.configRevision !== frame.identity.configRevision)) {
       applyCreatures(now, sameWorld && ready && !frame.playback.paused);
@@ -455,10 +460,11 @@ async function accept(frame, now, initialLink) {
 }
 
 function applyCreatures(now, interpolate) {
-  const { identity, snapshot, spikeTipLimits } = replay.current ?? latest;
+  const { identity, snapshot, spikeTipLimits, creatureCues } = replay.current ?? latest;
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
-  creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits);
+  creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits,
+    creatureCues, identity.tick, !replay.current && !latest.playback.paused);
   sceneTick = identity.tick;
   creaturesNeedRefresh = false;
   layout = dirty = true;
@@ -1022,7 +1028,7 @@ export function observeMeadow(probe) {
     route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, presentedTick, visible,
     projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
     terrain: [terrain.sizeX, terrain.sizeZ], surface: terrain.kind ?? "live-grid", grid: terrain.grid,
-    waterLevel: terrain.waterLevel, selection, following,
+    waterLevel: terrain.waterLevel, selection, following, expressions: creatures.observeCues(),
     position: camera.position.toArray(), rotation: camera.quaternion.toArray(), focus: cameraControls.focus.toArray(),
     range: camera.position.distanceTo(cameraControls.focus),
     groundPoint: probe?.pointer && cameraControls.groundPoint(...probe.pointer)?.toArray(),

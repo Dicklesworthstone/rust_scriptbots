@@ -30,6 +30,7 @@ use scriptbots_core::{
     PersistenceSessionError, ScientificStateError, ScriptBotsConfig, SelectionState, Tick,
     TickSummary, WorldDigestV1, WorldState, WorldStepTrace, WorldStepTracer, apply_control_command,
     rng_domains::IslandId,
+    visual::{LocatedWorldVisualEvent, WorldVisualEvent},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -3460,6 +3461,7 @@ pub struct HostCore {
     last_published_intervention_seq: u64,
     latest_completed_summary: Option<TickSummary>,
     step_traces: VecDeque<WorldStepTrace>,
+    creature_cues: Option<CreatureCueHistory>,
     scientific_commands: VecDeque<AppliedScientificCommand>,
     scientific_command_bytes: usize,
     next_journal_sequence: u64,
@@ -3493,6 +3495,43 @@ pub struct HostCore {
     staged_immigrant: Option<MigratingAgent>,
     /// Provenance and local identity of the most recent completed arrival.
     last_arrival: Option<MigrationArrival>,
+}
+
+// A browser can publish several scientific steps at once. Keep transient
+// combat/meal cues until those frames can be seen. Keep deaths in their own
+// queue so even a sustained fight or a feeding crowd cannot hide the kill.
+#[derive(Default)]
+struct CreatureCueHistory {
+    deaths: VecDeque<LocatedWorldVisualEvent>,
+    important: VecDeque<LocatedWorldVisualEvent>,
+    grazing: VecDeque<LocatedWorldVisualEvent>,
+}
+
+impl CreatureCueHistory {
+    fn observe(&mut self, world: &WorldState) {
+        let oldest = world.tick().0.saturating_sub(26);
+        self.deaths.retain(|event| event.tick.0 >= oldest);
+        self.important.retain(|event| event.tick.0 >= oldest);
+        self.grazing.retain(|event| event.tick.0 >= oldest);
+        for event in world.visual_events() {
+            let (queue, limit) = match event.event {
+                WorldVisualEvent::Eat { .. } => (&mut self.grazing, 128),
+                WorldVisualEvent::CombatHit { .. } | WorldVisualEvent::CarcassFeed { .. } => {
+                    (&mut self.important, 96)
+                }
+                WorldVisualEvent::Death {
+                    cause:
+                        scriptbots_core::DeathCause::CombatCarnivore
+                        | scriptbots_core::DeathCause::CombatHerbivore,
+                } => (&mut self.deaths, 24),
+                _ => continue,
+            };
+            if queue.len() == limit {
+                queue.pop_front();
+            }
+            queue.push_back(*event);
+        }
+    }
 }
 
 /// Caller-prepared executable resolver for a retained scheduled configuration suffix.
@@ -3798,6 +3837,7 @@ impl HostCore {
             last_published_intervention_seq,
             latest_completed_summary,
             step_traces: VecDeque::new(),
+            creature_cues: None,
             scientific_commands: VecDeque::new(),
             scientific_command_bytes: 0,
             next_journal_sequence: 1,
@@ -4250,6 +4290,33 @@ impl HostCore {
     #[must_use]
     pub fn latest_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshots.latest()
+    }
+
+    /// Enable bounded event history for a client drawing the live creature field.
+    /// Headless owners and fast-forward playback can leave it disabled.
+    pub fn set_creature_cues_enabled(&mut self, enabled: bool) {
+        if enabled && self.creature_cues.is_none() {
+            let mut history = CreatureCueHistory::default();
+            if !self.has_incomplete_scientific_step() {
+                history.observe(&self.world);
+            }
+            self.creature_cues = Some(history);
+        } else if !enabled {
+            self.creature_cues = None;
+        }
+    }
+
+    /// Retained visual events for the active field. A missing iterator means
+    /// capture is disabled. Sampling the history does not consume it.
+    #[must_use]
+    pub fn creature_cues(&self) -> Option<impl Iterator<Item = &LocatedWorldVisualEvent>> {
+        self.creature_cues.as_ref().map(|history| {
+            history
+                .deaths
+                .iter()
+                .chain(&history.important)
+                .chain(&history.grazing)
+        })
     }
 
     fn ensure_complete_inspection_boundary(&self) -> Result<(), HostAccessError> {
@@ -7279,20 +7346,27 @@ impl HostCore {
     fn step_world_outcome(
         &mut self,
     ) -> Result<scriptbots_core::StepCompletion, scriptbots_core::WorldStepError> {
-        if self.options.trace_history_capacity == 0 {
-            return self.persistence.step_outcome(&mut self.world);
-        }
-        let mut tracer = WorldStepTracer::default();
-        let completion = self
-            .persistence
-            .step_traced_outcome(&mut self.world, &mut tracer);
-        if completion.is_ok()
-            && let Some(trace) = tracer.latest()
-        {
-            if self.step_traces.len() == self.options.trace_history_capacity {
-                self.step_traces.pop_front();
+        let completion = if self.options.trace_history_capacity == 0 {
+            self.persistence.step_outcome(&mut self.world)
+        } else {
+            let mut tracer = WorldStepTracer::default();
+            let completion = self
+                .persistence
+                .step_traced_outcome(&mut self.world, &mut tracer);
+            if completion.is_ok()
+                && let Some(trace) = tracer.latest()
+            {
+                if self.step_traces.len() == self.options.trace_history_capacity {
+                    self.step_traces.pop_front();
+                }
+                self.step_traces.push_back(trace.clone());
             }
-            self.step_traces.push_back(trace.clone());
+            completion
+        };
+        if completion.is_ok()
+            && let Some(history) = &mut self.creature_cues
+        {
+            history.observe(&self.world);
         }
         completion
     }

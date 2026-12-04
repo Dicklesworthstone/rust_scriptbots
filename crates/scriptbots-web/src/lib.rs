@@ -39,6 +39,7 @@ use scriptbots_core::gallery::{
 };
 use scriptbots_core::permalink::{BuildMatch, Permalink, config_digest_with_diff};
 use scriptbots_core::rng_domains::RngDomain;
+use scriptbots_core::visual::{CreatureSenses, WorldVisualEvent, senior_appearance};
 use scriptbots_core::{
     AgentData, AgentId, BrainBinding, BrainRunner, DynamicWorldSnapshot as SimulationSnapshot,
     Generation, INPUT_SIZE, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream, Velocity,
@@ -246,7 +247,106 @@ struct BrowserFrame<'a> {
     body_radius: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     spike_tip_limits: Option<Vec<Option<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creature_cues: Option<BrowserCreatureCues>,
     environment: Option<BrowserEnvironment<'a>>,
+}
+
+#[derive(Serialize)]
+struct BrowserCreatureCues {
+    signals: CreatureSignalBytes,
+    events: Vec<BrowserCreatureCue>,
+}
+
+// Four eye densities, smell and beard progress per published creature.
+// A byte payload crosses the worker boundary without per-creature JS objects.
+struct CreatureSignalBytes(Vec<u8>);
+
+impl Serialize for CreatureSignalBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[derive(Serialize)]
+struct BrowserCreatureCue {
+    kind: &'static str,
+    tick: String,
+    ordinal: u32,
+    uid: String,
+    position: [f32; 2],
+    direction: [f32; 2],
+    amount: f32,
+}
+
+impl BrowserCreatureCues {
+    fn capture(core: &HostCore, publication: &RenderSnapshot) -> Option<Self> {
+        let history = core.creature_cues()?;
+        let world = core.world();
+        if world.tick().0 != publication.world.tick || world.scientific_fault().is_some() {
+            return None;
+        }
+        let agents = &publication.world.agents;
+        if world.agents().len() != agents.len() {
+            return None;
+        }
+        let mut signals = Vec::with_capacity(agents.len().saturating_mul(6));
+        for (handle, agent) in world.agents().iter_handles().zip(agents) {
+            if world.agent_uid(handle) != Some(agent.uid) {
+                return None;
+            }
+            let senses = world
+                .agent_runtime(handle)
+                .map_or_else(CreatureSenses::default, |runtime| {
+                    CreatureSenses::capture(&runtime.sensors)
+                });
+            signals.extend(senses.eye_density.map(creature_signal_byte));
+            signals.push(creature_signal_byte(senses.smell));
+            signals.push(creature_signal_byte(senior_appearance(
+                agent.age,
+                &publication.config,
+            )));
+        }
+        let events = history
+            .filter(|event| event.tick.0 <= publication.world.tick)
+            .filter_map(|event| {
+                let (kind, uid, amount) = match event.event {
+                    WorldVisualEvent::CombatHit { damage } => ("hit", event.target, damage),
+                    WorldVisualEvent::Death {
+                        cause:
+                            scriptbots_core::DeathCause::CombatCarnivore
+                            | scriptbots_core::DeathCause::CombatHerbivore,
+                    } => ("kill", event.source, 1.0),
+                    WorldVisualEvent::CarcassFeed { amount } => ("carcass", event.source, amount),
+                    WorldVisualEvent::Eat { amount } => ("graze", event.source, amount),
+                    _ => return None,
+                };
+                (amount.is_finite() && amount > 0.0).then_some(())?;
+                Some(BrowserCreatureCue {
+                    kind,
+                    tick: event.tick.0.to_string(),
+                    ordinal: event.ordinal,
+                    uid: uid?.to_string(),
+                    position: [event.position.x, event.position.y],
+                    direction: event.direction,
+                    amount,
+                })
+            })
+            .collect();
+        Some(Self {
+            signals: CreatureSignalBytes(signals),
+            events,
+        })
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded display-only quantization to an unsigned byte"
+)]
+fn creature_signal_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Browser views retain exact creature/brain identities without changing the core codecs.
@@ -434,6 +534,7 @@ impl<'a> BrowserFrame<'a> {
                     )
                 }),
             ),
+            creature_cues: None,
             environment: None,
         }
     }
@@ -1589,6 +1690,15 @@ impl SimHandle {
         encode_snapshot(&snapshot, simulation.spec.snapshot_format)
     }
 
+    /// Retain transient creature effects while a browser field is attached.
+    #[wasm_bindgen(js_name = setCreatureCuesEnabled)]
+    pub fn set_creature_cues_enabled_js(&self, enabled: bool) {
+        self.inner
+            .borrow_mut()
+            .core
+            .set_creature_cues_enabled(enabled);
+    }
+
     /// Read one immutable host publication as a JSON frame with exact identities.
     /// This does not advance science and is independent of the snapshot codec option.
     #[wasm_bindgen(js_name = frame)]
@@ -1617,7 +1727,9 @@ impl SimHandle {
             simulation.environment_js = Some((environment, value.clone()));
             value
         };
-        let frame = to_value(&BrowserFrame::new(&publication)).map_err(js_error)?;
+        let mut frame = BrowserFrame::new(&publication);
+        frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
+        let frame = to_value(&frame).map_err(js_error)?;
         js_sys::Reflect::set(&frame, &JsValue::from_str("environment"), &environment_js)?;
         Ok(frame)
     }
@@ -1626,8 +1738,11 @@ impl SimHandle {
     /// A client that already has its terrain can use this for each animation update.
     #[wasm_bindgen(js_name = canvasFrame)]
     pub fn canvas_frame_js(&self) -> Result<JsValue, JsValue> {
-        let publication = self.inner.borrow().core.latest_snapshot();
-        to_value(&BrowserFrame::new(&publication)).map_err(js_error)
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        let mut frame = BrowserFrame::new(&publication);
+        frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
+        to_value(&frame).map_err(js_error)
     }
 
     /// Identify the unedited terrain behind a compatible desktop mesh.

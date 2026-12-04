@@ -63,7 +63,8 @@ use scriptbots_core::{
     SelectionState, SelectionUpdate, SimulationCommand, TerrainKind, TickSummary, TierFeatures,
     TraitModifiers, WorldState, initial_tier_for, tier_features, toroidal_delta,
     visual::{
-        self, AgentVisualInput, AgentVisualParams, SplatInput, TerrainSurfaceInput, VisualSelection,
+        self, AgentVisualInput, AgentVisualParams, CreatureSenses, SplatInput, TerrainSurfaceInput,
+        VisualSelection, WorldVisualEvent,
     },
 };
 #[cfg(test)]
@@ -1881,6 +1882,8 @@ struct AgentRecord {
     selection: PartRef,
     indicator: PartRef,
     eyes: Vec<EyePart>,
+    beard: Option<PartRef>,
+    activity: CreatureActivity,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -2180,6 +2183,167 @@ struct IdleBodyTarget {
     phase: f32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Meal {
+    #[default]
+    None,
+    Graze,
+    Carcass,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CreatureImpulses {
+    meal: Meal,
+    damage: f32,
+}
+
+fn creature_impulses(snapshot: &WorldSnapshot) -> HashMap<AgentUid, CreatureImpulses> {
+    let mut impulses = HashMap::<AgentUid, CreatureImpulses>::new();
+    for event in snapshot.visual.events.iter() {
+        match event.event {
+            WorldVisualEvent::Eat { amount } | WorldVisualEvent::CarcassFeed { amount }
+                if amount.is_finite() && amount > 0.0 =>
+            {
+                if let Some(uid) = event.source {
+                    let cue = impulses.entry(uid).or_default();
+                    let meal = if matches!(event.event, WorldVisualEvent::CarcassFeed { .. }) {
+                        Meal::Carcass
+                    } else {
+                        Meal::Graze
+                    };
+                    cue.meal = cue.meal.max(meal);
+                }
+            }
+            WorldVisualEvent::CombatHit { damage } if damage.is_finite() && damage > 0.0 => {
+                if let Some(uid) = event.target {
+                    let cue = impulses.entry(uid).or_default();
+                    cue.damage = cue.damage.max(0.55 + 0.45 * clamp01(damage / 0.2));
+                }
+            }
+            _ => {}
+        }
+    }
+    impulses
+}
+
+const HURT_TICKS: u64 = 13;
+const CHEW_TICKS: u64 = 23;
+
+#[derive(Clone, Copy)]
+struct MealMotion {
+    first_tick: u64,
+    latest_tick: u64,
+    kind: Meal,
+}
+
+#[derive(Default)]
+struct CreatureActivity {
+    session: Option<scriptbots_runtime::HostSessionId>,
+    sample: Option<(u64, f32)>,
+    hurt: Option<(u64, f32)>,
+    meal: Option<MealMotion>,
+}
+
+impl CreatureActivity {
+    fn observe(&mut self, snapshot: &WorldSnapshot, health: f32, impulses: CreatureImpulses) {
+        let session = snapshot.owner_source.map(|(source, _)| source.session_id);
+        let tick = snapshot.tick;
+        if self.session != session || self.sample.is_some_and(|(last, _)| tick < last) {
+            *self = Self {
+                session,
+                ..Self::default()
+            };
+        }
+        if self.sample.is_some_and(|(last, _)| tick == last) {
+            return;
+        }
+        let net_loss = self.sample.map_or(0.0, |(last, previous)| {
+            (previous - health) / tick.saturating_sub(last).clamp(1, 64) as f32
+        });
+        self.sample = Some((tick, health));
+        let hurt = impulses.damage.max(if net_loss > 0.002 {
+            (net_loss * 6.0).clamp(0.0, 0.75)
+        } else {
+            0.0
+        });
+        if hurt > 0.0 {
+            self.hurt = Some((tick, self.hurt_amount(tick, 0.0).max(hurt)));
+        }
+
+        if self
+            .meal
+            .is_some_and(|meal| tick.saturating_sub(meal.latest_tick) >= CHEW_TICKS)
+        {
+            self.meal = None;
+        }
+        if impulses.meal != Meal::None {
+            match &mut self.meal {
+                Some(meal) if meal.kind == impulses.meal => meal.latest_tick = tick,
+                Some(meal) if meal.kind > impulses.meal => {}
+                _ => {
+                    self.meal = Some(MealMotion {
+                        first_tick: tick,
+                        latest_tick: tick,
+                        kind: impulses.meal,
+                    });
+                }
+            }
+        }
+    }
+
+    fn hurt_amount(&self, tick: u64, alpha: f32) -> f32 {
+        hurt_amount(self.hurt, tick, alpha)
+    }
+}
+
+fn hurt_amount(hurt: Option<(u64, f32)>, tick: u64, alpha: f32) -> f32 {
+    let Some((started, amount)) = hurt else {
+        return 0.0;
+    };
+    let elapsed = tick.saturating_sub(started).min(HURT_TICKS) as f32 + alpha;
+    amount * (1.0 - elapsed / HURT_TICKS as f32).max(0.0).powi(2)
+}
+
+#[derive(Clone, Copy, Component)]
+struct CreaturePartMotion {
+    radius: f32,
+    hurt: Option<(u64, f32)>,
+    meal: Option<MealMotion>,
+    smell: f32,
+}
+
+impl CreaturePartMotion {
+    fn pose(self, mut pose: Transform, tick: u64, alpha: f32, phase: f32) -> Transform {
+        let hurt = hurt_amount(self.hurt, tick, alpha);
+        // Recoil stays on the body and face. The terrain-supported root and wheels keep contact.
+        pose.translation.x -= self.radius * 0.14 * hurt;
+        pose.translation.y += self.radius * 0.06 * hurt;
+        if let Some(meal) = self.meal {
+            let age = tick.saturating_sub(meal.latest_tick).min(CHEW_TICKS) as f32 + alpha;
+            let envelope = (1.0 - age / CHEW_TICKS as f32).max(0.0);
+            let cycle = (tick.saturating_sub(meal.first_tick) % 8) as f32 + alpha;
+            let bite = (cycle * std::f32::consts::PI / 8.0).sin().abs() * envelope;
+            let strength = if meal.kind == Meal::Carcass {
+                1.0
+            } else {
+                0.52
+            };
+            let opening = bite * strength;
+            // Open around the mouth's authored center rather than the body origin.
+            pose.scale.y *= 1.0 + 1.4 * opening;
+            pose.translation.y += self.radius * 0.44 * opening;
+            pose.translation.x += self.radius * 0.075 * opening;
+        }
+        if self.smell > 0.0 {
+            let sniff = (phase * 8.0).sin().max(0.0).powi(4) * self.smell.sqrt();
+            pose.translation.x += self.radius * 0.12 * sniff;
+            pose.translation.y += self.radius * 0.055 * sniff;
+            pose.scale *= 1.0 + 0.26 * sniff;
+        }
+        pose
+    }
+}
+
 const BODY_IDLE_PERIOD: f64 = 4.0;
 const BODY_IDLE_AMPLITUDE: f32 = 0.008;
 
@@ -2187,22 +2351,28 @@ fn animate_idle_bodies(
     time: Res<Time>,
     state: Option<Res<SnapshotState>>,
     motion: Option<Res<AgentMotionSettings>>,
-    mut bodies: Query<(&IdleBodyTarget, &mut Transform)>,
+    mut bodies: Query<(&IdleBodyTarget, Option<&CreaturePartMotion>, &mut Transform)>,
 ) {
     let phase = (time.elapsed_secs_f64().rem_euclid(BODY_IDLE_PERIOD) / BODY_IDLE_PERIOD) as f32
         * std::f32::consts::TAU;
-    let paused = state
-        .as_ref()
-        .and_then(|state| state.latest.as_ref())
-        .is_some_and(|snapshot| snapshot.paused);
+    let snapshot = state.as_ref().and_then(|state| state.latest.as_ref());
+    let paused = snapshot.is_some_and(|snapshot| snapshot.paused);
     let enabled = !paused && motion.as_ref().is_none_or(|settings| settings.enabled);
-    for (target, mut transform) in &mut bodies {
+    for (target, expression, mut transform) in &mut bodies {
         // Always start from the snapshot base: repeated paints cannot compound
         // the deformation. Pause and reduced motion restore the exact base at
         // once, so paused inspection does not depend on elapsed render time.
         let mut desired = target.transform;
         if enabled {
             desired.scale *= 1.0 + BODY_IDLE_AMPLITUDE * (phase + target.phase).sin();
+            if let (Some(expression), Some(snapshot)) = (expression, snapshot) {
+                desired = expression.pose(
+                    desired,
+                    snapshot.tick,
+                    snapshot.motion_alpha,
+                    phase + target.phase,
+                );
+            }
         }
         if *transform != desired {
             *transform = desired;
@@ -2216,6 +2386,7 @@ pub(crate) struct AgentMeshes {
     body: Handle<Mesh>,
     stripe: Handle<Mesh>,
     mouth: Handle<Mesh>,
+    beard: Handle<Mesh>,
     wheel: Handle<Mesh>,
     joint: Handle<Mesh>,
     spike: Handle<Mesh>,
@@ -2231,6 +2402,9 @@ impl AgentMeshes {
             body: meshes.add(creature_vertex_layout(creature_body_mesh())),
             stripe: meshes.add(creature_vertex_layout(creature_stripe_mesh())),
             mouth: meshes.add(creature_vertex_layout(creature_mouth_mesh())),
+            beard: meshes.add(creature_vertex_layout(
+                creature_meshes::creature_beard_mesh(),
+            )),
             wheel: meshes.add(creature_vertex_layout(creature_wheel_mesh())),
             joint: meshes.add(creature_vertex_layout(creature_joint_mesh())),
             spike: meshes.add(creature_vertex_layout(Mesh::from(Cone {
@@ -2889,6 +3063,7 @@ fn agent_parts(record: &AgentRecord) -> impl Iterator<Item = &PartRef> {
     fixed
         .into_iter()
         .chain(record.eyes.iter().flat_map(|eye| [&eye.sclera, &eye.pupil]))
+        .chain(record.beard.iter())
 }
 
 fn despawn_agent_entities(record: AgentRecord, commands: &mut Commands) {
@@ -2911,11 +3086,16 @@ fn despawn_agent_entities(record: AgentRecord, commands: &mut Commands) {
         selection,
         indicator,
         eyes,
+        beard,
+        activity: _,
     } = record;
 
     for eye in eyes {
         despawn(commands, eye.sclera);
         despawn(commands, eye.pupil);
+    }
+    if let Some(beard) = beard {
+        despawn(commands, beard);
     }
 
     despawn(commands, body);
@@ -7053,6 +7233,7 @@ struct AgentVisual {
     /// Lineage depth, matching GPUI's `detail.generation` (bd-2z0.14.1.14).
     generation: u32,
     reference_age_ticks: u64,
+    senior_appearance: f32,
     spike_length: f32,
     spike_tip_limit: Option<f32>,
     boost: f32,
@@ -7067,6 +7248,7 @@ struct AgentVisual {
     trait_modifiers: TraitModifiers,
     eye_dirs: [f32; NUM_EYES],
     eye_fov: [f32; NUM_EYES],
+    senses: CreatureSenses,
     indicator: IndicatorState,
     reproduction_intent: f32,
     spiked: bool,
@@ -7149,6 +7331,7 @@ impl WorldSnapshot {
                 age: agent.age,
                 generation: agent.generation.0,
                 reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
+                senior_appearance: visual::senior_appearance(agent.age, config),
                 spike_length: agent.spike_length,
                 spike_tip_limit: spike_limits.as_ref().and_then(|limits| limits[index]),
                 boost: if agent.boost { 1.0 } else { 0.0 },
@@ -7169,6 +7352,7 @@ impl WorldSnapshot {
                 },
                 eye_dirs: visual.eye_direction,
                 eye_fov: visual.eye_fov,
+                senses: visual.senses,
                 indicator: visual.indicator,
                 reproduction_intent: visual.reproduction_intent,
                 spiked: visual.spike_victim,
@@ -7390,6 +7574,10 @@ impl WorldSnapshot {
                 age: ages[idx],
                 generation: generations[idx].0,
                 reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
+                senior_appearance: visual::senior_appearance(ages[idx], config),
+                senses: runtime_entry.map_or_else(CreatureSenses::default, |row| {
+                    CreatureSenses::capture(&row.sensors)
+                }),
                 indicator,
                 reproduction_intent,
                 spiked,
@@ -13124,6 +13312,8 @@ mod hud_inspector_tests {
             age: 120,
             generation: 7,
             reference_age_ticks: 1,
+            senior_appearance: 0.0,
+            senses: CreatureSenses::default(),
             spike_length: 4.0,
             spike_tip_limit: None,
             boost: 1.0,
@@ -27450,6 +27640,8 @@ mod terrain_tests {
             age: 120,
             generation: 7,
             reference_age_ticks: TEST_REFERENCE_AGE_TICKS,
+            senior_appearance: 0.0,
+            senses: CreatureSenses::default(),
             spike_length: 4.0,
             spike_tip_limit: None,
             boost: 1.0,
@@ -27468,6 +27660,67 @@ mod terrain_tests {
             reproduction_intent: 0.0,
             spiked: true,
         }
+    }
+
+    #[test]
+    fn creature_reactions_follow_victims_and_actual_meals() {
+        use scriptbots_core::{AgentData, Position, ScriptBotsConfig, Tick};
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 100,
+            world_height: 100,
+            food_cell_size: 10,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let hunter = world.try_spawn_agent(AgentData::default()).unwrap();
+        let victim = world.try_spawn_agent(AgentData::default()).unwrap();
+        let hunter = world.agent_uid(hunter).unwrap();
+        let victim = world.agent_uid(victim).unwrap();
+        world.push_visual_event(
+            Tick::zero(),
+            Some(hunter),
+            Some(victim),
+            Position::new(20.0, 20.0),
+            [1.0, 0.0],
+            WorldVisualEvent::CombatHit { damage: 0.3 },
+        );
+        let first = WorldSnapshot::from_world(&world).unwrap();
+        let cues = creature_impulses(&first);
+        assert!(!cues.contains_key(&hunter));
+        assert!(cues[&victim].damage > 0.9);
+        assert!(cues[&victim].meal == Meal::None);
+
+        world.push_visual_event(
+            Tick::zero(),
+            Some(hunter),
+            None,
+            Position::new(18.0, 20.0),
+            [1.0, 0.0],
+            WorldVisualEvent::CarcassFeed { amount: 0.2 },
+        );
+        let mut next = WorldSnapshot::from_world(&world).unwrap();
+        next.tick = 1;
+        let mut activity = CreatureActivity::default();
+        activity.observe(&next, 1.0, creature_impulses(&next)[&hunter]);
+        let motion = CreaturePartMotion {
+            radius: 3.0,
+            hurt: None,
+            meal: activity.meal,
+            smell: 0.0,
+        };
+        let base = Transform::IDENTITY;
+        assert!(motion.pose(base, 5, 0.0, 0.0).scale.y > 1.7);
+        assert_eq!(motion.pose(base, 25, 0.0, 0.0), base);
+
+        activity.observe(&next, 0.4, CreatureImpulses::default());
+        assert!(
+            activity.hurt.is_none(),
+            "duplicate boundaries must not retrigger damage"
+        );
+        next.tick = 2;
+        activity.observe(&next, 0.8, CreatureImpulses::default());
+        assert!(activity.hurt_amount(2, 0.0) > 0.5);
+        assert!(activity.hurt_amount(2 + HURT_TICKS, 0.0) < f32::EPSILON);
     }
 
     fn sample_layer() -> TerrainLayer {
@@ -33347,6 +33600,7 @@ struct AgentScene<'a> {
 
 fn spawn_agent_entity(
     agent: &AgentVisual,
+    impulses: CreatureImpulses,
     scene: &AgentScene<'_>,
     commands: &mut Commands,
     meshes: &AgentMeshes,
@@ -33614,7 +33868,7 @@ fn spawn_agent_entity(
         eyes.push(EyePart { sclera, pupil });
     }
 
-    let record = AgentRecord {
+    let mut record = AgentRecord {
         root,
         body,
         stripe,
@@ -33629,14 +33883,17 @@ fn spawn_agent_entity(
         selection,
         indicator,
         eyes,
+        beard: None,
+        activity: CreatureActivity::default(),
     };
 
-    apply_agent_visuals(&record, agent, scene, commands, materials, meshes)?;
+    record.activity.observe(snapshot, agent.health, impulses);
+    apply_agent_visuals(&mut record, agent, scene, commands, materials, meshes)?;
     Ok(record)
 }
 
 fn apply_agent_visuals(
-    record: &AgentRecord,
+    record: &mut AgentRecord,
     agent: &AgentVisual,
     scene: &AgentScene<'_>,
     commands: &mut Commands,
@@ -33689,14 +33946,33 @@ fn apply_agent_visuals(
             body_radius / AGENT_BODY_CAPSULE.radius,
         ),
     };
-    let (body_color, body_emissive) = agent_colors_from_params(&visuals, palette);
+    let recoil = CreaturePartMotion {
+        radius: scale_factor,
+        hurt: record.activity.hurt,
+        meal: None,
+        smell: 0.0,
+    };
+    let idle_phase =
+        (agent.uid.0.wrapping_mul(2_654_435_761) % 1024) as f32 * (std::f32::consts::TAU / 1024.0);
+    let hurt = record.activity.hurt_amount(snapshot.tick, 0.0);
+    let (mut body_color, mut body_emissive) = agent_colors_from_params(&visuals, palette);
+    if hurt > 0.0 {
+        let body_rgb = mix_vec3(
+            Vec3::from_array(visuals.body_color),
+            Vec3::new(0.96, 0.23, 0.22),
+            hurt * 0.72,
+        );
+        body_color = srgb_from_vec_with_palette(body_rgb, 1.0, palette);
+        body_emissive = palette_emissive_from_vec(Vec3::new(0.50, 0.035, 0.025) * hurt, palette);
+    }
     update_part_transform(commands, &record.body, body_transform);
-    commands.entity(record.body.entity).insert(IdleBodyTarget {
-        transform: body_transform,
-        // Stable, distributed phases keep agents from breathing in lockstep.
-        phase: (agent.uid.0.wrapping_mul(2_654_435_761) % 1024) as f32
-            * (std::f32::consts::TAU / 1024.0),
-    });
+    commands.entity(record.body.entity).insert((
+        IdleBodyTarget {
+            transform: body_transform,
+            phase: idle_phase,
+        },
+        recoil,
+    ));
     update_agent_part_colors(materials, &record.body, body_color, body_emissive)?;
 
     let stripe_rgb = Vec3::from_array(visuals.stripe_color);
@@ -33713,13 +33989,13 @@ fn apply_agent_visuals(
     );
     let stripe_transform = Transform::from_scale(Vec3::splat(scale_factor));
     update_part_transform(commands, &record.stripe, stripe_transform);
-    commands
-        .entity(record.stripe.entity)
-        .insert(IdleBodyTarget {
+    commands.entity(record.stripe.entity).insert((
+        IdleBodyTarget {
             transform: stripe_transform,
-            phase: (agent.uid.0.wrapping_mul(2_654_435_761) % 1024) as f32
-                * (std::f32::consts::TAU / 1024.0),
-        });
+            phase: idle_phase,
+        },
+        recoil,
+    ));
     update_agent_part_colors(materials, &record.stripe, stripe_color, stripe_emissive)?;
 
     let left_rgb = Vec3::from_array(visuals.wheel_colors[0]);
@@ -33736,14 +34012,23 @@ fn apply_agent_visuals(
     } else {
         0.0
     };
-    let mouth_activity = visuals.mouth_activity;
+    let mouth_activity = if record.activity.meal.is_some() {
+        visuals.mouth_activity.max(0.66)
+    } else {
+        visuals.mouth_activity
+    };
     let mouth_transform = Transform::from_scale(Vec3::splat(scale_factor));
     update_part_transform(commands, &record.mouth, mouth_transform);
-    commands.entity(record.mouth.entity).insert(IdleBodyTarget {
-        transform: mouth_transform,
-        phase: (agent.uid.0.wrapping_mul(2_654_435_761) % 1024) as f32
-            * (std::f32::consts::TAU / 1024.0),
-    });
+    commands.entity(record.mouth.entity).insert((
+        IdleBodyTarget {
+            transform: mouth_transform,
+            phase: idle_phase,
+        },
+        CreaturePartMotion {
+            meal: record.activity.meal,
+            ..recoil
+        },
+    ));
     // The core colors are tuned for a dark 2D field. On the lit 3D body the
     // full-strength unlit pink reads as a floating mark rather than a mouth.
     let mouth_rgb = Vec3::from_array(visuals.mouth_color) * 0.32;
@@ -33758,13 +34043,82 @@ fn apply_agent_visuals(
     );
     update_agent_part_colors(materials, &record.mouth, mouth_color, mouth_emissive)?;
 
+    let senior = agent.senior_appearance;
+    if senior > 0.0 {
+        let beard_color = srgb_from_vec_with_palette(Vec3::new(0.97, 0.95, 0.89), 1.0, palette);
+        // Keep the tuft legible underneath the body in the chin's own shadow.
+        let beard_fill = palette_emissive_from_vec(Vec3::new(0.24, 0.23, 0.21), palette);
+        let beard = match &mut record.beard {
+            Some(beard) => beard,
+            slot @ None => {
+                let beard = spawn_part(
+                    commands,
+                    &meshes.beard,
+                    materials,
+                    beard_color,
+                    beard_fill,
+                    AlphaMode::Opaque,
+                    false,
+                    false,
+                    Transform::IDENTITY,
+                )?;
+                commands.entity(record.root).add_child(beard.entity);
+                slot.insert(beard)
+            }
+        };
+        set_part_visibility(commands, beard, true);
+        let growth = senior.sqrt();
+        let length = scale_factor * (0.10 + 0.46 * growth);
+        let transform = Transform::from_translation(Vec3::new(
+            1.08 * scale_factor,
+            -0.31 * scale_factor - length * 0.5,
+            0.0,
+        ))
+        .with_scale(Vec3::new(
+            scale_factor * 0.35,
+            length,
+            scale_factor * (0.38 + 0.64 * growth),
+        ));
+        update_part_transform(commands, beard, transform);
+        update_agent_part_colors(materials, beard, beard_color, beard_fill)?;
+        commands.entity(beard.entity).insert((
+            IdleBodyTarget {
+                transform,
+                phase: idle_phase,
+            },
+            recoil,
+        ));
+    } else if let Some(beard) = &record.beard {
+        set_part_visibility(commands, beard, false);
+    }
+
     let nose_transform = Transform {
         translation: Vec3::new(body_length * 0.49, scale_factor * 0.24, 0.0),
         rotation: Quat::IDENTITY,
         scale: Vec3::splat((scale_factor * 0.30).max(0.05)),
     };
     update_part_transform(commands, &record.nose, nose_transform);
-    let nose_rgb = Vec3::from_array(visuals.nose_color);
+    if agent.senses.smell > 0.0 || hurt > 0.0 {
+        commands.entity(record.nose.entity).insert((
+            IdleBodyTarget {
+                transform: nose_transform,
+                phase: idle_phase,
+            },
+            CreaturePartMotion {
+                smell: agent.senses.smell,
+                ..recoil
+            },
+        ));
+    } else {
+        commands
+            .entity(record.nose.entity)
+            .remove::<(IdleBodyTarget, CreaturePartMotion)>();
+    }
+    let nose_rgb = mix_vec3(
+        Vec3::from_array(visuals.nose_color),
+        Vec3::new(0.59, 0.84, 0.57),
+        0.55 * agent.senses.smell.sqrt(),
+    );
     let nose_color = srgb_from_vec_with_palette(nose_rgb, 1.0, palette);
     let nose_emissive = palette_emissive_from_vec(
         Vec3::new(nose_rgb.x * 0.25, nose_rgb.y * 0.2, nose_rgb.z * 0.15),
@@ -33929,6 +34283,7 @@ fn apply_agent_visuals(
     let pupil_scale = eye_base * 0.45;
 
     for (idx, eye) in record.eyes.iter().enumerate() {
+        let seeing = agent.senses.eye_density[idx].sqrt();
         let rel_dir = agent.eye_dirs[idx];
         let fov = agent.eye_fov[idx];
         let fov_scale = clamp01(fov / std::f32::consts::PI);
@@ -33942,7 +34297,8 @@ fn apply_agent_visuals(
         };
         let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
         let sclera_translation = Vec3::new(forward, height, side * 0.23) * scale_factor;
-        let sclera_scale = Vec3::splat((eye_base * (0.88 + fov_scale * 0.4)).max(0.03));
+        let sclera_scale =
+            Vec3::splat((eye_base * (0.88 + fov_scale * 0.4) * (1.0 + seeing * 0.27)).max(0.03));
         let sclera_transform = Transform {
             translation: sclera_translation,
             rotation: Quat::IDENTITY,
@@ -33960,7 +34316,7 @@ fn apply_agent_visuals(
         let pupil_transform = Transform {
             translation: pupil_translation,
             rotation: Quat::IDENTITY,
-            scale: Vec3::splat(pupil_scale.max(0.015)),
+            scale: Vec3::splat((pupil_scale * (1.0 + seeing * 0.42)).max(0.015)),
         };
         update_part_transform(commands, &eye.pupil, pupil_transform);
 
@@ -33973,7 +34329,11 @@ fn apply_agent_visuals(
         update_agent_part_colors(materials, &eye.sclera, sclera_color, sclera_emissive)?;
 
         let pupil_base = Vec3::from_array(visual::visual_style().agents.eye_pupil_srgb);
-        let pupil_rgb = pupil_base * (1.0 + clamp01(agent.sound_multiplier - 1.0) * 0.25);
+        let pupil_rgb = mix_vec3(
+            pupil_base * (1.0 + clamp01(agent.sound_multiplier - 1.0) * 0.25),
+            Vec3::new(0.11, 0.63, 0.74),
+            seeing,
+        );
         let pupil_color = srgb_from_vec_with_palette(pupil_rgb, 1.0, palette);
         let pupil_emissive = palette_emissive_from_vec(
             Vec3::new(
@@ -34020,11 +34380,14 @@ fn sync_agents(
         palette,
         cover,
     };
+    let impulses = creature_impulses(snapshot);
     for agent in &snapshot.agents {
+        let cue = impulses.get(&agent.uid).copied().unwrap_or_default();
         if let Some(record) = registry.records.get_mut(&agent.uid) {
+            record.activity.observe(snapshot, agent.health, cue);
             apply_agent_visuals(record, agent, &scene, commands, materials, meshes)?;
         } else {
-            let record = spawn_agent_entity(agent, &scene, commands, meshes, materials)?;
+            let record = spawn_agent_entity(agent, cue, &scene, commands, meshes, materials)?;
             registry.records.insert(agent.uid, record);
         }
     }

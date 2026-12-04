@@ -67,7 +67,7 @@ function resetDriveClock() {
 function publish(now, interval) {
   if (!dirty || awaitingAck || now - lastFrame < interval) return;
   const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
-  const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits } = frame;
+  const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits, creatureCues } = frame;
   if (playback.paused && speed > 0) {
     speed = 0;
     scheduleDrive(now);
@@ -80,8 +80,10 @@ function publish(now, interval) {
     elevations: Float32Array.from(environment.cells, (cell) => cell.elevation),
     desktopKey: sim.terrainSceneKey(),
   };
-  postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits, threads, fastForward },
-    terrain ? [terrain.elevations.buffer] : []);
+  const transfer = terrain ? [terrain.elevations.buffer] : [];
+  if (creatureCues?.signals instanceof Uint8Array) transfer.push(creatureCues.signals.buffer);
+  postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits,
+    creatureCues, threads, fastForward }, transfer);
   terrainPublished = true;
   revision = identity.publicationRevision;
   awaitingAck = true;
@@ -169,6 +171,7 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   let families;
   try {
     next.setSpeed(playbackSpeed);
+    next.setCreatureCuesEnabled?.(!(keepFastForward && fastForward));
     families = next.brainFamilies();
   } catch (error) {
     next.free();
@@ -364,6 +367,7 @@ function handleMessage({ data }) {
     if (data.type === "fast-forward") {
       changeSpeed(data.enabled ? FAST_FORWARD_SPEED : speed > 0 ? data.speed : 0);
       fastForward = data.enabled;
+      sim.setCreatureCuesEnabled?.(!fastForward);
     }
     if (data.type === "step") {
       changeSpeed(0);
@@ -380,6 +384,7 @@ function handleMessage({ data }) {
         // The same seed and configuration can reuse the existing terrain.
         sim.reset(world.seed);
         sim.setSpeed(speed);
+        sim.setCreatureCuesEnabled?.(!fastForward);
         world = { ...world, id: ++worldId };
         resetDriveClock();
         revision = undefined;

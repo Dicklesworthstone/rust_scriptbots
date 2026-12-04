@@ -159,12 +159,12 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
       capturedAt = -Infinity;
       trigger.disabled = true;
     },
-    capture({ identity, snapshot, spikeTipLimits }, now) {
+    capture({ identity, snapshot, spikeTipLimits, creatureCues }, now) {
       if (index !== -1 || saved || now - capturedAt < SAMPLE_INTERVAL || frames.at(-1)?.identity.tick === identity.tick) return;
       const rows = snapshot.agents.length;
       if (rows > MAX_AGENTS) return;
       // Keep the existing immutable payloads without retaining terrain transfers or copying agents.
-      frames.push({ identity, snapshot, spikeTipLimits });
+      frames.push({ identity, snapshot, spikeTipLimits, creatureCues });
       creatureRows += rows;
       capturedAt = now;
       while (frames.length > MAX_FRAMES || creatureRows > MAX_AGENTS) {

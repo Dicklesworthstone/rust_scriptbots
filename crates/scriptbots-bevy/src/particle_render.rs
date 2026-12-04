@@ -23,13 +23,15 @@ use bevy::render::storage::{GpuShaderStorageBuffer, ShaderStorageBuffer};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::ShaderRef;
 use scriptbots_core::{
-    LocatedWorldVisualEvent, RenderQuality, WorldState, tier_features,
+    DeathCause, LocatedWorldVisualEvent, RenderQuality, WorldState, tier_features,
     visual::{WorldVisualEvent, visual_cue_for_event},
 };
 use scriptbots_runtime::{HostSessionId, RenderSnapshot};
 use tracing::{debug, error, warn};
 
-use crate::particles::{CueScheduler, Particle, ParticlePool, ParticlePriority, bake_sprite_atlas};
+use crate::particles::{
+    CueScheduler, Particle, ParticlePool, ParticlePriority, SpriteKind, bake_sprite_atlas,
+};
 use crate::{
     AccessibilityState, ColorPaletteMode, EffectiveRenderSettings, SnapshotState,
     TERRAIN_HEIGHT_SCALE, WorldSnapshot, apply_palette_rgb, sample_height_world,
@@ -47,7 +49,7 @@ const ATLAS_TILE_SIZE: u32 = 32;
 pub(crate) struct VisualFrame {
     seed: u64,
     epoch: u64,
-    events: Arc<Vec<LocatedWorldVisualEvent>>,
+    pub(super) events: Arc<Vec<LocatedWorldVisualEvent>>,
     dropped: u64,
 }
 
@@ -347,13 +349,20 @@ impl ParticleScene {
             self.stats.accepted_cues = self.stats.accepted_cues.saturating_add(1);
             let cue = visual_cue_for_event(&event.event);
             let location = Vec2::new(event.position.x, event.position.y);
-            let position = [
+            let mut position = [
                 location.x - snapshot.world_size.x * 0.5,
                 sample_height_world(&snapshot.terrain_height, location, TERRAIN_HEIGHT_SCALE)
                     + snapshot.agent_radius * 0.75,
                 snapshot.world_size.y * 0.5 - location.y,
             ];
             let direction = Vec2::new(event.direction[0], -event.direction[1]).normalize_or_zero();
+            let carcass_meal = matches!(event.event, WorldVisualEvent::CarcassFeed { .. });
+            if matches!(event.event, WorldVisualEvent::Eat { .. }) || carcass_meal {
+                let mouth_offset = (if carcass_meal { 1.55 } else { 1.13 }) * snapshot.agent_radius;
+                position[0] += direction.x * mouth_offset;
+                position[1] += snapshot.agent_radius * 0.34;
+                position[2] += direction.y * mouth_offset;
+            }
             // Interventions can stamp births before the current step advances.
             // Use the event's own integer tick for its recipe and age.
             scheduler.schedule_into(
@@ -363,6 +372,24 @@ impl ParticleScene {
                 position,
                 |mut particle| {
                     particle.priority = priority;
+                    match event.event {
+                        WorldVisualEvent::Death {
+                            cause: DeathCause::CombatCarnivore | DeathCause::CombatHerbivore,
+                        } => {
+                            // Dark, falling droplets separate a kill from the bright impact sparks.
+                            particle.sprite = SpriteKind::Mote;
+                            particle.gravity = 0.048;
+                            particle.size_start *= 0.7;
+                        }
+                        WorldVisualEvent::CarcassFeed { .. } => {
+                            // Brief flecks pull back toward the mouth as the body chomps.
+                            particle.sprite = SpriteKind::Mote;
+                            particle.velocity[0] = particle.velocity[0] * 0.16 - direction.x * 0.5;
+                            particle.velocity[1] *= 0.18;
+                            particle.velocity[2] = particle.velocity[2] * 0.16 - direction.y * 0.5;
+                        }
+                        _ => {}
+                    }
                     if matches!(
                         event.event,
                         WorldVisualEvent::CombatHit { .. } | WorldVisualEvent::SpikeExtend
@@ -429,7 +456,9 @@ fn validate_boundary(snapshot: &WorldSnapshot) -> Result<(), &'static str> {
         }
         let payload_is_finite = match event.event {
             WorldVisualEvent::CombatHit { damage } => damage.is_finite(),
-            WorldVisualEvent::Eat { amount } => amount.is_finite(),
+            WorldVisualEvent::Eat { amount } | WorldVisualEvent::CarcassFeed { amount } => {
+                amount.is_finite()
+            }
             WorldVisualEvent::Boost { magnitude } => magnitude.is_finite(),
             _ => true,
         };
@@ -1026,6 +1055,35 @@ mod tests {
                 .is_err()
         );
         assert_eq!(scene.rows, before);
+    }
+
+    #[test]
+    fn carcass_flecks_move_inward_and_kill_droplets_fall() {
+        let mut meal = frame(10, &[WorldVisualEvent::CarcassFeed { amount: 0.5 }]);
+        Arc::make_mut(&mut meal.visual.events)[0].direction = [1.0, 0.0];
+        let mut scene = ParticleScene::default();
+        observe(&mut scene, &meal, 128);
+        assert!(!scene.rows.is_empty());
+        scene.pool.for_each_live(|particle| {
+            assert_eq!(particle.sprite, SpriteKind::Mote);
+            assert!(particle.velocity[0] < -0.3);
+        });
+
+        let death = frame(
+            10,
+            &[WorldVisualEvent::Death {
+                cause: DeathCause::CombatCarnivore,
+            }],
+        );
+        let mut scene = ParticleScene::default();
+        observe(&mut scene, &death, 128);
+        assert!(!scene.rows.is_empty());
+        scene.pool.for_each_live(|particle| {
+            assert_eq!(particle.sprite, SpriteKind::Mote);
+            assert_eq!(particle.priority, ParticlePriority::Critical);
+            assert!(particle.gravity > 0.04);
+            assert!(particle.color[0] > 6.0 * particle.color[1]);
+        });
     }
 
     #[test]

@@ -31,7 +31,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AccessibilityPalette, AgentUid, BirthOrigin, DeathCause, Position, TerrainKind, Tick};
+use crate::{
+    AccessibilityPalette, AgentUid, BirthOrigin, DeathCause, INPUT_SIZE, NUM_EYES, Position,
+    ScriptBotsConfig, TerrainKind, Tick,
+    channels::{SENSOR_LAYOUT, SensorKind},
+};
 
 // ---------------------------------------------------------------------------
 // Art direction (bd-9pqz / bd-l4gu).
@@ -559,6 +563,66 @@ impl VisualSelection {
     #[must_use]
     pub const fn highlight(self) -> f32 {
         self.emissive_gain()
+    }
+}
+
+/// Sensory activity at the last completed boundary, read from the actual brain inputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatureSenses {
+    /// Observed neighbor density for each eye.
+    pub eye_density: [f32; NUM_EYES],
+    /// Direction-independent neighbor scent signal.
+    pub smell: f32,
+}
+
+const SMELL_SENSOR_INDEX: usize = {
+    let mut slot = 0;
+    while slot < SENSOR_LAYOUT.len() && !matches!(SENSOR_LAYOUT[slot].kind, SensorKind::Smell) {
+        slot += 1;
+    }
+    assert!(slot < SENSOR_LAYOUT.len());
+    SENSOR_LAYOUT[slot].index
+};
+
+impl CreatureSenses {
+    /// The original render snapshot JSON omitted quiet sensory inputs.
+    pub(crate) fn is_quiet(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Read the sensory channels that have a physical expression on the creature.
+    #[must_use]
+    pub fn capture(sensors: &[f32; INPUT_SIZE]) -> Self {
+        Self {
+            eye_density: std::array::from_fn(|eye| {
+                clamp01(sensors[crate::EYE_CHANNEL_INDICES[eye][0]])
+            }),
+            smell: clamp01(sensors[SMELL_SENSOR_INDEX]),
+        }
+    }
+}
+
+/// Beard growth through the configured aging range. Without age-related
+/// damage, an agent starts to gray after surviving a full evolution epoch.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the presentation ratio uses exact integers bounded by one legacy epoch"
+)]
+pub fn senior_appearance(age: u32, config: &ScriptBotsConfig) -> f32 {
+    let start = config.aging_health_decay_start;
+    let elapsed = age.saturating_sub(start);
+    let rate = config.aging_health_decay_rate;
+    let cap = config.aging_health_decay_max;
+    if rate > 0.0 && cap > 0.0 {
+        clamp01(crate::aging_decay_penalty(elapsed, rate, cap) / cap)
+    } else {
+        let age_ticks = u64::from(age) * u64::from(config.aging_tick_interval.max(1));
+        let cosmetic_progress = age_ticks
+            .saturating_sub(crate::LEGACY_EPOCH_TICKS)
+            .min(crate::LEGACY_EPOCH_TICKS);
+        cosmetic_progress as f32 / crate::LEGACY_EPOCH_TICKS as f32
     }
 }
 
@@ -1350,6 +1414,11 @@ pub enum WorldVisualEvent {
         /// Engaged drive magnitude in `[0, 1]`; scales trail length and brightness.
         magnitude: f32,
     },
+    /// A living creature received a realized share of a carcass.
+    CarcassFeed {
+        /// Largest realized health, reserve, or reproduction increase from the meal.
+        amount: f32,
+    },
 }
 
 /// Positioned world visual event with spatial metadata for rendering and telemetry.
@@ -1463,11 +1532,23 @@ pub fn visual_cue_for_event(event: &WorldVisualEvent) -> VisualCue {
                 } else {
                     VisualCueKind::Wilt
                 },
-                color: style.core_srgb,
-                accent_color: style.accent_srgb,
-                intensity: normalized_event_gain(style) * if combat { 1.0 } else { 0.75 },
+                color: if combat {
+                    [0.68, 0.055, 0.095]
+                } else {
+                    style.core_srgb
+                },
+                accent_color: if combat {
+                    [0.96, 0.30, 0.24]
+                } else {
+                    style.accent_srgb
+                },
+                intensity: if combat {
+                    0.7
+                } else {
+                    normalized_event_gain(style) * 0.75
+                },
                 radius: if combat { 8.0 } else { 5.0 },
-                duration_ticks: style.duration_ticks,
+                duration_ticks: if combat { 26 } else { style.duration_ticks },
             }
         }
         WorldVisualEvent::CombatHit { damage } => {
@@ -1494,6 +1575,14 @@ pub fn visual_cue_for_event(event: &WorldVisualEvent) -> VisualCue {
                 duration_ticks: style.duration_ticks,
             }
         }
+        WorldVisualEvent::CarcassFeed { amount } => VisualCue {
+            kind: VisualCueKind::Nibble,
+            color: [0.69, 0.11, 0.15],
+            accent_color: [0.99, 0.43, 0.26],
+            intensity: 0.4 + 0.4 * clamp01(amount),
+            radius: 3.0,
+            duration_ticks: 10,
+        },
         WorldVisualEvent::Reproduce => {
             let style = BIOLUMINESCENT_DARK_FIELD_V1.events.reproduce;
             VisualCue {
@@ -3442,6 +3531,7 @@ mod tests {
             WorldVisualEvent::CombatHit { damage: 100.0 },
             WorldVisualEvent::Eat { amount: 0.5 },
             WorldVisualEvent::Eat { amount: -0.2 },
+            WorldVisualEvent::CarcassFeed { amount: 0.5 },
             WorldVisualEvent::Reproduce,
             WorldVisualEvent::SpikeExtend,
         ];
@@ -3454,6 +3544,56 @@ mod tests {
             assert!(cue.radius.is_finite() && cue.radius > 0.0);
             assert!(cue.duration_ticks > 0);
         }
+    }
+
+    #[test]
+    fn creature_senses_and_beard_use_the_science_inputs() {
+        let mut sensors = [1.0; INPUT_SIZE];
+        for (eye, slots) in crate::EYE_CHANNEL_INDICES.iter().enumerate() {
+            sensors[slots[0]] = if eye == 2 { 0.75 } else { 0.0 };
+        }
+        sensors[SMELL_SENSOR_INDEX] = 0.25;
+        let senses = CreatureSenses::capture(&sensors);
+        assert!(senses.eye_density[2] > 0.7 && senses.eye_density[0] < f32::EPSILON);
+        assert!((senses.smell - 0.25).abs() < f32::EPSILON);
+
+        let config = ScriptBotsConfig {
+            aging_health_decay_start: 30,
+            aging_health_decay_rate: 0.01,
+            aging_health_decay_max: 0.10,
+            ..ScriptBotsConfig::default()
+        };
+        assert!(senior_appearance(30, &config) < f32::EPSILON);
+        assert!((senior_appearance(35, &config) - 0.5).abs() < 1.0e-6);
+        assert!(senior_appearance(u32::MAX, &config) > 0.99);
+        let cosmetic = ScriptBotsConfig {
+            aging_tick_interval: 100,
+            aging_health_decay_rate: 0.0,
+            ..config
+        };
+        assert!(senior_appearance(100, &cosmetic) < f32::EPSILON);
+        assert!((senior_appearance(150, &cosmetic) - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn creature_senses_preserve_canonical_legacy_snapshot_json() {
+        use crate::{AgentRuntime, DynamicAgentVisuals};
+
+        let mut runtime = AgentRuntime::default();
+        let quiet = DynamicAgentVisuals::capture(&runtime);
+        let legacy = serde_json::to_string(&quiet).unwrap();
+        assert!(!legacy.contains("\"senses\""));
+        let restored: DynamicAgentVisuals = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), legacy);
+
+        runtime.sensors[SMELL_SENSOR_INDEX] = 0.25;
+        let active = DynamicAgentVisuals::capture(&runtime);
+        let json = serde_json::to_string(&active).unwrap();
+        assert!(json.contains("\"senses\""));
+        assert_eq!(
+            serde_json::from_str::<DynamicAgentVisuals>(&json).unwrap(),
+            active
+        );
     }
 
     #[test]

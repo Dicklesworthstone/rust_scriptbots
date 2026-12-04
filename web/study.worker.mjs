@@ -41,13 +41,14 @@ async function restoreReview(review) {
   const bytes = new Uint8Array(await review.file.arrayBuffer());
   if (review !== checkpoint) throw new Error("The checkpoint review was closed.");
   review.owner = review.scientific ? import_world_checkpoint(bytes) : restore_checkpoint(bytes);
+  review.owner.setCreatureCuesEnabled?.(true);
 }
 
 function reviewFrame(review, withTerrain) {
   const { owner } = review;
   const source = withTerrain ? owner.frame() : owner.canvasFrame();
-  const { identity, snapshot, bodyRadius, spikeTipLimits } = source;
-  const frame = { identity, snapshot, bodyRadius, spikeTipLimits };
+  const { identity, snapshot, bodyRadius, spikeTipLimits, creatureCues } = source;
+  const frame = { identity, snapshot, bodyRadius, spikeTipLimits, creatureCues };
   if (withTerrain || review.terrainConfig !== identity.configRevision) {
     const { environment } = withTerrain ? source : owner.frame();
     frame.terrain = {
@@ -117,8 +118,10 @@ self.onmessage = async ({ data }) => {
     const { reviewId } = data;
     try {
       const result = await (data.type === "open-checkpoint" ? openCheckpoint(data) : seekCheckpoint(data));
-      const buffer = result.frame.terrain?.elevations.buffer;
-      self.postMessage({ reviewId, result }, buffer ? [buffer] : []);
+      const { terrain, creatureCues } = result.frame;
+      const transfer = terrain ? [terrain.elevations.buffer] : [];
+      if (creatureCues?.signals instanceof Uint8Array) transfer.push(creatureCues.signals.buffer);
+      self.postMessage({ reviewId, result }, transfer);
     } catch (error) {
       self.postMessage({ reviewId, error: String(error?.message ?? error).slice(0, 1024) });
     }
