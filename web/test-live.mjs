@@ -226,6 +226,7 @@ try {
   assert(nextReplayTick > firstReplayTick, "Replay's forward step did not present a newer capture");
   await showView("Isometric");
   assert.equal(await replayTick(), nextReplayTick, "A camera gesture replaced the replayed tick");
+  assert.equal(await page.locator(".field-badge").isVisible(), false, "The live viewport badge showed over the replay");
   await save("workbench-replay.png", "#field");
   await page.getByRole("button", { name: "Return to live field" }).click();
   await replaySlider.waitFor({ state: "hidden" });
@@ -861,6 +862,10 @@ try {
   assert(await replayTick() <= mobileTick);
   assert.equal(await page.locator("#specimen-details").isVisible(), false,
     "Replay exposed live owner details in a historical view");
+  const replayed = await observe();
+  const subject = replayed.visible.find(({ uid }) => uid === replayed.selection);
+  assert(subject && await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id === "scene", subject),
+    "Compact replay controls cover the followed creature");
   await save("workbench-mobile-replay.png", "#field");
   const beforeReplayRun = await tick();
   await page.getByRole("button", { name: "Run", exact: true }).click();

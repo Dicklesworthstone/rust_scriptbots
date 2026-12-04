@@ -22,7 +22,7 @@ export function recentReplay(dock, onChange) {
     + '<input type="range" min="0" step="1" aria-label="Captured world state">'
     + '<button type="button" aria-label="Next captured state">→</button>'
     + '<button type="button" aria-label="Return to live field">Live</button>';
-  dock.before(strip);
+  dock.prepend(strip);
   const [, previous, slider, next, live] = strip.children;
   const caption = strip.querySelector("#replay-tick");
   const ticks = new Intl.NumberFormat();
