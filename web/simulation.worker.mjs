@@ -7,6 +7,7 @@ const PRESENTATION_INTERVAL = { fast: 1000 / 60, balanced: 1000 / 30, normal: 50
 const FAST_FORWARD_FRAME_INTERVAL = 250;
 const FAST_FORWARD_SPEED = 32;
 const DRIVE_INTERVAL = 24;
+const PAUSED_MAINTENANCE_INTERVAL = 50;
 let sim;
 let owner = serial;
 let threads = 1;
@@ -14,7 +15,7 @@ let started;
 let speed = 0;
 let timer;
 let timerWake = Infinity;
-let nextDrive = 0;
+let nextDrive = Infinity;
 let tickPeriodMs;
 let maximumSteps;
 let stepLimit = 1;
@@ -41,20 +42,33 @@ function driveDelay() {
   return Math.min(DRIVE_INTERVAL, presentationInterval, 0.8 * stepLimit * tickPeriodMs / speed);
 }
 
+function scheduleDrive(now) {
+  if (speed > 0) {
+    nextDrive = now + driveDelay();
+    return;
+  }
+  const { driveInterest } = sim.ownerStatus();
+  nextDrive = driveInterest === "draining" || driveInterest === "ready_now"
+    ? now + PAUSED_MAINTENANCE_INTERVAL : Infinity;
+}
+
 function resetDriveClock() {
   tickPeriodMs = sim.automaticTickPeriodMs();
   maximumSteps = sim.maxAutomaticStepsPerDrive();
   estimatedStepMs = 0;
   stepLimit = 1;
   started = performance.now();
-  nextDrive = started + driveDelay();
+  scheduleDrive(started);
 }
 
 function publish(now, interval) {
   if (!dirty || awaitingAck || now - lastFrame < interval) return;
   const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
   const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits } = frame;
-  if (playback.paused) speed = 0;
+  if (playback.paused && speed > 0) {
+    speed = 0;
+    scheduleDrive(now);
+  }
   dirty = false;
   if (revision === identity.publicationRevision) return;
   const terrain = terrainPublished ? null : {
@@ -91,9 +105,11 @@ function fail(error) {
 function pump(fromTimer = false) {
   let now = performance.now();
   try {
+    if (!speed && dirty && !Number.isFinite(nextDrive)) scheduleDrive(now);
     // A command or frame acknowledgment returns to the event loop before any automatic science.
-    if (fromTimer && speed > 0 && now >= nextDrive) {
-      const result = sim.driveBounded(now - started, stepLimit);
+    if (fromTimer && now >= nextDrive) {
+      // Paused owners can still owe receipts or commands. Drive those without automatic ticks.
+      const result = sim.driveBounded(now - started, speed > 0 ? stepLimit : 0);
       const finished = performance.now();
       const completedSteps = Number(result.scientific_steps);
       if (completedSteps > 0) {
@@ -102,17 +118,17 @@ function pump(fromTimer = false) {
         estimatedStepMs = Math.max(measuredStepMs, estimatedStepMs * 0.75);
         stepLimit = Math.max(1, Math.min(maximumSteps, Math.floor(DRIVE_INTERVAL / estimatedStepMs)));
       }
-      if (result.blocker?.kind === "playback_paused") {
+      if (speed > 0 && result.blocker?.kind === "playback_paused") {
         speed = 0;
         lastFrame = -Infinity;
       }
-      nextDrive = now + driveDelay();
+      scheduleDrive(now);
       dirty ||= result.snapshots_published > 0;
       now = finished;
     }
     const publishInterval = fastForward ? FAST_FORWARD_FRAME_INTERVAL : presentationInterval;
     publish(now, publishInterval);
-    let wake = speed > 0 ? nextDrive : Infinity;
+    let wake = nextDrive;
     if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + publishInterval);
     wakeAt(wake);
   } catch (error) {
@@ -125,7 +141,6 @@ function changeSpeed(value) {
   sim.driveBounded(performance.now() - started, 0);
   sim.setSpeed(value);
   speed = value;
-  nextDrive = performance.now() + driveDelay();
 }
 
 function scenarioOwner(id) {
@@ -361,6 +376,7 @@ function handleMessage({ data }) {
     }
     dirty = true;
     lastFrame = -Infinity;
+    scheduleDrive(performance.now());
     pump();
   } catch (error) {
     fail(error);
