@@ -26,8 +26,13 @@ const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
+const reviews = new Map();
 const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
-const replay = recentReplay(document.querySelector(".dock"), replayChanged);
+const replay = recentReplay(document.querySelector(".dock"), {
+  onChange: replayChanged,
+  seekCheckpoint: (sourceId, tick) => reviewRequest("seek-checkpoint", { sourceId, tick }),
+  closeCheckpoint,
+});
 
 let worker;
 let renderer;
@@ -38,11 +43,15 @@ let terrain;
 let creatures;
 let cameraControls;
 let worldGroup;
+let liveTerrain;
+let mountedTerrain;
 let desktopKey;
 let creatureRadius;
 let latest;
 let pending;
 let nextRequest = 0;
+let nextReview = 0;
+let nextCheckpoint = 0;
 let selection = null;
 let following = false;
 let compactSpecimen = false;
@@ -110,6 +119,8 @@ function fail(error) {
   worker?.terminate();
   for (const { reject } of requests.values()) reject(error);
   requests.clear();
+  for (const { reject } of reviews.values()) reject(error);
+  reviews.clear();
   desk.show("world");
   desk.enable(false);
   controls.forEach((control) => { control.disabled = true; });
@@ -144,6 +155,33 @@ function request(action, params, transfer = [], worldId = latest?.world.id) {
   });
 }
 
+function reviewRequest(type, params) {
+  return new Promise((resolve, reject) => {
+    const reviewId = ++nextReview;
+    reviews.set(reviewId, { resolve, reject });
+    try { studyWorker.postMessage({ type, reviewId, ...params }); }
+    catch (error) {
+      reviews.delete(reviewId);
+      reject(error);
+    }
+  });
+}
+
+function closeCheckpoint(sourceId) {
+  studyWorker.postMessage({ type: "close-checkpoint", sourceId });
+}
+
+async function reviewCheckpoint(file, scientific, label, worldId) {
+  const id = ++nextCheckpoint;
+  const result = await reviewRequest("open-checkpoint", { sourceId: id, file, scientific });
+  if (failed || latest.world.id !== worldId || field.dataset.panel !== "lab") {
+    closeCheckpoint(id);
+    return;
+  }
+  desk.show("world", true);
+  replay.openCheckpoint({ ...result, id }, label);
+}
+
 function configureScene() {
   scene.background = new THREE.Color("#8ba3af");
   scene.fog = new THREE.FogExp2("#8ba3af", .0048);
@@ -166,7 +204,7 @@ function configureScene() {
 function resized() {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  if (fastForward || !worldVisible || !width || !height || !cameraControls) return;
+  if ((fastForward && !replay.checkpoint) || !worldVisible || !width || !height || !cameraControls) return;
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
@@ -324,12 +362,16 @@ function stopFollowing() {
   }
 }
 
-function replayChanged() {
+function replayChanged(changedSource = false) {
   field.toggleAttribute("data-replaying", Boolean(replay.current));
+  const hideField = fastForward && !replay.checkpoint;
+  field.dataset.fastForward = String(hideField);
+  fastForwardMessage.hidden = !hideField;
   run.title = replay.current ? "Return to the live field and run" : "Space";
   updateRunLabel(latest.playback.paused);
   syncPresentation();
-  if (selection !== null) {
+  if (changedSource) select(null);
+  else if (selection !== null) {
     const agent = findAgent(selection);
     if (agent) {
       showCreature(agent);
@@ -376,7 +418,10 @@ async function accept(frame, now, initialLink) {
     select(null);
     censusAt = -Infinity;
   }
-  if (frame.terrain) await mountWorld(frame);
+  if (frame.terrain) {
+    liveTerrain = { terrain: frame.terrain, bodyRadius: frame.bodyRadius, snapshot: { world: frame.snapshot.world } };
+    await showTerrain(frame);
+  }
   latest = frame;
   if (fastForward !== wasFastForward || !sameWorld) syncPresentation();
   if (worldVisible && viewportVisible && !fastForward && !document.hidden) replay.capture(frame, now);
@@ -431,7 +476,7 @@ function layoutCreatures(now) {
 
 function animateScene(now) {
   if (failed || frameWork || paintChecks) return;
-  const shouldDraw = !fastForward && worldVisible && viewportVisible
+  const shouldDraw = (!fastForward || replay.checkpoint) && worldVisible && viewportVisible
     && (dirty || layout || animate || creaturesNeedRefresh);
   if (!pending && !shouldDraw) return;
   frameWork = updateScene(now).catch(fail).finally(() => { frameWork = undefined; });
@@ -444,11 +489,17 @@ async function updateScene(now) {
     await accept(frame, now);
     worker.postMessage({ type: "ack" });
   }
-  if (fastForward) return;
+  if (fastForward && !replay.checkpoint) return;
   if (!worldVisible || !viewportVisible) {
     field.dataset.fastForward = "false";
     fastForwardMessage.hidden = true;
     return;
+  }
+  const terrainFrame = replay.checkpoint ?? liveTerrain;
+  if (mountedTerrain !== terrainFrame.terrain) {
+    await showTerrain(terrainFrame);
+    creaturesNeedRefresh = true;
+    if (terrainFrame.terrain !== (replay.checkpoint ?? liveTerrain).terrain || !worldVisible || !viewportVisible) return;
   }
   if (field.dataset.fastForward === "true") resized();
   if (creaturesNeedRefresh) applyCreatures(now, false);
@@ -469,6 +520,11 @@ async function updateScene(now) {
     field.dataset.fastForward = "false";
     fastForwardMessage.hidden = true;
   }
+}
+
+async function showTerrain(frame) {
+  await mountWorld(frame);
+  mountedTerrain = frame.terrain;
 }
 
 function disposeWorld(group) {
@@ -854,25 +910,38 @@ async function boot() {
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });
-  const studyReady = wasmModule.then((module) => initializeWorker(studyWorker, { module }));
-  const fieldReady = Promise.all([rendererReady, studyReady]);
+  void wasmModule.then((module) => initializeWorker(studyWorker, { module })).catch((error) => {
+    studyWorker.dispatchEvent(new ErrorEvent("error", { message: error.message }));
+  });
   desktopDisplay.addEventListener("change", syncPresentation);
   document.addEventListener("visibilitychange", syncPresentation);
   bindControls();
   const launch = async (module, threads, fallback) => {
     const checkpoint = linkFromHash() ? undefined : await loadStartup();
-    if (!failed) launchSimulation(fieldReady, { module, checkpoint, threads }, fallback);
+    if (!failed) launchSimulation(rendererReady, { module, checkpoint, threads }, fallback);
   };
   const launchSerial = () => wasmModule.then((module) => launch(module));
   // Keep the larger shared heap on desktops with explicit memory headroom.
   const parallel = presentationMode() === "fast" && navigator.deviceMemory >= 8
     && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
   const ownerStart = parallel ? launch(undefined, 4, launchSerial).catch(launchSerial) : launchSerial();
-  await Promise.all([fieldReady, ownerStart]);
+  await Promise.all([rendererReady, ownerStart]);
 }
 
-// Start loading the study worker now so comparisons can run offline later.
+// Preload the optional worker for offline use without joining the World startup.
 const studyWorker = new Worker(new URL("./study.worker.mjs", import.meta.url), { type: "module" });
+studyWorker.addEventListener("message", ({ data }) => {
+  if (!data.reviewId) return;
+  const request = reviews.get(data.reviewId);
+  if (!request) return;
+  reviews.delete(data.reviewId);
+  if (data.error) request.reject(new Error(data.error));
+  else request.resolve(data.result);
+});
+studyWorker.addEventListener("error", (event) => {
+  for (const { reject } of reviews.values()) reject(new Error(event.message || "The checkpoint worker failed."));
+  reviews.clear();
+});
 const desk = workbench({
   request(action, params, transfer, worldId = latest?.world.id) {
     if (action !== "scenario" || !ready || failed) return request(action, params, transfer, worldId);
@@ -892,6 +961,7 @@ const desk = workbench({
     };
   },
   studyWorker,
+  reviewCheckpoint,
   changeView(view) {
     worldVisible = view === "world";
     if (!worldVisible) replay.exit();

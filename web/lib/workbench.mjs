@@ -197,18 +197,21 @@ function diagnosticsPanel(request, rendererStatus) {
   return { clear };
 }
 
-export function workbench({ request, studyWorker, changeView, follow, visit, rendererStatus }) {
+export function workbench({ request, studyWorker, reviewCheckpoint, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
   const save = byId("save-checkpoint");
   const load = byId("load-checkpoint");
   const file = byId("checkpoint-file");
+  const reviewFile = byId("checkpoint-review-file");
+  const review = byId("review-checkpoint");
   const scenario = byId("scenario");
   const format = byId("checkpoint-format");
   const preset = byId("world-preset");
   const presetName = byId("preset-name");
   const openPreset = byId("open-preset");
+  const reviewPreset = byId("review-preset");
   const savePreset = byId("save-preset");
   const shippedPresets = new Map(presets.map((item) => ["shipped:" + item.id, item]));
   const shippedBuffers = new Map();
@@ -226,6 +229,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit, ren
   let active = "world";
   let enabled = false;
   let busy = false;
+  let reviewReady = false;
   let latest;
   let presetFocus;
   let inspectionUid = null;
@@ -460,12 +464,23 @@ export function workbench({ request, studyWorker, changeView, follow, visit, ren
     save.disabled = busy || !enabled || !latest?.playback.paused;
     scenario.disabled = format.disabled = busy;
     preset.disabled = openPreset.disabled = busy || !enabled;
+    review.disabled = reviewPreset.disabled = busy || !enabled || !reviewReady;
     presetName.disabled = busy || !enabled || !latest?.playback.paused;
     savePreset.disabled = presetName.disabled || !presetName.value.trim();
     share.update(busy || !enabled);
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
   }
+
+  studyWorker.addEventListener("message", ({ data }) => {
+    if (!data.ready && !data.unavailable) return;
+    reviewReady = Boolean(data.ready);
+    updateLab();
+  });
+  studyWorker.addEventListener("error", () => {
+    reviewReady = false;
+    updateLab();
+  });
 
   async function labAction(action) {
     if (busy || !enabled) return;
@@ -595,19 +610,27 @@ export function workbench({ request, studyWorker, changeView, follow, visit, ren
   describePreset();
   preset.addEventListener("change", describePreset);
   presetName.addEventListener("input", updateLab);
-  openPreset.addEventListener("click", () => void labAction(async () => {
-    const shipped = shippedPresets.get(preset.value);
-    const worldId = latest.world.id;
-    const local = shipped ? undefined : await savedPreset("readonly", (store) => store.get(preset.value.slice(6)));
+  async function selectedPreset(value) {
+    const shipped = shippedPresets.get(value);
+    const local = shipped ? undefined : await savedPreset("readonly", (store) => store.get(value.slice(6)));
     if (!shipped && !local) throw new Error("The saved world is unavailable.");
-    const label = shipped?.name ?? local.name;
+    return { shipped, label: shipped?.name ?? local.name, bytes: shipped ? await fetchPreset(shipped) : local.bytes };
+  }
+  openPreset.addEventListener("click", () => void labAction(async () => {
+    const worldId = latest.world.id;
+    const { shipped, label, bytes: presetBytes } = await selectedPreset(preset.value);
     // A built-in buffer stays ready for repeated opens. Transfer its copy.
-    const bytes = shipped ? (await fetchPreset(shipped)).slice(0) : local.bytes.buffer;
+    const bytes = shipped ? presetBytes.slice(0) : presetBytes.buffer;
     const restored = await request("restore", { scientific: true, bytes, label, presetId: shipped?.id }, [bytes], worldId);
     // The worker replies before it publishes the restored world's first frame.
     presetFocus = shipped?.focusUid ? { worldId: restored.worldId, uid: shipped.focusUid } : undefined;
     indicate(label + " opened at tick " + count.format(BigInt(restored.value.tick)) + ".");
     show("world", true);
+  }));
+  reviewPreset.addEventListener("click", () => void labAction(async () => {
+    const worldId = latest.world.id;
+    const { bytes, label } = await selectedPreset(preset.value);
+    await reviewCheckpoint(new Blob([bytes]), true, label, worldId);
   }));
   savePreset.addEventListener("click", () => void labAction(async () => {
     const name = presetName.value.trim();
@@ -634,6 +657,13 @@ export function workbench({ request, studyWorker, changeView, follow, visit, ren
     indicate("Checkpoint saved at tick " + count.format(BigInt(value.tick)) + ".");
   }));
   load.addEventListener("click", () => file.click());
+  review.addEventListener("click", () => reviewFile.click());
+  reviewFile.addEventListener("change", () => {
+    const choice = reviewFile.files[0];
+    reviewFile.value = "";
+    if (!choice) return;
+    void labAction(() => reviewCheckpoint(choice, format.value === "science", choice.name, latest.world.id));
+  });
   file.addEventListener("change", () => {
     const choice = file.files[0];
     file.value = "";

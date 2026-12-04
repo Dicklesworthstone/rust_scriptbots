@@ -273,8 +273,10 @@
               <div class="inline-actions">
                 <button id="save-checkpoint" type="button" disabled>Save checkpoint</button>
                 <button id="load-checkpoint" type="button" disabled>Load checkpoint</button>
+                <button id="review-checkpoint" type="button" disabled>Review checkpoint</button>
               </div>
               <input id="checkpoint-file" type="file" hidden>
+              <input id="checkpoint-review-file" type="file" hidden>
               <p id="checkpoint-hint" class="subtle">Pause the world to save its current tick.</p>
             </section>
             <section class="instrument" aria-labelledby="preset-title">
@@ -282,7 +284,10 @@
               <label for="world-preset">Saved world</label>
               <select id="world-preset" disabled></select>
               <p id="preset-description" class="subtle"></p>
-              <button type="button" id="open-preset" disabled>Open preset</button>
+              <div class="inline-actions">
+                <button type="button" id="open-preset" disabled>Open preset</button>
+                <button type="button" id="review-preset" disabled>Review preset</button>
+              </div>
               <label for="preset-name">Name this world</label>
               <div class="inline-actions">
                 <input id="preset-name" type="text" maxlength="60" placeholder="For example, Riverbank hunters" disabled>

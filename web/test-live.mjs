@@ -109,6 +109,14 @@ async function replayTick() {
   return BigInt(value);
 }
 
+async function presentedAt(tick) {
+  return waitRead(async ({ entry, expected }) => {
+    const { observeMeadow } = await import(entry);
+    const state = observeMeadow();
+    return state?.presentedTick === expected ? state : false;
+  }, { entry, expected: String(tick) });
+}
+
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
@@ -526,6 +534,43 @@ try {
   assert(saved, "Chromium did not write the checkpoint");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(savedTick + 1n));
+  const ownerAtReview = await page.locator("#field").getAttribute("data-world");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await showView("Isometric");
+  const liveEndpoint = await presentedAt(savedTick + 1n);
+  assert(liveEndpoint.visible.length > 0, "Live reference contains creatures");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  const [reviewChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Review checkpoint" }).click(),
+  ]);
+  await reviewChooser.setFiles({ name: download.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(saved) });
+  const review = page.getByRole("region", { name: "Checkpoint review" });
+  const target = review.getByRole("textbox", { name: "Checkpoint tick" });
+  await review.waitFor();
+  await presentedAt(savedTick);
+  await showView("Isometric");
+  const reviewedStart = await presentedAt(savedTick);
+  await review.getByRole("button", { name: "Next checkpoint tick" }).click();
+  const reviewedEndpoint = await presentedAt(savedTick + 1n);
+  assert.deepEqual(reviewedEndpoint.visible, liveEndpoint.visible, "The independent continuation diverged from the live step");
+  await target.fill(String(savedTick - 1n));
+  await review.getByRole("button", { name: "Seek", exact: true }).click();
+  await waitRead(() => /outside/.test(document.querySelector(".checkpoint-range").textContent));
+  assert.equal((await observe()).presentedTick, String(savedTick + 1n));
+  await review.getByRole("button", { name: "Previous checkpoint tick" }).click();
+  assert.deepEqual((await presentedAt(savedTick)).visible, reviewedStart.visible, "Rewinding did not restore the saved scene");
+  assert.equal(await tick(), savedTick + 1n, "Checkpoint review changed the live tick");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), ownerAtReview);
+  await save("workbench-checkpoint-review.png", "#field");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await presentedAt(savedTick + 1n);
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.locator("#checkpoint-review-file").setInputFiles({
+    name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint"),
+  });
+  await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), ownerAtReview);
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "Load checkpoint" }).click(),
@@ -582,8 +627,27 @@ try {
   assert.equal((await observe()).surface, "desktop", "Food-funded Meadow did not use its own source-matched desktop map");
   assert.deepEqual((await observe()).grid, [160, 80], "Food-funded Meadow grid differs from the desktop mesh");
   await save("meadow-food-funded.png");
+  const previewSourceGrid = (await observe()).grid;
+  await page.getByRole("button", { name: "Run", exact: true }).click();
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:evolved-meadow-42");
+  await page.getByRole("button", { name: "Review preset", exact: true }).click();
+  await review.waitFor();
+  assert.notDeepEqual((await presentedAt(500000n)).grid, previewSourceGrid, "The checkpoint's displayed terrain came from the live view");
+  const liveWhileReviewing = await tick();
+  await waitRead((before) => BigInt(document.getElementById("field").dataset.tick) > BigInt(before), String(liveWhileReviewing));
+  assert.equal((await observe()).presentedTick, "500000");
+  await page.setViewportSize({ width: 440, height: 763 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 440);
+  await save("workbench-checkpoint-review-mobile.png", "#field");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await waitRead(async ({ entry, grid }) => {
+    const { observeMeadow } = await import(entry);
+    const state = observeMeadow();
+    return state && state.grid.join() === grid && state.presentedTick !== "500000";
+  }, { entry, grid: previewSourceGrid.join() });
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByRole("button", { name: "Open preset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "500000"
     && document.getElementById("population").textContent === "176");
@@ -943,6 +1007,8 @@ try {
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
     offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
+    offlineCheckpointReview: { saved: String(savedTick), exactNext: reviewedEndpoint.presentedTick,
+      liveDuringPresetReview: String(liveWhileReviewing), creaturePositionsMatched: liveEndpoint.visible.length },
     offlineDiagnostics: diagnostic,
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],

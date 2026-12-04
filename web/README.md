@@ -87,7 +87,12 @@ Run, Pause, Step, speed and Reset are available in all three views.
   frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
-  local files. Share and fork copies a `#world=sbb1.…` link that rebuilds
+  local files. **Review checkpoint** and **Review preset** open the saved
+  state in the 3D field while the live world keeps its own playback state.
+  Seek to an exact tick within 256 steps after the save. The review runs
+  a separate continuation from that state and can rewind to the saved tick.
+  **Live** closes the review and restores the live view.
+  Share and fork copies a `#world=sbb1.…` link that rebuilds
   the open world at tick zero (the Wasm's `permalinkOf` launch recipe), or
   opens a fork with one registry setting changed (`fork`). The page opens a
   link from its address at load and on `hashchange` through
@@ -116,7 +121,10 @@ locomotion model they were created with so they can be replayed exactly.
 On eligible cross-origin-isolated desktops, the live owner uses four Wasm
 workers for the same scientific steps. Phones, browsers without reported
 memory headroom, and failed pool startups use the serial artifact. Studies
-keep their own serial owner.
+and checkpoint review use the serial artifact in a separate worker. On
+threaded desktops, the field can open while the serial download is pending.
+Where the browser can transfer a compiled module to the worker, Lab
+prepares it for offline use and instantiates it on the first study or review.
 The worker has at most one unpublished
 frame packet awaiting the viewport's acknowledgement. For the two packaged
 scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
