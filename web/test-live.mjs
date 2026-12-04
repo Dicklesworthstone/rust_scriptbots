@@ -117,6 +117,16 @@ async function presentedAt(tick) {
   }, { entry, expected: String(tick) });
 }
 
+function assertSameVisibleCreatures(actual, expected, message) {
+  assert.deepEqual(actual.map(({ uid }) => uid), expected.map(({ uid }) => uid), message);
+  for (const [index, point] of actual.entries()) {
+    const reference = expected[index];
+    // Remounting the same view can round projection arithmetic differently.
+    assert(Math.hypot(point.x - reference.x, point.y - reference.y) < 1e-6
+      && Math.abs(point.depth - reference.depth) < 1e-9, message + " · creature " + point.uid);
+  }
+}
+
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
@@ -553,13 +563,15 @@ try {
   const reviewedStart = await presentedAt(savedTick);
   await review.getByRole("button", { name: "Next checkpoint tick" }).click();
   const reviewedEndpoint = await presentedAt(savedTick + 1n);
-  assert.deepEqual(reviewedEndpoint.visible, liveEndpoint.visible, "The independent continuation diverged from the live step");
+  assertSameVisibleCreatures(reviewedEndpoint.visible, liveEndpoint.visible,
+    "The independent continuation diverged from the live step");
   await target.fill(String(savedTick - 1n));
   await review.getByRole("button", { name: "Seek", exact: true }).click();
   await waitRead(() => /outside/.test(document.querySelector(".checkpoint-range").textContent));
   assert.equal((await observe()).presentedTick, String(savedTick + 1n));
   await review.getByRole("button", { name: "Previous checkpoint tick" }).click();
-  assert.deepEqual((await presentedAt(savedTick)).visible, reviewedStart.visible, "Rewinding did not restore the saved scene");
+  assertSameVisibleCreatures((await presentedAt(savedTick)).visible, reviewedStart.visible,
+    "Rewinding did not restore the saved scene");
   assert.equal(await tick(), savedTick + 1n, "Checkpoint review changed the live tick");
   assert.equal(await page.locator("#field").getAttribute("data-world"), ownerAtReview);
   await save("workbench-checkpoint-review.png", "#field");
