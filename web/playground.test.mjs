@@ -166,6 +166,10 @@ async function createSimulationHarness() {
     [new URL("web/assets/meadow.mjs", root).href]: {
       defaultScenario: "meadow", scenarios: { meadow: { label: "Meadow", seed: 42, config: {} } },
     },
+    // The site builder generates the catalog. This harness starts from a fresh scenario.
+    [new URL("web/assets/presets/catalog.mjs", root).href]: {
+      startupPreset: { id: "fixture-startup", name: "Fixture startup", seed: 42 },
+    },
   });
   const send = (data) => context.onmessage({ data: structuredClone(data) });
   send({ type: "init" });
@@ -241,6 +245,9 @@ async function createLabHarness(delayTicks = 0) {
   await loadModule("web/study.worker.mjs", studyContext, {
     [new URL("web/assets/wasm/scriptbots_web.js", root).href]: {
       default: async () => {},
+      checkpoint_byte_limit: () => 1024 * 1024,
+      world_checkpoint_byte_limit: () => 1024 * 1024,
+      import_world_checkpoint: () => assert.fail("Lab comparisons restore a browser continuation"),
       restore_checkpoint: (bytes) => {
         const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
         restored.push(owner);
