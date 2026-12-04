@@ -998,7 +998,7 @@ mod tests {
         );
         let mut scene = ParticleScene::default();
         observe(&mut scene, &snapshot, 512);
-        let mut sprites = [false; 5];
+        let mut sprites = [false; SpriteKind::ALL.len()];
         let mut actual_birth = None;
         scene.pool.for_each_live(|particle| {
             sprites[particle.sprite.tile_index()] = true;
@@ -1008,7 +1008,7 @@ mod tests {
             {
                 actual_birth = Some(*particle);
             }
-            if particle.sprite == SpriteKind::Mote {
+            if matches!(particle.sprite, SpriteKind::Mote | SpriteKind::Droplet) {
                 assert_eq!(particle.priority, ParticlePriority::Critical);
             }
         });
