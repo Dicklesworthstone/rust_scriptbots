@@ -3,7 +3,7 @@ import { defaultScenario, scenarios } from "./assets/meadow.mjs";
 import { startupPreset } from "./assets/presets/catalog.mjs";
 import { captureLocalStudy } from "./lib/local-study.js";
 
-const PRESENTATION_INTERVAL = { fast: 1000 / 60, normal: 50, quiet: 250 };
+const PRESENTATION_INTERVAL = { fast: 1000 / 60, balanced: 1000 / 30, normal: 50, quiet: 250 };
 const FAST_FORWARD_FRAME_INTERVAL = 250;
 const FAST_FORWARD_SPEED = 32;
 const DRIVE_INTERVAL = 24;

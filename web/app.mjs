@@ -66,10 +66,14 @@ let viewRevision = 0;
 let submittedViewRevision = 0;
 let sceneTick;
 let presentedTick;
+let compactDrawMs = 0;
+let compactDraws = 0;
+let smoothCompact = false;
 
 function presentationMode() {
   if (fastForward || replay.current || !worldVisible || !viewportVisible || document.hidden) return "quiet";
-  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches ? "fast" : "normal";
+  if (desktopDisplay.matches) return navigator.hardwareConcurrency >= 8 ? "fast" : "normal";
+  return smoothCompact ? "balanced" : "normal";
 }
 
 function syncPresentation() {
@@ -78,6 +82,18 @@ function syncPresentation() {
   if (mode === presentation) return;
   presentation = mode;
   worker.postMessage({ type: "presentation", mode });
+}
+
+function measureCompactDraw(ms) {
+  if (desktopDisplay.matches || latest.playback.paused || replay.current) return;
+  compactDrawMs = compactDraws ? compactDrawMs * .8 + ms * .2 : ms;
+  if (++compactDraws < 8) return;
+  // Leave headroom for UI and input in a 33 ms period, with hysteresis under load.
+  const smooth = compactDrawMs < (smoothCompact ? 30 : 24);
+  if (smooth === smoothCompact) return;
+  smoothCompact = smooth;
+  compactDraws = 0;
+  syncPresentation();
 }
 
 function setStatus(text, tone) {
@@ -154,6 +170,9 @@ function resized() {
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
+  compactDraws = 0;
+  smoothCompact = false;
+  syncPresentation();
   cssWidth = width;
   cssHeight = height;
   pixelRatio = ratio;
@@ -440,7 +459,9 @@ async function updateScene(now) {
     const revision = viewRevision;
     const tick = sceneTick;
     scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
+    const drawStarted = performance.now();
     await renderer.renderAsync(scene, camera);
+    measureCompactDraw(performance.now() - drawStarted);
     submittedViewRevision = revision;
     presentedTick = tick;
   }
