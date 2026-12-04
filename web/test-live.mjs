@@ -66,6 +66,16 @@ let page;
 let entry;
 
 async function waitRead(predicate, argument) {
+  // Playwright's in-page polling tests promise objects before they resolve.
+  if (predicate.constructor.name === "AsyncFunction") {
+    const until = Date.now() + 15_000;
+    while (Date.now() < until) {
+      const value = await page.evaluate(predicate, argument);
+      if (value) return value;
+      await page.waitForTimeout(40);
+    }
+    throw new Error("Timed out waiting for browser state: " + predicate);
+  }
   const handle = await page.waitForFunction(predicate, argument, { timeout: 15_000 });
   return handle.jsonValue();
 }
