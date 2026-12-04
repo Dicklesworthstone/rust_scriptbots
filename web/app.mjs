@@ -421,6 +421,9 @@ async function accept(frame, now, initialLink) {
   if (frame.terrain) {
     liveTerrain = { terrain: frame.terrain, bodyRadius: frame.bodyRadius, snapshot: { world: frame.snapshot.world } };
     await showTerrain(frame);
+    if (!sameWorld && frame.world.seed === startupPreset.seed && frame.world.label === startupPreset.name) {
+      cameraControls.preset("perspective", startupPreset.openingFocus);
+    }
   }
   latest = frame;
   if (fastForward !== wasFastForward || !sameWorld) syncPresentation();

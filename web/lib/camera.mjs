@@ -169,18 +169,18 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     camera.position.copy(focus).addScaledVector(direction, distance);
   }
 
-  function preset(view) {
+  function preset(view, openingFocus) {
     camera = view === "iso" || view === "overhead" ? orthographic : perspective;
     camera.up.copy(view === "overhead" ? DOWN : UP);
     framingDirection = null;
     if (view === "perspective") {
       // Keep the established low view on full-size fields and frame compact worlds closer.
       const fieldScale = Math.min(1, Math.hypot(terrain.sizeX, terrain.sizeZ) / 50);
-      const x = -5 * fieldScale;
-      const z = -2 * fieldScale;
+      const [x, z] = openingFocus ? terrain.point(openingFocus) : [-5 * fieldScale, -2 * fieldScale];
       focus.set(x, terrain.surface(x, z), z);
-      const portrait = perspective.aspect < .9 ? .55 : 1;
-      camera.position.copy(focus).addScaledVector(offset.set(-34, 19, 49), portrait * fieldScale);
+      const closeup = openingFocus ? .32 : 1;
+      const portrait = perspective.aspect < .9 ? (openingFocus ? .72 : .55) : 1;
+      camera.position.copy(focus).addScaledVector(offset.set(-34, 19, 49), portrait * fieldScale * closeup);
       camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + .62);
       camera.lookAt(focus);
     } else {
