@@ -70,7 +70,7 @@
       <div class="hero-copy">
         <p class="kicker"><span class="orb" aria-hidden="true"></span>Artificial life · Rust · WebGPU</p>
         <h1 id="hero-title">Run an<br><span class="lit">evolving world</span>.</h1>
-        <p class="lede">Watch hunters and grazers in a closed ecosystem that has evolved for a million ticks. Follow one creature, read the whole population, or change the conditions and compare what happens.</p>
+        <p class="lede">Watch hundreds of evolved creatures graze, hunt and reproduce across the full Meadow. Follow an individual, trace a lineage, or change the conditions and see how the population adapts.</p>
         <ul class="chips" aria-label="What this page runs">
           <li>Heritable brains</li>
           <li>Rust → Wasm worker</li>
@@ -91,7 +91,7 @@
 
     <div class="wrap">
       <dl class="stats" aria-label="The simulation in numbers">
-        <div><dt>Living at launch</dt><dd><b>167</b><span>Closed Basin evolved from seed 137. Every birth was funded by food, and no creatures arrived from outside.</span></dd></div>
+        <div><dt>Living at launch</dt><dd><b>301</b><span>The opening world was saved at tick 504,608 on the original 6,000 × 3,000 field. Its median living generation was 189.</span></dd></div>
         <div><dt>Senses → actions</dt><dd><b>25 → 9</b><span>Every tick, each brain turns 25 sensor values into 9 actions.</span></dd></div>
         <div><dt>Seeded streams</dt><dd><b>6</b><span>Environment, food, population, lineage, mutation and crossover each draw their own randomness.</span></dd></div>
         <div><dt>Server round-trips</dt><dd><b>0</b><span>The Rust simulation runs in a worker on your device.</span></dd></div>
@@ -456,7 +456,7 @@ output += damping × (target − output)</code></pre>
           <div class="split">
             <dl class="ledger">
               <div><dt>New world</dt><dd>Start Evolution Meadow (seed 42), Timed Meadow (seed 42) or Food-funded Meadow (seed 11) at tick zero, with founders split among the three brain families or all on one: MLP, DWRAON or Assembly. The World panel counts the living in each family.</dd></div>
-              <div><dt>Presets</dt><dd>Explore two open populations at 500,000 ticks, Deep Meadow at generation 20,000 after 68,083,500 ticks, or two closed worlds that kept hunters and grazers with no arrivals: Closed Basin at 1,000,000 ticks and Closed Meadow at 350,000. A sixth preset opens paused just before two hunters strike one grazer. You can also save your paused world by name.</dd></div>
+              <div><dt>Presets</dt><dd>Return to the full evolved Meadow, explore two other populations at 500,000 ticks, or open Deep Meadow at generation 20,000. Closed Meadow preserves a separate run that kept hunters and grazers for 350,000 ticks with zero immigration. You can also name and save the world you are playing.</dd></div>
               <div><dt>Share and fork</dt><dd>Copy a link that rebuilds the open world at tick zero with the same seed, settings and founders, checked by a checksum. Or change one of 28 settings and open the fork; its link replaces the address, and Reset reopens it. A link carries no creatures alive now, so presets and restored worlds are shared as files.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Feeding embargo, Meteor strike, Close world and Open world, staged at a paused tick. The first four land on the whole map or on a disc around the selected creature. A meteor takes up to 2 health from each creature inside, enough to kill any of them, and burns a share of the food there. An embargo stops grazing inside for a set number of ticks. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
@@ -1153,7 +1153,7 @@ seed 43
           <ul class="limits">
             <li>Parity with the C++ is measured mechanic by mechanic, not over whole runs. A headless build of the preserved C++ and this engine ran the same 28 small fixtures, comparing counts and identities exactly and measured values within small stated tolerances. Movement, basal drain, grazing, carcass sharing with its 1.25 divisor, the 15-tick food refill and inheritance matched. So did sensing once this engine was given the original’s 150-unit range, except across the wrapped edge, where this engine sees a neighbor on the far side and the original does not. Other deliberate differences, such as one child per birth and combat every tick, are listed in <a href="#compare-title">08.1</a>. Each engine draws from its own random stream, so whole runs cannot be compared tick for tick.</li>
             <li>Evolution Meadow is open. A floor of 64 and an arrival every 100 ticks keep it populated whatever its lineages do, so the measured runs show births overtaking arrivals, not that the world would survive closed. The project’s longer runs of all three seeds still had hunters and grazers at tick 150,000. Food-funded Meadow is the closed test, and in its 10,000-tick runs the hunters nearly died out.</li>
-            <li>Each preset records one world at a specific tick. Closed Basin and Closed Meadow sustained hunters and grazers for 1,000,000 and 350,000 ticks respectively, with zero immigration. Other closed runs lost their hunters.</li>
+            <li>Each preset records one world at a specific tick. In the 3,600 ticks following the opening Meadow save, the browser engine recorded 325 births and 185 spike hits. Closed Meadow sustained hunters and grazers for 350,000 ticks with zero immigration. Other zero-immigration runs lost their hunters.</li>
             <li>Timed Meadow is not balanced. Its own check allows 250 creatures at tick 360, but the browser runs had 301 to 359 and passed 3,000 by tick 875. A desktop scenario run is a different world: 16 founders start in a 4 × 4 corner grid and pass through each other, while the browser starts 64 solid founders.</li>
             <li>A browser comparison describes one control and one treatment on a single seed. Matched-seed desktop studies can add bootstrap intervals and sign-flip p-values. The experiment runner and <code>sb-analyze</code> apply Benjamini–Hochberg across their declared endpoints.</li>
             <li>Checkpoint checksums detect corruption. They are not signatures and say nothing about where a file came from.</li>
@@ -1361,7 +1361,11 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>What are the presets?</summary>
-            <div><p>Worlds that ran long before you arrived, in Lab › Presets. Two are Evolution Meadow saved at tick 500,000. Seed 42 had reached generation 192 with 176 alive, 17 of them hunters and 143 grazers. Seed 137 had reached generation 84 with 68 alive, 26 hunters and 23 grazers. Deep Meadow is an open world from seed 137 saved at tick 68,083,500, at generation 20,000, with 67 alive: 39 hunters and 16 grazers. Three more are closed worlds, where every birth was paid for with food and no creature has arrived since the founders. Closed Basin reached tick 1,000,000 with 45 specialist hunters, 108 specialist grazers and 14 generalists. Closed Meadow, a wider field from seed 173, has 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks. Closed Basin · Two-sided hunt opens paused at tick 400,574, following hunter 24,631; step to ticks 400,594 and 400,602 to see two hunters strike the same grazer from different sides. Each is a scientific world cut that carries every living genome and the state of the world, so it carries on exactly where it stopped. You can also save your own paused world as a named preset in the browser.</p></div>
+            <div>
+              <p>Find worlds saved after long runs in Lab › Presets. <strong>Evolved Meadow · Full field</strong> is the world that opens on this page. At tick 504,608 it had 301 living creatures, including 14 hunters and 262 grazers. Its most advanced living descendant was generation 194.</p>
+              <p>Two early Evolution Meadow cuts preserve populations of 176 and 68 at tick 500,000. Deep Meadow reached generation 20,000 after 68,083,500 ticks with 67 alive. Closed Meadow, from seed 173, had 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks of food-funded reproduction with zero immigration.</p>
+              <p>Each cut preserves every living genome and the state of the world so it can continue from where it stopped. You can also save your own paused world as a named preset in the browser.</p>
+            </div>
           </details>
           <details>
             <summary>Can I change the rules?</summary>
@@ -1417,7 +1421,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Replay</dt><dd>On this page, a way back through states the field recently showed; nothing is simulated again. In the desktop app, a recorded run played again from its checkpoints.</dd></div>
             <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
             <div><dt>World link</dt><dd>An address ending in <code>#world=sbb1.…</code> that rebuilds a world at tick zero from its seed, every setting and its founders, checked by a checksum. A fork’s link also records each change from its source. A later release opens a link if it still reads the same settings and founder recipe, but does not promise the same run. Each link records the build that made it, and the page says so when it opens a link from a different build.</dd></div>
-            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Deep Meadow or the closed, million-tick Closed Basin, or one you saved by name.</dd></div>
+            <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Evolved Meadow or Deep Meadow, or one you saved by name.</dd></div>
             <div><dt>Intervention</dt><dd>A Lab action staged at a paused tick: Food bloom, Drought, Feeding embargo or Meteor strike, on the whole map or a disc around the selected creature, or Close world and Open world.</dd></div>
             <div><dt>Control and treatment</dt><dd>The two arms of a Lab comparison. Both start from the same paused cut and run the same number of ticks; only the treatment gets the intervention.</dd></div>
           </dl>

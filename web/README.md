@@ -9,11 +9,12 @@ container, so the console, inspector and the Observatory and Lab panels are
 laid out for the field's own size, framed or full. The
 [standalone workbench](https://scriptbots.org/play/) fills the viewport.
 
-Both pages open the live **Closed Basin** at tick 1,000,000, with 167 living
-creatures and no immigration since founding. The simulation starts as soon as
-the first scene is ready. **Reset** returns this world to the same evolved cut
-and keeps the current playback setting, including after reopening Closed Basin
-in Lab. An explicit world link opens its own world. An unavailable or incompatible
+Both pages open **Evolved Meadow · Full field** at tick 504,608, with 301 living
+creatures on the native 6,000 × 3,000 field. The initial camera frames a feeding
+area on the eastern meadow. The simulation starts as soon as the first scene is
+ready. **Reset** returns to the same evolved cut and keeps the current playback
+setting, including after reopening the preset in Lab. An explicit world link
+opens its own world. An unavailable or incompatible
 startup cut falls back to Evolution Meadow. If the starting world's packaged terrain
 fails to load, the browser draws its terrain grid and keeps the simulation running.
 
@@ -117,7 +118,7 @@ The browser runs the Rust owner in a dedicated Wasm worker. To start with
 founders, choose **Lab › Start scenario**. Evolution Meadow applies
 `scenarios/evolution_meadow_v1.scenario.toml` to the Rust defaults and seeds
 64 mixed-brain founders with the scenario's first seed. In that scenario and
-Closed Basin, meals earn progress toward reproduction and a parent pays the
+Closed Meadow, meals earn progress toward reproduction and a parent pays the
 new creature's starting reserve.
 Fast-forward suspends 3D drawing while the same world continues. New browser worlds use swept solid
 body contact, as do default native desktop runs. Saved worlds retain the
@@ -190,11 +191,9 @@ revision for the Wasm build and the public site.
      /scratch/native 42,6000,3000,50 11,2000,1000,50
    mkdir /scratch/closed-native
    cargo run --offline --locked --release -j 1 -p scriptbots-bevy --example export_browser_scene -- \
-     /scratch/closed-native 137,800,500,50 173,1200,600,50
-   for seed in 137 173; do
-     for extension in bin txt; do
-       cp "/scratch/closed-native/field-$seed.$extension" "/scratch/native/field-closed-$seed.$extension"
-     done
+     /scratch/closed-native 173,1200,600,50
+   for extension in bin txt; do
+     cp "/scratch/closed-native/field-173.$extension" "/scratch/native/field-closed-173.$extension"
    done
    git rev-parse HEAD > /scratch/native/source-revision.txt
    ```
