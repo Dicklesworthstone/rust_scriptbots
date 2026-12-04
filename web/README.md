@@ -76,7 +76,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   historical Timed Meadow, with mixed founders or all on one brain family
   (`registerBrain`, which keeps the settings and seed; Reset and the world's
   link keep the choice). Open an evolved population in Presets or save
-  the current world by name. Read the scientific
+  the current world by name. **Diagnostics** samples the live owner and the
+  WebGPU renderer on demand. Download the sample as local JSON, including
+  the exact owner and last presented tick, canvas size, and thread count.
+  Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Bloom, drought, feeding
   embargo and meteor act on the whole map or on a disc around the

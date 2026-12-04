@@ -242,6 +242,7 @@ function noteLinkBuild(link) {
 
 function handleRequest(data) {
   switch (data.action) {
+    case "diagnostics": return sim.ownerStatus();
     case "inspect": return sim.inspectAgent(data.uid);
     case "brain": return sim.inspectBrain(data.uid);
     // The Wasm reads the uid as a string; a number would reach it as an invalid pointer.

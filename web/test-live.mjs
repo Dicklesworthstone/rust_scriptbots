@@ -468,6 +468,23 @@ try {
 
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await waitRead(() => /Observed at tick/.test(document.getElementById("timeline-source").textContent));
+  const diagnostics = page.locator(".runtime-diagnostics");
+  await diagnostics.locator("summary").click();
+  const downloadDiagnostics = page.getByRole("button", { name: "Download diagnostics" });
+  const [diagnosticsFile] = await Promise.all([
+    page.waitForEvent("download", { timeout: 12000 }),
+    downloadDiagnostics.click(),
+  ]);
+  assert.equal(diagnosticsFile.suggestedFilename(), "scriptbots-diagnostics.json");
+  const diagnostic = JSON.parse(await readFile(await diagnosticsFile.path(), "utf8"));
+  assert.equal(diagnostic.schema, "scriptbots.browser-diagnostics.v1");
+  assert.equal(diagnostic.owner.identity.tick, String(offlineStep));
+  assert.equal(diagnostic.owner.health, "healthy");
+  assert.equal(diagnostic.owner.driveInterest, "wake_only");
+  assert.equal(diagnostic.renderer.route, initial.route);
+  assert(diagnostic.renderer.nativeDrawCalls > 0 && diagnostic.renderer.presentedTick === String(offlineStep));
+  assert.equal(diagnostic.renderer.presentation, "quiet");
+  await save("workbench-diagnostics.png", "#field");
   await page.getByLabel("Comparison ticks").fill("24");
   await page.getByLabel("Treatment delay").fill("4");
   await page.getByRole("button", { name: "Run comparison" }).click();
@@ -505,6 +522,8 @@ try {
   await chooser.setFiles(saved);
   await waitRead((tick) => document.getElementById("field-title").textContent === "Restored world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  assert(await downloadDiagnostics.isDisabled(), "A replaced owner left the previous diagnostic downloadable");
+  await diagnostics.locator("summary").click();
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
   assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
@@ -907,6 +926,7 @@ try {
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
     offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
+    offlineDiagnostics: diagnostic,
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),

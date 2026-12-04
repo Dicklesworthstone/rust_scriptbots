@@ -881,6 +881,16 @@ const desk = workbench({
       (cause) => { throw new Error("The scenario’s 3D field could not load. Check your connection and try again.", { cause }); },
     );
   },
+  rendererStatus() {
+    const { route, presentedRenders, nativeDrawCalls } = renderer.info.f3d;
+    return {
+      route, presentedRenders, nativeDrawCalls, presentedTick, presentation,
+      simulationThreads: Number(field.dataset.simulationThreads),
+      canvas: [canvas.width, canvas.height],
+      terrain: terrain.kind ?? "live-grid",
+      siteBuild: new URL(".", import.meta.url).pathname.split("/").at(-2),
+    };
+  },
   studyWorker,
   changeView(view) {
     worldVisible = view === "world";

@@ -117,8 +117,8 @@ function showBrain(data) {
   }
 }
 
-function download(bytes, name) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+function download(bytes, name, type = "application/octet-stream") {
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
@@ -126,7 +126,78 @@ function download(bytes, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function workbench({ request, studyWorker, changeView, follow, visit }) {
+function diagnosticsPanel(request, rendererStatus) {
+  const panel = document.createElement("details");
+  panel.className = "instrument runtime-diagnostics";
+  panel.innerHTML = '<summary>Diagnostics</summary><p class="subtle" role="status"></p>'
+    + '<dl class="diagnostics-metrics" hidden></dl>'
+    + '<div class="inline-actions"><button type="button">Sample again</button>'
+    + '<button type="button" disabled>Download diagnostics</button></div>';
+  byId("lab-panel").querySelector(".lab-grid").before(panel);
+  const [, status, metrics, actions] = panel.children;
+  const [refresh, save] = actions.children;
+  let read;
+  let report;
+
+  function clear() {
+    read = undefined;
+    report = undefined;
+    status.textContent = "Sample the current world.";
+    metrics.hidden = true;
+    refresh.disabled = false;
+    save.disabled = true;
+  }
+
+  async function sample() {
+    const token = {};
+    read = token;
+    refresh.disabled = save.disabled = true;
+    metrics.hidden = true;
+    status.textContent = "Reading the live owner…";
+    try {
+      const { value: owner } = await request("diagnostics");
+      if (read !== token) return;
+      const renderer = rendererStatus();
+      report = { schema: "scriptbots.browser-diagnostics.v1", owner, renderer };
+      const rows = [
+        ["Owner", title(owner.health)],
+        ["Tick", count.format(BigInt(owner.identity.tick))],
+        ["Renderer", renderer.route],
+        ["Simulation threads", renderer.simulationThreads],
+        ["Canvas", renderer.canvas.join(" × ")],
+        ["Draw calls", count.format(renderer.nativeDrawCalls)],
+      ];
+      metrics.replaceChildren(...rows.map(([label, value]) => {
+        const item = document.createElement("div");
+        const name = document.createElement("dt");
+        const reading = document.createElement("dd");
+        name.textContent = label;
+        reading.textContent = value;
+        item.append(name, reading);
+        return item;
+      }));
+      metrics.hidden = false;
+      status.textContent = owner.fault?.message ?? owner.blocker ?? "";
+      save.disabled = false;
+    } catch (error) {
+      if (read !== token) return;
+      metrics.hidden = true;
+      status.textContent = message(error);
+    } finally {
+      if (read === token) refresh.disabled = false;
+    }
+  }
+
+  panel.addEventListener("toggle", () => { if (panel.open && !report && !read) void sample(); });
+  refresh.addEventListener("click", sample);
+  save.addEventListener("click", () => {
+    if (report) download(JSON.stringify(report, null, 2) + "\n", "scriptbots-diagnostics.json", "application/json");
+  });
+  clear();
+  return { clear };
+}
+
+export function workbench({ request, studyWorker, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -151,6 +222,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const experiments = labExperiments(request, studyWorker, () => selected);
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
+  const diagnostics = diagnosticsPanel(request, rendererStatus);
   let active = "world";
   let enabled = false;
   let busy = false;
@@ -601,6 +673,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
         sampled = "";
         dashboard.clear();
         timeline.reset();
+        diagnostics.clear();
       }
       latest = frame;
       if (presetFocus && frame.world.id >= presetFocus.worldId) {
