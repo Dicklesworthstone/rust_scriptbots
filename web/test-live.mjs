@@ -897,7 +897,8 @@ try {
     await waitRead(() => document.getElementById("field").dataset.expanded === "true");
   }
   console.log("World links rebuilt the same world, a fork changed one setting and survived Reset, a damaged link was refused, "
-    + "a link from another build opened with a notice, and an Assembly-only world kept its family through Reset");
+    + "a link from another build opened with a notice that stayed through Reset and went with the next world, "
+    + "and an Assembly-only world kept its family through Reset");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
 

@@ -398,7 +398,7 @@ output += damping × (target − output)</code></pre>
               <li>
                 <span class="step-num">03.1</span>
                 <h3>Follow a creature</h3>
-                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. Open Brain genome to page through every number its brain was built from and see which differ from its first parent’s, if that parent is alive. The camera stays with it until you press F, pan, pick a camera view or clear the selection.</p>
+                <p>Click it to move in close and see its senses, wheel requests, health, reserves, inherited traits and recent brain activity. Open Brain genome to page through every number its brain was built from and see which differ from its first parent’s, if that parent is alive. The camera stays with it until you press F, pan, pick a camera view or clear the selection. Replay, in the control strip, steps back through states the field has shown; select a creature in one to read its vitals at that tick. It keeps up to 96 states, captured at most twice a second while the World view is on screen, and fewer in a crowded world, since together they hold at most 18,000 creatures. The world keeps its own playback meanwhile.</p>
                 <button type="button" class="try" data-try="follow">Follow the oldest creature <span aria-hidden="true">↑</span></button>
               </li>
               <li>
@@ -461,7 +461,9 @@ output += damping × (target − output)</code></pre>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Feeding embargo, Meteor strike, Close world and Open world, staged at a paused tick. The first four land on the whole map or on a disc around the selected creature. A meteor takes up to 2 health from each creature inside, enough to kill any of them, and burns a share of the food there. An embargo stops grazing inside for a set number of ticks. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
               <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
-              <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) in the checkpoint format the desktop branch studies read. Files stay on your disk.</dd></div>
+              <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) in the checkpoint format the desktop branch studies read. Load either kind; the file’s extension tells the page which it is. Files stay on your disk.</dd></div>
+              <div><dt>Review</dt><dd>Open a checkpoint file or a preset in the 3D field without replacing the live world, which keeps its own playback. Step or seek to any tick from the saved one to 256 ticks after it: a separate worker continues the saved state, and starts again from the save to go back. Live closes the review.</dd></div>
+              <div><dt>Diagnostics</dt><dd>Sample the live world and the renderer: the owner’s state and tick, the drawing route, simulation threads, canvas size and draw calls. Download the sample as a JSON file to attach to a bug report.</dd></div>
             </dl>
             <div class="panel">
               <p class="panel-title">Keyboard <small>with the world focused</small></p>
@@ -1410,6 +1412,7 @@ cargo run -p scriptbots-app</code></pre>
             <div><dt>Fertility</dt><dd>A number from 0 to 1 for each food cell, set once from the terrain under it. It decides how much food the cell holds, how fast it regrows and how slowly it decays.</dd></div>
             <div><dt>Cohort</dt><dd>A group of the living that the Observatory compares with the rest, by diet, generation or age.</dd></div>
             <div><dt>Checkpoint</dt><dd>A saved world. A browser continuation (<code>.sbcheckpoint</code>) resumes the page; a scientific world cut (<code>.sbworld</code>) holds every body, genome, food cell and random-stream counter at a completed tick and opens in the desktop app too.</dd></div>
+            <div><dt>Replay</dt><dd>On this page, a way back through states the field recently showed; nothing is simulated again. In the desktop app, a recorded run played again from its checkpoints.</dd></div>
             <div><dt>Digest</dt><dd>A SHA-256 hash of a checkpoint or a configuration. Two equal digests mean the same bytes.</dd></div>
             <div><dt>World link</dt><dd>An address ending in <code>#world=sbb1.…</code> that rebuilds a world at tick zero from its seed, every setting and its founders, checked by a checksum. A fork’s link also records each change from its source. A later release opens a link if it still reads the same settings and founder recipe, but does not promise the same run. Each link records the build that made it, and the page says so when it opens a link from a different build.</dd></div>
             <div><dt>Preset</dt><dd>A world cut that ships with the site, such as Deep Meadow or the closed, million-tick Closed Basin, or one you saved by name.</dd></div>
