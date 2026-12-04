@@ -66,6 +66,16 @@ let page;
 let entry;
 
 async function waitRead(predicate, argument) {
+  // Playwright's in-page polling tests promise objects before they resolve.
+  if (predicate.constructor.name === "AsyncFunction") {
+    const until = Date.now() + 15_000;
+    while (Date.now() < until) {
+      const value = await page.evaluate(predicate, argument);
+      if (value) return value;
+      await page.waitForTimeout(40);
+    }
+    throw new Error("Timed out waiting for browser state: " + predicate);
+  }
   const handle = await page.waitForFunction(predicate, argument, { timeout: 15_000 });
   return handle.jsonValue();
 }
@@ -87,6 +97,17 @@ async function showView(name) {
 }
 
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
+
+async function replayTick() {
+  const value = await waitRead(async (entry) => {
+    const { observeMeadow } = await import(entry);
+    const tick = observeMeadow()?.presentedTick;
+    if (!tick) return false;
+    const label = "Tick " + new Intl.NumberFormat().format(BigInt(tick));
+    return document.querySelector("#replay-strip:not([hidden]) input")?.getAttribute("aria-valuetext") === label && tick;
+  }, entry);
+  return BigInt(value);
+}
 
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
@@ -191,6 +212,23 @@ try {
   await context.setOffline(true);
   const evolvedBefore = await tick();
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(evolvedBefore));
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  const replaySlider = page.getByRole("slider", { name: "Captured world state" });
+  assert(await replaySlider.isVisible());
+  await replaySlider.press("Home");
+  const firstReplayTick = await replayTick();
+  const liveDuringReplay = await tick();
+  assert(firstReplayTick < liveDuringReplay, "The replay must show a captured tick older than the live owner");
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(liveDuringReplay));
+  assert.equal(await replayTick(), firstReplayTick, "The live owner replaced the reviewed frame");
+  await page.getByRole("button", { name: "Next captured state" }).click();
+  const nextReplayTick = await replayTick();
+  assert(nextReplayTick > firstReplayTick, "Replay's forward step did not present a newer capture");
+  await showView("Isometric");
+  assert.equal(await replayTick(), nextReplayTick, "A camera gesture replaced the replayed tick");
+  await save("workbench-replay.png", "#field");
+  await page.getByRole("button", { name: "Return to live field" }).click();
+  await replaySlider.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
@@ -198,6 +236,7 @@ try {
     && document.getElementById("population").textContent === "167", String(startupTick));
   await waitRead(() => document.getElementById("diet-hunters").textContent === "45"
     && document.getElementById("diet-grazers").textContent === "114");
+  assert(await page.getByRole("button", { name: "Replay", exact: true }).isDisabled(), "Reset kept the previous world's captures");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((next) => document.getElementById("field").dataset.tick === next, String(startupTick + 1n));
   console.log("Closed Basin opened already evolved and running, continued offline, then reset to the exact saved census.");
@@ -439,6 +478,23 @@ try {
 
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await waitRead(() => /Observed at tick/.test(document.getElementById("timeline-source").textContent));
+  const diagnostics = page.locator(".runtime-diagnostics");
+  await diagnostics.locator("summary").click();
+  const downloadDiagnostics = page.getByRole("button", { name: "Download diagnostics" });
+  const [diagnosticsFile] = await Promise.all([
+    page.waitForEvent("download", { timeout: 12000 }),
+    downloadDiagnostics.click(),
+  ]);
+  assert.equal(diagnosticsFile.suggestedFilename(), "scriptbots-diagnostics.json");
+  const diagnostic = JSON.parse(await readFile(await diagnosticsFile.path(), "utf8"));
+  assert.equal(diagnostic.schema, "scriptbots.browser-diagnostics.v1");
+  assert.equal(diagnostic.owner.identity.tick, String(offlineStep));
+  assert.equal(diagnostic.owner.health, "healthy");
+  assert.equal(diagnostic.owner.driveInterest, "wake_only");
+  assert.equal(diagnostic.renderer.route, initial.route);
+  assert(diagnostic.renderer.nativeDrawCalls > 0 && diagnostic.renderer.presentedTick === String(offlineStep));
+  assert.equal(diagnostic.renderer.presentation, "quiet");
+  await save("workbench-diagnostics.png", "#field");
   await page.getByLabel("Comparison ticks").fill("24");
   await page.getByLabel("Treatment delay").fill("4");
   await page.getByRole("button", { name: "Run comparison" }).click();
@@ -476,6 +532,8 @@ try {
   await chooser.setFiles(saved);
   await waitRead((tick) => document.getElementById("field-title").textContent === "Restored world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  assert(await downloadDiagnostics.isDisabled(), "A replaced owner left the previous diagnostic downloadable");
+  await diagnostics.locator("summary").click();
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
   assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
@@ -799,6 +857,17 @@ try {
   await page.locator("#specimen-expand").click();
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await save("meadow-mobile-follow.png", "#field");
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  assert(await replayTick() <= mobileTick);
+  assert.equal(await page.locator("#specimen-details").isVisible(), false,
+    "Replay exposed live owner details in a historical view");
+  await save("workbench-mobile-replay.png", "#field");
+  const beforeReplayRun = await tick();
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await replaySlider.waitFor({ state: "hidden" });
+  await waitRead((before) => BigInt(document.getElementById("field").dataset.tick) > BigInt(before), String(beforeReplayRun));
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
@@ -868,6 +937,8 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
+    offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
+    offlineDiagnostics: diagnostic,
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),

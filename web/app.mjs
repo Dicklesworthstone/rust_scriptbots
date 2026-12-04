@@ -3,6 +3,7 @@ import { buildTerrain } from "./lib/terrain.mjs";
 import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
+import { recentReplay } from "./lib/replay.mjs";
 import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
 import { linkFromHash } from "./lib/share.mjs";
 import { startupPreset } from "./assets/presets/catalog.mjs";
@@ -26,6 +27,7 @@ const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
 const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
+const replay = recentReplay(document.querySelector(".dock"), replayChanged);
 
 let worker;
 let renderer;
@@ -51,7 +53,7 @@ let animate = false;
 let layout = false;
 let worldVisible = true;
 let viewportVisible = true;
-let fastPresentation = false;
+let presentation;
 let fastForward = false;
 let requestedFastForward = null;
 let creaturesNeedRefresh = false;
@@ -62,18 +64,36 @@ let cssHeight = 0;
 let pixelRatio = 0;
 let viewRevision = 0;
 let submittedViewRevision = 0;
+let sceneTick;
+let presentedTick;
+let compactDrawMs = 0;
+let compactDraws = 0;
+let smoothCompact = false;
 
-function wantsFastPresentation() {
-  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches
-    && !fastForward && worldVisible && viewportVisible && !document.hidden;
+function presentationMode() {
+  if (fastForward || replay.current || !worldVisible || !viewportVisible || document.hidden) return "quiet";
+  if (desktopDisplay.matches) return navigator.hardwareConcurrency >= 8 ? "fast" : "normal";
+  return smoothCompact ? "balanced" : "normal";
 }
 
 function syncPresentation() {
   if (!ready || failed) return;
-  const fast = wantsFastPresentation();
-  if (fast === fastPresentation) return;
-  fastPresentation = fast;
-  worker.postMessage({ type: "presentation", fast });
+  const mode = presentationMode();
+  if (mode === presentation) return;
+  presentation = mode;
+  worker.postMessage({ type: "presentation", mode });
+}
+
+function measureCompactDraw(ms) {
+  if (desktopDisplay.matches || latest.playback.paused || replay.current) return;
+  compactDrawMs = compactDraws ? compactDrawMs * .8 + ms * .2 : ms;
+  if (++compactDraws < 8) return;
+  // Leave headroom for UI and input in a 33 ms period, with hysteresis under load.
+  const smooth = compactDrawMs < (smoothCompact ? 30 : 24);
+  if (smooth === smoothCompact) return;
+  smoothCompact = smooth;
+  compactDraws = 0;
+  syncPresentation();
 }
 
 function setStatus(text, tone) {
@@ -85,6 +105,8 @@ function setStatus(text, tone) {
 function fail(error) {
   if (failed) return;
   failed = true;
+  replay.clear();
+  field.removeAttribute("data-replaying");
   worker?.terminate();
   for (const { reject } of requests.values()) reject(error);
   requests.clear();
@@ -103,6 +125,10 @@ function fail(error) {
 function showNotice(text) {
   byId("field-notice-text").textContent = text;
   byId("field-notice").hidden = !text;
+}
+
+function command(type, params) {
+  worker.postMessage({ type, ...params, worldId: latest.world.id });
 }
 
 function request(action, params, transfer = [], worldId = latest?.world.id) {
@@ -144,6 +170,9 @@ function resized() {
   // Keep the attachment budget bounded even on high-DPI external displays.
   const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(2100000 / (width * height)));
   if (width === cssWidth && height === cssHeight && ratio === pixelRatio) return;
+  compactDraws = 0;
+  smoothCompact = false;
+  syncPresentation();
   cssWidth = width;
   cssHeight = height;
   pixelRatio = ratio;
@@ -162,7 +191,7 @@ function reportChanges({ identity, snapshot, playback, world }) {
   byId("population").textContent = tickFormat.format(snapshot.agents.length);
   byId("births").textContent = tickFormat.format(snapshot.summary.births);
   byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
-  run.textContent = playback.paused ? "Run" : "Pause";
+  updateRunLabel(playback.paused);
   setStatus(playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
     playback.paused ? "idle" : "live");
   if (fastForward) {
@@ -174,6 +203,11 @@ function reportChanges({ identity, snapshot, playback, world }) {
     populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
     if (populationPulse.length > 32) populationPulse.shift();
   }
+}
+
+function updateRunLabel(paused) {
+  const label = paused || replay.current ? "Run" : "Pause";
+  if (run.textContent !== label) run.textContent = label;
 }
 
 function showCreature(agent) {
@@ -245,7 +279,8 @@ function fillMeter(id, value) {
 }
 
 function syncSpecimen() {
-  desk.setSpecimen(selection, !fastForward && (!compactSpecimen || specimen.dataset.expanded === "true"));
+  desk.setSpecimen(selection,
+    !fastForward && !replay.current && (!compactSpecimen || specimen.dataset.expanded === "true"));
 }
 
 function expandSpecimen(expanded) {
@@ -257,7 +292,7 @@ function expandSpecimen(expanded) {
 }
 
 function findAgent(uid) {
-  return latest.snapshot.agents.find((agent) => agent.uid === uid);
+  return (replay.current ?? latest).snapshot.agents.find((agent) => agent.uid === uid);
 }
 
 function select(uid) {
@@ -269,7 +304,7 @@ function select(uid) {
   following = Boolean(agent);
   showCreature(agent);
   if (changed) expandSpecimen(false);
-  if (!agent && latest) {
+  if (!agent && latest && !replay.current) {
     censusAt = -Infinity;
     showDietMix(performance.now());
   }
@@ -289,6 +324,26 @@ function stopFollowing() {
   }
 }
 
+function replayChanged() {
+  field.toggleAttribute("data-replaying", Boolean(replay.current));
+  run.title = replay.current ? "Return to the live field and run" : "Space";
+  updateRunLabel(latest.playback.paused);
+  syncPresentation();
+  if (selection !== null) {
+    const agent = findAgent(selection);
+    if (agent) {
+      showCreature(agent);
+      syncSpecimen();
+    } else select(null);
+  }
+  if (!replay.current && worldVisible && !fastForward) {
+    censusAt = -Infinity;
+    showDietMix(performance.now());
+  }
+  creaturesNeedRefresh = true;
+  viewRevision++;
+}
+
 async function accept(frame, now, initialLink) {
   const previous = latest;
   const wasFastForward = fastForward;
@@ -304,24 +359,31 @@ async function accept(frame, now, initialLink) {
     speed.disabled = fastForward;
     speed.title = fastForward ? "Playback speed after showing the field" : "";
     if (fastForward) {
+      replay.exit();
       field.dataset.fastForward = "true";
       fastForwardMessage.hidden = false;
       desk.setSpecimen(selection, false);
     }
     creaturesNeedRefresh = true;
-    syncPresentation();
   }
   if (previous && !sameWorld) {
+    if (replay.current) {
+      field.removeAttribute("data-replaying");
+      run.title = "Space";
+    }
+    replay.clear();
     populationPulse.length = 0;
     select(null);
     censusAt = -Infinity;
   }
   if (frame.terrain) await mountWorld(frame);
   latest = frame;
+  if (fastForward !== wasFastForward || !sameWorld) syncPresentation();
+  if (worldVisible && viewportVisible && !fastForward && !document.hidden) replay.capture(frame, now);
   reportChanges(frame);
   const solidBodies = String(Array.isArray(frame.spikeTipLimits));
   if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
-  if (selection !== null && !fastForward) {
+  if (selection !== null && !fastForward && !replay.current) {
     const selected = findAgent(selection);
     if (selected) {
       showCreature(selected);
@@ -330,7 +392,7 @@ async function accept(frame, now, initialLink) {
       select(null);
     }
   }
-  if (worldVisible && !fastForward) {
+  if (worldVisible && !fastForward && !replay.current) {
     // Control-only publications leave a settled scene intact. An in-flight
     // interpolation still takes the usual path so pausing settles it immediately.
     if (viewportVisible && !creaturesNeedRefresh
@@ -345,10 +407,11 @@ async function accept(frame, now, initialLink) {
 }
 
 function applyCreatures(now, interpolate) {
-  const tipLimits = latest.spikeTipLimits;
+  const { identity, snapshot, spikeTipLimits } = replay.current ?? latest;
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
-  creatures.setAgents(latest.snapshot.agents, now, interpolate && !tipLimits, tipLimits);
+  creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits);
+  sceneTick = identity.tick;
   creaturesNeedRefresh = false;
   layout = dirty = true;
 }
@@ -394,9 +457,13 @@ async function updateScene(now) {
     dirty = false;
     const camera = cameraControls.camera;
     const revision = viewRevision;
+    const tick = sceneTick;
     scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
+    const drawStarted = performance.now();
     await renderer.renderAsync(scene, camera);
+    measureCompactDraw(performance.now() - drawStarted);
     submittedViewRevision = revision;
+    presentedTick = tick;
   }
   if (field.dataset.fastForward === "true") {
     field.dataset.fastForward = "false";
@@ -500,6 +567,7 @@ async function start(frame, initialLink) {
   await renderer.renderAsync(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
+  presentedTick = sceneTick;
   new ResizeObserver(resized).observe(viewport);
   // Edge contact alone exposes no canvas pixels. Resume from the current
   // snapshot when the viewport next has visible area.
@@ -519,7 +587,7 @@ async function start(frame, initialLink) {
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
   worker.postMessage({ type: "ack" });
-  worker.postMessage({ type: "speed", value: Number(speed.value) });
+  command("speed", { value: Number(speed.value) });
   if (linkFromHash() !== initialLink) void openAddressLink();
   await renderer.setAnimationLoop(animateScene);
 }
@@ -544,20 +612,28 @@ function bindControls() {
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
-    worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
+    const reviewed = replay.exit();
+    command("speed", { value: reviewed || latest.playback.paused ? Number(speed.value) : 0 });
   });
-  byId("step").addEventListener("click", () => worker.postMessage({ type: "step" }));
+  byId("step").addEventListener("click", () => {
+    replay.exit();
+    command("step");
+  });
   speed.addEventListener("change", () => {
-    if (!fastForward && !latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+    if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value) });
   });
   fastForwardButton.addEventListener("click", () => {
     if (requestedFastForward !== null) return;
+    replay.exit();
     if (!fastForward) desk.show("world", true);
     requestedFastForward = !fastForward;
     fastForwardButton.disabled = true;
-    worker.postMessage({ type: "fast-forward", enabled: requestedFastForward, speed: Number(speed.value) });
+    command("fast-forward", { enabled: requestedFastForward, speed: Number(speed.value) });
   });
-  byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
+  byId("reset").addEventListener("click", () => {
+    replay.exit();
+    command("reset");
+  });
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
   new ResizeObserver(([entry]) => {
@@ -713,7 +789,7 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
   const link = linkFromHash();
   const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
   worker = target;
-  fastPresentation = wantsFastPresentation();
+  presentation = presentationMode();
   let published = false;
   let stopped = false;
   let deadline;
@@ -756,7 +832,7 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
     deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
   }
   try {
-    initializeWorker(target, { module, fast: fastPresentation, threads, link, checkpoint: link ? undefined : checkpoint });
+    initializeWorker(target, { module, mode: presentation, threads, link, checkpoint: link ? undefined : checkpoint });
   } catch (error) {
     onFailure(error);
   }
@@ -789,7 +865,7 @@ async function boot() {
   };
   const launchSerial = () => wasmModule.then((module) => launch(module));
   // Keep the larger shared heap on desktops with explicit memory headroom.
-  const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
+  const parallel = presentationMode() === "fast" && navigator.deviceMemory >= 8
     && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
   const ownerStart = parallel ? launch(undefined, 4, launchSerial).catch(launchSerial) : launchSerial();
   await Promise.all([fieldReady, ownerStart]);
@@ -805,9 +881,20 @@ const desk = workbench({
       (cause) => { throw new Error("The scenario’s 3D field could not load. Check your connection and try again.", { cause }); },
     );
   },
+  rendererStatus() {
+    const { route, presentedRenders, nativeDrawCalls } = renderer.info.f3d;
+    return {
+      route, presentedRenders, nativeDrawCalls, presentedTick, presentation,
+      simulationThreads: Number(field.dataset.simulationThreads),
+      canvas: [canvas.width, canvas.height],
+      terrain: terrain.kind ?? "live-grid",
+      siteBuild: new URL(".", import.meta.url).pathname.split("/").at(-2),
+    };
+  },
   studyWorker,
   changeView(view) {
     worldVisible = view === "world";
+    if (!worldVisible) replay.exit();
     syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
@@ -859,7 +946,7 @@ export function observeMeadow(probe) {
     }
   }
   return {
-    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, visible,
+    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, presentedTick, visible,
     projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
     terrain: [terrain.sizeX, terrain.sizeZ], surface: terrain.kind ?? "live-grid", grid: terrain.grid,
     waterLevel: terrain.waterLevel, selection, following,
