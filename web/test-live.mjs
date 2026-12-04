@@ -641,6 +641,7 @@ try {
     && document.getElementById("field").dataset.tick === "0");
   await stepTo(5n);
   assert.equal(await scienceDigest(), sourceDigest, "A shared link did not rebuild the same world");
+  assert(await page.locator("#field-notice").isHidden(), "A link made by this build raised a notice");
   // Back to the open world's own address (as after following a page anchor) keeps it running. The
   // page posts its open request in its hashchange listener, ahead of the Step that follows.
   const sharedWorld = await page.locator("#field").getAttribute("data-world");
@@ -676,6 +677,7 @@ try {
     && document.getElementById("field").dataset.tick === "0");
   const forkHash = await page.evaluate(() => location.hash);
   assert(forkHash.startsWith("#world=sbb1.") && forkHash !== sharedHash, "The fork's link is not in the address bar");
+  assert(await page.locator("#field-notice").isHidden(), "A fork made by this build raised a notice");
   await stepTo(3n);
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0"
@@ -685,6 +687,19 @@ try {
   await waitRead(() => !document.getElementById("field-notice").hidden
     && /could not be opened/.test(document.getElementById("field-notice-text").textContent));
   assert.equal(await page.locator("#field").getAttribute("data-world"), forkWorld, "A damaged link replaced the open world");
+  await page.getByRole("button", { name: "Dismiss this notice" }).click();
+  // A link recorded by another Wasm build still opens, and the page says its run may differ.
+  const olderLink = (await readFile(new URL("./test-fixtures/world-link-476c02a0.txt", import.meta.url), "utf8"))
+    .split("\n").find((line) => line.startsWith("sbb1."));
+  await page.evaluate((link) => { location.hash = "#world=" + link; }, olderLink);
+  // The worker posts the notice before the new world's first frame, and the fork is also a shared
+  // world at tick 0, so wait for the field to show a different world too.
+  await waitRead((previous) => document.getElementById("field").dataset.world !== previous
+    && document.getElementById("field-title").textContent === "Shared world"
+    && document.getElementById("field").dataset.tick === "0"
+    && !document.getElementById("field-notice").hidden
+    && /^This world link was made by a different build of the simulation\. It starts from the same seed, settings and founders, but the run may not match/
+      .test(document.getElementById("field-notice-text").textContent), forkWorld);
   await page.getByRole("button", { name: "Dismiss this notice" }).click();
   // Founders on one brain family keep the scenario's settings and seed, and Reset keeps the family.
   const brainCensus = () => page.evaluate(() => ["mlp", "dwraon", "assembly"]
@@ -715,7 +730,7 @@ try {
     await waitRead(() => document.getElementById("field").dataset.expanded === "true");
   }
   console.log("World links rebuilt the same world, a fork changed one setting and survived Reset, a damaged link was refused, "
-    + "and an Assembly-only world kept its family through Reset");
+    + "a link from another build opened with a notice, and an Assembly-only world kept its family through Reset");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   console.log("Offline native census, chart windows, atlas visit, creature drilldown, checkpoint restore and scenario switches passed");
 
