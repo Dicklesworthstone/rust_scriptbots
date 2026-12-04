@@ -214,13 +214,14 @@ The deployment is a Cloudflare Workers Static Assets project, and a deployment
 serves only its own files. Pages load their styles, scripts, Wasm and presets
 from `releases/<revision>/`, so a page that still holds the old HTML loses all of
 them at the switch: an open tab until it reloads, and a new visitor whose edge
-still serves the old homepage (one did 50 seconds after a deployment). Deploy the
-tested directory together with the live release's own `releases/<revision>/`
-directory, taken from that release's tested build after checking that its
-`build.json` is byte-identical to `https://scriptbots.org/build.json` and that
-every file under the path matches its recorded size and hash. Keep only that one
-release; the next deployment drops it. Run the dry run, deployment and public
-smoke test through DSR, and give the edges a minute before the public test.
+still serves the old homepage (one did about 30 seconds after a deployment).
+Deploy the tested directory together with the live release's own
+`releases/<revision>/` directory, taken from that release's tested build after
+checking that its `build.json` is byte-identical to
+`https://scriptbots.org/build.json` and that every file under the path matches
+its recorded size and hash. Keep only that one release; the next deployment
+drops it. Run the dry run, deployment and public smoke test through DSR, and
+give the edges a minute before the public test.
 
 The `scriptbots.org` zone redirects HTTP to HTTPS so WebGPU has a secure
 context. The hostname's [Cloudflare configuration rule](https://developers.cloudflare.com/rules/configuration-rules/settings/#disable-real-user-monitoring-rum)
