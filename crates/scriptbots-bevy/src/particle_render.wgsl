@@ -23,6 +23,7 @@ struct VertexOutput {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) coverage: f32,
 };
 
 @vertex
@@ -31,6 +32,7 @@ fn vertex(input: Vertex) -> VertexOutput {
     out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.uv = vec2<f32>(0.0);
     out.color = vec4<f32>(0.0);
+    out.coverage = 0.0;
     let slot = u32(input.corner_slot.z);
     if slot >= u32(parameters.x) {
         return out;
@@ -88,6 +90,7 @@ fn vertex(input: Vertex) -> VertexOutput {
         mix(particle.color.rgb, particle.accent.rgb, life),
         particle.rotation_spin_intensity_sprite.z * (1.0 - life * life),
     );
+    out.coverage = particle.color.a;
     return out;
 }
 
@@ -98,7 +101,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     if alpha < 0.005 {
         discard;
     }
-    // Bevy AlphaMode::Add selects the premultiplied pipeline: zero output
-    // alpha preserves the destination while premultiplied RGB adds emission.
-    return vec4<f32>(input.color.rgb * sprite.rgb * alpha, 0.0);
+    // Glows retain their additive blend with zero output alpha. Blood uses
+    // coverage so bright ground or water cannot bleach out the dark tint.
+    return vec4<f32>(input.color.rgb * sprite.rgb * alpha, input.coverage * alpha);
 }

@@ -373,8 +373,7 @@ function replayChanged(changedSource = false) {
   if (changedSource) {
     creatures?.clearCues();
     select(null);
-  }
-  else if (selection !== null) {
+  } else if (selection !== null) {
     const agent = findAgent(selection);
     if (agent) {
       showCreature(agent);

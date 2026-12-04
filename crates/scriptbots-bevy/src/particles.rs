@@ -92,11 +92,23 @@ pub enum SpriteKind {
     Puff,
     /// Annulus (reproduction rings).
     Ring,
+    /// Compact liquid drop for combat and carcass feeding.
+    Droplet,
 }
 
 impl SpriteKind {
+    /// Number of tiles across the atlas texture.
+    pub const ATLAS_COLUMNS: u32 = 6;
+
     /// All sprite kinds in atlas order.
-    pub const ALL: [Self; 5] = [Self::Spark, Self::Mote, Self::Shard, Self::Puff, Self::Ring];
+    pub const ALL: [Self; Self::ATLAS_COLUMNS as usize] = [
+        Self::Spark,
+        Self::Mote,
+        Self::Shard,
+        Self::Puff,
+        Self::Ring,
+        Self::Droplet,
+    ];
 
     /// Atlas tile index.
     #[must_use]
@@ -107,6 +119,7 @@ impl SpriteKind {
             Self::Shard => 2,
             Self::Puff => 3,
             Self::Ring => 4,
+            Self::Droplet => 5,
         }
     }
 }
@@ -1100,14 +1113,14 @@ fn sprite_alpha(kind: SpriteKind, x: f32, y: f32, seed: u64) -> f32 {
             base + wobble
         }
         SpriteKind::Ring => (x.hypot(y) - 0.38).abs() - 0.12,
+        SpriteKind::Droplet => (x * 1.24).hypot(y * 0.84) - 0.34,
     };
     // Smooth 2-pixel edge falloff in normalized space.
     (0.5 - dist * 2.5).clamp(0.0, 1.0)
 }
 
-/// Bake the deterministic sprite atlas: five `size x size` RGBA8 tiles laid
-/// out side by side (`size * 5 x size` bytes total). Identical `(seed, size)`
-/// produce byte-identical output on every platform.
+/// Bake the deterministic sprite atlas with `size x size` RGBA8 tiles laid
+/// out side by side. Identical `(seed, size)` produce byte-identical output.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -1119,14 +1132,15 @@ pub fn bake_sprite_atlas(seed: u64, size: u32) -> Vec<u8> {
     // and alpha->u8 casts are exact within the atlas domain.
     let size = size.max(1);
     let tile_px = usize::try_from(size).unwrap_or(1);
-    let mut atlas = vec![0_u8; tile_px * 5 * tile_px * 4];
+    let width = tile_px * SpriteKind::ALL.len();
+    let mut atlas = vec![0_u8; width * tile_px * 4];
     for (tile, kind) in SpriteKind::ALL.iter().enumerate() {
         for y in 0..size {
             for x in 0..size {
                 let nx = ((x as f32 + 0.5) / size as f32).mul_add(2.0, -1.0);
                 let ny = ((y as f32 + 0.5) / size as f32).mul_add(2.0, -1.0);
                 let alpha = sprite_alpha(*kind, nx, ny, seed);
-                let offset = ((y as usize) * tile_px * 5 + tile * tile_px + x as usize) * 4;
+                let offset = ((y as usize) * width + tile * tile_px + x as usize) * 4;
                 // White sprite body; tinting happens per-instance in the shader.
                 atlas[offset] = 255;
                 atlas[offset + 1] = 255;
@@ -2032,13 +2046,14 @@ mod tests {
         let a = bake_sprite_atlas(5, 32);
         let b = bake_sprite_atlas(5, 32);
         assert_eq!(a, b, "byte-identical across bakes");
-        assert_eq!(a.len(), 32 * 5 * 32 * 4);
+        let width = 32 * SpriteKind::ALL.len();
+        assert_eq!(a.len(), width * 32 * 4);
         // Every tile has some coverage.
-        for tile in 0..5 {
+        for tile in 0..SpriteKind::ALL.len() {
             let mut covered = 0usize;
             for y in 0..32usize {
                 for x in 0..32usize {
-                    let offset = (y * 32 * 5 + tile * 32 + x) * 4;
+                    let offset = (y * width + tile * 32 + x) * 4;
                     if a[offset + 3] > 0 {
                         covered += 1;
                     }
@@ -2050,7 +2065,7 @@ mod tests {
             );
         }
         // Ring tile has a transparent center.
-        let center = (16 * 32 * 5 + 4 * 32 + 16) * 4;
+        let center = (16 * width + SpriteKind::Ring.tile_index() * 32 + 16) * 4;
         assert_eq!(a[center + 3], 0, "ring center is transparent");
     }
 

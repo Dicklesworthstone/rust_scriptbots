@@ -260,7 +260,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         droplets.setColorAt(droplets.count++, effectColors[event.kind]);
       }
       visibleEvents.push({ kind: event.kind, uid: event.uid, tick: event.tick });
-      animating ||= moving;
+      // Grazing follows the regular scene frames. Rare, short combat and
+      // carcass bursts can request extra frames when visible.
+      animating ||= moving && event.kind !== "graze";
     }
     droplets.visible = droplets.count > 0;
     if (droplets.visible) {

@@ -84,7 +84,7 @@ struct EffectSource {
 struct ParticleRow([[f32; 4]; 6]);
 
 impl ParticleRow {
-    // All converted integers are bounded by MAX_LIFETIME or the five-tile atlas.
+    // All converted integers are bounded by MAX_LIFETIME or the atlas size.
     // Absolute u64 ticks are subtracted before conversion, including beyond 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn new(particle: &Particle, tick: u64, palette: ColorPaletteMode) -> Self {
@@ -96,6 +96,11 @@ impl ParticleRow {
         let accent = srgb_to_linear_rgb(
             apply_palette_rgb(Vec3::from_array(particle.accent), palette).to_array(),
         );
+        let coverage = if particle.sprite == SpriteKind::Droplet {
+            1.0
+        } else {
+            0.0
+        };
         Self([
             [
                 particle.position[0],
@@ -121,7 +126,7 @@ impl ParticleRow {
                 particle.intensity,
                 particle.sprite.tile_index() as f32,
             ],
-            [color[0], color[1], color[2], 0.0],
+            [color[0], color[1], color[2], coverage],
             [accent[0], accent[1], accent[2], 0.0],
         ])
     }
@@ -376,14 +381,21 @@ impl ParticleScene {
                         WorldVisualEvent::Death {
                             cause: DeathCause::CombatCarnivore | DeathCause::CombatHerbivore,
                         } => {
-                            // Dark, falling droplets separate a kill from the bright impact sparks.
-                            particle.sprite = SpriteKind::Mote;
+                            // Give the first frame a spray shape at the point of impact.
+                            // Start high enough to read against the shallows.
+                            particle.sprite = SpriteKind::Droplet;
+                            particle.position[0] += 2.4 * particle.velocity[0];
+                            particle.position[1] += 0.24 * snapshot.agent_radius;
+                            particle.position[2] += 2.4 * particle.velocity[2];
+                            particle.velocity[0] *= 1.68;
+                            particle.velocity[2] *= 1.68;
                             particle.gravity = 0.048;
-                            particle.size_start *= 0.7;
+                            particle.size_start *= 1.25;
+                            particle.intensity = 0.92;
                         }
                         WorldVisualEvent::CarcassFeed { .. } => {
                             // Brief flecks pull back toward the mouth as the body chomps.
-                            particle.sprite = SpriteKind::Mote;
+                            particle.sprite = SpriteKind::Droplet;
                             particle.velocity[0] = particle.velocity[0] * 0.16 - direction.x * 0.5;
                             particle.velocity[1] *= 0.18;
                             particle.velocity[2] = particle.velocity[2] * 0.16 - direction.y * 0.5;
@@ -502,7 +514,7 @@ impl Material for ParticleMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Add
+        AlphaMode::Premultiplied
     }
 }
 
@@ -632,7 +644,7 @@ fn synchronize_particles(
     } else {
         let atlas = images.add(Image::new(
             Extent3d {
-                width: ATLAS_TILE_SIZE * 5,
+                width: ATLAS_TILE_SIZE * SpriteKind::ATLAS_COLUMNS,
                 height: ATLAS_TILE_SIZE,
                 depth_or_array_layers: 1,
             },
@@ -1065,7 +1077,7 @@ mod tests {
         observe(&mut scene, &meal, 128);
         assert!(!scene.rows.is_empty());
         scene.pool.for_each_live(|particle| {
-            assert_eq!(particle.sprite, SpriteKind::Mote);
+            assert_eq!(particle.sprite, SpriteKind::Droplet);
             assert!(particle.velocity[0] < -0.3);
         });
 
@@ -1079,11 +1091,17 @@ mod tests {
         observe(&mut scene, &death, 128);
         assert!(!scene.rows.is_empty());
         scene.pool.for_each_live(|particle| {
-            assert_eq!(particle.sprite, SpriteKind::Mote);
+            assert_eq!(particle.sprite, SpriteKind::Droplet);
             assert_eq!(particle.priority, ParticlePriority::Critical);
             assert!(particle.gravity > 0.04);
             assert!(particle.color[0] > 6.0 * particle.color[1]);
         });
+        assert!(
+            scene
+                .rows
+                .iter()
+                .all(|row| (row.0[4][3] - 1.0).abs() < f32::EPSILON)
+        );
     }
 
     #[test]
