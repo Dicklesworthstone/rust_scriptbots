@@ -34,6 +34,9 @@ let world;
 // The share link a world was opened from, so Reset rebuilds the same world. It stays out of
 // `world`, which every frame carries, because a link is about 14 KB.
 let worldLink = null;
+// The link whose build notice the page may still show. The notice describes that link's world, so
+// it goes when another world opens; Reset rebuilds the same link and keeps it.
+let buildNoticeLink = null;
 let startupCheckpoint = null;
 
 function driveDelay() {
@@ -88,6 +91,12 @@ function fail(error) {
 }
 
 function pump(fromTimer = false) {
+  // A request or control that replaces the world pumps right after it, so the notice goes before
+  // the worker handles another message or posts the new world's first frame.
+  if (buildNoticeLink !== null && worldLink !== buildNoticeLink) {
+    buildNoticeLink = null;
+    postMessage({ type: "notice", message: "" });
+  }
   let now = performance.now();
   try {
     // A command or frame acknowledgment returns to the event loop before any automatic science.
@@ -228,9 +237,11 @@ function noteLinkBuild(link) {
     return;
   }
   if (status === "recorded_match") return;
+  buildNoticeLink = link;
+  // "unavailable" means the link or this build lacks a complete record of its build inputs.
   postMessage({ type: "notice", message: (status === "mismatch"
     ? "This world link was made by a different build of the simulation."
-    : "This world link does not record which build of the simulation made it.")
+    : "This page cannot tell whether this world link was made by the same build of the simulation.")
     + " It starts from the same seed, settings and founders, but the run may not match the one its sender saw." });
 }
 

@@ -700,7 +700,12 @@ try {
     && !document.getElementById("field-notice").hidden
     && /^This world link was made by a different build of the simulation\. It starts from the same seed, settings and founders, but the run may not match/
       .test(document.getElementById("field-notice-text").textContent), forkWorld);
-  await page.getByRole("button", { name: "Dismiss this notice" }).click();
+  // Reset rebuilds the same link, so its notice stays until another world opens.
+  const olderWorld = await page.locator("#field").getAttribute("data-world");
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead((previous) => document.getElementById("field").dataset.world !== previous
+    && document.getElementById("field").dataset.tick === "0", olderWorld);
+  assert(await page.locator("#field-notice").isVisible(), "Reset removed the notice about a link from another build");
   // Founders on one brain family keep the scenario's settings and seed, and Reset keeps the family.
   const brainCensus = () => page.evaluate(() => ["mlp", "dwraon", "assembly"]
     .map((family) => document.getElementById("brains-" + family).textContent).join("/"));
@@ -709,6 +714,8 @@ try {
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow (Assembly only)"
     && location.hash === "");
+  // The worker clears the notice before it posts the new world's first frame.
+  assert(await page.locator("#field-notice").isHidden(), "The notice about another build's link outlived its world");
   await stepTo(2n);
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0"
