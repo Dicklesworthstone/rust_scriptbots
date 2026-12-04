@@ -123,7 +123,10 @@ function download(bytes, name, type = "application/octet-stream") {
   link.href = url;
   link.download = name;
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // The browser reads the blob after click() returns, and revoking the URL first cancels the
+  // download; on a loaded machine that read can come late (a test download was canceled with the
+  // old one-second delay). FileSaver.js waits 40 seconds for the same reason.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function diagnosticsPanel(request, rendererStatus) {

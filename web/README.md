@@ -9,12 +9,12 @@ container, so the console, inspector and the Observatory and Lab panels are
 laid out for the field's own size, framed or full. The
 [standalone workbench](https://scriptbots.org/play/) fills the viewport.
 
-Both pages open **Evolved Meadow · Full field** at tick 504,608, with 301 living
-creatures on the native 6,000 × 3,000 field. The initial camera frames a feeding
-area on the eastern meadow. The simulation starts as soon as the first scene is
-ready. **Reset** returns to the same evolved cut and keeps the current playback
-setting, including after reopening the preset in Lab. An explicit world link
-opens its own world. An unavailable or incompatible
+Both pages open **Evolved Meadow · Long run** at tick 31,750,000 with 348
+living creatures on the native 6,000 × 3,000 field. The median living
+generation is 2,104. The opening camera frames a western feeding area where
+hunters and grazers are already moving. **Reset** returns to the same evolved
+cut and keeps the current playback setting, including after reopening the
+preset in Lab. An explicit world link opens its own world. An unavailable or incompatible
 startup cut falls back to Evolution Meadow. If the starting world's packaged terrain
 fails to load, the browser draws its terrain grid and keeps the simulation running.
 
@@ -210,9 +210,18 @@ revision for the Wasm build and the public site.
 
 ## Host
 
-The deployment is a Cloudflare Workers Static Assets project. Use the tested
-directory as the explicit Wrangler assets input. Run the dry run, deployment and
-public smoke test through DSR.
+The deployment is a Cloudflare Workers Static Assets project, and a deployment
+serves only its own files. Pages load their styles, scripts, Wasm and presets
+from `releases/<revision>/`, so a page that still holds the old HTML loses all of
+them at the switch: an open tab until it reloads, and a new visitor whose edge
+still serves the old homepage (one did about 30 seconds after a deployment).
+Deploy the tested directory together with the live release's own
+`releases/<revision>/` directory, taken from that release's tested build after
+checking that its `build.json` is byte-identical to
+`https://scriptbots.org/build.json` and that every file under the path matches
+its recorded size and hash. Keep only that one release; the next deployment
+drops it. Run the dry run, deployment and public smoke test through DSR, and
+give the edges a minute before the public test.
 
 The `scriptbots.org` zone redirects HTTP to HTTPS so WebGPU has a secure
 context. The hostname's [Cloudflare configuration rule](https://developers.cloudflare.com/rules/configuration-rules/settings/#disable-real-user-monitoring-rum)
@@ -220,7 +229,9 @@ sets `disable_rum` to `true` to keep default analytics injection out of the
 browser runtime.
 
 ```sh
-wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site
-wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/site
+cp -R /scratch/site /scratch/deploy
+cp -R /scratch/live-site/releases/<live revision> /scratch/deploy/releases/
+wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/deploy
+wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/deploy
 node web/test-live.mjs https://scriptbots.org/ /scratch/public-proof
 ```

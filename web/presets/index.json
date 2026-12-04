@@ -1,12 +1,20 @@
 [
   {
-    "id": "full-meadow-42",
-    "name": "Evolved Meadow · Full field",
-    "description": "504,608 ticks · 301 living · Median generation 189. The full 6,000 × 3,000 field has 14 hunters, 262 grazers and 25 generalists at this saved moment.",
+    "id": "long-meadow-42",
+    "name": "Evolved Meadow · Long run",
+    "description": "31,750,000 ticks · 348 living · Median generation 2,104. The original 6,000 × 3,000 field has 46 hunters, 297 grazers and 5 generalists at this saved moment.",
     "startup": true,
     "seed": 42,
     "desktopField": "field-42",
-    "openingFocus": [5090, 1320],
+    "openingFocus": [1360, 980],
+    "sha256": "09c1eb3c0d23c5f79fd53a0c8b82de3ab87ed4c939188543eb59aeb721a34999"
+  },
+  {
+    "id": "full-meadow-42",
+    "name": "Evolved Meadow · Full field",
+    "description": "504,608 ticks · 301 living · Median generation 189. The full 6,000 × 3,000 field has 14 hunters, 262 grazers and 25 generalists at this saved moment.",
+    "prewarm": false,
+    "desktopField": "field-42",
     "sha256": "52fb80e86bcc7d0e64ea6fef3808613edbd8da1a8afe713a6e92c7fef5587fd8"
   },
   {
@@ -30,7 +38,7 @@
   {
     "id": "closed-meadow-350k",
     "name": "Closed Meadow · 350,000 ticks",
-    "description": "A wider field from seed 173. 79 specialist hunters, 181 specialist grazers and 32 generalists after 350,000 ticks of food-funded reproduction with zero immigration.",
+    "description": "A 1,200 × 600 field from seed 173. 79 hunters, 184 grazers and 29 generalists after 350,000 ticks of food-funded reproduction with zero immigration.",
     "prewarm": false,
     "desktopField": "field-closed-173",
     "sha256": "2a50228b15d4a59d0aea8aa4723a1031e3f99c6befba02f891deace2f723eb96"

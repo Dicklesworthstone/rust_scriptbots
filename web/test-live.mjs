@@ -19,11 +19,12 @@ const mime = {
   ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
 };
 const alternateAsset = "/assets/native/field-11.bin.gz";
-const startupId = "full-meadow-42";
+const startupId = "long-meadow-42";
 const startupAsset = "/assets/presets/" + startupId + ".sbworld";
-const startupTick = 504_608n;
-const startupTitle = "Evolved Meadow · Full field";
-const startupLiving = "301";
+const previousOpeningAsset = "/assets/presets/full-meadow-42.sbworld";
+const startupTick = 31_750_000n;
+const startupTitle = "Evolved Meadow · Long run";
+const startupLiving = "348";
 const startupGrid = [480, 240];
 const startupTerrain = [6000 / 44, 3000 / 44];
 
@@ -201,6 +202,8 @@ try {
   assert.equal(new URL(page.url()).pathname, new URL(url).pathname, "The simulator navigated away from the landing page");
   assert.equal(await page.locator("#field-title").innerText(), startupTitle,
     "The landing page must continue the evolved population");
+  assert.equal(await page.locator('dl[aria-label="The simulation in numbers"] dd b').first().innerText(), startupLiving,
+    "The public opening census must match the checkpoint");
   assert.equal(await page.locator("#field").getAttribute("data-solid-bodies"), "true",
     "The landing page must use solid creature bodies");
   const evolved = await observe();
@@ -258,8 +261,8 @@ try {
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(({ start, living }) => document.getElementById("field").dataset.tick === start
     && document.getElementById("population").textContent === living, { start: String(startupTick), living: startupLiving });
-  await waitRead(() => document.getElementById("diet-hunters").textContent === "14"
-    && document.getElementById("diet-grazers").textContent === "262");
+  await waitRead(() => document.getElementById("diet-hunters").textContent === "46"
+    && document.getElementById("diet-grazers").textContent === "297");
   assert(await page.getByRole("button", { name: "Replay", exact: true }).isDisabled(), "Reset kept the previous world's captures");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((next) => document.getElementById("field").dataset.tick === next, String(startupTick + 1n));
@@ -761,7 +764,10 @@ try {
     && document.getElementById("population").textContent === living, { start: String(startupTick), living: startupLiving });
   assert.equal(await page.locator("#field-title").textContent(), startupTitle,
     "Reopening the evolved Meadow in Lab must keep its evolved reset point");
+  assert(![...requests].some(url => new URL(url).pathname.endsWith(previousOpeningAsset)),
+    "The prior opening checkpoint must wait until someone opens it");
   await context.setOffline(false);
+  await openPreset("full-meadow-42", "504608", "301");
   await openPreset("closed-meadow-350k", "350000", "292");
   await context.setOffline(true);
   await openPreset("closed-meadow-350k", "350000", "292");
@@ -1068,12 +1074,23 @@ try {
   assert(phoneOpening.visible.length >= 3, "The phone opening must frame several evolved creatures");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 440);
   await save("meadow-mobile-opening.png");
+  const phoneBefore = await tick();
+  await phone.setOffline(true);
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) >= BigInt(start) + 30n, String(phoneBefore));
+  const phoneAfter = await tick();
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead(({ start, living }) => document.getElementById("field").dataset.tick === start
+    && document.getElementById("population").textContent === living, { start: String(startupTick), living: startupLiving });
+  await save("meadow-mobile-offline-reset.png");
 
   const applicationErrors = errors.filter((error) => !error.includes("ERR_INTERNET_DISCONNECTED"));
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: Number(startupLiving), terrainGrid: evolved.grid,
-      terrain: [6000, 3000], visible: evolved.visible.length, standalonePhoneVisible: phoneOpening.visible.length, offlineReset: true },
+      terrain: [6000, 3000], visible: evolved.visible.length, standalonePhoneVisible: phoneOpening.visible.length,
+      standalonePhoneOfflineTicks: [String(phoneBefore), String(phoneAfter)], offlineReset: true },
     offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
     offlineCheckpointReview: { saved: String(savedTick), exactNext: reviewedEndpoint.presentedTick,
       scientificNext: scientificReview.presentedTick, restoresFastForward: true,
