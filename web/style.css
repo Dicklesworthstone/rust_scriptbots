@@ -277,6 +277,20 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .view-tools button:enabled:not([aria-pressed="true"]):hover, .tabs button:enabled:not([aria-selected="true"]):hover { background: rgb(255 255 255 / .06); border-color: transparent; color: #fff; }
 .view-tools button[aria-pressed="true"], .tabs button[aria-selected="true"] { background: rgb(74 222 128 / .17); border-color: rgb(74 222 128 / .45); color: #fff; }
 .dock-end { margin-left: auto; }
+#recent-replay[aria-expanded="true"] { background: #23384a; border-color: #587d9d; }
+.field:not([data-panel="world"]) #recent-replay,
+.field[data-fast-forward="true"] #recent-replay,
+.field[data-replaying] :is(.specimen-placeholder, #specimen-expand, #specimen-details) { display: none; }
+.replay-strip {
+  position: absolute; z-index: 4;
+  inset: auto var(--gutter) calc(var(--bottom) + var(--dock-reserved) + var(--gutter)) auto;
+  width: min(36rem, calc(100% - 2 * var(--gutter)));
+  display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  align-items: center; gap: 7px; padding: 8px 9px;
+}
+.replay-caption { margin: 0; padding-inline: 4px 7px; color: var(--muted); white-space: nowrap; font-size: .8rem; }
+.replay-caption strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.replay-strip input { width: 100%; min-width: 0; min-height: 32px; margin: 0; accent-color: #9cd1f1; }
 .run { min-width: 72px; background: #22c55e; border-color: #22c55e; color: #03190b; font-weight: 700; }
 .run:enabled:hover { background: var(--green); border-color: var(--green); color: #03190b; }
 .site-back { color: var(--muted); padding: 4px 4px; font-size: .74rem; white-space: nowrap; }
@@ -434,7 +448,13 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   }
   .view-tools button { min-width: 0; padding-inline: 2px; }
   .desktop-camera-label { display: none; }
-  .dock-end { justify-content: space-between; }
+  .dock-end { justify-content: space-between; flex-wrap: wrap; }
+  .replay-strip {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    inset-inline: var(--gutter); width: auto; gap: 4px 7px;
+  }
+  .replay-caption { grid-column: 1 / -1; }
+  .replay-strip button { min-width: 42px; }
   .site-back { font-size: .69rem; }
   .field-badge { display: none; }
   .expand { width: 40px; padding: 0; justify-content: center; }
@@ -449,6 +469,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
     inset: auto var(--gutter) calc(var(--bottom) + var(--dock-reserved) + var(--gutter));
     width: auto; max-height: 54cqh; padding: 9px 10px;
   }
+  .field[data-replaying] .specimen { inset-block: calc(var(--top) + 46px) auto; }
   .specimen-header h3 { font-size: 1.13rem; }
   .specimen-header button { min-height: 39px; padding-inline: 9px; font-size: .77rem; }
   .specimen-place { margin-block: 2px 6px; font-size: .76rem; }

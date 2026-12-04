@@ -58,6 +58,12 @@ Run, Pause, Step, speed and Reset are available in all three views.
   compares it with its first brain parent while that parent lives. The World
   panel counts the living in each brain family from each creature's
   `brainKey` and the world's `brainFamilies`.
+  **Replay** scrubs up to 96 recent 3D states captured while the field was
+  visible, with a shared budget of 18,000 creature rows. Orbit or select a
+  creature to inspect its captured vitals. The dock keeps showing the live
+  owner's tick while the strip labels the captured tick. **Live** leaves
+  the owner's playback as it is. **Run** returns to the live field and
+  starts playback. This history is in memory and clears on world replacement.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose

@@ -88,6 +88,17 @@ async function showView(name) {
 
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
 
+async function replayTick() {
+  const value = await waitRead(async (entry) => {
+    const { observeMeadow } = await import(entry);
+    const tick = observeMeadow()?.presentedTick;
+    if (!tick) return false;
+    const label = "Tick " + new Intl.NumberFormat().format(BigInt(tick));
+    return document.querySelector("#replay-strip:not([hidden]) input")?.getAttribute("aria-valuetext") === label && tick;
+  }, entry);
+  return BigInt(value);
+}
+
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
     await page.evaluate(async (entry) => (await import(entry)).waitForMeadowPaint(), entry);
@@ -191,6 +202,23 @@ try {
   await context.setOffline(true);
   const evolvedBefore = await tick();
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(evolvedBefore));
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  const replaySlider = page.getByRole("slider", { name: "Captured world state" });
+  assert(await replaySlider.isVisible());
+  await replaySlider.press("Home");
+  const firstReplayTick = await replayTick();
+  const liveDuringReplay = await tick();
+  assert(firstReplayTick < liveDuringReplay, "The replay must show a captured tick older than the live owner");
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(liveDuringReplay));
+  assert.equal(await replayTick(), firstReplayTick, "The live owner replaced the reviewed frame");
+  await page.getByRole("button", { name: "Next captured state" }).click();
+  const nextReplayTick = await replayTick();
+  assert(nextReplayTick > firstReplayTick, "Replay's forward step did not present a newer capture");
+  await showView("Isometric");
+  assert.equal(await replayTick(), nextReplayTick, "A camera gesture replaced the replayed tick");
+  await save("workbench-replay.png", "#field");
+  await page.getByRole("button", { name: "Return to live field" }).click();
+  await replaySlider.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
@@ -198,6 +226,7 @@ try {
     && document.getElementById("population").textContent === "167", String(startupTick));
   await waitRead(() => document.getElementById("diet-hunters").textContent === "45"
     && document.getElementById("diet-grazers").textContent === "114");
+  assert(await page.getByRole("button", { name: "Replay", exact: true }).isDisabled(), "Reset kept the previous world's captures");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((next) => document.getElementById("field").dataset.tick === next, String(startupTick + 1n));
   console.log("Closed Basin opened already evolved and running, continued offline, then reset to the exact saved census.");
@@ -797,6 +826,17 @@ try {
   await page.locator("#specimen-expand").click();
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await save("meadow-mobile-follow.png", "#field");
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  assert(await replayTick() <= mobileTick);
+  assert.equal(await page.locator("#specimen-details").isVisible(), false,
+    "Replay exposed live owner details in a historical view");
+  await save("workbench-mobile-replay.png", "#field");
+  const beforeReplayRun = await tick();
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await replaySlider.waitFor({ state: "hidden" });
+  await waitRead((before) => BigInt(document.getElementById("field").dataset.tick) > BigInt(before), String(beforeReplayRun));
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
@@ -866,6 +906,7 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
+    offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),

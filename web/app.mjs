@@ -3,6 +3,7 @@ import { buildTerrain } from "./lib/terrain.mjs";
 import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
+import { recentReplay } from "./lib/replay.mjs";
 import { desktopTerrain, loadDesktopScene } from "./lib/native-scene.mjs";
 import { linkFromHash } from "./lib/share.mjs";
 import { startupPreset } from "./assets/presets/catalog.mjs";
@@ -26,6 +27,7 @@ const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
 const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
+const replay = recentReplay(document.querySelector(".dock"), replayChanged);
 
 let worker;
 let renderer;
@@ -62,9 +64,11 @@ let cssHeight = 0;
 let pixelRatio = 0;
 let viewRevision = 0;
 let submittedViewRevision = 0;
+let sceneTick;
+let presentedTick;
 
 function presentationMode() {
-  if (fastForward || !worldVisible || !viewportVisible || document.hidden) return "quiet";
+  if (fastForward || replay.current || !worldVisible || !viewportVisible || document.hidden) return "quiet";
   return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches ? "fast" : "normal";
 }
 
@@ -85,6 +89,8 @@ function setStatus(text, tone) {
 function fail(error) {
   if (failed) return;
   failed = true;
+  replay.clear();
+  field.removeAttribute("data-replaying");
   worker?.terminate();
   for (const { reject } of requests.values()) reject(error);
   requests.clear();
@@ -166,7 +172,7 @@ function reportChanges({ identity, snapshot, playback, world }) {
   byId("population").textContent = tickFormat.format(snapshot.agents.length);
   byId("births").textContent = tickFormat.format(snapshot.summary.births);
   byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
-  run.textContent = playback.paused ? "Run" : "Pause";
+  updateRunLabel(playback.paused);
   setStatus(playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
     playback.paused ? "idle" : "live");
   if (fastForward) {
@@ -178,6 +184,11 @@ function reportChanges({ identity, snapshot, playback, world }) {
     populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
     if (populationPulse.length > 32) populationPulse.shift();
   }
+}
+
+function updateRunLabel(paused) {
+  const label = paused || replay.current ? "Run" : "Pause";
+  if (run.textContent !== label) run.textContent = label;
 }
 
 function showCreature(agent) {
@@ -249,7 +260,8 @@ function fillMeter(id, value) {
 }
 
 function syncSpecimen() {
-  desk.setSpecimen(selection, !fastForward && (!compactSpecimen || specimen.dataset.expanded === "true"));
+  desk.setSpecimen(selection,
+    !fastForward && !replay.current && (!compactSpecimen || specimen.dataset.expanded === "true"));
 }
 
 function expandSpecimen(expanded) {
@@ -261,7 +273,7 @@ function expandSpecimen(expanded) {
 }
 
 function findAgent(uid) {
-  return latest.snapshot.agents.find((agent) => agent.uid === uid);
+  return (replay.current ?? latest).snapshot.agents.find((agent) => agent.uid === uid);
 }
 
 function select(uid) {
@@ -273,7 +285,7 @@ function select(uid) {
   following = Boolean(agent);
   showCreature(agent);
   if (changed) expandSpecimen(false);
-  if (!agent && latest) {
+  if (!agent && latest && !replay.current) {
     censusAt = -Infinity;
     showDietMix(performance.now());
   }
@@ -293,6 +305,26 @@ function stopFollowing() {
   }
 }
 
+function replayChanged() {
+  field.toggleAttribute("data-replaying", Boolean(replay.current));
+  run.title = replay.current ? "Return to the live field and run" : "Space";
+  updateRunLabel(latest.playback.paused);
+  syncPresentation();
+  if (selection !== null) {
+    const agent = findAgent(selection);
+    if (agent) {
+      showCreature(agent);
+      syncSpecimen();
+    } else select(null);
+  }
+  if (!replay.current && worldVisible && !fastForward) {
+    censusAt = -Infinity;
+    showDietMix(performance.now());
+  }
+  creaturesNeedRefresh = true;
+  viewRevision++;
+}
+
 async function accept(frame, now, initialLink) {
   const previous = latest;
   const wasFastForward = fastForward;
@@ -308,24 +340,31 @@ async function accept(frame, now, initialLink) {
     speed.disabled = fastForward;
     speed.title = fastForward ? "Playback speed after showing the field" : "";
     if (fastForward) {
+      replay.exit();
       field.dataset.fastForward = "true";
       fastForwardMessage.hidden = false;
       desk.setSpecimen(selection, false);
     }
     creaturesNeedRefresh = true;
-    syncPresentation();
   }
   if (previous && !sameWorld) {
+    if (replay.current) {
+      field.removeAttribute("data-replaying");
+      run.title = "Space";
+    }
+    replay.clear();
     populationPulse.length = 0;
     select(null);
     censusAt = -Infinity;
   }
   if (frame.terrain) await mountWorld(frame);
   latest = frame;
+  if (fastForward !== wasFastForward || !sameWorld) syncPresentation();
+  if (worldVisible && viewportVisible && !fastForward && !document.hidden) replay.capture(frame, now);
   reportChanges(frame);
   const solidBodies = String(Array.isArray(frame.spikeTipLimits));
   if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
-  if (selection !== null && !fastForward) {
+  if (selection !== null && !fastForward && !replay.current) {
     const selected = findAgent(selection);
     if (selected) {
       showCreature(selected);
@@ -334,7 +373,7 @@ async function accept(frame, now, initialLink) {
       select(null);
     }
   }
-  if (worldVisible && !fastForward) {
+  if (worldVisible && !fastForward && !replay.current) {
     // Control-only publications leave a settled scene intact. An in-flight
     // interpolation still takes the usual path so pausing settles it immediately.
     if (viewportVisible && !creaturesNeedRefresh
@@ -349,10 +388,11 @@ async function accept(frame, now, initialLink) {
 }
 
 function applyCreatures(now, interpolate) {
-  const tipLimits = latest.spikeTipLimits;
+  const { identity, snapshot, spikeTipLimits } = replay.current ?? latest;
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
-  creatures.setAgents(latest.snapshot.agents, now, interpolate && !tipLimits, tipLimits);
+  creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits);
+  sceneTick = identity.tick;
   creaturesNeedRefresh = false;
   layout = dirty = true;
 }
@@ -398,9 +438,11 @@ async function updateScene(now) {
     dirty = false;
     const camera = cameraControls.camera;
     const revision = viewRevision;
+    const tick = sceneTick;
     scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
     await renderer.renderAsync(scene, camera);
     submittedViewRevision = revision;
+    presentedTick = tick;
   }
   if (field.dataset.fastForward === "true") {
     field.dataset.fastForward = "false";
@@ -504,6 +546,7 @@ async function start(frame, initialLink) {
   await renderer.renderAsync(scene, cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
+  presentedTick = sceneTick;
   new ResizeObserver(resized).observe(viewport);
   // Edge contact alone exposes no canvas pixels. Resume from the current
   // snapshot when the viewport next has visible area.
@@ -548,20 +591,28 @@ function bindControls() {
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
-    command("speed", { value: latest.playback.paused ? Number(speed.value) : 0 });
+    const reviewed = replay.exit();
+    command("speed", { value: reviewed || latest.playback.paused ? Number(speed.value) : 0 });
   });
-  byId("step").addEventListener("click", () => command("step"));
+  byId("step").addEventListener("click", () => {
+    replay.exit();
+    command("step");
+  });
   speed.addEventListener("change", () => {
     if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value) });
   });
   fastForwardButton.addEventListener("click", () => {
     if (requestedFastForward !== null) return;
+    replay.exit();
     if (!fastForward) desk.show("world", true);
     requestedFastForward = !fastForward;
     fastForwardButton.disabled = true;
     command("fast-forward", { enabled: requestedFastForward, speed: Number(speed.value) });
   });
-  byId("reset").addEventListener("click", () => command("reset"));
+  byId("reset").addEventListener("click", () => {
+    replay.exit();
+    command("reset");
+  });
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
   new ResizeObserver(([entry]) => {
@@ -812,6 +863,7 @@ const desk = workbench({
   studyWorker,
   changeView(view) {
     worldVisible = view === "world";
+    if (!worldVisible) replay.exit();
     syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
@@ -863,7 +915,7 @@ export function observeMeadow(probe) {
     }
   }
   return {
-    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, visible,
+    route, presentedRenders, nativeDrawCalls, submittedViewRevision, tick: latest.identity.tick, presentedTick, visible,
     projection: camera.isOrthographicCamera ? "orthographic" : "perspective",
     terrain: [terrain.sizeX, terrain.sizeZ], surface: terrain.kind ?? "live-grid", grid: terrain.grid,
     waterLevel: terrain.waterLevel, selection, following,
