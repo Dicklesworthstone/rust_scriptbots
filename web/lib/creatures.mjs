@@ -244,11 +244,13 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       const dz = terrain.kind === "desktop" ? -dy : dy;
       const advance = meal ? 1.7 - .7 * progress : 0;
       for (let i = 0; i < recipe.drops; i++) {
-        const angle = event.ordinal * .61 + i * 2.399963;
-        const travel = .22 + (.58 + .22 * Math.sin(i * 3.17)) * recipe.spread * progress;
+        const seed = event.ordinal * .61 + i * 2.399963;
+        const scatter = .5 + .5 * Math.sin(seed * 4.37);
+        const angle = seed + (.5 - scatter) * 1.6;
+        const travel = .08 + scatter * .32 + (.22 + scatter * .72) * recipe.spread * progress;
         const px = x + radius * (dx * advance + Math.cos(angle) * travel);
         const pz = z + radius * (dz * advance + Math.sin(angle) * travel);
-        const lift = meal ? .93 + Math.sin(angle) * .26 : .64 + progress * (2.56 - 4 * progress);
+        const lift = meal ? .93 + Math.sin(angle) * .26 : .54 + scatter * .34 + progress * (2.56 - 4 * progress);
         const py = Math.max(terrain.surface(px, pz) + radius * .08, y + radius * lift);
         const size = radius * (meal ? .17 : event.kind === "kill" ? .25 : .19)
           * (1 - progress * .8) * (.68 + (i % 3) * .23);
