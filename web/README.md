@@ -14,9 +14,10 @@ living creatures on the native 6,000 × 3,000 field. The median living
 generation is 2,104. The opening camera frames a western feeding area where
 hunters and grazers are already moving. **Reset** returns to the same evolved
 cut and keeps the current playback setting, including after reopening the
-preset in Lab. An explicit world link opens its own world. An unavailable or incompatible
-startup cut falls back to Evolution Meadow. If the starting world's packaged terrain
-fails to load, the browser draws its terrain grid and keeps the simulation running.
+preset in Lab. An explicit world link opens its own world. An unavailable or
+incompatible startup cut falls back to Evolution Meadow. If the starting world's
+packaged terrain fails to load, the browser draws its terrain grid and keeps
+the simulation running.
 
 Below the hero, eight chapters and an FAQ explain the creature (body, the 25
 inputs and 9 outputs, diet and death), evolution (the tick, inheritance and
@@ -229,9 +230,17 @@ sets `disable_rum` to `true` to keep default analytics injection out of the
 browser runtime.
 
 ```sh
-cp -R /scratch/site /scratch/deploy
-cp -R /scratch/live-site/releases/<live revision> /scratch/deploy/releases/
-wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/deploy
-wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets /scratch/deploy
+live_site_revision=$(jq -er '.site | select(test("^[0-9a-f]{40}$"))' /scratch/live-site/build.json) &&
+deploy_dir=$(mktemp -d /scratch/scriptbots-deploy.XXXXXXXX) &&
+cp -R /scratch/site/. "$deploy_dir" &&
+cp -R "/scratch/live-site/releases/$live_site_revision" "$deploy_dir/releases/" &&
+wrangler deploy --dry-run --no-autoconfig --strict --config web/wrangler.jsonc --assets "$deploy_dir"
+```
+
+After the dry run succeeds, use the same `deploy_dir` for the publish and
+subsequent smoke test through DSR.
+
+```sh
+wrangler deploy --no-autoconfig --strict --config web/wrangler.jsonc --assets "$deploy_dir"
 node web/test-live.mjs https://scriptbots.org/ /scratch/public-proof
 ```
