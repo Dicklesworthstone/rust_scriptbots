@@ -656,20 +656,26 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
       + value.tick + (scientific ? ".sbworld" : ".sbcheckpoint"));
     indicate("Checkpoint saved at tick " + count.format(BigInt(value.tick)) + ".");
   }));
+  function isScientificFile(file) {
+    const name = file.name.toLowerCase();
+    if (name.endsWith(".sbworld")) return true;
+    if (name.endsWith(".sbcheckpoint")) return false;
+    return format.value === "science";
+  }
   load.addEventListener("click", () => file.click());
   review.addEventListener("click", () => reviewFile.click());
   reviewFile.addEventListener("change", () => {
     const choice = reviewFile.files[0];
     reviewFile.value = "";
     if (!choice) return;
-    void labAction(() => reviewCheckpoint(choice, format.value === "science", choice.name, latest.world.id));
+    void labAction(() => reviewCheckpoint(choice, isScientificFile(choice), choice.name, latest.world.id));
   });
   file.addEventListener("change", () => {
     const choice = file.files[0];
     file.value = "";
     if (!choice) return;
     void labAction(async () => {
-      const scientific = format.value === "science";
+      const scientific = isScientificFile(choice);
       const worldId = latest.world.id;
       const { value: limit } = await request("checkpointLimit", { scientific });
       if (!choice.size || choice.size > limit) throw new Error("Choose a checkpoint between 1 and " + count.format(limit) + " bytes.");

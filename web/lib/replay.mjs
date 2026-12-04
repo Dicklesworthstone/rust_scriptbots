@@ -28,6 +28,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
   const savedStrip = document.createElement("section");
   savedStrip.className = "replay-strip checkpoint-review floating";
   savedStrip.hidden = true;
+  savedStrip.tabIndex = -1;
   savedStrip.setAttribute("aria-label", "Checkpoint review");
   savedStrip.innerHTML = '<div class="checkpoint-heading"><span>Checkpoint</span><strong></strong>'
     + '<span class="checkpoint-source"></span></div>'
@@ -147,7 +148,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
       savedStrip.hidden = false;
       renderSaved();
       onChange(true);
-      tickEntry.focus({ preventScroll: true });
+      savedStrip.focus({ preventScroll: true });
     },
     exit,
     clear() {

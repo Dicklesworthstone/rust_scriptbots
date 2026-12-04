@@ -87,8 +87,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
-  local files. **Review checkpoint** and **Review preset** open the saved
-  state in the 3D field while the live world keeps its own playback state.
+  local files. The filename extension selects the format when loading or
+  reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
+  **Review preset** open the saved state in the 3D field while the live world
+  keeps its own playback state.
   Seek to an exact tick within 256 steps after the save. The review runs
   a separate continuation from that state and can rewind to the saved tick.
   **Live** closes the review and restores the live view.

@@ -558,6 +558,8 @@ try {
   const review = page.getByRole("region", { name: "Checkpoint review" });
   const target = review.getByRole("textbox", { name: "Checkpoint tick" });
   await review.waitFor();
+  assert(await review.evaluate((strip) => strip === document.activeElement),
+    "Opening a review should focus its panel without focusing the tick input");
   await presentedAt(savedTick);
   await showView("Isometric");
   const reviewedStart = await presentedAt(savedTick);
@@ -595,7 +597,7 @@ try {
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
   assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
-  await page.getByLabel("File format").selectOption("science");
+  await page.getByLabel("Save format").selectOption("science");
   const [science] = await Promise.all([
     page.waitForEvent("download", { timeout: 12000 }),
     page.getByRole("button", { name: "Save checkpoint" }).click(),
@@ -604,6 +606,18 @@ try {
   await page.locator("#checkpoint-file").setInputFiles(await science.path());
   await waitRead((tick) => document.getElementById("field-title").textContent === "Imported world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  await page.getByLabel("Save format").selectOption("owner");
+  await page.locator("#checkpoint-review-file").setInputFiles({
+    name: science.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(await science.path()),
+  });
+  await review.waitFor();
+  await presentedAt(savedTick);
+  await review.getByRole("button", { name: "Next checkpoint tick" }).click();
+  const scientificReview = await presentedAt(savedTick + 1n);
+  assert.equal(await tick(), savedTick, "Scientific file review advanced the live owner");
+  assert(scientificReview.visible.length > 0, "The saved scientific world should render creatures");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await presentedAt(savedTick);
   // A meteor centered on the oldest creature strikes it, and only the disc around it.
   await page.getByRole("tab", { name: "World", exact: true }).click();
   await page.getByRole("button", { name: "Follow oldest creature" }).click();
@@ -659,6 +673,17 @@ try {
     const state = observeMeadow();
     return state && state.grid.join() === grid && state.presentedTick !== "500000";
   }, { entry, grid: previewSourceGrid.join() });
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "true");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByRole("button", { name: "Review preset", exact: true }).click();
+  await review.waitFor();
+  await presentedAt(500000n);
+  assert.equal(await page.locator("#field").getAttribute("data-fast-forward"), "false");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "true");
+  await page.getByRole("button", { name: "Show field", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "false");
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByRole("button", { name: "Open preset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "500000"
@@ -755,7 +780,7 @@ try {
     }
   };
   const scienceDigest = async () => {
-    await page.getByLabel("File format").selectOption("science");
+    await page.getByLabel("Save format").selectOption("science");
     const [cut] = await Promise.all([
       page.waitForEvent("download", { timeout: 12000 }),
       page.getByRole("button", { name: "Save checkpoint" }).click(),
@@ -1020,6 +1045,7 @@ try {
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
     offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
     offlineCheckpointReview: { saved: String(savedTick), exactNext: reviewedEndpoint.presentedTick,
+      scientificNext: scientificReview.presentedTick, restoresFastForward: true,
       liveDuringPresetReview: String(liveWhileReviewing), creaturePositionsMatched: liveEndpoint.visible.length },
     offlineDiagnostics: diagnostic,
     terrainSource: initial.surface, terrainGrid: initial.grid,
