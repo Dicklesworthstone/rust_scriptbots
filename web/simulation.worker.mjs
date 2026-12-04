@@ -3,8 +3,7 @@ import { defaultScenario, scenarios } from "./assets/meadow.mjs";
 import { startupPreset } from "./assets/presets/catalog.mjs";
 import { captureLocalStudy } from "./lib/local-study.js";
 
-const FRAME_INTERVAL = 50;
-const FAST_FRAME_INTERVAL = 1000 / 60;
+const PRESENTATION_INTERVAL = { fast: 1000 / 60, normal: 50, quiet: 250 };
 const FAST_FORWARD_FRAME_INTERVAL = 250;
 const FAST_FORWARD_SPEED = 32;
 const DRIVE_INTERVAL = 24;
@@ -25,7 +24,7 @@ let terrainPublished = false;
 let awaitingAck = false;
 let dirty = true;
 let lastFrame = -Infinity;
-let frameInterval = FRAME_INTERVAL;
+let presentationInterval = PRESENTATION_INTERVAL.normal;
 let fastForward = false;
 let scenarioId = defaultScenario;
 let founderBrains = "mixed";
@@ -38,7 +37,8 @@ let startupCheckpoint = null;
 
 function driveDelay() {
   // Leave room for timer jitter before the next turn would exceed its step limit.
-  return Math.min(DRIVE_INTERVAL, frameInterval, 0.8 * stepLimit * tickPeriodMs / speed);
+  // Paint demand does not change how often a quiet owner can advance science.
+  return Math.min(DRIVE_INTERVAL, presentationInterval, 0.8 * stepLimit * tickPeriodMs / speed);
 }
 
 function resetDriveClock() {
@@ -54,6 +54,7 @@ function publish(now, interval) {
   if (!dirty || awaitingAck || now - lastFrame < interval) return;
   const frame = terrainPublished ? sim.canvasFrame() : sim.frame();
   const { snapshot, identity, playback, environment, bodyRadius, spikeTipLimits } = frame;
+  if (playback.paused) speed = 0;
   dirty = false;
   if (revision === identity.publicationRevision) return;
   const terrain = terrainPublished ? null : {
@@ -101,11 +102,15 @@ function pump(fromTimer = false) {
         estimatedStepMs = Math.max(measuredStepMs, estimatedStepMs * 0.75);
         stepLimit = Math.max(1, Math.min(maximumSteps, Math.floor(DRIVE_INTERVAL / estimatedStepMs)));
       }
+      if (result.blocker?.kind === "playback_paused") {
+        speed = 0;
+        lastFrame = -Infinity;
+      }
       nextDrive = now + driveDelay();
       dirty ||= result.snapshots_published > 0;
       now = finished;
     }
-    const publishInterval = fastForward ? FAST_FORWARD_FRAME_INTERVAL : frameInterval;
+    const publishInterval = fastForward ? FAST_FORWARD_FRAME_INTERVAL : presentationInterval;
     publish(now, publishInterval);
     let wake = speed > 0 ? nextDrive : Infinity;
     if (dirty && !awaitingAck) wake = Math.min(wake, lastFrame + publishInterval);
@@ -156,6 +161,7 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   revision = undefined;
   terrainPublished = false;
   dirty = true;
+  lastFrame = -Infinity;
 }
 
 // Founder brain recipes a scenario can start with. "mixed" is the scenario as published: founders
@@ -314,18 +320,23 @@ function handleMessage({ data }) {
       return;
     }
     if (data.type === "presentation") {
-      frameInterval = data.fast ? FAST_FRAME_INTERVAL : FRAME_INTERVAL;
+      const interval = PRESENTATION_INTERVAL[data.mode];
+      if (interval < presentationInterval) lastFrame = -Infinity;
+      presentationInterval = interval;
       pump();
+      return;
+    }
+    // An owner can be replaced while the last frame from its predecessor still awaits an ACK.
+    if (data.worldId !== world.id) {
+      postMessage({ type: "notice", message: "This control belongs to a previous world. Wait for the current world and try again." });
       return;
     }
     if (data.type === "speed") {
       changeSpeed(fastForward && data.value > 0 ? FAST_FORWARD_SPEED : data.value);
-      lastFrame = -Infinity;
     }
     if (data.type === "fast-forward") {
       changeSpeed(data.enabled ? FAST_FORWARD_SPEED : speed > 0 ? data.speed : 0);
       fastForward = data.enabled;
-      lastFrame = -Infinity;
     }
     if (data.type === "step") {
       changeSpeed(0);
@@ -348,13 +359,14 @@ function handleMessage({ data }) {
       }
     }
     dirty = true;
+    lastFrame = -Infinity;
     pump();
   } catch (error) {
     fail(error);
   }
 }
 
-async function boot({ module, fast, threads: poolSize, link, checkpoint } = {}) {
+async function boot({ module, mode = "normal", threads: poolSize, link, checkpoint } = {}) {
   onmessage = null;
   onmessageerror = null;
   if (poolSize) {
@@ -368,7 +380,7 @@ async function boot({ module, fast, threads: poolSize, link, checkpoint } = {}) 
   } else {
     await owner.default(module ? { module_or_path: module } : undefined);
   }
-  frameInterval = fast ? FAST_FRAME_INTERVAL : FRAME_INTERVAL;
+  presentationInterval = PRESENTATION_INTERVAL[mode];
   if (link) {
     try {
       openLink(link);

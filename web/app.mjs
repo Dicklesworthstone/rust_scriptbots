@@ -51,7 +51,7 @@ let animate = false;
 let layout = false;
 let worldVisible = true;
 let viewportVisible = true;
-let fastPresentation = false;
+let presentation;
 let fastForward = false;
 let requestedFastForward = null;
 let creaturesNeedRefresh = false;
@@ -63,17 +63,17 @@ let pixelRatio = 0;
 let viewRevision = 0;
 let submittedViewRevision = 0;
 
-function wantsFastPresentation() {
-  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches
-    && !fastForward && worldVisible && viewportVisible && !document.hidden;
+function presentationMode() {
+  if (fastForward || !worldVisible || !viewportVisible || document.hidden) return "quiet";
+  return navigator.hardwareConcurrency >= 8 && desktopDisplay.matches ? "fast" : "normal";
 }
 
 function syncPresentation() {
   if (!ready || failed) return;
-  const fast = wantsFastPresentation();
-  if (fast === fastPresentation) return;
-  fastPresentation = fast;
-  worker.postMessage({ type: "presentation", fast });
+  const mode = presentationMode();
+  if (mode === presentation) return;
+  presentation = mode;
+  worker.postMessage({ type: "presentation", mode });
 }
 
 function setStatus(text, tone) {
@@ -103,6 +103,10 @@ function fail(error) {
 function showNotice(text) {
   byId("field-notice-text").textContent = text;
   byId("field-notice").hidden = !text;
+}
+
+function command(type, params) {
+  worker.postMessage({ type, ...params, worldId: latest.world.id });
 }
 
 function request(action, params, transfer = [], worldId = latest?.world.id) {
@@ -519,7 +523,7 @@ async function start(frame, initialLink) {
   controls.forEach((control) => { control.disabled = false; });
   desk.enable(true);
   worker.postMessage({ type: "ack" });
-  worker.postMessage({ type: "speed", value: Number(speed.value) });
+  command("speed", { value: Number(speed.value) });
   if (linkFromHash() !== initialLink) void openAddressLink();
   await renderer.setAnimationLoop(animateScene);
 }
@@ -544,20 +548,20 @@ function bindControls() {
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
-    worker.postMessage({ type: "speed", value: latest.playback.paused ? Number(speed.value) : 0 });
+    command("speed", { value: latest.playback.paused ? Number(speed.value) : 0 });
   });
-  byId("step").addEventListener("click", () => worker.postMessage({ type: "step" }));
+  byId("step").addEventListener("click", () => command("step"));
   speed.addEventListener("change", () => {
-    if (!fastForward && !latest.playback.paused) worker.postMessage({ type: "speed", value: Number(speed.value) });
+    if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value) });
   });
   fastForwardButton.addEventListener("click", () => {
     if (requestedFastForward !== null) return;
     if (!fastForward) desk.show("world", true);
     requestedFastForward = !fastForward;
     fastForwardButton.disabled = true;
-    worker.postMessage({ type: "fast-forward", enabled: requestedFastForward, speed: Number(speed.value) });
+    command("fast-forward", { enabled: requestedFastForward, speed: Number(speed.value) });
   });
-  byId("reset").addEventListener("click", () => worker.postMessage({ type: "reset" }));
+  byId("reset").addEventListener("click", () => command("reset"));
   byId("clear").addEventListener("click", () => select(null));
   byId("specimen-expand").addEventListener("click", () => expandSpecimen(specimen.dataset.expanded !== "true"));
   new ResizeObserver(([entry]) => {
@@ -713,7 +717,7 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
   const link = linkFromHash();
   const target = new Worker(new URL("./simulation.worker.mjs", import.meta.url), { type: "module" });
   worker = target;
-  fastPresentation = wantsFastPresentation();
+  presentation = presentationMode();
   let published = false;
   let stopped = false;
   let deadline;
@@ -756,7 +760,7 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
     deadline = setTimeout(() => onFailure(new Error("The parallel simulation did not start.")), 4000);
   }
   try {
-    initializeWorker(target, { module, fast: fastPresentation, threads, link, checkpoint: link ? undefined : checkpoint });
+    initializeWorker(target, { module, mode: presentation, threads, link, checkpoint: link ? undefined : checkpoint });
   } catch (error) {
     onFailure(error);
   }
@@ -789,7 +793,7 @@ async function boot() {
   };
   const launchSerial = () => wasmModule.then((module) => launch(module));
   // Keep the larger shared heap on desktops with explicit memory headroom.
-  const parallel = wantsFastPresentation() && navigator.deviceMemory >= 8
+  const parallel = presentationMode() === "fast" && navigator.deviceMemory >= 8
     && globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
   const ownerStart = parallel ? launch(undefined, 4, launchSerial).catch(launchSerial) : launchSerial();
   await Promise.all([fieldReady, ownerStart]);
