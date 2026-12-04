@@ -66,6 +66,16 @@ let page;
 let entry;
 
 async function waitRead(predicate, argument) {
+  // Playwright's in-page polling tests promise objects before they resolve.
+  if (predicate.constructor.name === "AsyncFunction") {
+    const until = Date.now() + 15_000;
+    while (Date.now() < until) {
+      const value = await page.evaluate(predicate, argument);
+      if (value) return value;
+      await page.waitForTimeout(40);
+    }
+    throw new Error("Timed out waiting for browser state: " + predicate);
+  }
   const handle = await page.waitForFunction(predicate, argument, { timeout: 15_000 });
   return handle.jsonValue();
 }
@@ -87,6 +97,35 @@ async function showView(name) {
 }
 
 async function tick() { return BigInt(await page.locator("#field").getAttribute("data-tick")); }
+
+async function replayTick() {
+  const value = await waitRead(async (entry) => {
+    const { observeMeadow } = await import(entry);
+    const tick = observeMeadow()?.presentedTick;
+    if (!tick) return false;
+    const label = "Tick " + new Intl.NumberFormat().format(BigInt(tick));
+    return document.querySelector("#replay-strip:not([hidden]) input")?.getAttribute("aria-valuetext") === label && tick;
+  }, entry);
+  return BigInt(value);
+}
+
+async function presentedAt(tick) {
+  return waitRead(async ({ entry, expected }) => {
+    const { observeMeadow } = await import(entry);
+    const state = observeMeadow();
+    return state?.presentedTick === expected ? state : false;
+  }, { entry, expected: String(tick) });
+}
+
+function assertSameVisibleCreatures(actual, expected, message) {
+  assert.deepEqual(actual.map(({ uid }) => uid), expected.map(({ uid }) => uid), message);
+  for (const [index, point] of actual.entries()) {
+    const reference = expected[index];
+    // Remounting the same view can round projection arithmetic differently.
+    assert(Math.hypot(point.x - reference.x, point.y - reference.y) < 1e-6
+      && Math.abs(point.depth - reference.depth) < 1e-9, message + " · creature " + point.uid);
+  }
+}
 
 async function save(name, selector) {
   if (entry && name !== "failure.png") {
@@ -191,6 +230,24 @@ try {
   await context.setOffline(true);
   const evolvedBefore = await tick();
   await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(evolvedBefore));
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  const replaySlider = page.getByRole("slider", { name: "Captured world state" });
+  assert(await replaySlider.isVisible());
+  await replaySlider.press("Home");
+  const firstReplayTick = await replayTick();
+  const liveDuringReplay = await tick();
+  assert(firstReplayTick < liveDuringReplay, "The replay must show a captured tick older than the live owner");
+  await waitRead((start) => BigInt(document.getElementById("field").dataset.tick) > BigInt(start), String(liveDuringReplay));
+  assert.equal(await replayTick(), firstReplayTick, "The live owner replaced the reviewed frame");
+  await page.getByRole("button", { name: "Next captured state" }).click();
+  const nextReplayTick = await replayTick();
+  assert(nextReplayTick > firstReplayTick, "Replay's forward step did not present a newer capture");
+  await showView("Isometric");
+  assert.equal(await replayTick(), nextReplayTick, "A camera gesture replaced the replayed tick");
+  assert.equal(await page.locator(".field-badge").isVisible(), false, "The live viewport badge showed over the replay");
+  await save("workbench-replay.png", "#field");
+  await page.getByRole("button", { name: "Return to live field" }).click();
+  await replaySlider.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
@@ -198,6 +255,7 @@ try {
     && document.getElementById("population").textContent === "167", String(startupTick));
   await waitRead(() => document.getElementById("diet-hunters").textContent === "45"
     && document.getElementById("diet-grazers").textContent === "114");
+  assert(await page.getByRole("button", { name: "Replay", exact: true }).isDisabled(), "Reset kept the previous world's captures");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((next) => document.getElementById("field").dataset.tick === next, String(startupTick + 1n));
   console.log("Closed Basin opened already evolved and running, continued offline, then reset to the exact saved census.");
@@ -439,6 +497,23 @@ try {
 
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await waitRead(() => /Observed at tick/.test(document.getElementById("timeline-source").textContent));
+  const diagnostics = page.locator(".runtime-diagnostics");
+  await diagnostics.locator("summary").click();
+  const downloadDiagnostics = page.getByRole("button", { name: "Download diagnostics" });
+  const [diagnosticsFile] = await Promise.all([
+    page.waitForEvent("download", { timeout: 12000 }),
+    downloadDiagnostics.click(),
+  ]);
+  assert.equal(diagnosticsFile.suggestedFilename(), "scriptbots-diagnostics.json");
+  const diagnostic = JSON.parse(await readFile(await diagnosticsFile.path(), "utf8"));
+  assert.equal(diagnostic.schema, "scriptbots.browser-diagnostics.v1");
+  assert.equal(diagnostic.owner.identity.tick, String(offlineStep));
+  assert.equal(diagnostic.owner.health, "healthy");
+  assert.equal(diagnostic.owner.driveInterest, "wake_only");
+  assert.equal(diagnostic.renderer.route, initial.route);
+  assert(diagnostic.renderer.nativeDrawCalls > 0 && diagnostic.renderer.presentedTick === String(offlineStep));
+  assert.equal(diagnostic.renderer.presentation, "quiet");
+  await save("workbench-diagnostics.png", "#field");
   await page.getByLabel("Comparison ticks").fill("24");
   await page.getByLabel("Treatment delay").fill("4");
   await page.getByRole("button", { name: "Run comparison" }).click();
@@ -469,6 +544,47 @@ try {
   assert(saved, "Chromium did not write the checkpoint");
   await page.getByRole("button", { name: "Step", exact: true }).click();
   await waitRead((tick) => document.getElementById("field").dataset.tick === tick, String(savedTick + 1n));
+  const ownerAtReview = await page.locator("#field").getAttribute("data-world");
+  await page.getByRole("tab", { name: "World", exact: true }).click();
+  await showView("Isometric");
+  const liveEndpoint = await presentedAt(savedTick + 1n);
+  assert(liveEndpoint.visible.length > 0, "Live reference contains creatures");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  const [reviewChooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Review checkpoint" }).click(),
+  ]);
+  await reviewChooser.setFiles({ name: download.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(saved) });
+  const review = page.getByRole("region", { name: "Checkpoint review" });
+  const target = review.getByRole("textbox", { name: "Checkpoint tick" });
+  await review.waitFor();
+  assert(await review.evaluate((strip) => strip === document.activeElement),
+    "Opening a review should focus its panel without focusing the tick input");
+  await presentedAt(savedTick);
+  await showView("Isometric");
+  const reviewedStart = await presentedAt(savedTick);
+  await review.getByRole("button", { name: "Next checkpoint tick" }).click();
+  const reviewedEndpoint = await presentedAt(savedTick + 1n);
+  assertSameVisibleCreatures(reviewedEndpoint.visible, liveEndpoint.visible,
+    "The independent continuation diverged from the live step");
+  await target.fill(String(savedTick - 1n));
+  await review.getByRole("button", { name: "Seek", exact: true }).click();
+  await waitRead(() => /outside/.test(document.querySelector(".checkpoint-range").textContent));
+  assert.equal((await observe()).presentedTick, String(savedTick + 1n));
+  await review.getByRole("button", { name: "Previous checkpoint tick" }).click();
+  assertSameVisibleCreatures((await presentedAt(savedTick)).visible, reviewedStart.visible,
+    "Rewinding did not restore the saved scene");
+  assert.equal(await tick(), savedTick + 1n, "Checkpoint review changed the live tick");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), ownerAtReview);
+  await save("workbench-checkpoint-review.png", "#field");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await presentedAt(savedTick + 1n);
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.locator("#checkpoint-review-file").setInputFiles({
+    name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint"),
+  });
+  await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
+  assert.equal(await page.locator("#field").getAttribute("data-world"), ownerAtReview);
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "Load checkpoint" }).click(),
@@ -476,10 +592,12 @@ try {
   await chooser.setFiles(saved);
   await waitRead((tick) => document.getElementById("field-title").textContent === "Restored world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  assert(await downloadDiagnostics.isDisabled(), "A replaced owner left the previous diagnostic downloadable");
+  await diagnostics.locator("summary").click();
   await page.locator("#checkpoint-file").setInputFiles({ name: "invalid.sbcheckpoint", mimeType: "application/octet-stream", buffer: Buffer.from("Invalid checkpoint") });
   await waitRead(() => document.getElementById("lab-receipt").dataset.tone === "error");
   assert.equal(await tick(), savedTick, "A refused checkpoint changed the live owner");
-  await page.getByLabel("File format").selectOption("science");
+  await page.getByLabel("Save format").selectOption("science");
   const [science] = await Promise.all([
     page.waitForEvent("download", { timeout: 12000 }),
     page.getByRole("button", { name: "Save checkpoint" }).click(),
@@ -488,6 +606,18 @@ try {
   await page.locator("#checkpoint-file").setInputFiles(await science.path());
   await waitRead((tick) => document.getElementById("field-title").textContent === "Imported world"
     && document.getElementById("field").dataset.tick === tick, String(savedTick));
+  await page.getByLabel("Save format").selectOption("owner");
+  await page.locator("#checkpoint-review-file").setInputFiles({
+    name: science.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(await science.path()),
+  });
+  await review.waitFor();
+  await presentedAt(savedTick);
+  await review.getByRole("button", { name: "Next checkpoint tick" }).click();
+  const scientificReview = await presentedAt(savedTick + 1n);
+  assert.equal(await tick(), savedTick, "Scientific file review advanced the live owner");
+  assert(scientificReview.visible.length > 0, "The saved scientific world should render creatures");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await presentedAt(savedTick);
   // A meteor centered on the oldest creature strikes it, and only the disc around it.
   await page.getByRole("tab", { name: "World", exact: true }).click();
   await page.getByRole("button", { name: "Follow oldest creature" }).click();
@@ -523,8 +653,38 @@ try {
   assert.equal((await observe()).surface, "desktop", "Food-funded Meadow did not use its own source-matched desktop map");
   assert.deepEqual((await observe()).grid, [160, 80], "Food-funded Meadow grid differs from the desktop mesh");
   await save("meadow-food-funded.png");
+  const previewSourceGrid = (await observe()).grid;
+  await page.getByRole("button", { name: "Run", exact: true }).click();
   await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByLabel("Saved world", { exact: true }).selectOption("shipped:evolved-meadow-42");
+  await page.getByRole("button", { name: "Review preset", exact: true }).click();
+  await review.waitFor();
+  assert.notDeepEqual((await presentedAt(500000n)).grid, previewSourceGrid, "The checkpoint's displayed terrain came from the live view");
+  const liveWhileReviewing = await tick();
+  await waitRead((before) => BigInt(document.getElementById("field").dataset.tick) > BigInt(before), String(liveWhileReviewing));
+  assert.equal((await observe()).presentedTick, "500000");
+  await page.setViewportSize({ width: 440, height: 763 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 440);
+  await save("workbench-checkpoint-review-mobile.png", "#field");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await waitRead(async ({ entry, grid }) => {
+    const { observeMeadow } = await import(entry);
+    const state = observeMeadow();
+    return state && state.grid.join() === grid && state.presentedTick !== "500000";
+  }, { entry, grid: previewSourceGrid.join() });
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "true");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByRole("button", { name: "Review preset", exact: true }).click();
+  await review.waitFor();
+  await presentedAt(500000n);
+  assert.equal(await page.locator("#field").getAttribute("data-fast-forward"), "false");
+  await review.getByRole("button", { name: "Return to live field" }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "true");
+  await page.getByRole("button", { name: "Show field", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.fastForward === "false");
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
   await page.getByRole("button", { name: "Open preset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "500000"
     && document.getElementById("population").textContent === "176");
@@ -620,7 +780,7 @@ try {
     }
   };
   const scienceDigest = async () => {
-    await page.getByLabel("File format").selectOption("science");
+    await page.getByLabel("Save format").selectOption("science");
     const [cut] = await Promise.all([
       page.waitForEvent("download", { timeout: 12000 }),
       page.getByRole("button", { name: "Save checkpoint" }).click(),
@@ -700,7 +860,12 @@ try {
     && !document.getElementById("field-notice").hidden
     && /^This world link was made by a different build of the simulation\. It starts from the same seed, settings and founders, but the run may not match/
       .test(document.getElementById("field-notice-text").textContent), forkWorld);
-  await page.getByRole("button", { name: "Dismiss this notice" }).click();
+  // Reset rebuilds the same link, so its notice stays until another world opens.
+  const olderWorld = await page.locator("#field").getAttribute("data-world");
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await waitRead((previous) => document.getElementById("field").dataset.world !== previous
+    && document.getElementById("field").dataset.tick === "0", olderWorld);
+  assert(await page.locator("#field-notice").isVisible(), "Reset removed the notice about a link from another build");
   // Founders on one brain family keep the scenario's settings and seed, and Reset keeps the family.
   const brainCensus = () => page.evaluate(() => ["mlp", "dwraon", "assembly"]
     .map((family) => document.getElementById("brains-" + family).textContent).join("/"));
@@ -709,6 +874,8 @@ try {
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field-title").textContent === "Evolution Meadow (Assembly only)"
     && location.hash === "");
+  // The worker clears the notice before it posts the new world's first frame.
+  assert(await page.locator("#field-notice").isHidden(), "The notice about another build's link outlived its world");
   await stepTo(2n);
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0"
@@ -799,6 +966,21 @@ try {
   await page.locator("#specimen-expand").click();
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await save("meadow-mobile-follow.png", "#field");
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  assert(await replayTick() <= mobileTick);
+  assert.equal(await page.locator("#specimen-details").isVisible(), false,
+    "Replay exposed live owner details in a historical view");
+  const replayed = await observe();
+  const subject = replayed.visible.find(({ uid }) => uid === replayed.selection);
+  assert(subject && await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id === "scene", subject),
+    "Compact replay controls cover the followed creature");
+  await save("workbench-mobile-replay.png", "#field");
+  const beforeReplayRun = await tick();
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await replaySlider.waitFor({ state: "hidden" });
+  await waitRead((before) => BigInt(document.getElementById("field").dataset.tick) > BigInt(before), String(beforeReplayRun));
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
   console.log("Responsive overhead fit, narrow layout and two-finger pinch while following passed");
   await page.getByRole("tab", { name: "Observatory", exact: true }).click();
   await waitRead(() => !!document.getElementById("observatory-source").dataset.tick);
@@ -868,6 +1050,11 @@ try {
   assert.deepEqual(applicationErrors, [], "Browser reported an application error");
   const result = { browser: browser.version(), url, release: prefix.split("/")[2], offline: true, renderer: initial.route,
     evolvedStart: { tick: String(startupTick), living: 167, terrainGrid: evolved.grid, offlineReset: true },
+    offlineReplay: { first: String(firstReplayTick), next: String(nextReplayTick), live: String(liveDuringReplay) },
+    offlineCheckpointReview: { saved: String(savedTick), exactNext: reviewedEndpoint.presentedTick,
+      scientificNext: scientificReview.presentedTick, restoresFastForward: true,
+      liveDuringPresetReview: String(liveWhileReviewing), creaturePositionsMatched: liveEndpoint.visible.length },
+    offlineDiagnostics: diagnostic,
     terrainSource: initial.surface, terrainGrid: initial.grid,
     startTick: String(tickBefore), offlineTick: offlineEnd.tick, offlineStep: [String(offlinePaused), String(offlineStep)],
     draws: offlineEnd.nativeDrawCalls, restoredTick: String(savedTick), scientificCutTick: String(savedTick),

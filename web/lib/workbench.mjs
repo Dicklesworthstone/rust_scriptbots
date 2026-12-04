@@ -117,8 +117,8 @@ function showBrain(data) {
   }
 }
 
-function download(bytes, name) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+function download(bytes, name, type = "application/octet-stream") {
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
@@ -126,18 +126,92 @@ function download(bytes, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function workbench({ request, studyWorker, changeView, follow, visit }) {
+function diagnosticsPanel(request, rendererStatus) {
+  const panel = document.createElement("details");
+  panel.className = "instrument runtime-diagnostics";
+  panel.innerHTML = '<summary>Diagnostics</summary><p class="subtle" role="status"></p>'
+    + '<dl class="diagnostics-metrics" hidden></dl>'
+    + '<div class="inline-actions"><button type="button">Sample again</button>'
+    + '<button type="button" disabled>Download diagnostics</button></div>';
+  byId("lab-panel").querySelector(".lab-grid").before(panel);
+  const [, status, metrics, actions] = panel.children;
+  const [refresh, save] = actions.children;
+  let read;
+  let report;
+
+  function clear() {
+    read = undefined;
+    report = undefined;
+    status.textContent = "Sample the current world.";
+    metrics.hidden = true;
+    refresh.disabled = false;
+    save.disabled = true;
+  }
+
+  async function sample() {
+    const token = {};
+    read = token;
+    refresh.disabled = save.disabled = true;
+    metrics.hidden = true;
+    status.textContent = "Reading the live owner…";
+    try {
+      const { value: owner } = await request("diagnostics");
+      if (read !== token) return;
+      const renderer = rendererStatus();
+      report = { schema: "scriptbots.browser-diagnostics.v1", owner, renderer };
+      const rows = [
+        ["Owner", title(owner.health)],
+        ["Tick", count.format(BigInt(owner.identity.tick))],
+        ["Renderer", renderer.route],
+        ["Simulation threads", renderer.simulationThreads],
+        ["Canvas", renderer.canvas.join(" × ")],
+        ["Draw calls", count.format(renderer.nativeDrawCalls)],
+      ];
+      metrics.replaceChildren(...rows.map(([label, value]) => {
+        const item = document.createElement("div");
+        const name = document.createElement("dt");
+        const reading = document.createElement("dd");
+        name.textContent = label;
+        reading.textContent = value;
+        item.append(name, reading);
+        return item;
+      }));
+      metrics.hidden = false;
+      status.textContent = owner.fault?.message ?? owner.blocker ?? "";
+      save.disabled = false;
+    } catch (error) {
+      if (read !== token) return;
+      metrics.hidden = true;
+      status.textContent = message(error);
+    } finally {
+      if (read === token) refresh.disabled = false;
+    }
+  }
+
+  panel.addEventListener("toggle", () => { if (panel.open && !report && !read) void sample(); });
+  refresh.addEventListener("click", sample);
+  save.addEventListener("click", () => {
+    if (report) download(JSON.stringify(report, null, 2) + "\n", "scriptbots-diagnostics.json", "application/json");
+  });
+  clear();
+  return { clear };
+}
+
+export function workbench({ request, studyWorker, reviewCheckpoint, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
   const save = byId("save-checkpoint");
   const load = byId("load-checkpoint");
   const file = byId("checkpoint-file");
+  const reviewFile = byId("checkpoint-review-file");
+  const review = byId("review-checkpoint");
   const scenario = byId("scenario");
   const format = byId("checkpoint-format");
   const preset = byId("world-preset");
   const presetName = byId("preset-name");
   const openPreset = byId("open-preset");
+  const reviewPreset = byId("review-preset");
   const savePreset = byId("save-preset");
   const shippedPresets = new Map(presets.map((item) => ["shipped:" + item.id, item]));
   const shippedBuffers = new Map();
@@ -151,9 +225,11 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   const experiments = labExperiments(request, studyWorker, () => selected);
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
+  const diagnostics = diagnosticsPanel(request, rendererStatus);
   let active = "world";
   let enabled = false;
   let busy = false;
+  let reviewReady = false;
   let latest;
   let presetFocus;
   let inspectionUid = null;
@@ -388,12 +464,23 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
     save.disabled = busy || !enabled || !latest?.playback.paused;
     scenario.disabled = format.disabled = busy;
     preset.disabled = openPreset.disabled = busy || !enabled;
+    review.disabled = reviewPreset.disabled = busy || !enabled || !reviewReady;
     presetName.disabled = busy || !enabled || !latest?.playback.paused;
     savePreset.disabled = presetName.disabled || !presetName.value.trim();
     share.update(busy || !enabled);
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
   }
+
+  studyWorker.addEventListener("message", ({ data }) => {
+    if (!data.ready && !data.unavailable) return;
+    reviewReady = Boolean(data.ready);
+    updateLab();
+  });
+  studyWorker.addEventListener("error", () => {
+    reviewReady = false;
+    updateLab();
+  });
 
   async function labAction(action) {
     if (busy || !enabled) return;
@@ -523,19 +610,27 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
   describePreset();
   preset.addEventListener("change", describePreset);
   presetName.addEventListener("input", updateLab);
-  openPreset.addEventListener("click", () => void labAction(async () => {
-    const shipped = shippedPresets.get(preset.value);
-    const worldId = latest.world.id;
-    const local = shipped ? undefined : await savedPreset("readonly", (store) => store.get(preset.value.slice(6)));
+  async function selectedPreset(value) {
+    const shipped = shippedPresets.get(value);
+    const local = shipped ? undefined : await savedPreset("readonly", (store) => store.get(value.slice(6)));
     if (!shipped && !local) throw new Error("The saved world is unavailable.");
-    const label = shipped?.name ?? local.name;
+    return { shipped, label: shipped?.name ?? local.name, bytes: shipped ? await fetchPreset(shipped) : local.bytes };
+  }
+  openPreset.addEventListener("click", () => void labAction(async () => {
+    const worldId = latest.world.id;
+    const { shipped, label, bytes: presetBytes } = await selectedPreset(preset.value);
     // A built-in buffer stays ready for repeated opens. Transfer its copy.
-    const bytes = shipped ? (await fetchPreset(shipped)).slice(0) : local.bytes.buffer;
+    const bytes = shipped ? presetBytes.slice(0) : presetBytes.buffer;
     const restored = await request("restore", { scientific: true, bytes, label, presetId: shipped?.id }, [bytes], worldId);
     // The worker replies before it publishes the restored world's first frame.
     presetFocus = shipped?.focusUid ? { worldId: restored.worldId, uid: shipped.focusUid } : undefined;
     indicate(label + " opened at tick " + count.format(BigInt(restored.value.tick)) + ".");
     show("world", true);
+  }));
+  reviewPreset.addEventListener("click", () => void labAction(async () => {
+    const worldId = latest.world.id;
+    const { bytes, label } = await selectedPreset(preset.value);
+    await reviewCheckpoint(new Blob([bytes]), true, label, worldId);
   }));
   savePreset.addEventListener("click", () => void labAction(async () => {
     const name = presetName.value.trim();
@@ -561,13 +656,26 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
       + value.tick + (scientific ? ".sbworld" : ".sbcheckpoint"));
     indicate("Checkpoint saved at tick " + count.format(BigInt(value.tick)) + ".");
   }));
+  function isScientificFile(file) {
+    const name = file.name.toLowerCase();
+    if (name.endsWith(".sbworld")) return true;
+    if (name.endsWith(".sbcheckpoint")) return false;
+    return format.value === "science";
+  }
   load.addEventListener("click", () => file.click());
+  review.addEventListener("click", () => reviewFile.click());
+  reviewFile.addEventListener("change", () => {
+    const choice = reviewFile.files[0];
+    reviewFile.value = "";
+    if (!choice) return;
+    void labAction(() => reviewCheckpoint(choice, isScientificFile(choice), choice.name, latest.world.id));
+  });
   file.addEventListener("change", () => {
     const choice = file.files[0];
     file.value = "";
     if (!choice) return;
     void labAction(async () => {
-      const scientific = format.value === "science";
+      const scientific = isScientificFile(choice);
       const worldId = latest.world.id;
       const { value: limit } = await request("checkpointLimit", { scientific });
       if (!choice.size || choice.size > limit) throw new Error("Choose a checkpoint between 1 and " + count.format(limit) + " bytes.");
@@ -601,6 +709,7 @@ export function workbench({ request, studyWorker, changeView, follow, visit }) {
         sampled = "";
         dashboard.clear();
         timeline.reset();
+        diagnostics.clear();
       }
       latest = frame;
       if (presetFocus && frame.world.id >= presetFocus.worldId) {

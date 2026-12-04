@@ -58,6 +58,12 @@ Run, Pause, Step, speed and Reset are available in all three views.
   compares it with its first brain parent while that parent lives. The World
   panel counts the living in each brain family from each creature's
   `brainKey` and the world's `brainFamilies`.
+  **Replay** scrubs up to 96 recent 3D states captured while the field was
+  visible, with a shared budget of 18,000 creature rows. Orbit or select a
+  creature to inspect its captured vitals. The dock keeps showing the live
+  owner's tick while the strip labels the captured tick. **Live** leaves
+  the owner's playback as it is. **Run** returns to the live field and
+  starts playback. This history is in memory and clears on world replacement.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose
@@ -70,7 +76,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   historical Timed Meadow, with mixed founders or all on one brain family
   (`registerBrain`, which keeps the settings and seed; Reset and the world's
   link keep the choice). Open an evolved population in Presets or save
-  the current world by name. Read the scientific
+  the current world by name. **Diagnostics** samples the live owner and the
+  WebGPU renderer on demand. Download the sample as local JSON, including
+  the exact owner and last presented tick, canvas size, and thread count.
+  Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Bloom, drought, feeding
   embargo and meteor act on the whole map or on a disc around the
@@ -78,7 +87,14 @@ Run, Pause, Step, speed and Reset are available in all three views.
   frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent. Save and load
   browser continuations or compatible scientific world cuts using
-  local files. Share and fork copies a `#world=sbb1.…` link that rebuilds
+  local files. The filename extension selects the format when loading or
+  reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
+  **Review preset** open the saved state in the 3D field while the live world
+  keeps its own playback state.
+  Seek to an exact tick within 256 steps after the save. The review runs
+  a separate continuation from that state and can rewind to the saved tick.
+  **Live** closes the review and restores the live view.
+  Share and fork copies a `#world=sbb1.…` link that rebuilds
   the open world at tick zero (the Wasm's `permalinkOf` launch recipe), or
   opens a fork with one registry setting changed (`fork`). The page opens a
   link from its address at load and on `hashchange` through
@@ -89,8 +105,10 @@ Run, Pause, Step, speed and Reset are available in all three views.
   opens a link only if it re-encodes it byte for byte. The worker then asks
   `check_build_match` whether the link's recorded build inputs match its own,
   and when they differ or are missing the page says the run may not match the
-  one the sender saw. `test-live.mjs` opens `test-fixtures/world-link-476c02a0.txt`,
-  a link from an older build, to check that notice.
+  one the sender saw. The notice stays through Reset, which rebuilds the same
+  link, and goes when another world opens. `test-live.mjs` opens
+  `test-fixtures/world-link-476c02a0.txt`, a link from an older build, to check
+  that notice.
 
 With the workbench focused outside a form, Space toggles playback, O and L
 open Observatory and Lab, and F toggles follow for a selected creature.
@@ -107,7 +125,10 @@ locomotion model they were created with so they can be replayed exactly.
 On eligible cross-origin-isolated desktops, the live owner uses four Wasm
 workers for the same scientific steps. Phones, browsers without reported
 memory headroom, and failed pool startups use the serial artifact. Studies
-keep their own serial owner.
+and checkpoint review use the serial artifact in a separate worker. On
+threaded desktops, the field can open while the serial download is pending.
+Where the browser can transfer a compiled module to the worker, Lab
+prepares it for offline use and instantiates it on the first study or review.
 The worker has at most one unpublished
 frame packet awaiting the viewport's acknowledgement. For the two packaged
 scenarios, the Bevy exporter supplies the desktop heightfield, the surrounding
