@@ -6,8 +6,8 @@ The authoritative roadmap is `PLAN_TO_REARCHITECT_AND_REVIVE_RUST_SCRIPTBOTS.md`
 
 ### Play Meadow in your browser
 
-[Open ScriptBots](https://scriptbots.org/) to watch Closed Basin resume at
-tick 1,000,000 with 167 living creatures and no immigration since founding.
+[Open ScriptBots](https://scriptbots.org/) to watch Evolved Meadow resume at
+tick 31,750,000 with 348 living creatures on the full 6,000 × 3,000 field.
 Orbit, pan, zoom and follow individual creatures. The Rust simulation runs
 locally in WebAssembly and keeps running in the loaded tab after it goes
 offline. The [website source and build instructions](web/README.md) live in
