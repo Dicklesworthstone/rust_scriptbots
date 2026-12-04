@@ -460,7 +460,7 @@ output += damping × (target − output)</code></pre>
               <div><dt>Share and fork</dt><dd>Copy a link that rebuilds the open world at tick zero with the same seed, settings and founders, checked by a checksum. Or change one of 28 settings and open the fork; its link replaces the address, and Reset reopens it. A link carries no creatures alive now, so presets and restored worlds are shared as files.</dd></div>
               <div><dt>Fast-forward</dt><dd>Continue the same world at up to 32× with 3D drawing suspended. Use Show field to return to the creatures.</dd></div>
               <div><dt>Interventions</dt><dd>Food bloom, Drought, Feeding embargo, Meteor strike, Close world and Open world, staged at a paused tick. The first four land on the whole map or on a disc around the selected creature. A meteor takes up to 2 health from each creature inside, enough to kill any of them, and burns a share of the food there. An embargo stops grazing inside for a set number of ticks. The scientific timeline records the application tick and how many cells and creatures each action touched.</dd></div>
-              <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health.</dd></div>
+              <div><dt>Comparisons</dt><dd>From one paused cut, run a control and a treatment for up to 512 ticks (96 by default) and compare the living count, mean reserve and mean health. A treatment delay holds the treatment’s action back for up to one tick less than the run; until it lands, both arms run the same world.</dd></div>
               <div><dt>Checkpoints</dt><dd>Save a browser continuation (<code>.sbcheckpoint</code>) to pick up later, or a scientific world cut (<code>.sbworld</code>) in the checkpoint format the desktop branch studies read. Load either kind; the file’s extension tells the page which it is. Files stay on your disk.</dd></div>
               <div><dt>Review</dt><dd>Open a checkpoint file or a preset in the 3D field without replacing the live world, which keeps its own playback. Step or seek to any tick from the saved one to 256 ticks after it: a separate worker continues the saved state, and starts again from the save to go back. Live closes the review.</dd></div>
               <div><dt>Diagnostics</dt><dd>Sample the live world and the renderer: the owner’s state and tick, the drawing route, simulation threads, canvas size and draw calls. Download the sample as a JSON file to attach to a bug report.</dd></div>
@@ -495,27 +495,31 @@ output += damping × (target − output)</code></pre>
                   <g><circle cx="356" cy="54" r="22"/><text x="356" y="54">1</text></g>
                   <g><circle cx="356" cy="200" r="22"/><text x="356" y="200">2</text></g>
                   <g><circle cx="356" cy="262" r="22"/><text x="356" y="262">3</text></g>
-                  <g><circle cx="232" cy="329" r="22"/><text x="232" y="329">4</text></g>
-                  <g><circle cx="992" cy="33" r="22"/><text x="992" y="33">5</text></g>
-                  <g><circle cx="160" cy="878" r="22"/><text x="160" y="878">6</text></g>
-                  <g><circle cx="510" cy="878" r="22"/><text x="510" y="878">7</text></g>
-                  <g><circle cx="945" cy="878" r="22"/><text x="945" y="878">8</text></g>
-                  <g><circle cx="1300" cy="878" r="22"/><text x="1300" y="878">9</text></g>
-                  <g><circle cx="1000" cy="686" r="22"/><text x="1000" y="686">10</text></g>
+                  <g><circle cx="356" cy="345" r="22"/><text x="356" y="345">4</text></g>
+                  <g><circle cx="232" cy="411" r="22"/><text x="232" y="411">5</text></g>
+                  <g><circle cx="992" cy="33" r="22"/><text x="992" y="33">6</text></g>
+                  <g><circle cx="160" cy="830" r="22"/><text x="160" y="830">7</text></g>
+                  <g><circle cx="436" cy="830" r="22"/><text x="436" y="830">8</text></g>
+                  <g><circle cx="871" cy="830" r="22"/><text x="871" y="830">9</text></g>
+                  <g><circle cx="1226" cy="830" r="22"/><text x="1226" y="830">10</text></g>
+                  <g><circle cx="1380" cy="830" r="22"/><text x="1380" y="830">11</text></g>
+                  <g><circle cx="1215" cy="698" r="22"/><text x="1215" y="698">12</text></g>
                 </svg>
               </div></div>
               <figcaption>
-                <p class="shot-title">World <small>Evolution Meadow, tick 179</small></p>
+                <p class="shot-title">World <small>Evolution Meadow, tick 62</small></p>
                 <ol class="shot-key">
                   <li><b>World panel.</b> What to do next, and the camera controls: drag to orbit, right-drag to pan, scroll to zoom, Ctrl for fine control, Alt-drag to dolly.</li>
                   <li><b>Population history.</b> The living count in the last 32 frames the view received, scaled to their peak. Hover a bar for its tick.</li>
                   <li><b>Living diet mix.</b> Hunters, generalists and grazers among the living: diet below ⅓, between, and above ⅔.</li>
+                  <li><b>Living brain families.</b> How many of the living run each kind of brain: MLP, DWRAON or Assembly.</li>
                   <li><b>Follow oldest creature.</b> Puts the camera on the oldest creature alive.</li>
                   <li><b>Live.</b> The world is simulated in this tab.</li>
                   <li><b>Status.</b> Running or paused, the scenario and seed, then the tick, living count, births and deaths.</li>
                   <li><b>Playback.</b> Run or pause, step one tick, set the speed from 0.5× to 4×, reset, or fast-forward.</li>
                   <li><b>Camera.</b> Overhead, isometric and low views, frame the whole world, or follow the selected creature.</li>
                   <li><b>Views.</b> World, Observatory and Lab.</li>
+                  <li><b>Replay.</b> Opens a strip that steps back through up to 96 states the field recently showed, while the world keeps its own playback. Live returns to it.</li>
                   <li><b>A creature.</b> Click one to follow it and open its inspector.</li>
                 </ol>
               </figcaption>
@@ -534,8 +538,7 @@ output += damping × (target − output)</code></pre>
                   <g><circle cx="516" cy="608" r="22"/><text x="516" y="608">8</text></g>
                   <g><circle cx="516" cy="736" r="22"/><text x="516" y="736">9</text></g>
                   <g><circle cx="516" cy="792" r="22"/><text x="516" y="792">10</text></g>
-                  <g><circle cx="516" cy="842" r="22"/><text x="516" y="842">11</text></g>
-                  <g><circle cx="1000" cy="545" r="22"/><text x="1000" y="545">12</text></g>
+                  <g><circle cx="1000" cy="545" r="22"/><text x="1000" y="545">11</text></g>
                 </svg>
               </div></div>
               <figcaption>
@@ -548,10 +551,9 @@ output += damping × (target − output)</code></pre>
                   <li><b>Wheels.</b> The left and right wheel outputs.</li>
                   <li><b>Eyes.</b> Where each of the four eyes points, how wide it sees, and the color and density in view.</li>
                   <li><b>Other sensors.</b> Food, sound, smell, health, the two clocks, hearing, blood and temperature, each between 0 and 1.</li>
-                  <li><b>Brain outputs.</b> Body color, spike, boost, call and giving; the wheels are shown above.</li>
+                  <li><b>Brain outputs.</b> Headed by the brain’s family, here DWRAON: body color, spike, boost, call and giving; the wheels are shown above.</li>
                   <li><b>Brain activity.</b> The brain’s own state this tick: for this DWRAON brain, 200 node values in 48 groups.</li>
-                  <li><b>Diet and temperature.</b> Its inherited diet, from meat to plants, and the temperature it prefers, from cool to warm.</li>
-                  <li><b>Inherited traits.</b> Opens the full list of what it inherited.</li>
+                  <li><b>Diet and temperature.</b> Its inherited diet, from meat to plants, and the temperature it prefers, from cool to warm. Scroll the panel past them to open its full list of inherited traits and its brain genome.</li>
                   <li><b>Selected.</b> The ring marks the creature being inspected and followed.</li>
                 </ol>
               </figcaption>
@@ -586,25 +588,25 @@ output += damping × (target − output)</code></pre>
             </figure>
             <figure class="shot">
               <div class="shot-scroll"><div class="shot-frame">
-                <img src="./media/workbench-lab.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The Lab: panels for a new world, checkpoints, presets, sharing and forking, and interventions and comparisons.">
+                <img src="./media/workbench-lab.webp" width="1440" height="1000" loading="lazy" decoding="async" alt="The Lab: diagnostics, then panels for a new world, checkpoints, presets, and sharing and forking.">
                 <svg class="pins" viewBox="0 0 1440 1000" aria-hidden="true">
-                  <g><circle cx="688" cy="148" r="22"/><text x="688" y="148">1</text></g>
-                  <g><circle cx="1378" cy="148" r="22"/><text x="1378" y="148">2</text></g>
-                  <g><circle cx="688" cy="398" r="22"/><text x="688" y="398">3</text></g>
-                  <g><circle cx="1378" cy="707" r="22"/><text x="1378" y="707">4</text></g>
-                  <g><circle cx="1378" cy="775" r="22"/><text x="1378" y="775">5</text></g>
-                  <g><circle cx="1378" cy="398" r="22"/><text x="1378" y="398">6</text></g>
+                  <g><circle cx="1378" cy="142" r="22"/><text x="1378" y="142">1</text></g>
+                  <g><circle cx="688" cy="217" r="22"/><text x="688" y="217">2</text></g>
+                  <g><circle cx="1378" cy="217" r="22"/><text x="1378" y="217">3</text></g>
+                  <g><circle cx="688" cy="542" r="22"/><text x="688" y="542">4</text></g>
+                  <g><circle cx="1378" cy="542" r="22"/><text x="1378" y="542">5</text></g>
+                  <g><circle cx="1378" cy="858" r="22"/><text x="1378" y="858">6</text></g>
                 </svg>
               </div></div>
               <figcaption>
                 <p class="shot-title">Lab <small>Food-funded Meadow, just opened</small></p>
                 <ol class="shot-key">
-                  <li><b>New world.</b> Choose Evolution, Food-funded or Timed Meadow and start it at tick zero from its first declared seed.</li>
-                  <li><b>Checkpoints.</b> Save or load a browser continuation or a scientific world cut. Files stay on your device.</li>
-                  <li><b>Presets.</b> Open an evolved world, such as Evolved Meadow at tick 500,000, or name the paused world and save it.</li>
-                  <li><b>Status.</b> What the last action did.</li>
-                  <li><b>Interventions and comparisons.</b> Choose an action, where it lands (the whole map or a disc around the selected creature) and its strength, how many ticks to compare, and how many ticks the treatment waits before its action applies. Stage the action for the next tick, or test it against a copy of the paused world: a control and a treatment run side by side.</li>
+                  <li><b>Diagnostics.</b> Open it to sample the live world and the renderer, and download the sample as JSON for a bug report.</li>
+                  <li><b>New world.</b> Choose Evolution, Food-funded or Timed Meadow, and whether its founders split among MLP, DWRAON and Assembly brains or all run one, then start it at tick zero from its first declared seed.</li>
+                  <li><b>Checkpoints.</b> Save or load a browser continuation or a scientific world cut, or review a saved file in the field without replacing the live world. Files stay on your device.</li>
+                  <li><b>Presets.</b> Open an evolved world, such as Evolved Meadow at tick 500,000, or review it without replacing the live world; or name the paused world and save it.</li>
                   <li><b>Share and fork.</b> Copy a link that rebuilds this world at tick zero, or change one setting, shown here with its current value and allowed range, and open the fork.</li>
+                  <li><b>Status.</b> What the last action did. Interventions and comparisons, and the scientific timeline, are further down the panel.</li>
                 </ol>
               </figcaption>
             </figure>

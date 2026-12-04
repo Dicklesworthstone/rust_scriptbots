@@ -156,9 +156,12 @@ rewrites their absolute URLs into the release namespace, so a cached social
 preview shows the build that served it.
 
 The four `media/workbench-*.webp` captures in the field guide's "Reading the
-screen" section are `test-live.mjs` screenshots at 1440 × 1000. Their
-numbered pins are placed in the captures' own pixel coordinates, so when the
-workbench layout changes, retake the captures and move the pins with them.
+screen" section are `test-live.mjs` screenshots at 1440 × 1000:
+`meadow-live.png` (World), `workbench-deep-creature.png` (creature),
+`workbench-observatory.png` and `workbench-lab.png`, encoded with
+`cwebp -q 75 -m 6`. Their numbered pins are placed in the captures' own pixel
+coordinates, so when the workbench layout changes, retake the captures and
+move the pins with them.
 
 ## Build and verify
 

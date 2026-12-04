@@ -646,6 +646,9 @@ try {
   await waitRead(() => document.getElementById("field-title").textContent === "Food-funded Meadow"
     && document.getElementById("field").dataset.tick === "0");
   await page.locator("#field").scrollIntoViewIfNeeded();
+  // The homepage's annotated Lab capture (media/workbench-lab.webp) shows the panel from its top;
+  // the intervention steps above leave it scrolled.
+  await page.locator("#lab-panel").evaluate((panel) => panel.scrollTo(0, 0));
   await save("workbench-lab.png");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   await showView("Isometric");
