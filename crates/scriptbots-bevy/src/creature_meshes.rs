@@ -37,7 +37,9 @@ pub(crate) fn creature_beard_mesh() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(indices));
-    mesh.compute_smooth_normals();
+    // The pointed moustache ends have triangles too small for Bevy's
+    // angle-weighted normal calculation.
+    mesh.compute_area_weighted_normals();
     mesh
 }
 
