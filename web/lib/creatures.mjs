@@ -90,7 +90,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   droplets.visible = false;
   droplets.count = 0;
   scene.add(droplets);
-  const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
   let ringX;
   let ringZ;
 
@@ -139,6 +138,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   let sniffPhase = 0;
   let grazePhase = 0;
   let beardCount = 0;
+  let lastMotion;
 
   function preparePart(part, count, projectionChanged) {
     const copies = part.copies ?? 1;
@@ -451,7 +451,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     return poses;
   }
 
-  function layout(now, selectedUid, camera, follow, width, height) {
+  function layout(now, selectedUid, camera, follow, width, height, motion) {
     const t = interpolation ? THREE.MathUtils.clamp((now - receivedAt) / interpolation, 0, 1) : 1;
     // Camera motion changes visibility, while settled terrain contacts and
     // world transforms belong to the last simulation cut.
@@ -479,7 +479,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     const perspective = isPerspective && Number.isFinite(focalRadius);
     const previousCount = drawn.length;
     let drawCount = 0;
-    let instancesChanged = !laidOut || projectionChanged;
+    let instancesChanged = !laidOut || projectionChanged || motion !== lastMotion;
+    lastMotion = motion;
     for (const part of details) part.visibleCount = 0;
     for (const pose of poses.values()) {
       if (camera && !inView(pose)) continue;
@@ -498,7 +499,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       detailMasks[drawCount++] = mask;
     }
     drawn.length = detailMasks.length = drawCount;
-    const motion = !reducedMotion?.matches;
     const animating = drawBursts(now, camera, focalRadius, poses, motion) || t < 1;
     markSelection(selected);
     if (!instancesChanged && drawCount === previousCount) {

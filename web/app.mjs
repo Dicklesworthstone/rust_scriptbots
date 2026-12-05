@@ -28,6 +28,7 @@ const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
 const reviews = new Map();
 const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const replay = recentReplay(document.querySelector(".dock"), {
   onChange: replayChanged,
   seekCheckpoint: (sourceId, tick) => reviewRequest("seek-checkpoint", { sourceId, tick }),
@@ -476,7 +477,7 @@ function followCreature(pose) {
 
 function layoutCreatures(now) {
   const result = creatures.layout(now, selection, cameraControls.camera,
-    following ? followCreature : undefined, canvas.width, canvas.height);
+    following ? followCreature : undefined, canvas.width, canvas.height, !reducedMotion.matches);
   animate = result.animating;
   layout = false;
   dirty = true;
@@ -922,6 +923,7 @@ async function boot() {
     studyWorker.dispatchEvent(new ErrorEvent("error", { message: error.message }));
   });
   desktopDisplay.addEventListener("change", syncPresentation);
+  reducedMotion.addEventListener("change", () => { layout = true; });
   document.addEventListener("visibilitychange", syncPresentation);
   bindControls();
   const launch = async (module, threads, fallback) => {
