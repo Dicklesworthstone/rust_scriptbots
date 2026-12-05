@@ -245,10 +245,11 @@ function illuminateMeadow(cues) {
   if (day === lightDay && ambient === lightAmbient) return;
   lightDay = day;
   lightAmbient = ambient;
-  sun.intensity = 3.65 * (.18 + .82 * day);
-  sky.intensity = 2.43 * ambient;
+  // Hold terrain detail in shade while the sun still shapes the slopes.
+  sun.intensity = 3.38 * (.18 + .82 * day);
+  sky.intensity = 3.9 * ambient;
   illuminateReflections(ambient);
-  scene.backgroundIntensity = 1.4 * (.20 + .80 * day);
+  scene.backgroundIntensity = .20 + .80 * day;
   scene.fog.color.copy(nightHorizon).lerp(daylightHorizon, day);
   orthographicSky.copy(scene.fog.color);
 }

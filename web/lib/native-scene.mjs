@@ -228,7 +228,8 @@ export async function desktopTerrain(scene, visual, key, world, envMap) {
   const grass = new THREE.MeshStandardNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97,
   });
-  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.56);
+  // Approximate light through a thin leaf using its existing vertex tint.
+  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.9);
   const water = new THREE.MeshPhysicalMaterial({
     vertexColors: true, roughness: .46, ior: 1.333, specularIntensity: .36,
     transparent: true, depthWrite: false, envMap,
