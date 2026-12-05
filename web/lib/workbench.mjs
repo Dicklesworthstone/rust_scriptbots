@@ -234,7 +234,6 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   let busy = false;
   let reviewReady = false;
   let latest;
-  let presetFocus;
   let inspectionUid = null;
   let inspectionRevision = 0;
   let windowSize = 120;
@@ -625,10 +624,9 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     // A built-in buffer stays ready for repeated opens. Transfer its copy.
     const bytes = shipped ? presetBytes.slice(0) : presetBytes.buffer;
     const restored = await request("restore", { scientific: true, bytes, label, presetId: shipped?.id }, [bytes], worldId);
-    // The worker replies before it publishes the restored world's first frame.
-    presetFocus = shipped?.focusUid ? { worldId: restored.worldId, uid: shipped.focusUid } : undefined;
     indicate(label + " opened at tick " + count.format(BigInt(restored.value.tick)) + ".");
     show("world", true);
+    if (shipped?.focusUid && latest.world.id === restored.worldId) follow(shipped.focusUid);
   }));
   reviewPreset.addEventListener("click", () => void labAction(async () => {
     const worldId = latest.world.id;
@@ -715,11 +713,6 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
         diagnostics.clear();
       }
       latest = frame;
-      if (presetFocus && frame.world.id >= presetFocus.worldId) {
-        const { worldId, uid } = presetFocus;
-        presetFocus = undefined;
-        if (frame.world.id === worldId) follow(uid);
-      }
       experiments.frame(frame);
       share.frame(frame, initialLink);
       genome.frame(frame);

@@ -743,11 +743,13 @@ try {
   async function openPreset(id, expectedTick, expectedPopulation) {
     await page.getByRole("tab", { name: "Lab", exact: true }).click();
     await savedWorld.selectOption("shipped:" + id);
+    const previousWorld = await page.locator("#field").getAttribute("data-world");
     await page.getByRole("button", { name: "Open preset", exact: true }).click();
-    await waitRead(({ expectedTick, expectedPopulation }) =>
-      document.getElementById("field").dataset.tick === expectedTick
+    await waitRead(({ previousWorld, expectedTick, expectedPopulation }) =>
+      document.getElementById("field").dataset.world !== previousWorld
+      && document.getElementById("field").dataset.tick === expectedTick
       && document.getElementById("population").textContent === expectedPopulation,
-    { expectedTick, expectedPopulation });
+    { previousWorld, expectedTick, expectedPopulation });
     await page.getByRole("button", { name: "Run", exact: true }).waitFor();
     assert.equal((await observe()).surface, "desktop", "The preset must use its exact desktop terrain");
   }

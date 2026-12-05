@@ -147,7 +147,7 @@ function request(action, params, transfer = [], worldId = latest?.world.id) {
   if (failed || !ready) return Promise.reject(new Error("The simulation is not available."));
   return new Promise((resolve, reject) => {
     const id = ++nextRequest;
-    requests.set(id, { resolve, reject });
+    requests.set(id, { resolve, reject, worldId });
     try { worker.postMessage({ type: "request", id, action, worldId, ...params }, transfer); }
     catch (error) {
       requests.delete(id);
@@ -457,6 +457,17 @@ async function accept(frame, now, initialLink) {
     showDietMix(now);
   }
   desk.frame(frame, initialLink);
+  if (!sameWorld) {
+    // The worker acknowledges a load before sending the replacement terrain
+    // and census. Only then can the interface accept another world action.
+    for (const [id, entry] of requests) {
+      const reply = entry.replacement;
+      if (!reply || reply.worldId > frame.world.id) continue;
+      requests.delete(id);
+      if (reply.worldId === frame.world.id) entry.resolve(reply);
+      else entry.reject(new Error("A newer world opened before this world was displayed."));
+    }
+  }
 }
 
 function applyCreatures(now, interpolate) {
@@ -879,9 +890,14 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
     if (data.type === "notice") showNotice(data.message);
     if (data.type === "reply") {
       const entry = requests.get(data.id);
-      requests.delete(data.id);
-      if (data.error) entry?.reject(new Error(data.error));
-      else entry?.resolve(data);
+      if (!entry) return;
+      if (!data.error && data.worldId !== entry.worldId && data.worldId > latest.world.id) {
+        entry.replacement = data;
+      } else {
+        requests.delete(data.id);
+        if (data.error) entry.reject(new Error(data.error));
+        else entry.resolve(data);
+      }
     }
     if (data.type !== "frame") return;
     if (!published) {
