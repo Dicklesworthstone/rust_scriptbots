@@ -2252,10 +2252,8 @@ fn creature_beard_transform(radius: f32, growth: f32) -> Transform {
     let [anchor_x, anchor_y] = creature_meshes::BEARD_ANCHOR;
     let length = 0.67 + 0.33 * growth;
     let width = 0.55 + 0.45 * growth;
-    Transform::from_translation(
-        Vec3::new(anchor_x, anchor_y - 0.06 * (1.0 - length), 0.0) * radius,
-    )
-    .with_scale(Vec3::new(1.0, length, width) * radius)
+    Transform::from_translation(Vec3::new(anchor_x, anchor_y - 0.06 * (1.0 - length), 0.0) * radius)
+        .with_scale(Vec3::new(1.0, length, width) * radius)
 }
 
 #[derive(Clone, Copy)]
@@ -29933,7 +29931,10 @@ mod terrain_tests {
         for tick in [100, 102, 104, 108] {
             let (low, _) = bounds(motion.pose(breathing, tick, 0.0, 0.0));
             // The level-ground support samples reach 0.46 + 0.45 radii down.
-            assert!(low.y >= -0.91, "beard reaches below the wheels at tick {tick}");
+            assert!(
+                low.y >= -0.91,
+                "beard reaches below the wheels at tick {tick}"
+            );
         }
     }
 

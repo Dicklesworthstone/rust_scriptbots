@@ -51,11 +51,16 @@ fn front_shell_x(y: f32, z: f32) -> f32 {
     const HALF_CYLINDER: f32 = 2.35 * 0.8 / 2.6;
     const CAP_LENGTH: f32 = 2.35 * 0.5 - HALF_CYLINDER;
     const SHELL_RADIUS: f32 = 0.88;
-    let cap = (1.0 - (y * y + z * z) / SHELL_RADIUS.powi(2)).max(0.0).sqrt();
+    let cap = (1.0 - (y * y + z * z) / SHELL_RADIUS.powi(2))
+        .max(0.0)
+        .sqrt();
     HALF_CYLINDER + CAP_LENGTH * cap
 }
 
-#[allow(clippy::cast_precision_loss, reason = "the mesh uses a fixed small grid")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the mesh uses a fixed small grid"
+)]
 fn sculpt_beard() -> BeardGeometry {
     const RINGS: u32 = 10;
     const SIDES: u32 = 40;
@@ -108,11 +113,19 @@ fn sculpt_beard() -> BeardGeometry {
         let bottom = RINGS * SIDES;
         if front_left != back_left {
             indices.extend([front_left, back_left, front_right]);
-            indices.extend([bottom + front_left, bottom + front_right, bottom + back_left]);
+            indices.extend([
+                bottom + front_left,
+                bottom + front_right,
+                bottom + back_left,
+            ]);
         }
         if front_right != back_right {
             indices.extend([front_right, back_left, back_right]);
-            indices.extend([bottom + front_right, bottom + back_right, bottom + back_left]);
+            indices.extend([
+                bottom + front_right,
+                bottom + back_right,
+                bottom + back_left,
+            ]);
         }
     }
     let mut geometry = BeardGeometry {
@@ -124,7 +137,10 @@ fn sculpt_beard() -> BeardGeometry {
     geometry
 }
 
-#[allow(clippy::cast_precision_loss, reason = "the moustache uses a fixed small grid")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the moustache uses a fixed small grid"
+)]
 fn append_moustache(geometry: &mut BeardGeometry) {
     const STEPS: u32 = 7;
     const SIDES: u32 = 10;
@@ -155,11 +171,15 @@ fn append_moustache(geometry: &mut BeardGeometry) {
                     center[2],
                 ]);
                 let silver = 0.76 + 0.20 * front.max(0.0) + 0.04 * up.max(0.0);
-                geometry.colors.push([silver, silver * 0.98, silver * 0.93, 1.0]);
+                geometry
+                    .colors
+                    .push([silver, silver * 0.98, silver * 0.93, 1.0]);
                 if step < STEPS {
                     let a = first + step * SIDES + side;
                     let b = first + step * SIDES + (side + 1) % SIDES;
-                    geometry.indices.extend([a, b, a + SIDES, b, b + SIDES, a + SIDES]);
+                    geometry
+                        .indices
+                        .extend([a, b, a + SIDES, b, b + SIDES, a + SIDES]);
                 }
             }
         }
@@ -170,7 +190,9 @@ fn append_moustache(geometry: &mut BeardGeometry) {
             let a = first + side;
             let b = first + (side + 1) % SIDES;
             geometry.indices.extend([left, b, a]);
-            geometry.indices.extend([left + 1, a + STEPS * SIDES, b + STEPS * SIDES]);
+            geometry
+                .indices
+                .extend([left + 1, a + STEPS * SIDES, b + STEPS * SIDES]);
         }
     }
 }
