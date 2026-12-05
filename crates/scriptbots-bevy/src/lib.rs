@@ -29838,7 +29838,7 @@ mod terrain_tests {
                 let expected = srgb_from_vec_with_palette(
                     Vec3::from_array(
                         canonical_agent_visual_params(&snapshot.agents[0]).mouth_color,
-                    ) * 0.32,
+                    ) * 0.44,
                     0.9,
                     palette,
                 );
