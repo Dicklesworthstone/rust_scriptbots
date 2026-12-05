@@ -380,7 +380,7 @@ impl BrowserCreatureCues {
             signals: CreatureBytes(signals),
             paint: CreatureBytes(paint),
             daylight,
-            ambient: night_ambient + (1.0 - night_ambient) * daylight,
+            ambient: (1.0 - night_ambient).mul_add(daylight, night_ambient),
             events,
         })
     }
