@@ -32,7 +32,7 @@ pub fn export(directory: &Path, fields: Vec<scriptbots_core::ScriptBotsConfig>) 
             radius: 0.45,
             height: 1.0,
         }),
-        Mesh::from(Sphere::new(0.5)),
+        creature_face_sphere(),
         selection_ring_mesh(),
         creature_meshes::creature_beard_mesh(),
     ];

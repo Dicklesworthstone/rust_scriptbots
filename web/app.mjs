@@ -22,7 +22,7 @@ const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), fastForwardButton, byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
-const sun = new THREE.DirectionalLight("#fff0d1", 2.48);
+const sun = new THREE.DirectionalLight("#ffefd3", 2.36);
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
@@ -186,7 +186,7 @@ async function reviewCheckpoint(file, scientific, label, worldId) {
 function configureScene() {
   scene.background = new THREE.Color("#8ba3af");
   scene.fog = new THREE.FogExp2("#8ba3af", .0048);
-  const sky = new THREE.HemisphereLight("#cce5f3", "#777c64", 1.32);
+  const sky = new THREE.HemisphereLight("#d2e9fa", "#908065", 1.54);
   sun.position.set(-51, 76, 36);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1536, 1536);

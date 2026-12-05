@@ -2380,7 +2380,10 @@ impl CreaturePartMotion {
             CreatureExpressionPart::Beard(Some(meal)) => {
                 let opening = meal.opening(tick, alpha, phase);
                 pose.translation += Vec3::new(-0.009, -0.034, 0.0) * (self.radius * opening);
-                pose.rotation *= Quat::from_rotation_z(0.11 * opening);
+                // The locks swing a fraction of a tick behind the jaw, then
+                // settle on the same envelope as the bite.
+                let delayed = meal.opening(tick, alpha - 0.65, phase);
+                pose.rotation *= Quat::from_rotation_z(0.16 * delayed - 0.05 * opening);
                 pose.scale.y = pose.scale.y.min(self.radius * (1.0 - 0.064 * opening));
             }
             CreatureExpressionPart::Nose(smell) => {
@@ -2396,7 +2399,7 @@ impl CreaturePartMotion {
             }
             CreatureExpressionPart::Ear { hearing, side } => {
                 let clock = (tick % 18) as f32 + alpha;
-                let flick = (phase + clock * std::f32::consts::TAU / 18.0)
+                let flick = (phase + clock * std::f32::consts::TAU / 18.0 + side * 0.52)
                     .sin()
                     .max(0.0)
                     .powi(2);
@@ -2479,7 +2482,7 @@ impl AgentMeshes {
                 radius: 0.45,
                 height: 1.0,
             }))),
-            sphere: meshes.add(creature_vertex_layout(Mesh::from(Sphere::new(0.5)))),
+            sphere: meshes.add(creature_vertex_layout(creature_face_sphere())),
             glow: meshes.add(creature_glow_mesh()),
             ring: meshes.add(creature_vertex_layout(selection_ring_mesh())),
         }
@@ -2538,6 +2541,10 @@ fn creature_vertex_layout(mut mesh: Mesh) -> Mesh {
 
 pub(crate) const AGENT_BODY_CAPSULE: Capsule3d = Capsule3d::new(0.5, 1.6);
 
+fn creature_shell_width(axial: f32) -> f32 {
+    1.0 - 0.24 * terrain_cover::smoothstep(0.1, 1.23, axial)
+}
+
 /// A tapered field-probe shell with a dark undercarriage and an inset seam.
 /// Shared by live rendering, capture, and terrain support.
 pub(crate) fn creature_body_mesh() -> Mesh {
@@ -2549,15 +2556,21 @@ pub(crate) fn creature_body_mesh() -> Mesh {
     };
     let mut colors = Vec::with_capacity(positions.len());
     for [up, axial, lateral] in positions {
-        let belly = terrain_cover::smoothstep(-0.26, -0.09, *up);
-        let rear = terrain_cover::smoothstep(0.1, 1.23, *axial);
-        // Keep the roof and front cap's original profiles for their overlays.
-        *lateral *= 1.0 - rear * 0.24;
+        let belly = terrain_cover::smoothstep(-0.28, -0.07, *up);
+        *lateral *= creature_shell_width(*axial);
         *up += (-*up).max(0.0) * 0.23;
-        let joint = terrain_cover::smoothstep(0.42, 0.62, *axial);
-        let shell = 0.88 + 0.12 * terrain_cover::smoothstep(0.02, 0.46, *up);
-        let value = (0.16 + belly * (shell - 0.16)) * (1.0 - joint * 0.28);
-        colors.push([value, value, value, 1.0]);
+        let roof = terrain_cover::smoothstep(0.04, 0.38, *up);
+        let nose = 1.0 - terrain_cover::smoothstep(-1.12, -0.64, *axial);
+        let tail = terrain_cover::smoothstep(0.44, 0.72, *axial);
+        let flank = (0.70 + 0.30 * roof + 0.12 * nose) * (1.0 - tail * 0.28);
+        let value = 0.14 + belly * (flank - 0.14);
+        // A cool underbody and a lighter brow are baked into the shared mesh.
+        colors.push([
+            value * (0.84 + 0.16 * belly),
+            value,
+            value + 0.075 * (1.0 - belly),
+            1.0,
+        ]);
     }
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.compute_smooth_normals();
@@ -2613,24 +2626,33 @@ pub(crate) fn creature_joint_mesh() -> Mesh {
         .expect("one-subdivision sphere is valid")
 }
 
+/// Smooth normals keep the pupils and antennae round at follow distance.
+/// These small parts share a 320-triangle mesh in both renderers.
+fn creature_face_sphere() -> Mesh {
+    Sphere::new(0.5)
+        .mesh()
+        .ico(3)
+        .expect("three-subdivision sphere is valid")
+}
+
 /// A flat tread and beveled shoulders form a wider contact patch than a
 /// torus. The recessed sidewall leaves the suspension hub visible.
 pub(crate) fn creature_wheel_mesh() -> Mesh {
     const SEGMENTS: usize = 24;
     // Radius, axle distance, and linear reflectance of the cross section.
     const PROFILE: [(f32, f32, f32); 12] = [
-        (0.19, -0.09, 0.56),
-        (0.23, -0.19, 0.84),
-        (0.34, -0.20, 1.00),
-        (0.38, -0.24, 0.72),
-        (0.52, -0.24, 0.83),
-        (0.60, -0.14, 0.66),
-        (0.60, 0.14, 0.66),
-        (0.52, 0.24, 0.83),
-        (0.38, 0.24, 0.72),
-        (0.34, 0.20, 1.00),
-        (0.23, 0.19, 0.84),
-        (0.19, 0.09, 0.56),
+        (0.19, -0.09, 0.31),
+        (0.23, -0.19, 0.95),
+        (0.34, -0.20, 0.63),
+        (0.38, -0.24, 0.29),
+        (0.52, -0.24, 0.49),
+        (0.60, -0.14, 0.36),
+        (0.60, 0.14, 0.36),
+        (0.52, 0.24, 0.49),
+        (0.38, 0.24, 0.29),
+        (0.34, 0.20, 0.63),
+        (0.23, 0.19, 0.95),
+        (0.19, 0.09, 0.31),
     ];
     let vertices = PROFILE.len() * SEGMENTS;
     let mut positions = Vec::with_capacity(vertices);
@@ -2649,7 +2671,13 @@ pub(crate) fn creature_wheel_mesh() -> Mesh {
             let (sin, cos) = angle.sin_cos();
             positions.push([radius * cos, axle, radius * sin]);
             normals.push([normal.x * cos, normal.y, normal.x * sin]);
-            colors.push([reflectance, reflectance, reflectance, 1.0]);
+            let pad = if (4..=7).contains(&row) && segment % 3 != 0 {
+                1.28
+            } else {
+                0.90
+            };
+            let value = reflectance * pad;
+            colors.push([value * 0.92, value, value * 1.09, 1.0]);
             let next_segment = (segment + 1) % SEGMENTS;
             let a = (row * SEGMENTS + segment) as u32;
             let b = (next_row * SEGMENTS + segment) as u32;
@@ -2669,8 +2697,8 @@ pub(crate) fn creature_wheel_mesh() -> Mesh {
     mesh
 }
 
-/// A narrow band just above the upper capsule surface, in agent-radius units.
-/// Its profile matches the rendered capsule's scaled cylindrical and cap radii.
+/// A tapered dorsal marking with softly shaded edges. Follow the same lateral
+/// squeeze as the underlying shell, in agent-radius units.
 pub(crate) fn creature_stripe_mesh() -> Mesh {
     const LONGITUDINAL: u32 = 24;
     const ACROSS: u32 = 2;
@@ -2680,27 +2708,42 @@ pub(crate) fn creature_stripe_mesh() -> Mesh {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
+    let mut colors = Vec::new();
     for row in 0..=LONGITUDINAL {
         let u = row as f32 / LONGITUDINAL as f32;
-        let x = 1.10 * ((u * 2.0 - 1.0) * std::f32::consts::FRAC_PI_2).sin();
+        let x = 1.08 * ((u * 2.0 - 1.0) * std::f32::consts::FRAC_PI_2).sin();
+        let width = creature_shell_width(-x * 2.6 / 2.35);
+        let spread = 0.045
+            + 0.22
+                * terrain_cover::smoothstep(0.0, 0.42, u)
+                * (1.0 - 0.81 * terrain_cover::smoothstep(0.68, 1.0, u));
         let cap_x = (x.abs() - HALF_CYLINDER).max(0.0);
         let radial = (1.0 - (cap_x / CAP_LENGTH).powi(2)).max(0.0).sqrt();
         // The tiny offset avoids depth fighting with the underlying capsule.
         let r = RADIUS * radial * 1.018;
         for col in 0..=ACROSS {
             let v = col as f32 / ACROSS as f32;
-            let theta = (v * 2.0 - 1.0) * 0.22;
+            let edge = v * 2.0 - 1.0;
+            let theta = edge * spread;
             let (sin, cos) = theta.sin_cos();
             let axial_normal = if cap_x > 0.0 {
                 x.signum() * cap_x / CAP_LENGTH.powi(2)
             } else {
                 0.0
             };
-            let normal =
-                Vec3::new(axial_normal, radial * cos / RADIUS, radial * sin / RADIUS).normalize();
-            positions.push([x, r * cos, r * sin]);
+            let normal = Vec3::new(
+                axial_normal,
+                radial * cos / RADIUS,
+                radial * sin / (RADIUS * width),
+            )
+            .normalize();
+            positions.push([x, r * cos, r * sin * width]);
             normals.push(normal.to_array());
             uvs.push([u, v]);
+            let tip = terrain_cover::smoothstep(0.0, 0.18, u)
+                * (1.0 - terrain_cover::smoothstep(0.85, 1.0, u));
+            let value = (0.84 + 0.16 * tip) * (1.0 - 0.17 * edge.abs());
+            colors.push([value, value, value, 1.0]);
         }
     }
     let mut indices = Vec::new();
@@ -2720,6 +2763,7 @@ pub(crate) fn creature_stripe_mesh() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(indices));
     mesh
 }
@@ -29719,7 +29763,8 @@ mod terrain_tests {
         assert_eq!(points.len(), 75);
         for &[x, y, z] in points {
             let cap = (x.abs() - 2.35 * 0.8 / 2.6).max(0.0) / (2.35 * 0.5 - 2.35 * 0.8 / 2.6);
-            let radial = (y * y + z * z).sqrt() / 0.88;
+            let painted_z = z / creature_shell_width(-x * 2.6 / 2.35);
+            let radial = y.hypot(painted_z) / 0.88;
             let body_distance = cap * cap + radial * radial;
             assert!(
                 y > 0.0 && body_distance > 1.0 && body_distance < 1.04,
@@ -29750,7 +29795,8 @@ mod terrain_tests {
                     let v = j as f32 / 8.0;
                     let p = a * u + b * v + c * (1.0 - u - v);
                     let cap = (p.x.abs() - half).max(0.0) / cap_length;
-                    let distance = cap * cap + (p.y * p.y + p.z * p.z) / 0.88_f32.powi(2);
+                    let z = p.z / creature_shell_width(-p.x * 2.6 / 2.35);
+                    let distance = cap * cap + (p.y * p.y + z * z) / 0.88_f32.powi(2);
                     assert!(distance > 1.0, "stripe sample intersects body: {distance}");
                 }
             }
@@ -34178,12 +34224,17 @@ fn apply_agent_visuals(
     update_agent_part_colors(materials, &record.body, body_color, body_emissive)?;
 
     let stripe_rgb = Vec3::from_array(visuals.stripe_color);
-    let stripe_color = srgb_from_vec_with_palette(stripe_rgb, 0.9, palette);
+    let stripe_gain = if palette == ColorPaletteMode::Natural {
+        0.90
+    } else {
+        1.0
+    };
+    let stripe_color = srgb_from_vec_with_palette(stripe_rgb * stripe_gain, 0.9, palette);
     let stripe_emissive = palette_hdr_emissive_from_srgb(
         visuals.stripe_emissive,
         visuals.body_emissive_gain
             * if palette == ColorPaletteMode::Natural {
-                0.6
+                0.46
             } else {
                 1.0
             },

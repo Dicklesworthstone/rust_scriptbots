@@ -63,10 +63,13 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     spikeGeometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   }
   const parts = [
-    { meshType: 0, material: material("#ffffff", .31, true), colored: true },
-    { meshType: 1, material: material("#ffffff", .38), colored: true },
+    { meshType: 0, material: new THREE.MeshPhysicalMaterial({
+      color: "#ffffff", roughness: .44, vertexColors: true,
+      clearcoat: .46, clearcoatRoughness: .23,
+    }), colored: true },
+    { meshType: 1, material: material("#ffffff", .44, true), colored: true },
     { meshType: 2, material: material("#ffffff", .88, true), colored: true },
-    { meshType: 3, material: material("#182334", .81, true), copies: 2 },
+    { meshType: 3, material: material("#46515b", .77, true), copies: 2 },
     { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
     { meshType: 5, material: new THREE.MeshBasicMaterial({ vertexColors: true }) },
     { meshType: 6, material: material("#ffffff", .35), copies: 4, detailDiameter: .18, colored: true },
@@ -114,7 +117,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const color = new THREE.Color();
   const warm = new THREE.Color("#a8666a");
   const cool = new THREE.Color("#468ea5");
-  const stripeLight = new THREE.Color("#dfedee");
+  const stripeLight = new THREE.Color("#d5e6df");
   const damageTint = new THREE.Color("#e55d4a");
   const mouthQuiet = new THREE.Color("#493238");
   const mouthActive = new THREE.Color("#a6534a");
@@ -547,6 +550,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       const meal = pose.meal;
       const noseVisible = showDetail(nose, pose);
       const earsVisible = showDetail(ear, pose);
+      const beardVisible = showDetail(beard, pose);
       const smell = noseVisible ? Math.sqrt((signals?.[offset + 4] ?? 0) / 255) : 0;
       const hearing = earsVisible ? Math.sqrt((signals?.[offset + 10] ?? 0) / 255) : 0;
       const fraction = pose.detailPixels >= FACE_MOTION_PIXELS ? faceFraction : 0;
@@ -555,12 +559,20 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       const phase = motion && (smell || hearing || meal?.kind === "graze")
         ? (Math.imul(Number(agent.uid.slice(-10)), 2654435761) & 1023) * TURN / 1024 : 0;
       let bite = 0;
+      let delayedBite = 0;
       if (meal && motion) {
         const carcass = meal.kind === "carcass";
-        const age = meal.age + fraction;
+        const age = Math.max(0, meal.age + fraction);
         const cycle = carcass ? age * TURN / 8 : grazePhase + phase + fraction * TURN / 11;
-        bite = (carcass ? 1 : .48) * Math.max(0, 1 - age / CHEW_TICKS) ** 2
+        const strength = carcass ? 1 : .48;
+        bite = strength * Math.max(0, 1 - age / CHEW_TICKS) ** 2
           * (.5 + .5 * Math.cos(cycle)) ** 2;
+        if (beardVisible) {
+          const delayedAge = Math.max(0, meal.age + fraction - .65);
+          const delayedCycle = carcass ? delayedAge * TURN / 8 : cycle - .65 * TURN / 11;
+          delayedBite = strength * Math.max(0, 1 - delayedAge / CHEW_TICKS) ** 2
+            * (.5 + .5 * Math.cos(delayedCycle)) ** 2;
+        }
       }
       const wheelOffset = alignWithTerrain(pose);
       color.setRGB(...agent.color, THREE.SRGBColorSpace)
@@ -569,19 +581,19 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       place(shell, index, recoil, bob, 0, 1.76, 2.35 / 2.6, 1.76, BODY_TURN);
       shell.mesh.setColorAt(index, color);
       place(stripe, index, recoil, bob, 0, 1, 1, 1);
-      stripe.mesh.setColorAt(index, color.lerp(stripeLight, .64));
+      stripe.mesh.setColorAt(index, color.lerp(stripeLight, .36));
       const stretch = 1 + 1.55 * bite;
       mouthPitch.setFromAxisAngle(AXLE_AXIS, -.245 * (1 - 1 / stretch));
       mouthAnchor.set(MOUTH_PIVOT_X, MOUTH_PIVOT_Y * stretch, 0).applyQuaternion(mouthPitch);
       place(mouth, index, MOUTH_PIVOT_X - mouthAnchor.x + recoil - .008 * bite,
         MOUTH_PIVOT_Y - mouthAnchor.y + bob - .033 * bite, 0, 1, stretch, 1, mouthPitch);
       mouth.mesh.setColorAt(index, color.copy(mouthQuiet).lerp(mouthActive, .64 * bite));
-      if (showDetail(beard, pose)) {
+      if (beardVisible) {
         const growth = Math.sqrt(signals[offset + 5] / 255);
         const length = .67 + .33 * growth;
         const width = .55 + .45 * growth;
         const beardIndex = beard.mesh.count++;
-        beardPitch.setFromAxisAngle(AXLE_AXIS, .11 * bite);
+        beardPitch.setFromAxisAngle(AXLE_AXIS, .16 * delayedBite - .05 * bite);
         place(beard, beardIndex, BEARD_ANCHOR_X + recoil - .009 * bite,
           BEARD_ANCHOR_Y - .06 * (1 - length) + bob - .034 * bite, 0,
           1, Math.min(length, 1 - .064 * bite), width, beardPitch);
@@ -604,10 +616,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         : requestedLength;
       place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
       if (earsVisible) {
-        const flick = motion && hearing
-          ? hearing * (.25 + .75 * Math.max(0, Math.sin(hearingPhase + phase + fraction * TURN / 18)) ** 2) : 0;
         color.copy(earQuiet).lerp(earAlert, .42 * hearing);
         for (const side of [-1, 1]) {
+          const flick = motion && hearing ? hearing * (.25 + .75 * Math.max(0,
+            Math.sin(hearingPhase + phase + fraction * TURN / 18 + side * .52)) ** 2) : 0;
           earPitch.copy(EAR_TURN)
             .multiply(earTilt.setFromAxisAngle(FORWARD, side * .26 * flick))
             .multiply(earTilt.setFromAxisAngle(AXLE_AXIS, .19 * flick));
