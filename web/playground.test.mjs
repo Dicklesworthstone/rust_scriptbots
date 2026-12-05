@@ -88,7 +88,7 @@ class OwnerFixture {
       playback: { paused: this.state.speed === 0 },
       environment: { width: 1, height: 1, cells: [{ elevation: 0 }] },
       creatureCues: this.cuesEnabled
-        ? { signals: Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255), events: [] }
+        ? { signals: Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255, 91), events: [] }
         : undefined,
     };
   }
@@ -408,7 +408,7 @@ test("field controls reject previous and missing world identities without stoppi
 
 test("field frames transfer creature signals and restore them after fast-forward", async () => {
   const { frame, messages, owners, send } = await createSimulationHarness();
-  assert.deepEqual(frame.creatureCues.signals, Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255));
+  assert.deepEqual(frame.creatureCues.signals, Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255, 91));
   send({ type: "ack" });
   send({ type: "fast-forward", enabled: true, speed: 1, worldId: 1 });
   assert.equal(owners[0].cuesEnabled, false);

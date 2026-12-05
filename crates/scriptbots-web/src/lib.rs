@@ -258,9 +258,9 @@ struct BrowserCreatureCues {
     events: Vec<BrowserCreatureCue>,
 }
 
-// Eye densities, scent, beard progress, then eye bearings as turns. The
-// browser receives a packed byte row rather than per-creature objects.
-const CREATURE_SIGNAL_BYTES: usize = 2 * NUM_EYES + 2;
+// Eye densities, scent, beard progress, eye bearings as turns, then hearing.
+// The browser receives a packed byte row rather than per-creature objects.
+const CREATURE_SIGNAL_BYTES: usize = 2 * NUM_EYES + 3;
 struct CreatureSignalBytes(Vec<u8>);
 
 impl Serialize for CreatureSignalBytes {
@@ -312,6 +312,7 @@ impl BrowserCreatureCues {
                     creature_signal_byte(turns - turns.floor())
                 })
             }));
+            signals.push(creature_signal_byte(senses.hearing));
         }
         let events = history
             .filter(|event| event.tick.0 <= publication.world.tick)

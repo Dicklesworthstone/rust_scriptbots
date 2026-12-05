@@ -5,20 +5,23 @@ const TURN = 2 * Math.PI;
 const closestDelta = (from, to, period) => (((to - from + period / 2) % period + period) % period) - period / 2;
 const wrap = (value, period) => ((value + period / 2) % period + period) % period - period / 2;
 const UP = new THREE.Vector3(0, 1, 0);
+const FORWARD = new THREE.Vector3(1, 0, 0);
 const AXLE_AXIS = new THREE.Vector3(0, 0, 1);
 const BODY_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
 const SPIKE_TURN = BODY_TURN.clone().invert();
 const AXLE_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
 const EAR_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), .38);
-const SIGNALS_PER_CREATURE = 10;
+const SIGNALS_PER_CREATURE = 11;
 const HURT_TICKS = 13;
 const CHEW_TICKS = 23;
 const MOUTH_PIVOT_Y = -.38;
+const MOUTH_PIVOT_X = 1.1437;
 const MAX_DROPLETS = 144;
 const MAX_FRAME_FRACTION = .9;
+const FACE_MOTION_PIXELS = 9;
 // Draw fatal combat and carcass feeding first if a crowded view fills the pool.
 const BURSTS = {
-  kill: { ticks: 26, drops: 10, color: "#8e2533", accent: "#df5849", spread: 2.7, priority: 0 },
+  kill: { ticks: 26, drops: 10, color: "#842336", accent: "#c74842", spread: 2.7, priority: 0 },
   hit: { ticks: 10, drops: 2, color: "#ae4b42", accent: "#ee9866", spread: 1.25, priority: 2 },
   carcass: { ticks: 11, drops: 4, color: "#873b2d", accent: "#d09355", spread: .48, priority: 1 },
   graze: { ticks: 9, drops: 2, color: "#6c8b47", accent: "#cad18a", spread: .42, priority: 3 },
@@ -66,7 +69,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     { meshType: 5, material: new THREE.MeshBasicMaterial({ vertexColors: true }) },
     { meshType: 6, material: material("#ffffff", .35), copies: 4, detailDiameter: .18, colored: true },
     { meshType: 6, material: material("#ffffff", .44), copies: 4, detailDiameter: .08, colored: true },
-    { meshType: 6, material: material("#3e7485", .46), copies: 2, detailDiameter: .69 },
+    { meshType: 6, material: material("#ffffff", .46), copies: 2, detailDiameter: .69, colored: true },
     { meshType: 6, material: material("#ffffff", .53), detailDiameter: .30, colored: true },
     { meshType: 8, material: material("#f7f2df", .92, true), detailDiameter: .60 },
   ];
@@ -97,6 +100,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const flight = new THREE.Vector3();
   const rootRotation = new THREE.Quaternion();
   const beardPitch = new THREE.Quaternion();
+  const mouthPitch = new THREE.Quaternion();
+  const mouthAnchor = new THREE.Vector3();
+  const earPitch = new THREE.Quaternion();
+  const earTilt = new THREE.Quaternion();
   const center = new THREE.Vector3();
   const contact = new THREE.Vector3();
   const hub = new THREE.Vector3();
@@ -115,12 +122,15 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const lensAlert = new THREE.Color("#288591");
   const noseQuiet = new THREE.Color("#60b5a4");
   const noseAlert = new THREE.Color("#a4d673");
+  const earQuiet = new THREE.Color("#3e7485");
+  const earAlert = new THREE.Color("#6ec1b5");
   const effectColors = Object.fromEntries(Object.entries(BURSTS).map(([kind, recipe]) =>
     [kind, [new THREE.Color(recipe.color), new THREE.Color(recipe.accent)]]));
   const tirePoints = [-1, 1].flatMap((side) => [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
     new THREE.Vector3(.45 * Math.sin(angle), -.45 * Math.cos(angle), side * .084).multiplyScalar(radius)));
   let entries = [];
   let receivedAt = 0;
+  let effectsReceivedAt = 0;
   let interpolation = 0;
   let lastPoses = new Map();
   let lastBlend;
@@ -137,8 +147,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   let liveCues = false;
   let sniffPhase = 0;
   let grazePhase = 0;
+  let hearingPhase = 0;
   let beardCount = 0;
   let lastMotion;
+  let lastFaceFraction = 0;
 
   function preparePart(part, count, projectionChanged) {
     const copies = part.copies ?? 1;
@@ -185,9 +197,11 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     const nextTick = BigInt(tick);
     const continuousCut = sceneTick !== undefined;
     const elapsed = sceneTick === undefined ? 0 : Number(nextTick - sceneTick);
+    if (sceneTick !== nextTick) effectsReceivedAt = now;
     sceneTick = nextTick;
     sniffPhase = Number(nextTick % 36n) * TURN / 36;
     grazePhase = Number(nextTick % 11n) * TURN / 11;
+    hearingPhase = Number(nextTick % 18n) * TURN / 18;
     signals = cues?.signals?.length === agents.length * SIGNALS_PER_CREATURE ? cues.signals : undefined;
     const retainLoss = continuousCut && elapsed >= 0 && elapsed < HURT_TICKS;
     const measureLoss = elapsed === 1 || (playing && liveCues && retainLoss && elapsed > 0);
@@ -242,11 +256,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     });
   }
 
-  function drawBursts(now, camera, focalRadius, poses, motion) {
+  function drawBursts(elapsed, camera, focalRadius, poses, motion) {
     const moving = liveCues && motion;
-    // Interpolate only the next tick. During a stalled owner publication the
-    // effects hold here, instead of expiring and reappearing when data arrives.
-    const elapsed = moving ? THREE.MathUtils.clamp((now - receivedAt) * .06, 0, MAX_FRAME_FRACTION) : 0;
     let animating = false;
     droplets.count = 0;
     visibleEvents = [];
@@ -292,7 +303,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         const lift = meal ? .58 + vz * .13 - .055 * step : .61 + .27 * scatter + step * (rise - 4.5 * step);
         const py = Math.max(terrain.surface(px, pz) + radius * .08, y + radius * lift);
         const size = radius * (meal ? .17 : event.kind === "kill" ? .28 : .19)
-          * (1 - progress ** 2) * (.60 + .62 * scatter);
+          * (1 - progress ** 2) * (.60 + .62 * scatter) * (i % 3 === 2 ? .61 : 1);
         object.position.set(px, py, pz);
         if (meal) flight.set(-dx * .44 - vx * .22, -.14, -dz * .44 - vz * .22);
         else flight.set(vx * drift, rise - 9 * step, vz * drift);
@@ -453,6 +464,10 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
 
   function layout(now, selectedUid, camera, follow, width, height, motion) {
     const t = interpolation ? THREE.MathUtils.clamp((now - receivedAt) / interpolation, 0, 1) : 1;
+    // The last pose stays visible during a publication stall. Take at most
+    // one tick of sub-frame motion, even when the simulation is accelerated.
+    const effectFraction = liveCues && motion
+      ? THREE.MathUtils.clamp((now - effectsReceivedAt) * .06, 0, MAX_FRAME_FRACTION) : 0;
     // Camera motion changes visibility, while settled terrain contacts and
     // world transforms belong to the last simulation cut.
     if (lastBlend !== t) {
@@ -479,6 +494,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     const perspective = isPerspective && Number.isFinite(focalRadius);
     const previousCount = drawn.length;
     let drawCount = 0;
+    let movingFace = false;
     let instancesChanged = !laidOut || projectionChanged || motion !== lastMotion;
     lastMotion = motion;
     for (const part of details) part.visibleCount = 0;
@@ -486,6 +502,11 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       if (camera && !inView(pose)) continue;
       pose.detailPixels = pose === selected ? Infinity
         : perspective ? perspectiveRadius(pose, camera, focalRadius) : focalRadius;
+      if (liveCues && motion && pose.detailPixels >= FACE_MOTION_PIXELS) {
+        const offset = pose.index * SIGNALS_PER_CREATURE;
+        movingFace ||= pose.meal !== undefined
+          || (signals?.[offset + 4] ?? 0) > 0 || (signals?.[offset + 10] ?? 0) > 0;
+      }
       let mask = 0;
       for (let index = 0; index < details.length; index++) {
         const part = details[index];
@@ -499,7 +520,11 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       detailMasks[drawCount++] = mask;
     }
     drawn.length = detailMasks.length = drawCount;
-    const animating = drawBursts(now, camera, focalRadius, poses, motion) || t < 1;
+    const faceFraction = movingFace ? effectFraction : 0;
+    instancesChanged ||= faceFraction !== lastFaceFraction;
+    lastFaceFraction = faceFraction;
+    const burstsAnimate = drawBursts(effectFraction, camera, focalRadius, poses, motion);
+    const animating = burstsAnimate || t < 1 || (movingFace && effectFraction < MAX_FRAME_FRACTION);
     markSelection(selected);
     if (!instancesChanged && drawCount === previousCount) {
       return { animating, resized: false };
@@ -516,16 +541,21 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       const recoil = motion ? -.10 * hurt : 0;
       const bob = motion ? .038 * hurt : 0;
       const meal = pose.meal;
-      const smell = Math.sqrt((signals?.[offset + 4] ?? 0) / 255);
-      // The phase belongs to the creature rather than its dense row, which
-      // can move as other creatures are born or die.
-      const phase = motion && (smell || meal?.kind === "graze")
-        ? Number(agent.uid.slice(-4)) * 2.399963 : 0;
+      const noseVisible = showDetail(nose, pose);
+      const earsVisible = showDetail(ear, pose);
+      const smell = noseVisible ? Math.sqrt((signals?.[offset + 4] ?? 0) / 255) : 0;
+      const hearing = earsVisible ? Math.sqrt((signals?.[offset + 10] ?? 0) / 255) : 0;
+      const fraction = pose.detailPixels >= FACE_MOTION_PIXELS ? faceFraction : 0;
+      // Bevy uses the low ten bits of a wrapping product. The final ten
+      // decimal digits retain those bits and fit exactly in a JS number.
+      const phase = motion && (smell || hearing || meal?.kind === "graze")
+        ? (Math.imul(Number(agent.uid.slice(-10)), 2654435761) & 1023) * TURN / 1024 : 0;
       let bite = 0;
       if (meal && motion) {
         const carcass = meal.kind === "carcass";
-        const cycle = carcass ? meal.age * TURN / 8 : grazePhase + phase;
-        bite = (carcass ? 1 : .48) * (1 - meal.age / CHEW_TICKS) ** 2
+        const age = meal.age + fraction;
+        const cycle = carcass ? age * TURN / 8 : grazePhase + phase + fraction * TURN / 11;
+        bite = (carcass ? 1 : .48) * Math.max(0, 1 - age / CHEW_TICKS) ** 2
           * (.5 + .5 * Math.cos(cycle)) ** 2;
       }
       const wheelOffset = alignWithTerrain(pose);
@@ -536,20 +566,22 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       shell.mesh.setColorAt(index, color);
       place(stripe, index, recoil, bob, 0, 1, 1, 1);
       stripe.mesh.setColorAt(index, color.lerp(stripeLight, .64));
-      const stretch = 1.12 * bite;
-      place(mouth, index, recoil + .022 * bite, bob - MOUTH_PIVOT_Y * stretch - .035 * bite,
-        0, 1, 1 + stretch, 1);
+      const stretch = 1 + 1.55 * bite;
+      mouthPitch.setFromAxisAngle(AXLE_AXIS, -.245 * (1 - 1 / stretch));
+      mouthAnchor.set(MOUTH_PIVOT_X, MOUTH_PIVOT_Y * stretch, 0).applyQuaternion(mouthPitch);
+      place(mouth, index, MOUTH_PIVOT_X - mouthAnchor.x + recoil - .008 * bite,
+        MOUTH_PIVOT_Y - mouthAnchor.y + bob - .033 * bite, 0, 1, stretch, 1, mouthPitch);
       mouth.mesh.setColorAt(index, color.copy(mouthQuiet).lerp(mouthActive, .64 * bite));
       if (showDetail(beard, pose)) {
         const growth = Math.sqrt(signals[offset + 5] / 255);
         const length = .05 + .40 * growth;
-        beardPitch.setFromAxisAngle(AXLE_AXIS, .24 * bite);
-        place(beard, beard.mesh.count++, 1.065 + recoil, -.43 + bob, 0,
-          .37, length, .23 + .77 * growth, beardPitch);
+        beardPitch.setFromAxisAngle(AXLE_AXIS, .18 * bite);
+        place(beard, beard.mesh.count++, 1.065 + recoil - .012 * bite, -.43 + bob - .047 * bite, 0,
+          .37, Math.min(length, .45 - .047 * bite), .23 + .77 * growth, beardPitch);
       }
-      if (showDetail(nose, pose)) {
+      if (noseVisible) {
         const sniff = motion && smell
-          ? Math.max(0, Math.sin(sniffPhase + phase)) ** 3 * smell : 0;
+          ? Math.max(0, Math.sin(sniffPhase + phase + fraction * TURN / 36)) ** 3 * smell : 0;
         const size = nose.detailDiameter;
         const noseIndex = nose.mesh.count++;
         place(nose, noseIndex, 1.15 + recoil + .11 * sniff, .24 + bob + .058 * sniff, 0,
@@ -563,9 +595,18 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         ? Math.min(requestedLength, Math.max(.06 / radiusInWorld, tipLimit / radiusInWorld - 1.19))
         : requestedLength;
       place(spike, index, 1.13 + length / 2, .06, 0, .48, length, .48, SPIKE_TURN);
-      if (showDetail(ear, pose)) {
+      if (earsVisible) {
+        const flick = motion && hearing
+          ? hearing * (.25 + .75 * Math.max(0, Math.sin(hearingPhase + phase + fraction * TURN / 18)) ** 2) : 0;
+        color.copy(earQuiet).lerp(earAlert, .42 * hearing);
         for (const side of [-1, 1]) {
-          place(ear, ear.mesh.count++, -.12 + recoil, .58 + bob, side * .686, .35, ear.detailDiameter, .27, EAR_TURN);
+          earPitch.copy(EAR_TURN)
+            .multiply(earTilt.setFromAxisAngle(FORWARD, side * .26 * flick))
+            .multiply(earTilt.setFromAxisAngle(AXLE_AXIS, .19 * flick));
+          const earIndex = ear.mesh.count++;
+          place(ear, earIndex, -.12 + recoil, .58 + bob + .035 * flick, side * .686,
+            .35, ear.detailDiameter, .27, earPitch);
+          ear.mesh.setColorAt(earIndex, color);
         }
       }
       if (showDetail(eye, pose)) {
@@ -633,6 +674,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     sceneTick = undefined;
     burstEvents = visibleEvents = [];
     liveCues = false;
+    lastFaceFraction = 0;
     beardCount = 0;
     droplets.visible = false;
     droplets.count = 0;

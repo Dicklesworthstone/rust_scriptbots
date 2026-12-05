@@ -2228,7 +2228,25 @@ fn creature_impulses(snapshot: &WorldSnapshot) -> HashMap<AgentUid, CreatureImpu
 
 const HURT_TICKS: u64 = 13;
 const CHEW_TICKS: u64 = 23;
-const MOUTH_PIVOT_Y: f32 = -0.38;
+const MOUTH_PIVOT: Vec3 = Vec3::new(1.1437, -0.38, 0.0);
+
+fn open_creature_mouth(mut pose: Transform, radius: f32, opening: f32) -> Transform {
+    if opening <= 0.0 {
+        return pose;
+    }
+    let stretch = 1.0 + 1.55 * opening;
+    // As the aperture stretches down the curved cap, pitch its long axis
+    // along the shell. Preserve the center while changing scale and angle.
+    let pitch = Quat::from_rotation_z(-0.245 * (1.0 - stretch.recip()));
+    let anchor = MOUTH_PIVOT * pose.scale;
+    pose.scale.y *= stretch;
+    pose.translation += pose.rotation
+        * (anchor
+            - pitch * (MOUTH_PIVOT * pose.scale)
+            - Vec3::new(0.008, 0.033, 0.0) * (radius * opening));
+    pose.rotation *= pitch;
+    pose
+}
 
 #[derive(Clone, Copy)]
 struct MealMotion {
@@ -2245,7 +2263,7 @@ impl MealMotion {
             (age * std::f32::consts::TAU / 8.0, 1.0)
         } else {
             (
-                (tick % 11) as f32 * std::f32::consts::TAU / 11.0 + phase,
+                ((tick % 11) as f32 + fraction) * std::f32::consts::TAU / 11.0 + phase,
                 0.48,
             )
         };
@@ -2337,6 +2355,7 @@ enum CreatureExpressionPart {
     Mouth(Option<MealMotion>),
     Beard(Option<MealMotion>),
     Nose(f32),
+    Ear { hearing: f32, side: f32 },
 }
 
 impl CreaturePartMotion {
@@ -2348,16 +2367,13 @@ impl CreaturePartMotion {
         pose.translation.y += self.radius * 0.038 * hurt;
         match self.part {
             CreatureExpressionPart::Mouth(Some(meal)) => {
-                let opening = meal.opening(tick, alpha, phase);
-                let stretch = 1.12 * opening;
-                let pivot = pose.scale.y * MOUTH_PIVOT_Y;
-                pose.scale.y *= 1.0 + stretch;
-                pose.translation.y -= pivot * stretch + self.radius * 0.035 * opening;
-                pose.translation.x += self.radius * 0.022 * opening;
+                pose = open_creature_mouth(pose, self.radius, meal.opening(tick, alpha, phase));
             }
             CreatureExpressionPart::Beard(Some(meal)) => {
-                // A small lift at the lower jaw, around the fixed beard root.
-                pose.rotation *= Quat::from_rotation_z(0.24 * meal.opening(tick, alpha, phase));
+                let opening = meal.opening(tick, alpha, phase);
+                pose.translation += Vec3::new(-0.012, -0.047, 0.0) * (self.radius * opening);
+                pose.rotation *= Quat::from_rotation_z(0.18 * opening);
+                pose.scale.y = pose.scale.y.min(self.radius * (0.45 - 0.047 * opening));
             }
             CreatureExpressionPart::Nose(smell) => {
                 let clock = (tick % 36) as f32 + alpha;
@@ -2369,6 +2385,17 @@ impl CreaturePartMotion {
                 pose.translation.x += self.radius * 0.11 * sniff;
                 pose.translation.y += self.radius * 0.058 * sniff;
                 pose.scale *= Vec3::new(1.0 + 0.12 * sniff, 1.0 + 0.33 * sniff, 1.0 + 0.20 * sniff);
+            }
+            CreatureExpressionPart::Ear { hearing, side } => {
+                let clock = (tick % 18) as f32 + alpha;
+                let flick = (phase + clock * std::f32::consts::TAU / 18.0)
+                    .sin()
+                    .max(0.0)
+                    .powi(2);
+                let perk = hearing.sqrt() * (0.25 + 0.75 * flick);
+                pose.rotation *=
+                    Quat::from_rotation_x(side * 0.26 * perk) * Quat::from_rotation_z(0.19 * perk);
+                pose.translation.y += self.radius * 0.035 * perk;
             }
             _ => {}
         }
@@ -2693,7 +2720,7 @@ pub(crate) fn creature_stripe_mesh() -> Mesh {
 /// The inner cavity and narrow lower lip follow the same capsule as the body.
 pub(crate) fn creature_mouth_mesh() -> Mesh {
     const SEGMENTS: u32 = 32;
-    const RINGS: u32 = 4;
+    const RINGS: u32 = 6;
     const HALF_CYLINDER: f32 = 2.35 * 0.8 / 2.6;
     const CAP_LENGTH: f32 = 2.35 * 0.5 - HALF_CYLINDER;
     const RADIUS: f32 = 0.88;
@@ -2706,21 +2733,27 @@ pub(crate) fn creature_mouth_mesh() -> Mesh {
         for segment in 0..=SEGMENTS {
             let angle = segment as f32 * std::f32::consts::TAU / SEGMENTS as f32;
             let (sin, cos) = angle.sin_cos();
-            let z = 0.31 * r * cos;
-            let y = MOUTH_PIVOT_Y + 0.096 * r * sin + 0.025 * (z / 0.31).powi(2);
+            let z = 0.325 * r * cos;
+            let y = MOUTH_PIVOT.y + 0.071 * r * sin + 0.026 * (z / 0.325).powi(2);
             let cap = (1.0 - (y * y + z * z) / RADIUS.powi(2)).sqrt();
-            let x = HALF_CYLINDER + CAP_LENGTH * cap + 0.012;
+            let x = HALF_CYLINDER + CAP_LENGTH * cap + 0.013;
             let normal =
                 Vec3::new(cap / CAP_LENGTH, y / RADIUS.powi(2), z / RADIUS.powi(2)).normalize();
             positions.push([x, y, z]);
             normals.push(normal.to_array());
             uvs.push([0.5 + 0.5 * r * cos, 0.5 + 0.5 * r * sin]);
-            let lip = match ring {
-                3 => 0.67 + 0.26 * (-sin).max(0.0),
-                4 => 0.34,
-                _ => 0.42 + 0.14 * (-sin).max(0.0),
+            // Leave the upper cavity in shadow. A softer accent inside the
+            // lower lip reads as part of the jaw even at oblique angles.
+            let lower = (-sin).max(0.0);
+            let tint = match ring {
+                0 | 1 => Vec3::new(0.27, 0.23, 0.31),
+                2..=4 => {
+                    Vec3::new(0.30, 0.25, 0.33) + Vec3::new(0.26, 0.13, 0.11) * (lower.powi(2) * r)
+                }
+                5 => Vec3::new(0.38, 0.27, 0.34) + Vec3::new(0.47, 0.29, 0.24) * lower,
+                _ => Vec3::new(0.29, 0.23, 0.28),
             };
-            colors.push([lip, lip * 0.88, lip * 0.79, 1.0]);
+            colors.push(tint.extend(1.0).to_array());
         }
     }
     let mut indices = Vec::new();
@@ -27752,6 +27785,25 @@ mod terrain_tests {
         assert_eq!(motion.pose(base, 5, 0.0, 0.0), base);
         assert!(motion.pose(base, 9, 0.0, 0.0).scale.y > 1.4);
         assert_eq!(motion.pose(base, 25, 0.0, 0.0), base);
+        let ear = CreaturePartMotion {
+            part: CreatureExpressionPart::Ear {
+                hearing: 1.0,
+                side: 1.0,
+            },
+            ..motion
+        };
+        let listening = ear.pose(base, 4, 0.0, 0.0);
+        let relaxed = ear.pose(base, 13, 0.0, 0.0);
+        assert!(listening.translation.y > relaxed.translation.y);
+        assert_ne!(listening.rotation, relaxed.rotation);
+        let quiet = CreaturePartMotion {
+            part: CreatureExpressionPart::Ear {
+                hearing: 0.0,
+                side: 1.0,
+            },
+            ..ear
+        };
+        assert_eq!(quiet.pose(base, 4, 0.0, 0.0), base);
 
         activity.observe(&next, 0.4, CreatureImpulses::default());
         assert!(
@@ -29794,6 +29846,16 @@ mod terrain_tests {
                 let clearance = p.x - surface(p);
                 assert!((0.005..0.02).contains(&clearance), "clearance {clearance}");
                 assert!(p.y < -0.27, "mouth overlaps the spike axis");
+                for opening in [0.25, 0.5, 0.75, 1.0] {
+                    let q =
+                        open_creature_mouth(Transform::IDENTITY, 1.0, opening).transform_point(p);
+                    let clearance = q.x - surface(q);
+                    assert!(
+                        (0.005..0.035).contains(&clearance),
+                        "opening {opening}, clearance {clearance}, point {q:?}"
+                    );
+                    assert!(q.y < -0.21, "open mouth overlaps the spike");
+                }
             }
         }
         let app = eye_geometry_test_app();
@@ -34276,10 +34338,37 @@ fn apply_agent_visuals(
         rotation: ear_rotation,
         scale: ear_scale,
     };
-    update_part_transform(commands, &record.ear_left, ear_left_transform);
-    update_part_transform(commands, &record.ear_right, ear_right_transform);
+    for (part, transform, side) in [
+        (&record.ear_left, ear_left_transform, 1.0),
+        (&record.ear_right, ear_right_transform, -1.0),
+    ] {
+        update_part_transform(commands, part, transform);
+        if agent.senses.hearing > 0.0 || hurt > 0.0 {
+            commands.entity(part.entity).insert((
+                IdleBodyTarget {
+                    transform,
+                    phase: idle_phase,
+                },
+                CreaturePartMotion {
+                    part: CreatureExpressionPart::Ear {
+                        hearing: agent.senses.hearing,
+                        side,
+                    },
+                    ..recoil
+                },
+            ));
+        } else {
+            commands
+                .entity(part.entity)
+                .remove::<(IdleBodyTarget, CreaturePartMotion)>();
+        }
+    }
     let ear_base = Vec3::from_array(visual::visual_style().agents.ear_srgb);
-    let ear_rgb = ear_base * (0.9 + hearing * 0.45);
+    let ear_rgb = mix_vec3(
+        ear_base * (0.9 + hearing * 0.45),
+        Vec3::new(0.43, 0.76, 0.71),
+        agent.senses.hearing.sqrt() * 0.42,
+    );
     let ear_color = srgb_from_vec_with_palette(ear_rgb, 1.0, palette);
     // Keep the combined sound cue on the creature instead of drawing thin
     // floating planes in front of its face. The HUD retains both readings.

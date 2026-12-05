@@ -574,11 +574,23 @@ pub struct CreatureSenses {
     pub eye_density: [f32; NUM_EYES],
     /// Direction-independent neighbor scent signal.
     pub smell: f32,
+    /// Perceived sound at the last completed tick.
+    #[serde(default)]
+    pub hearing: f32,
 }
 
 const SMELL_SENSOR_INDEX: usize = {
     let mut slot = 0;
     while slot < SENSOR_LAYOUT.len() && !matches!(SENSOR_LAYOUT[slot].kind, SensorKind::Smell) {
+        slot += 1;
+    }
+    assert!(slot < SENSOR_LAYOUT.len());
+    SENSOR_LAYOUT[slot].index
+};
+
+const HEARING_SENSOR_INDEX: usize = {
+    let mut slot = 0;
+    while slot < SENSOR_LAYOUT.len() && !matches!(SENSOR_LAYOUT[slot].kind, SensorKind::Hearing) {
         slot += 1;
     }
     assert!(slot < SENSOR_LAYOUT.len());
@@ -599,6 +611,7 @@ impl CreatureSenses {
                 clamp01(sensors[crate::EYE_CHANNEL_INDICES[eye][0]])
             }),
             smell: clamp01(sensors[SMELL_SENSOR_INDEX]),
+            hearing: clamp01(sensors[HEARING_SENSOR_INDEX]),
         }
     }
 }
@@ -3553,9 +3566,14 @@ mod tests {
             sensors[slots[0]] = if eye == 2 { 0.75 } else { 0.0 };
         }
         sensors[SMELL_SENSOR_INDEX] = 0.25;
+        sensors[HEARING_SENSOR_INDEX] = 0.625;
         let senses = CreatureSenses::capture(&sensors);
         assert!(senses.eye_density[2] > 0.7 && senses.eye_density[0] < f32::EPSILON);
         assert!((senses.smell - 0.25).abs() < f32::EPSILON);
+        assert!((senses.hearing - 0.625).abs() < f32::EPSILON);
+        let prior: CreatureSenses =
+            serde_json::from_str(r#"{"eyeDensity":[0.0,0.0,0.75,0.0],"smell":0.25}"#).unwrap();
+        assert!(prior.hearing.abs() < f32::EPSILON);
 
         let config = ScriptBotsConfig {
             aging_health_decay_start: 30,
