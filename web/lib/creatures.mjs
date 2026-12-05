@@ -11,6 +11,9 @@ const BODY_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0
 const SPIKE_TURN = BODY_TURN.clone().invert();
 const AXLE_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
 const EAR_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), .38);
+const WHEEL_CENTER = .9856;
+const TIRE_RADIUS = .45;
+const MAX_ROLL_TICKS = 12;
 const SIGNALS_PER_CREATURE = 11;
 const PAINT_PER_CREATURE = 6;
 const HURT_TICKS = 13;
@@ -29,6 +32,90 @@ const BURSTS = {
   carcass: { ticks: 11, drops: 4, color: "#873b2d", accent: "#d09355", spread: .48, priority: 1 },
   graze: { ticks: 9, drops: 2, color: "#6c8b47", accent: "#cad18a", spread: .42, priority: 3 },
 };
+
+function contactShadows(terrain, radius) {
+  // Store top-down contact lighting in one small ground map. Sampling it
+  // inside the land shader gives exact slope coverage without a second pass.
+  const size = 512;
+  const span = 32;
+  const scale = size / span;
+  const range = span * .48;
+  const texels = new Uint8Array(size * size);
+  const map = new THREE.DataTexture(texels, size, size, THREE.RedFormat);
+  map.minFilter = map.magFilter = THREE.LinearFilter;
+  map.needsUpdate = true;
+  const { float, materialColor, positionWorld, texture, uniform } = THREE.TSL;
+  const origin = uniform(new THREE.Vector2());
+  const shade = float(1).sub(texture(map, positionWorld.xz.sub(origin).div(span)).r);
+  const land = terrain.mesh.material;
+  land.colorNode = (land.colorNode ?? materialColor).mul(shade);
+  if (land.emissiveNode) land.emissiveNode = land.emissiveNode.mul(shade);
+  land.addEventListener("dispose", () => map.dispose());
+  const halfWidth = 1.72 * radius;
+  const halfLength = 1.46 * radius;
+  const reach = Math.hypot(halfWidth, halfLength);
+  const handedness = terrain.kind === "desktop" ? -1 : 1;
+  const projectionEye = new THREE.Vector3();
+  let projectedPoses;
+  let hasShade = false;
+
+  function clear() {
+    if (!hasShade) return;
+    texels.fill(0);
+    map.needsUpdate = true;
+    hasShade = false;
+    projectedPoses = undefined;
+  }
+
+  function update(poses, view) {
+    if (poses === projectedPoses && projectionEye.distanceToSquared(view) < .25) return;
+    projectedPoses = poses;
+    projectionEye.copy(view);
+    // Keep a stamp on the same world-space texels during camera moves.
+    origin.value.set(Math.floor(view.x * scale) / scale - span / 2,
+      Math.floor(view.z * scale) / scale - span / 2);
+    if (hasShade) texels.fill(0);
+    let painted = false;
+    for (const { x, y, z, heading } of poses.values()) {
+      const distance = (x - view.x) ** 2 + (y - view.y) ** 2 + (z - view.z) ** 2;
+      if (distance >= range ** 2) continue;
+      const border = Math.min(terrain.sizeX / 2 - Math.abs(x), terrain.sizeZ / 2 - Math.abs(z));
+      const edge = THREE.MathUtils.smoothstep(border, halfWidth, halfWidth + radius);
+      const wet = y <= terrain.waterLevel + .93 * radius
+        ? THREE.MathUtils.smoothstep(terrain.waterLevel - terrain.ground(x, z), 0, .6 * radius) : 0;
+      const fade = 1 - THREE.MathUtils.smoothstep(Math.sqrt(distance), range * .65, range);
+      const opacity = edge * (1 - wet) * fade;
+      if (opacity <= .01) continue;
+      const fx = Math.cos(heading);
+      const fz = Math.sin(heading) * handedness;
+      const cx = (x - origin.value.x) * scale - .5;
+      const cy = (z - origin.value.y) * scale - .5;
+      const pixels = reach * scale;
+      const left = Math.max(1, Math.ceil(cx - pixels));
+      const right = Math.min(size - 2, Math.floor(cx + pixels));
+      const top = Math.max(1, Math.ceil(cy - pixels));
+      const bottom = Math.min(size - 2, Math.floor(cy + pixels));
+      painted = true;
+      // Match the desktop body's soft core and the tighter marks under the tires.
+      for (let row = top; row <= bottom; row++) {
+        const dz = (row - cy) / scale;
+        for (let column = left; column <= right; column++) {
+          const dx = (column - cx) / scale;
+          const forward = (dx * fx + dz * fz) / halfLength;
+          const side = (dz * fx - dx * fz) / halfWidth;
+          const body = .43 * Math.max(0, 1 - forward ** 2 - side ** 2) ** 2;
+          const tire = .36 * Math.max(0, 1 - (forward / .43) ** 2 - ((Math.abs(side) - .57) / .30) ** 2) ** 2;
+          const index = row * size + column;
+          texels[index] += Math.round((255 - texels[index]) * opacity * (body + tire - body * tire));
+        }
+      }
+    }
+    if (painted || hasShade) map.needsUpdate = true;
+    hasShade = painted;
+  }
+
+  return { update, clear };
+}
 
 export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, envMap) {
   const radius = radiusInWorld * WORLD_SCALE;
@@ -101,6 +188,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
   ring.frustumCulled = false;
   ring.visible = false;
   scene.add(ring);
+  const shadows = contactShadows(terrain, radius);
   const droplets = new THREE.InstancedMesh(new THREE.SphereGeometry(.5, 8, 6),
     material("#ffffff", .43), MAX_DROPLETS);
   droplets.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -114,6 +202,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
   const object = new THREE.Object3D();
   const flight = new THREE.Vector3();
   const rootRotation = new THREE.Quaternion();
+  const tireRotation = new THREE.Quaternion();
   const beardPitch = new THREE.Quaternion();
   const mouthPitch = new THREE.Quaternion();
   const mouthAnchor = new THREE.Vector3();
@@ -144,7 +233,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
   const effectColors = Object.fromEntries(Object.entries(BURSTS).map(([kind, recipe]) =>
     [kind, [new THREE.Color(recipe.color), new THREE.Color(recipe.accent)]]));
   const tirePoints = [-1, 1].flatMap((side) => [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
-    new THREE.Vector3(.45 * Math.sin(angle), -.45 * Math.cos(angle), side * .084).multiplyScalar(radius)));
+    new THREE.Vector3(TIRE_RADIUS * Math.sin(angle), -TIRE_RADIUS * Math.cos(angle), side * .084).multiplyScalar(radius)));
   let entries = [];
   let receivedAt = 0;
   let effectsReceivedAt = 0;
@@ -191,7 +280,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
       part.mesh = new THREE.InstancedMesh(geometry, part.material, next * copies);
       part.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       part.mesh.frustumCulled = false;
-      part.mesh.castShadow = part.meshType === 0 || part.meshType === 3 || part.meshType === 5;
+      // The soft marks already shade each tire's contact. Cast the larger
+      // shell and spike silhouettes without drawing every tire a second time.
+      part.mesh.castShadow = part.meshType === 0 || part.meshType === 5;
       scene.add(part.mesh);
     } else if (projectionChanged) {
       // The renderer creates new instance uploads for the new projection and
@@ -267,9 +358,25 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
       const lossStrength = loss > .002 ? Math.min(.75, loss * 6)
         : lossAge < HURT_TICKS ? previous.lossStrength : 0;
       const residualLoss = lossStrength * Math.max(0, 1 - lossAge / HURT_TICKS) ** 2;
+      let rollStart = 0;
+      let turnStart = 0;
+      let roll = 0;
+      let turn = 0;
+      if (previous && continuousCut && elapsed >= 0 && elapsed <= MAX_ROLL_TICKS) {
+        const angle = closestDelta(previous.heading, agent.heading, TURN);
+        const heading = previous.heading + angle / 2;
+        const handedness = terrain.kind === "desktop" ? -1 : 1;
+        const forward = closestDelta(previous.x, x, terrain.sizeX) * Math.cos(heading)
+          + closestDelta(previous.z, z, terrain.sizeZ) * Math.sin(heading) * handedness;
+        rollStart = previous.roll % TURN;
+        turnStart = previous.turn % TURN;
+        roll = -forward / (TIRE_RADIUS * radius);
+        turn = angle * handedness * WHEEL_CENTER / TIRE_RADIUS;
+      }
       return {
         agent, x, z, heading: agent.heading, tipLimit: tipLimits?.[index],
         startX: previous?.x ?? x, startZ: previous?.z ?? z, startHeading: previous?.heading ?? agent.heading,
+        rollStart, turnStart, roll, turn,
         hurt: Math.max(impulse?.hurt ?? 0, residualLoss), lossAge, lossStrength, meal: impulse?.meal,
       };
     });
@@ -379,20 +486,22 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
       slope.setFromUnitVectors(UP, normal);
       rootRotation.setFromAxisAngle(UP, terrain.kind === "desktop" ? heading : -heading).premultiply(slope);
       rootRotation.toArray(supports, offset);
-      supports[offset + 4] = wheelLift(-.9856);
-      supports[offset + 5] = wheelLift(.9856);
+      supports[offset + 4] = wheelLift(-WHEEL_CENTER);
+      supports[offset + 5] = wheelLift(WHEEL_CENTER);
       supportReady[index] = 1;
     }
     return offset + 4;
   }
 
-  function placeWheels(index, offset) {
+  function placeWheels(index, offset, pose, motion) {
     for (const [tire, sign] of [-1, 1].entries()) {
-      const side = sign * .9856;
+      const side = sign * WHEEL_CENTER;
       // Travel on each hub follows local undulations while the chassis keeps
       // its contour-aligned orientation across the four contacts.
       const lift = supports[offset + tire];
-      place(wheel, index * 2 + tire, 0, -.46, side, .75, .4, .75, AXLE_TURN, lift);
+      const rotation = motion && pose.detailPixels >= 4
+        ? tireRotation.setFromAxisAngle(AXLE_AXIS, pose.roll + sign * pose.turn).multiply(AXLE_TURN) : AXLE_TURN;
+      place(wheel, index * 2 + tire, 0, -.46, side, .75, .4, .75, rotation, lift);
       place(joint, index * 2 + tire, 0, -.46, sign * 1.055, .35, .35, .35, null, lift);
       joint.mesh.setColorAt(index * 2 + tire, color);
     }
@@ -475,6 +584,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
       const heading = startHeading + closestDelta(startHeading, entry.heading, TURN) * t;
       poses.set(agent.uid, {
         x, y: terrain.surface(x, z) + radius * .93, z, heading, agent, tipLimit: entry.tipLimit, index,
+        roll: entry.rollStart + t * entry.roll, turn: entry.turnStart + t * entry.turn,
         hurt: entry.hurt, lossAge: entry.lossAge, lossStrength: entry.lossStrength, meal: entry.meal,
       });
     }
@@ -545,6 +655,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
     const burstsAnimate = drawBursts(effectFraction, camera, focalRadius, poses, motion);
     const animating = burstsAnimate || t < 1 || (movingFace && effectFraction < MAX_FRAME_FRACTION);
     markSelection(selected);
+    if (camera) shadows.update(poses, camera.position);
     if (!instancesChanged && drawCount === previousCount) {
       return { animating, resized: false };
     }
@@ -597,7 +708,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
         color.copy(stripeColor);
       }
       color.lerp(damageTint, .43 * hurt);
-      placeWheels(index, wheelOffset);
+      placeWheels(index, wheelOffset, pose, motion);
       place(shell, index, recoil, bob, 0, 1.76, 2.35 / 2.6, 1.76, BODY_TURN);
       shell.mesh.setColorAt(index, color);
       place(stripe, index, recoil, bob, 0, 1, 1, 1);
@@ -731,6 +842,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, e
     lastBlend = undefined;
     laidOut = false;
     ring.visible = false;
+    shadows.clear();
     ringX = undefined;
     ringZ = undefined;
   }

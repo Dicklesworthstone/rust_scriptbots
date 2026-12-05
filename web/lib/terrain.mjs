@@ -223,7 +223,7 @@ export function buildTerrain(scene, environment, world) {
 
   const geometry = coloredGeometry(positions, colors, indices);
   geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-  const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardNodeMaterial({
     vertexColors: true,
     roughness: .98,
     map: surfaceGrain(),
