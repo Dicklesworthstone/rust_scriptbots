@@ -15,10 +15,30 @@ async function meshBuffer(name, signal) {
 async function unpack(blob, compact = false) {
   const buffer = await new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
   const header = new DataView(buffer);
-  const magic = compact ? 0x53424d32 : 0x53424d31; // SBM2 fields, SBM1 creatures
+  const magic = compact ? 0x53424d33 : 0x53424d31; // SBM3 fields, SBM1 creatures
   if (header.getUint32(0, false) !== magic) throw new Error("Unrecognized desktop geometry.");
   const meshes = [];
   let offset = 4;
+  let scratch = new Uint8Array(0);
+  function readArray(ArrayType, count, components) {
+    const values = new ArrayType(buffer, offset, count * components);
+    if (compact) {
+      // Restore the GPU layout inside the decoded buffer, using one scratch
+      // attribute at a time instead of allocating a second field.
+      const bytes = new Uint8Array(buffer, offset, values.byteLength);
+      if (scratch.length < bytes.length) scratch = new Uint8Array(bytes.length);
+      scratch.set(bytes);
+      const stride = components * ArrayType.BYTES_PER_ELEMENT;
+      for (let lane = 0; lane < stride; lane++) {
+        const plane = lane * count;
+        for (let row = 0; row < count; row++) {
+          bytes[row * stride + lane] = scratch[plane + row];
+        }
+      }
+    }
+    offset += values.byteLength;
+    return values;
+  }
   while (offset < buffer.byteLength) {
     const type = header.getUint32(offset, true);
     const vertices = header.getUint32(offset + 4, true);
@@ -27,8 +47,7 @@ async function unpack(blob, compact = false) {
     offset += 16;
     const geometry = new THREE.BufferGeometry();
     const attribute = (name, size, ArrayType = Float32Array, normalized = false) => {
-      const values = new ArrayType(buffer, offset, vertices * size);
-      offset += values.byteLength;
+      const values = readArray(ArrayType, vertices, size);
       geometry.setAttribute(name, new THREE.BufferAttribute(values, size, normalized));
     };
     attribute("position", 3);
@@ -37,11 +56,7 @@ async function unpack(blob, compact = false) {
     if (flags & 1) attribute("color", 4, compact ? Uint8Array : Float32Array, compact);
     if (flags & 2) attribute("uv", 2);
     if (flags & 4) attribute("uv1", 2);
-    if (indices) {
-      const values = new Uint32Array(buffer, offset, indices);
-      offset += values.byteLength;
-      geometry.setIndex(new THREE.BufferAttribute(values, 1));
-    }
+    if (indices) geometry.setIndex(new THREE.BufferAttribute(readArray(Uint32Array, indices, 1), 1));
     meshes.push({ type, geometry });
   }
   return meshes;

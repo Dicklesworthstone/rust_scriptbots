@@ -108,13 +108,18 @@ def pack_normals(source, vertices):
     return normals
 
 
+def write_byte_planes(target, interleaved, stride):
+    for lane in range(stride):
+        target.write(interleaved[lane::stride])
+
+
 def pack_field(source, packed):
     if source.read(4) != b"SBM1":
         raise ValueError(f"{source.name}: expected native SBM1 geometry")
     length = os.fstat(source.fileno()).st_size
-    # SBM2 keeps the native headers, positions, UVs, and indices verbatim.
-    # Normals and colors use the browser's normalized Int16x4 and Uint8x4.
-    packed.write(b"SBM2")
+    # SBM3 groups corresponding bytes across vertices or indices so gzip can
+    # compress repeats. It preserves the browser mesh values from SBM2.
+    packed.write(b"SBM3")
     while layer := source.read(16):
         _, vertices, indices, flags = struct.unpack("<4I", layer)
         xyz_bytes = vertices * 12
@@ -123,14 +128,18 @@ def pack_field(source, packed):
         if flags & ~0b111 or source.tell() + 2 * xyz_bytes + color_bytes + tail_bytes > length:
             raise ValueError(f"{source.name}: invalid native mesh layer")
         packed.write(layer)
-        packed.write(source.read(xyz_bytes))
-        packed.write(pack_normals(source.read(xyz_bytes), vertices))
+        write_byte_planes(packed, source.read(xyz_bytes), 12)
+        write_byte_planes(packed, pack_normals(source.read(xyz_bytes), vertices), 8)
         if color_bytes:
-            packed.write(bytes(
+            colors = bytes(
                 round_for_attribute(255 * min(max(value, 0), 1))
                 for (value,) in struct.iter_unpack("<f", source.read(color_bytes))
-            ))
-        packed.write(source.read(tail_bytes))
+            )
+            write_byte_planes(packed, colors, 4)
+        for flag in (2, 4):
+            if flags & flag:
+                write_byte_planes(packed, source.read(vertices * 8), 8)
+        write_byte_planes(packed, source.read(indices * 4), 4)
 
 
 out = pathlib.Path(sys.argv[1])
