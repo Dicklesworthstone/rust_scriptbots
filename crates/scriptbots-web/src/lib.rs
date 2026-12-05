@@ -42,8 +42,8 @@ use scriptbots_core::rng_domains::RngDomain;
 use scriptbots_core::visual::{CreatureSenses, WorldVisualEvent, senior_appearance};
 use scriptbots_core::{
     AgentData, AgentId, BrainBinding, BrainRunner, DynamicWorldSnapshot as SimulationSnapshot,
-    Generation, INPUT_SIZE, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream, Velocity,
-    WorldState, to_canonical_value,
+    Generation, INPUT_SIZE, NUM_EYES, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream,
+    Velocity, WorldState, to_canonical_value,
 };
 #[cfg(test)]
 use scriptbots_core::{
@@ -258,8 +258,9 @@ struct BrowserCreatureCues {
     events: Vec<BrowserCreatureCue>,
 }
 
-// Four eye densities, smell and beard progress per published creature.
-// A byte payload crosses the worker boundary without per-creature JS objects.
+// Eye densities, scent, beard progress, then eye bearings as turns. The
+// browser receives a packed byte row rather than per-creature objects.
+const CREATURE_SIGNAL_BYTES: usize = 2 * NUM_EYES + 2;
 struct CreatureSignalBytes(Vec<u8>);
 
 impl Serialize for CreatureSignalBytes {
@@ -290,22 +291,27 @@ impl BrowserCreatureCues {
         if world.agents().len() != agents.len() {
             return None;
         }
-        let mut signals = Vec::with_capacity(agents.len().saturating_mul(6));
+        let mut signals = Vec::with_capacity(agents.len().saturating_mul(CREATURE_SIGNAL_BYTES));
         for (handle, agent) in world.agents().iter_handles().zip(agents) {
             if world.agent_uid(handle) != Some(agent.uid) {
                 return None;
             }
-            let senses = world
-                .agent_runtime(handle)
-                .map_or_else(CreatureSenses::default, |runtime| {
-                    CreatureSenses::capture(&runtime.sensors)
-                });
+            let runtime = world.agent_runtime(handle);
+            let senses = runtime.map_or_else(CreatureSenses::default, |runtime| {
+                CreatureSenses::capture(&runtime.sensors)
+            });
             signals.extend(senses.eye_density.map(creature_signal_byte));
             signals.push(creature_signal_byte(senses.smell));
             signals.push(creature_signal_byte(senior_appearance(
                 agent.age,
                 &publication.config,
             )));
+            signals.extend(runtime.map_or([0; NUM_EYES], |row| {
+                row.eye_direction.map(|bearing| {
+                    let turns = bearing / std::f32::consts::TAU;
+                    creature_signal_byte(turns - turns.floor())
+                })
+            }));
         }
         let events = history
             .filter(|event| event.tick.0 <= publication.world.tick)

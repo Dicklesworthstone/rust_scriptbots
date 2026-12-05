@@ -363,9 +363,11 @@ impl ParticleScene {
             let direction = Vec2::new(event.direction[0], -event.direction[1]).normalize_or_zero();
             let carcass_meal = matches!(event.event, WorldVisualEvent::CarcassFeed { .. });
             if matches!(event.event, WorldVisualEvent::Eat { .. }) || carcass_meal {
-                let mouth_offset = (if carcass_meal { 1.55 } else { 1.13 }) * snapshot.agent_radius;
+                let mouth_offset = (if carcass_meal { 1.48 } else { 1.25 }) * snapshot.agent_radius;
                 position[0] += direction.x * mouth_offset;
-                position[1] += snapshot.agent_radius * 0.34;
+                // The mouth is on the lower cap. Start the crumbs below
+                // the spike so they read as part of the bite.
+                position[1] -= snapshot.agent_radius * 0.16;
                 position[2] += direction.y * mouth_offset;
             }
             // Interventions can stamp births before the current step advances.
@@ -389,16 +391,20 @@ impl ParticleScene {
                             particle.position[2] += 2.4 * particle.velocity[2];
                             particle.velocity[0] *= 1.68;
                             particle.velocity[2] *= 1.68;
-                            particle.gravity = 0.048;
-                            particle.size_start *= 1.25;
+                            particle.gravity = 0.054;
+                            particle.size_start *= 1.4;
+                            particle.size_end *= 0.65;
                             particle.intensity = 0.92;
                         }
                         WorldVisualEvent::CarcassFeed { .. } => {
                             // Brief flecks pull back toward the mouth as the body chomps.
                             particle.sprite = SpriteKind::Droplet;
-                            particle.velocity[0] = particle.velocity[0] * 0.16 - direction.x * 0.5;
-                            particle.velocity[1] *= 0.18;
-                            particle.velocity[2] = particle.velocity[2] * 0.16 - direction.y * 0.5;
+                            let inward = snapshot.agent_radius * 0.048;
+                            particle.velocity[0] =
+                                particle.velocity[0] * 0.12 - direction.x * inward;
+                            particle.velocity[1] *= 0.13;
+                            particle.velocity[2] =
+                                particle.velocity[2] * 0.12 - direction.y * inward;
                         }
                         _ => {}
                     }

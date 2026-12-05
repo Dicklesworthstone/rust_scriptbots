@@ -20,19 +20,29 @@
 use bevy::render::render_resource::VertexFormat;
 use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, Meshable, VertexAttributeValues};
 
-/// Shared sculpted chin tuft with a forward curl and shallow ridges.
+/// Sculpted beard with combed grooves and a curled tip. The mesh starts at
+/// the chin and extends down one unit, so growth never moves its attachment.
 pub(crate) fn creature_beard_mesh() -> Mesh {
-    let mut mesh = bevy::prelude::Sphere::new(0.5).mesh().uv(24, 16);
+    let mut mesh = bevy::prelude::Sphere::new(0.5).mesh().uv(32, 20);
+    let mut colors = Vec::with_capacity(mesh.count_vertices());
     if let Some(VertexAttributeValues::Float32x3(vertices)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     {
         for [x, y, z] in vertices {
             let down = (0.5 - *y).clamp(0.0, 1.0);
-            let ridges = (*z * 34.0 + 1.5 * down).cos();
-            *x += 0.58 * down * down + (*x).max(0.0) * 0.14 * ridges;
-            *z *= 1.0 - 0.69 * down;
+            let groove = (0.5 + 0.5 * (*z * 31.0 + 2.2 * down).cos()).powi(2);
+            let front = (*x * 2.0).max(0.0);
+            // Keep the root tucked into the chin. The filaments on the face
+            // become more distinct as they leave the shadow under the mouth.
+            let highlight =
+                (0.69 + 0.21 * front + 0.10 * groove) * (0.83 + 0.17 * (down * 3.0).min(1.0));
+            colors.push([highlight, highlight * 0.98, highlight * 0.91, 1.0]);
+            *x += 0.52 * down.powi(3) + 0.13 * front * groove;
+            *y = -down;
+            *z = *z * (1.0 - 0.52 * down) + 0.085 * down.powi(3);
         }
     }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.compute_smooth_normals();
     mesh
 }

@@ -2228,12 +2228,30 @@ fn creature_impulses(snapshot: &WorldSnapshot) -> HashMap<AgentUid, CreatureImpu
 
 const HURT_TICKS: u64 = 13;
 const CHEW_TICKS: u64 = 23;
+const MOUTH_PIVOT_Y: f32 = -0.38;
 
 #[derive(Clone, Copy)]
 struct MealMotion {
-    first_tick: u64,
     latest_tick: u64,
     kind: Meal,
+}
+
+impl MealMotion {
+    fn opening(self, tick: u64, fraction: f32, phase: f32) -> f32 {
+        let age =
+            (tick.saturating_sub(self.latest_tick).min(CHEW_TICKS + 1) as f32 + fraction).max(0.0);
+        let fade = (1.0 - age / CHEW_TICKS as f32).max(0.0);
+        let (cycle, strength) = if self.kind == Meal::Carcass {
+            (age * std::f32::consts::TAU / 8.0, 1.0)
+        } else {
+            (
+                (tick % 11) as f32 * std::f32::consts::TAU / 11.0 + phase,
+                0.48,
+            )
+        };
+        let open_close = 0.5 + 0.5 * cycle.cos();
+        strength * fade * fade * open_close.powi(2)
+    }
 }
 
 #[derive(Default)]
@@ -2257,9 +2275,12 @@ impl CreatureActivity {
         if self.sample.is_some_and(|(last, _)| tick == last) {
             return;
         }
-        let net_loss = self.sample.map_or(0.0, |(last, previous)| {
-            (previous - health) / tick.saturating_sub(last).clamp(1, 64) as f32
-        });
+        let net_loss = self
+            .sample
+            .filter(|(last, _)| tick - last <= HURT_TICKS)
+            .map_or(0.0, |(last, previous)| {
+                (previous - health) / (tick - last) as f32
+            });
         self.sample = Some((tick, health));
         let hurt = impulses.damage.max(if net_loss > 0.002 {
             (net_loss * 6.0).clamp(0.0, 0.75)
@@ -2282,7 +2303,6 @@ impl CreatureActivity {
                 Some(meal) if meal.kind > impulses.meal => {}
                 _ => {
                     self.meal = Some(MealMotion {
-                        first_tick: tick,
                         latest_tick: tick,
                         kind: impulses.meal,
                     });
@@ -2300,7 +2320,7 @@ fn hurt_amount(hurt: Option<(u64, f32)>, tick: u64, alpha: f32) -> f32 {
     let Some((started, amount)) = hurt else {
         return 0.0;
     };
-    let elapsed = tick.saturating_sub(started).min(HURT_TICKS) as f32 + alpha;
+    let elapsed = (tick.saturating_sub(started).min(HURT_TICKS + 1) as f32 + alpha).max(0.0);
     amount * (1.0 - elapsed / HURT_TICKS as f32).max(0.0).powi(2)
 }
 
@@ -2308,37 +2328,49 @@ fn hurt_amount(hurt: Option<(u64, f32)>, tick: u64, alpha: f32) -> f32 {
 struct CreaturePartMotion {
     radius: f32,
     hurt: Option<(u64, f32)>,
-    meal: Option<MealMotion>,
-    smell: f32,
+    part: CreatureExpressionPart,
+}
+
+#[derive(Clone, Copy)]
+enum CreatureExpressionPart {
+    Body,
+    Mouth(Option<MealMotion>),
+    Beard(Option<MealMotion>),
+    Nose(f32),
 }
 
 impl CreaturePartMotion {
     fn pose(self, mut pose: Transform, tick: u64, alpha: f32, phase: f32) -> Transform {
         let hurt = hurt_amount(self.hurt, tick, alpha);
-        // Recoil stays on the body and face. The terrain-supported root and wheels keep contact.
-        pose.translation.x -= self.radius * 0.14 * hurt;
-        pose.translation.y += self.radius * 0.06 * hurt;
-        if let Some(meal) = self.meal {
-            let age = tick.saturating_sub(meal.latest_tick).min(CHEW_TICKS) as f32 + alpha;
-            let envelope = (1.0 - age / CHEW_TICKS as f32).max(0.0);
-            let cycle = (tick.saturating_sub(meal.first_tick) % 8) as f32 + alpha;
-            let bite = (cycle * std::f32::consts::PI / 8.0).sin().abs() * envelope;
-            let strength = if meal.kind == Meal::Carcass {
-                1.0
-            } else {
-                0.52
-            };
-            let opening = bite * strength;
-            // Open around the mouth's authored center rather than the body origin.
-            pose.scale.y *= 1.0 + 1.4 * opening;
-            pose.translation.y += self.radius * 0.44 * opening;
-            pose.translation.x += self.radius * 0.075 * opening;
-        }
-        if self.smell > 0.0 {
-            let sniff = (phase * 8.0).sin().max(0.0).powi(4) * self.smell.sqrt();
-            pose.translation.x += self.radius * 0.12 * sniff;
-            pose.translation.y += self.radius * 0.055 * sniff;
-            pose.scale *= 1.0 + 0.26 * sniff;
+        // The upper shell flinches while the terrain-supported chassis keeps
+        // contact. Keep the travel inside the overlap at the face sockets.
+        pose.translation.x -= self.radius * 0.10 * hurt;
+        pose.translation.y += self.radius * 0.038 * hurt;
+        match self.part {
+            CreatureExpressionPart::Mouth(Some(meal)) => {
+                let opening = meal.opening(tick, alpha, phase);
+                let stretch = 1.12 * opening;
+                let pivot = pose.scale.y * MOUTH_PIVOT_Y;
+                pose.scale.y *= 1.0 + stretch;
+                pose.translation.y -= pivot * stretch + self.radius * 0.035 * opening;
+                pose.translation.x += self.radius * 0.022 * opening;
+            }
+            CreatureExpressionPart::Beard(Some(meal)) => {
+                // A small lift at the lower jaw, around the fixed beard root.
+                pose.rotation *= Quat::from_rotation_z(0.24 * meal.opening(tick, alpha, phase));
+            }
+            CreatureExpressionPart::Nose(smell) => {
+                let clock = (tick % 36) as f32 + alpha;
+                let sniff = (phase + clock * std::f32::consts::TAU / 36.0)
+                    .sin()
+                    .max(0.0)
+                    .powi(3)
+                    * smell.sqrt();
+                pose.translation.x += self.radius * 0.11 * sniff;
+                pose.translation.y += self.radius * 0.058 * sniff;
+                pose.scale *= Vec3::new(1.0 + 0.12 * sniff, 1.0 + 0.33 * sniff, 1.0 + 0.20 * sniff);
+            }
+            _ => {}
         }
         pose
     }
@@ -2357,21 +2389,22 @@ fn animate_idle_bodies(
         * std::f32::consts::TAU;
     let snapshot = state.as_ref().and_then(|state| state.latest.as_ref());
     let paused = snapshot.is_some_and(|snapshot| snapshot.paused);
-    let enabled = !paused && motion.as_ref().is_none_or(|settings| settings.enabled);
+    let enabled = motion.as_ref().is_none_or(|settings| settings.enabled);
     for (target, expression, mut transform) in &mut bodies {
-        // Always start from the snapshot base: repeated paints cannot compound
-        // the deformation. Pause and reduced motion restore the exact base at
-        // once, so paused inspection does not depend on elapsed render time.
+        // A paused or stepped world shows the expression at its recorded tick.
+        // Only live breathing and sub-tick interpolation use render time.
         let mut desired = target.transform;
         if enabled {
-            desired.scale *= 1.0 + BODY_IDLE_AMPLITUDE * (phase + target.phase).sin();
+            if !paused {
+                desired.scale *= 1.0 + BODY_IDLE_AMPLITUDE * (phase + target.phase).sin();
+            }
             if let (Some(expression), Some(snapshot)) = (expression, snapshot) {
-                desired = expression.pose(
-                    desired,
-                    snapshot.tick,
-                    snapshot.motion_alpha,
-                    phase + target.phase,
-                );
+                let fraction = if paused {
+                    0.0
+                } else {
+                    snapshot.motion_alpha - 1.0
+                };
+                desired = expression.pose(desired, snapshot.tick, fraction, target.phase);
             }
         }
         if *transform != desired {
@@ -2656,9 +2689,8 @@ pub(crate) fn creature_stripe_mesh() -> Mesh {
     mesh
 }
 
-/// An oval on the lower front cap, expressed in agent-radius units. The
-/// vertices follow the same scaled capsule as the body, with a small offset
-/// to avoid fighting its surface. It shares the body's idle animation.
+/// A shaded mouth on the lower front cap, expressed in agent-radius units.
+/// The inner cavity and narrow lower lip follow the same capsule as the body.
 pub(crate) fn creature_mouth_mesh() -> Mesh {
     const SEGMENTS: u32 = 32;
     const RINGS: u32 = 4;
@@ -2668,13 +2700,14 @@ pub(crate) fn creature_mouth_mesh() -> Mesh {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
+    let mut colors = Vec::new();
     for ring in 0..=RINGS {
         let r = ring as f32 / RINGS as f32;
         for segment in 0..=SEGMENTS {
             let angle = segment as f32 * std::f32::consts::TAU / SEGMENTS as f32;
             let (sin, cos) = angle.sin_cos();
-            let y = -0.38 + 0.10 * r * sin;
             let z = 0.31 * r * cos;
+            let y = MOUTH_PIVOT_Y + 0.096 * r * sin + 0.025 * (z / 0.31).powi(2);
             let cap = (1.0 - (y * y + z * z) / RADIUS.powi(2)).sqrt();
             let x = HALF_CYLINDER + CAP_LENGTH * cap + 0.012;
             let normal =
@@ -2682,6 +2715,12 @@ pub(crate) fn creature_mouth_mesh() -> Mesh {
             positions.push([x, y, z]);
             normals.push(normal.to_array());
             uvs.push([0.5 + 0.5 * r * cos, 0.5 + 0.5 * r * sin]);
+            let lip = match ring {
+                3 => 0.67 + 0.26 * (-sin).max(0.0),
+                4 => 0.34,
+                _ => 0.42 + 0.14 * (-sin).max(0.0),
+            };
+            colors.push([lip, lip * 0.88, lip * 0.79, 1.0]);
         }
     }
     let mut indices = Vec::new();
@@ -2699,6 +2738,7 @@ pub(crate) fn creature_mouth_mesh() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(indices));
     mesh
 }
@@ -27705,11 +27745,12 @@ mod terrain_tests {
         let motion = CreaturePartMotion {
             radius: 3.0,
             hurt: None,
-            meal: activity.meal,
-            smell: 0.0,
+            part: CreatureExpressionPart::Mouth(activity.meal),
         };
         let base = Transform::IDENTITY;
-        assert!(motion.pose(base, 5, 0.0, 0.0).scale.y > 1.7);
+        assert!(motion.pose(base, 1, 0.0, 0.0).scale.y > 2.0);
+        assert_eq!(motion.pose(base, 5, 0.0, 0.0), base);
+        assert!(motion.pose(base, 9, 0.0, 0.0).scale.y > 1.4);
         assert_eq!(motion.pose(base, 25, 0.0, 0.0), base);
 
         activity.observe(&next, 0.4, CreatureImpulses::default());
@@ -27721,6 +27762,41 @@ mod terrain_tests {
         activity.observe(&next, 0.8, CreatureImpulses::default());
         assert!(activity.hurt_amount(2, 0.0) > 0.5);
         assert!(activity.hurt_amount(2 + HURT_TICKS, 0.0) < f32::EPSILON);
+        assert!(activity.hurt_amount(100, -1.0) < f32::EPSILON);
+        next.tick = 100;
+        activity.observe(&next, 0.1, CreatureImpulses::default());
+        assert!(activity.hurt_amount(100, 0.0) < f32::EPSILON);
+
+        next.tick = 1;
+        next.paused = true;
+        let mut state = SnapshotState::default();
+        state.install_snapshot(next);
+        let mut app = App::new();
+        app.insert_resource(state)
+            .insert_resource(Time::<()>::default())
+            .add_systems(Update, animate_idle_bodies);
+        let mouth = app
+            .world_mut()
+            .spawn((
+                base,
+                IdleBodyTarget {
+                    transform: base,
+                    phase: 0.0,
+                },
+                motion,
+            ))
+            .id();
+        app.update();
+        let paused = *app.world().get::<Transform>(mouth).unwrap();
+        assert_eq!(paused, motion.pose(base, 1, 0.0, 0.0));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(mouth).unwrap(), paused);
+        app.insert_resource(AgentMotionSettings { enabled: false });
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(mouth).unwrap(), base);
     }
 
     fn sample_layer() -> TerrainLayer {
@@ -33949,8 +34025,7 @@ fn apply_agent_visuals(
     let recoil = CreaturePartMotion {
         radius: scale_factor,
         hurt: record.activity.hurt,
-        meal: None,
-        smell: 0.0,
+        part: CreatureExpressionPart::Body,
     };
     let idle_phase =
         (agent.uid.0.wrapping_mul(2_654_435_761) % 1024) as f32 * (std::f32::consts::TAU / 1024.0);
@@ -33959,11 +34034,11 @@ fn apply_agent_visuals(
     if hurt > 0.0 {
         let body_rgb = mix_vec3(
             Vec3::from_array(visuals.body_color),
-            Vec3::new(0.96, 0.23, 0.22),
-            hurt * 0.72,
+            Vec3::new(0.90, 0.29, 0.24),
+            hurt * 0.57,
         );
         body_color = srgb_from_vec_with_palette(body_rgb, 1.0, palette);
-        body_emissive = palette_emissive_from_vec(Vec3::new(0.50, 0.035, 0.025) * hurt, palette);
+        body_emissive = palette_emissive_from_vec(Vec3::new(0.28, 0.041, 0.028) * hurt, palette);
     }
     update_part_transform(commands, &record.body, body_transform);
     commands.entity(record.body.entity).insert((
@@ -34025,13 +34100,13 @@ fn apply_agent_visuals(
             phase: idle_phase,
         },
         CreaturePartMotion {
-            meal: record.activity.meal,
+            part: CreatureExpressionPart::Mouth(record.activity.meal),
             ..recoil
         },
     ));
     // The core colors are tuned for a dark 2D field. On the lit 3D body the
     // full-strength unlit pink reads as a floating mark rather than a mouth.
-    let mouth_rgb = Vec3::from_array(visuals.mouth_color) * 0.32;
+    let mouth_rgb = Vec3::from_array(visuals.mouth_color) * 0.44;
     let mouth_color = srgb_from_vec_with_palette(mouth_rgb, 0.9, palette);
     let mouth_emissive = palette_emissive_from_vec(
         Vec3::new(
@@ -34047,7 +34122,7 @@ fn apply_agent_visuals(
     if senior > 0.0 {
         let beard_color = srgb_from_vec_with_palette(Vec3::new(0.97, 0.95, 0.89), 1.0, palette);
         // Keep the tuft legible underneath the body in the chin's own shadow.
-        let beard_fill = palette_emissive_from_vec(Vec3::new(0.24, 0.23, 0.21), palette);
+        let beard_fill = palette_emissive_from_vec(Vec3::new(0.13, 0.12, 0.10), palette);
         let beard = match &mut record.beard {
             Some(beard) => beard,
             slot @ None => {
@@ -34068,17 +34143,14 @@ fn apply_agent_visuals(
         };
         set_part_visibility(commands, beard, true);
         let growth = senior.sqrt();
-        let length = scale_factor * (0.10 + 0.46 * growth);
-        let transform = Transform::from_translation(Vec3::new(
-            1.08 * scale_factor,
-            -0.31 * scale_factor - length * 0.5,
-            0.0,
-        ))
-        .with_scale(Vec3::new(
-            scale_factor * 0.35,
-            length,
-            scale_factor * (0.38 + 0.64 * growth),
-        ));
+        let length = scale_factor * (0.05 + 0.40 * growth);
+        let transform =
+            Transform::from_translation(Vec3::new(1.065 * scale_factor, -0.43 * scale_factor, 0.0))
+                .with_scale(Vec3::new(
+                    scale_factor * 0.37,
+                    length,
+                    scale_factor * (0.23 + 0.77 * growth),
+                ));
         update_part_transform(commands, beard, transform);
         update_agent_part_colors(materials, beard, beard_color, beard_fill)?;
         commands.entity(beard.entity).insert((
@@ -34086,7 +34158,10 @@ fn apply_agent_visuals(
                 transform,
                 phase: idle_phase,
             },
-            recoil,
+            CreaturePartMotion {
+                part: CreatureExpressionPart::Beard(record.activity.meal),
+                ..recoil
+            },
         ));
     } else if let Some(beard) = &record.beard {
         set_part_visibility(commands, beard, false);
@@ -34105,7 +34180,7 @@ fn apply_agent_visuals(
                 phase: idle_phase,
             },
             CreaturePartMotion {
-                smell: agent.senses.smell,
+                part: CreatureExpressionPart::Nose(agent.senses.smell),
                 ..recoil
             },
         ));
@@ -34298,7 +34373,7 @@ fn apply_agent_visuals(
         let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
         let sclera_translation = Vec3::new(forward, height, side * 0.23) * scale_factor;
         let sclera_scale =
-            Vec3::splat((eye_base * (0.88 + fov_scale * 0.4) * (1.0 + seeing * 0.27)).max(0.03));
+            Vec3::splat((eye_base * (0.88 + fov_scale * 0.4) * (1.0 + seeing * 0.32)).max(0.03));
         let sclera_transform = Transform {
             translation: sclera_translation,
             rotation: Quat::IDENTITY,
@@ -34320,7 +34395,11 @@ fn apply_agent_visuals(
         };
         update_part_transform(commands, &eye.pupil, pupil_transform);
 
-        let sclera_rgb = Vec3::from_array(visual::visual_style().agents.eye_sclera_srgb);
+        let sclera_rgb = mix_vec3(
+            Vec3::from_array(visual::visual_style().agents.eye_sclera_srgb),
+            Vec3::new(0.69, 0.89, 0.87),
+            seeing * 0.36,
+        );
         let sclera_color = srgb_from_vec_with_palette(sclera_rgb, 1.0, palette);
         let sclera_emissive = palette_emissive_from_vec(
             Vec3::new(sclera_rgb.x * 0.18, sclera_rgb.y * 0.2, sclera_rgb.z * 0.24),

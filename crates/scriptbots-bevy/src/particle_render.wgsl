@@ -24,6 +24,7 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) coverage: f32,
+    @location(3) sprite_offset: vec2<f32>,
 };
 
 @vertex
@@ -33,6 +34,7 @@ fn vertex(input: Vertex) -> VertexOutput {
     out.uv = vec2<f32>(0.0);
     out.color = vec4<f32>(0.0);
     out.coverage = 0.0;
+    out.sprite_offset = input.corner_slot.xy;
     let slot = u32(input.corner_slot.z);
     if slot >= u32(parameters.x) {
         return out;
@@ -66,10 +68,24 @@ fn vertex(input: Vertex) -> VertexOutput {
     let cosine = cos(angle);
     let sine = sin(angle);
     let corner = input.corner_slot.xy;
-    let rotated = vec2<f32>(
+    var rotated = vec2<f32>(
         corner.x * cosine - corner.y * sine,
         corner.x * sine + corner.y * cosine,
     );
+    if particle.color.a > 0.0 {
+        let flight = particle.velocity_drag.xyz - vec3<f32>(0.0, particle.position_gravity.w * age, 0.0);
+        let flow = vec2<f32>(dot(flight, view.world_from_view[0].xyz),
+                             dot(flight, view.world_from_view[1].xyz));
+        let speed_squared = dot(flow, flow);
+        if speed_squared > 0.0001 {
+            let axis = flow * inverseSqrt(speed_squared);
+            let along = corner.y * (1.0 + min(0.95, sqrt(speed_squared) * 0.35));
+            rotated = vec2<f32>(
+                axis.y * corner.x + axis.x * along,
+                -axis.x * corner.x + axis.y * along,
+            );
+        }
+    }
     let size = mix(particle.age_duration_size.z, particle.age_duration_size.w, life);
     let world = center + size * (
         view.world_from_view[0].xyz * rotated.x
@@ -103,5 +119,8 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Glows retain their additive blend with zero output alpha. Blood uses
     // coverage so bright ground or water cannot bleach out the dark tint.
-    return vec4<f32>(input.color.rgb * sprite.rgb * alpha, input.coverage * alpha);
+    let glint = (1.0 - smoothstep(0.04, 0.21, length(input.sprite_offset - vec2<f32>(-0.10, 0.14))))
+        * input.coverage;
+    let tint = input.color.rgb + glint * vec3<f32>(0.16, 0.059, 0.047);
+    return vec4<f32>(tint * sprite.rgb * alpha, input.coverage * alpha);
 }

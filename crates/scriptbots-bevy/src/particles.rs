@@ -1113,7 +1113,10 @@ fn sprite_alpha(kind: SpriteKind, x: f32, y: f32, seed: u64) -> f32 {
             base + wobble
         }
         SpriteKind::Ring => (x.hypot(y) - 0.38).abs() - 0.12,
-        SpriteKind::Droplet => (x * 1.24).hypot(y * 0.84) - 0.34,
+        SpriteKind::Droplet => {
+            let taper = 1.29 + 0.32 * y;
+            (x * taper + y * 0.08).hypot(y * 0.83) - 0.35
+        }
     };
     // Smooth 2-pixel edge falloff in normalized space.
     (0.5 - dist * 2.5).clamp(0.0, 1.0)
