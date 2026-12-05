@@ -22,10 +22,11 @@ const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), fastForwardButton, byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
-const sun = new THREE.DirectionalLight("#ffffff", 3.65);
-const sky = new THREE.HemisphereLight("#edf1e5", "#a29c83", 2.35);
+const sun = new THREE.DirectionalLight("#ffffff");
+const sky = new THREE.HemisphereLight("#edf1e5", "#a29c83");
 const daylightHorizon = new THREE.Color().setRGB(.58, .68, .74, THREE.SRGBColorSpace);
 const nightHorizon = new THREE.Color().setRGB(.16, .21, .30, THREE.SRGBColorSpace);
+const orthographicSky = new THREE.Color();
 const sunOffset = new THREE.Vector3(-50, 75, 37.5);
 const sunAxis = sunOffset.clone().normalize();
 const shadowRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), sunAxis).normalize();
@@ -48,6 +49,7 @@ const replay = recentReplay(document.querySelector(".dock"), {
 
 let worker;
 let renderer;
+let skyRadiance;
 let visualAssets;
 let frameWork;
 let paintChecks = 0;
@@ -198,7 +200,7 @@ async function reviewCheckpoint(file, scientific, label, worldId) {
 
 function configureScene() {
   // Small, axisymmetric sky radiance field. FrankenThreeD filters the same
-  // source once for reflections on the water, plants and creature shells.
+  // source once for reflections on the water and creature shells.
   const width = 64;
   const height = 32;
   const pixels = new Uint16Array(width * height * 4);
@@ -219,7 +221,7 @@ function configureScene() {
   backdrop.mapping = THREE.EquirectangularReflectionMapping;
   backdrop.colorSpace = THREE.LinearSRGBColorSpace;
   backdrop.needsUpdate = true;
-  scene.background = scene.environment = backdrop;
+  skyRadiance = backdrop;
   scene.fog = new THREE.FogExp2(daylightHorizon, .0018);
   illuminateMeadow();
   sun.position.copy(sunOffset);
@@ -244,10 +246,27 @@ function illuminateMeadow(cues) {
   lightDay = day;
   lightAmbient = ambient;
   sun.intensity = 3.65 * (.18 + .82 * day);
-  sky.intensity = 2.35 * ambient;
-  scene.environmentIntensity = .65 * ambient;
+  sky.intensity = 2.43 * ambient;
+  illuminateReflections(ambient);
   scene.backgroundIntensity = 1.4 * (.20 + .80 * day);
   scene.fog.color.copy(nightHorizon).lerp(daylightHorizon, day);
+  orthographicSky.copy(scene.fog.color);
+}
+
+function illuminateReflections(ambient) {
+  // The rough terrain and grass already receive diffuse light. Reserve the
+  // filtered sky lookup for the surfaces with a visible reflection.
+  const intensity = .65 * ambient;
+  creatures?.setReflectionIntensity(intensity);
+  if (terrain?.waterMesh) terrain.waterMesh.material.envMapIntensity = intensity;
+}
+
+function renderMeadow(camera) {
+  // An orthographic view has parallel rays and needs only a solid sky color.
+  const orthographic = camera.isOrthographicCamera;
+  scene.background = orthographic ? orthographicSky : skyRadiance;
+  scene.fog.density = orthographic ? .0009 : .0018;
+  return renderer.renderAsync(scene, camera);
 }
 
 function aimShadows() {
@@ -614,9 +633,8 @@ async function updateScene(now) {
     const camera = cameraControls.camera;
     const revision = viewRevision;
     const tick = sceneTick;
-    scene.fog.density = camera.isOrthographicCamera ? .0009 : .0018;
     const drawStarted = performance.now();
-    await renderer.renderAsync(scene, camera);
+    await renderMeadow(camera);
     measureCompactDraw(performance.now() - drawStarted);
     submittedViewRevision = revision;
     presentedTick = tick;
@@ -685,9 +703,10 @@ async function mountWorld(frame) {
     return;
   }
   const group = new THREE.Group();
-  terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world)
+  terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world, skyRadiance)
     ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
-  creatures = creatureLayer(group, terrain, visualAssets.creatures, bodyRadius, sun);
+  creatures = creatureLayer(group, terrain, visualAssets.creatures, bodyRadius, sun, skyRadiance);
+  illuminateReflections(lightAmbient);
   creatureRadius = bodyRadius;
   desktopKey = terrain.kind === "desktop" ? frame.terrain.desktopKey : undefined;
   field.dataset.terrainSource = terrain.kind ?? "live-grid";
@@ -725,7 +744,7 @@ async function start(frame, initialLink) {
   layoutCreatures(performance.now());
   // Consume the first draw's invalidation before any newer one can arrive.
   dirty = false;
-  await renderer.renderAsync(scene, cameraControls.camera);
+  await renderMeadow(cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
   presentedTick = sceneTick;

@@ -30,7 +30,7 @@ const BURSTS = {
   graze: { ticks: 9, drops: 2, color: "#6c8b47", accent: "#cad18a", spread: .42, priority: 3 },
 };
 
-export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
+export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun, envMap) {
   const radius = radiusInWorld * WORLD_SCALE;
   const heightBounds = (mesh) => {
     if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
@@ -66,7 +66,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   // Keep color in shaded areas the way the Mac's emissive paint does.
   const shellPaint = new THREE.MeshPhysicalNodeMaterial({
     color: "#ffffff", roughness: .44, vertexColors: true,
-    clearcoat: .46, clearcoatRoughness: .23,
+    clearcoat: .46, clearcoatRoughness: .23, envMap,
   });
   const stripePaint = new THREE.MeshStandardNodeMaterial({
     color: "#ffffff", roughness: .44, vertexColors: true,
@@ -88,7 +88,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   ];
   const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose, beard] = parts;
   eye.material.emissive.setRGB(.17, .19, .23);
-  ear.material.emissive.setRGB(.052, .112, .124);
+  ear.material.emissive.setRGB(.095, .15, .19);
   beard.material.emissive.set("#211e18");
   const details = [eye, pupil, ear, nose, beard];
   const ringTemplate = meshes.get(7);
@@ -740,5 +740,6 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   }
 
   return { setAgents, layout, pick, reset, clearCues, observeCues,
+    setReflectionIntensity: (intensity) => { shellPaint.envMapIntensity = intensity; },
     pose: (uid) => lastPoses.get(uid), poses: () => lastPoses.values() };
 }
