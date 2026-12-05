@@ -119,8 +119,8 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
   };
 }
 
-// The native field has four mesh quads per terrain cell. Filter the cell
-// tint for distant lighting while keeping the dense close-up vertex colors.
+// The native field splits each terrain cell into four quads along each axis.
+// Filter the cell tint at a distance and retain the dense close-up colors.
 function distantTerrainTint(geometry, columns, rows, waterLevel) {
   const width = columns / TERRAIN_SUBDIVISIONS;
   const height = rows / TERRAIN_SUBDIVISIONS;
@@ -167,8 +167,8 @@ function distantTerrainTint(geometry, columns, rows, waterLevel) {
 }
 
 function landMaterial(photos, tintMap, sizeX, sizeZ) {
-  const { texture, uv, vertexColor, vec2, vec3, dot, max, mix, sqrt, float,
-    Fn, normalView, positionView, positionWorld, smoothstep } = THREE.TSL;
+  const { texture, uv, vertexColor, vertexStage, vec2, vec3, vec4, dot, max, mix,
+    sqrt, float, Fn, normalView, positionView, positionWorld, smoothstep } = THREE.TSL;
   const cells = vec2(tintMap.image.width, tintMap.image.height);
   const cell = sizeX / tintMap.image.width;
   const weights = uv(1).clamp(0, 1);
@@ -186,10 +186,12 @@ function landMaterial(photos, tintMap, sizeX, sizeZ) {
   const grid = positionWorld.xz.div(vec2(sizeX, -sizeZ)).add(.5).mul(cells);
   const field = grid.clamp(vec2(0), cells);
   const reflected = field.mul(2).sub(grid).clamp(vec2(0), cells);
-  const far = texture(tintMap, reflected.add(.5).div(cells));
+  const far = texture(tintMap, reflected.add(.5).div(cells)).level(0);
   const perimeter = float(1).sub(smoothstep(0, 4, grid.distance(field)));
-  const fade = smoothstep(8, 16, distanceCells).mul(far.a).mul(perimeter);
-  const tint = mix(vertexColor().rgb, far.rgb, fade);
+  // The atlas varies slowly across the dense field vertices. Interpolate its
+  // color and shoreline mask, keeping the fine detail samples per fragment.
+  const distant = vertexStage(vec4(far.rgb, far.a.mul(perimeter)));
+  const tint = mix(vertexColor().rgb, distant.rgb, smoothstep(8, 16, distanceCells).mul(distant.a));
   const land = float(1).sub(shares.x);
   const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17));
   const heightHint = dot(grass.rgb.mul(shares.y).add(stone.rgb.mul(shares.z)), luma);
