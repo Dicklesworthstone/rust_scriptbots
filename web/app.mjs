@@ -23,6 +23,14 @@ const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), fastForwardButton, byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
 const sun = new THREE.DirectionalLight("#ffefd3", 2.36);
+const sunOffset = new THREE.Vector3(-51, 76, 36);
+const sunAxis = sunOffset.clone().normalize();
+const shadowRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), sunAxis).normalize();
+const shadowUp = new THREE.Vector3().crossVectors(sunAxis, shadowRight);
+const shadowFocus = new THREE.Vector3();
+const FIELD_SHADOW_HALF_WIDTH = 96;
+const FIELD_SHADOW_HALF_HEIGHT = 69;
+const CLOSE_SHADOW_HALF_SPAN = 14;
 const projected = new THREE.Vector3();
 const tickFormat = new Intl.NumberFormat();
 const requests = new Map();
@@ -187,19 +195,54 @@ function configureScene() {
   scene.background = new THREE.Color("#8ba3af");
   scene.fog = new THREE.FogExp2("#8ba3af", .0048);
   const sky = new THREE.HemisphereLight("#d2e9fa", "#908065", 1.54);
-  sun.position.set(-51, 76, 36);
+  sun.position.copy(sunOffset);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1536, 1536);
   const shadowCamera = sun.shadow.camera;
-  shadowCamera.left = -96;
-  shadowCamera.right = 96;
-  shadowCamera.top = 69;
-  shadowCamera.bottom = -69;
+  shadowCamera.left = -FIELD_SHADOW_HALF_WIDTH;
+  shadowCamera.right = FIELD_SHADOW_HALF_WIDTH;
+  shadowCamera.top = FIELD_SHADOW_HALF_HEIGHT;
+  shadowCamera.bottom = -FIELD_SHADOW_HALF_HEIGHT;
   shadowCamera.far = 220;
   sun.shadow.normalBias = .067;
   sun.shadow.bias = -.00016;
   shadowCamera.updateProjectionMatrix();
-  scene.add(sky, sun);
+  scene.add(sky, sun, sun.target);
+}
+
+function aimShadows() {
+  const { camera, focus } = cameraControls;
+  const shadowCamera = sun.shadow.camera;
+  // Reuse the same map and caster pass. A following creature is only a few
+  // texels wide when the map covers the entire field. Leave room between the
+  // zoom transitions so small follow corrections cannot switch them back.
+  const wasClose = shadowCamera.right === CLOSE_SHADOW_HALF_SPAN;
+  const maxRange = wasClose ? 20 : 14;
+  const close = camera.isPerspectiveCamera && camera.position.distanceToSquared(focus) < maxRange ** 2;
+  if (close !== wasClose) {
+    const width = close ? CLOSE_SHADOW_HALF_SPAN : FIELD_SHADOW_HALF_WIDTH;
+    const height = close ? CLOSE_SHADOW_HALF_SPAN : FIELD_SHADOW_HALF_HEIGHT;
+    shadowCamera.left = -width;
+    shadowCamera.right = width;
+    shadowCamera.bottom = -height;
+    shadowCamera.top = height;
+    shadowCamera.updateProjectionMatrix();
+    sun.shadow.normalBias = close ? .010 : .067;
+    sun.shadow.bias = close ? -.000032 : -.00016;
+  }
+  if (close) {
+    // Keep world points on the same light-space texels as the focus moves.
+    const texel = CLOSE_SHADOW_HALF_SPAN * 2 / sun.shadow.mapSize.x;
+    const snapped = (axis) => Math.round(focus.dot(axis) / texel) * texel;
+    shadowFocus.copy(shadowRight).multiplyScalar(snapped(shadowRight))
+      .addScaledVector(shadowUp, snapped(shadowUp)).addScaledVector(sunAxis, snapped(sunAxis));
+  } else if (wasClose) {
+    shadowFocus.set(0, 0, 0);
+  } else {
+    return;
+  }
+  sun.target.position.copy(shadowFocus);
+  sun.position.copy(shadowFocus).add(sunOffset);
 }
 
 function resized() {
@@ -489,6 +532,7 @@ function followCreature(pose) {
 function layoutCreatures(now) {
   const result = creatures.layout(now, selection, cameraControls.camera,
     following ? followCreature : undefined, canvas.width, canvas.height, !reducedMotion.matches);
+  aimShadows();
   animate = result.animating;
   layout = false;
   dirty = true;
