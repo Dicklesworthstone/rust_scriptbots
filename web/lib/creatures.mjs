@@ -63,14 +63,21 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     }
     spikeGeometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   }
+  // Keep color in shaded areas the way the Mac's emissive paint does.
+  const shellPaint = new THREE.MeshPhysicalNodeMaterial({
+    color: "#ffffff", roughness: .44, vertexColors: true,
+    clearcoat: .46, clearcoatRoughness: .23,
+  });
+  const stripePaint = new THREE.MeshStandardNodeMaterial({
+    color: "#ffffff", roughness: .44, vertexColors: true,
+  });
+  shellPaint.emissiveNode = THREE.TSL.diffuseColor.rgb.mul(.24);
+  stripePaint.emissiveNode = THREE.TSL.diffuseColor.rgb.mul(.28);
   const parts = [
-    { meshType: 0, material: new THREE.MeshPhysicalMaterial({
-      color: "#ffffff", roughness: .44, vertexColors: true,
-      clearcoat: .46, clearcoatRoughness: .23,
-    }), colored: true },
-    { meshType: 1, material: material("#ffffff", .44, true), colored: true },
+    { meshType: 0, material: shellPaint, colored: true },
+    { meshType: 1, material: stripePaint, colored: true },
     { meshType: 2, material: material("#ffffff", .88, true), colored: true },
-    { meshType: 3, material: material("#46515b", .77, true), copies: 2 },
+    { meshType: 3, material: material("#273047", .77, true), copies: 2 },
     { meshType: 4, material: material("#ffffff", .47), copies: 2, colored: true },
     { meshType: 5, material: new THREE.MeshBasicMaterial({ vertexColors: true }) },
     { meshType: 6, material: material("#ffffff", .35), copies: 4, detailDiameter: .18, colored: true },
@@ -80,6 +87,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     { meshType: 8, material: material("#ffffff", .92, true), detailDiameter: .95, colored: true },
   ];
   const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose, beard] = parts;
+  eye.material.emissive.setRGB(.17, .19, .23);
+  ear.material.emissive.setRGB(.052, .112, .124);
   beard.material.emissive.set("#211e18");
   const details = [eye, pupil, ear, nose, beard];
   const ringTemplate = meshes.get(7);
@@ -122,13 +131,13 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const damageTint = new THREE.Color("#e55d4a");
   const mouthQuiet = new THREE.Color("#493238");
   const mouthActive = new THREE.Color("#a6534a");
-  const eyeQuiet = new THREE.Color("#d8edf5");
+  const eyeQuiet = new THREE.Color("#f7faff");
   const eyeAlert = new THREE.Color("#b0dccd");
   const lensQuiet = new THREE.Color("#161d28");
   const lensAlert = new THREE.Color("#288591");
   const noseQuiet = new THREE.Color("#60b5a4");
   const noseAlert = new THREE.Color("#a4d673");
-  const earQuiet = new THREE.Color("#3e7485");
+  const earQuiet = new THREE.Color("#498fd3");
   const earAlert = new THREE.Color("#6ec1b5");
   const beardGray = new THREE.Color("#80857d");
   const beardSilver = new THREE.Color("#faf5e6");

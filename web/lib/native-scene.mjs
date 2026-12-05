@@ -228,7 +228,7 @@ export async function desktopTerrain(scene, visual, key, world) {
   const grass = new THREE.MeshStandardNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97,
   });
-  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.36);
+  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.56);
   const water = new THREE.MeshPhysicalMaterial({
     vertexColors: true, roughness: .46, ior: 1.333, specularIntensity: .36,
     transparent: true, depthWrite: false,
