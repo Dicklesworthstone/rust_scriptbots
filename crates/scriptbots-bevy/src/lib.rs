@@ -2248,6 +2248,16 @@ fn open_creature_mouth(mut pose: Transform, radius: f32, opening: f32) -> Transf
     pose
 }
 
+fn creature_beard_transform(radius: f32, growth: f32) -> Transform {
+    let [anchor_x, anchor_y] = creature_meshes::BEARD_ANCHOR;
+    let length = 0.67 + 0.33 * growth;
+    let width = 0.55 + 0.45 * growth;
+    Transform::from_translation(
+        Vec3::new(anchor_x, anchor_y - 0.06 * (1.0 - length), 0.0) * radius,
+    )
+    .with_scale(Vec3::new(1.0, length, width) * radius)
+}
+
 #[derive(Clone, Copy)]
 struct MealMotion {
     latest_tick: u64,
@@ -2371,9 +2381,9 @@ impl CreaturePartMotion {
             }
             CreatureExpressionPart::Beard(Some(meal)) => {
                 let opening = meal.opening(tick, alpha, phase);
-                pose.translation += Vec3::new(-0.012, -0.047, 0.0) * (self.radius * opening);
-                pose.rotation *= Quat::from_rotation_z(0.18 * opening);
-                pose.scale.y = pose.scale.y.min(self.radius * (0.45 - 0.047 * opening));
+                pose.translation += Vec3::new(-0.009, -0.034, 0.0) * (self.radius * opening);
+                pose.rotation *= Quat::from_rotation_z(0.11 * opening);
+                pose.scale.y = pose.scale.y.min(self.radius * (1.0 - 0.064 * opening));
             }
             CreatureExpressionPart::Nose(smell) => {
                 let clock = (tick % 36) as f32 + alpha;
@@ -29874,6 +29884,60 @@ mod terrain_tests {
     }
 
     #[test]
+    fn beard_grows_and_stays_above_level_ground_through_a_bite() {
+        let mesh = creature_meshes::creature_beard_mesh();
+        let VertexAttributeValues::Float32x3(points) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+        else {
+            panic!("beard positions missing");
+        };
+        let VertexAttributeValues::Float32x3(normals) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap()
+        else {
+            panic!("beard normals missing");
+        };
+        assert_eq!(points.len(), normals.len());
+        assert!(
+            normals
+                .iter()
+                .all(|&normal| (Vec3::from_array(normal).length_squared() - 1.0).abs() < 0.01)
+        );
+
+        let motion = CreaturePartMotion {
+            radius: 1.0,
+            hurt: None,
+            part: CreatureExpressionPart::Beard(Some(MealMotion {
+                latest_tick: 100,
+                kind: Meal::Carcass,
+            })),
+        };
+        let bounds = |pose: Transform| {
+            points.iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(low, high), &point| {
+                    let p = pose.transform_point(Vec3::from_array(point));
+                    assert!(p.is_finite());
+                    (low.min(p), high.max(p))
+                },
+            )
+        };
+        let young = creature_beard_transform(1.0, 0.1);
+        let elder = creature_beard_transform(1.0, 1.0);
+        let (young_low, young_high) = bounds(young);
+        let (elder_low, elder_high) = bounds(elder);
+        assert!(elder_low.y < young_low.y - 0.12);
+        assert!(elder_high.z - elder_low.z > (young_high.z - young_low.z) + 0.45);
+
+        let mut breathing = elder;
+        breathing.scale *= 1.0 + BODY_IDLE_AMPLITUDE;
+        for tick in [100, 102, 104, 108] {
+            let (low, _) = bounds(motion.pose(breathing, tick, 0.0, 0.0));
+            // The level-ground support samples reach 0.46 + 0.45 radii down.
+            assert!(low.y >= -0.91, "beard reaches below the wheels at tick {tick}");
+        }
+    }
+
+    #[test]
     fn mouth_material_tracks_activity_with_a_subdued_palette_color() {
         let mut app = eye_geometry_test_app();
         let handle = app.world().resource::<AgentRegistry>().records[&AgentUid(1)]
@@ -34182,9 +34246,11 @@ fn apply_agent_visuals(
 
     let senior = agent.senior_appearance;
     if senior > 0.0 {
-        let beard_color = srgb_from_vec_with_palette(Vec3::new(0.97, 0.95, 0.89), 1.0, palette);
-        // Keep the tuft legible underneath the body in the chin's own shadow.
-        let beard_fill = palette_emissive_from_vec(Vec3::new(0.13, 0.12, 0.10), palette);
+        let growth = senior.sqrt();
+        let beard_rgb = Vec3::new(0.50, 0.52, 0.49).lerp(Vec3::new(0.98, 0.96, 0.90), growth);
+        let beard_color = srgb_from_vec_with_palette(beard_rgb, 1.0, palette);
+        // A little fill reveals the combed locks in the shell's shadow.
+        let beard_fill = palette_emissive_from_vec(beard_rgb * 0.08, palette);
         let beard = match &mut record.beard {
             Some(beard) => beard,
             slot @ None => {
@@ -34204,15 +34270,7 @@ fn apply_agent_visuals(
             }
         };
         set_part_visibility(commands, beard, true);
-        let growth = senior.sqrt();
-        let length = scale_factor * (0.05 + 0.40 * growth);
-        let transform =
-            Transform::from_translation(Vec3::new(1.065 * scale_factor, -0.43 * scale_factor, 0.0))
-                .with_scale(Vec3::new(
-                    scale_factor * 0.37,
-                    length,
-                    scale_factor * (0.23 + 0.77 * growth),
-                ));
+        let transform = creature_beard_transform(scale_factor, growth);
         update_part_transform(commands, beard, transform);
         update_agent_part_colors(materials, beard, beard_color, beard_fill)?;
         commands.entity(beard.entity).insert((

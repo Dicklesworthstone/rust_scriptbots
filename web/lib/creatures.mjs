@@ -16,6 +16,8 @@ const HURT_TICKS = 13;
 const CHEW_TICKS = 23;
 const MOUTH_PIVOT_Y = -.38;
 const MOUTH_PIVOT_X = 1.1437;
+const BEARD_ANCHOR_X = 1.125;
+const BEARD_ANCHOR_Y = -.355;
 const MAX_DROPLETS = 144;
 const MAX_FRAME_FRACTION = .9;
 const FACE_MOTION_PIXELS = 9;
@@ -71,7 +73,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     { meshType: 6, material: material("#ffffff", .44), copies: 4, detailDiameter: .08, colored: true },
     { meshType: 6, material: material("#ffffff", .46), copies: 2, detailDiameter: .69, colored: true },
     { meshType: 6, material: material("#ffffff", .53), detailDiameter: .30, colored: true },
-    { meshType: 8, material: material("#f7f2df", .92, true), detailDiameter: .60 },
+    { meshType: 8, material: material("#ffffff", .92, true), detailDiameter: .95, colored: true },
   ];
   const [shell, stripe, mouth, wheel, joint, spike, eye, pupil, ear, nose, beard] = parts;
   beard.material.emissive.set("#211e18");
@@ -124,6 +126,8 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const noseAlert = new THREE.Color("#a4d673");
   const earQuiet = new THREE.Color("#3e7485");
   const earAlert = new THREE.Color("#6ec1b5");
+  const beardGray = new THREE.Color("#80857d");
+  const beardSilver = new THREE.Color("#faf5e6");
   const effectColors = Object.fromEntries(Object.entries(BURSTS).map(([kind, recipe]) =>
     [kind, [new THREE.Color(recipe.color), new THREE.Color(recipe.accent)]]));
   const tirePoints = [-1, 1].flatMap((side) => [-Math.PI / 3, 0, Math.PI / 3].map((angle) =>
@@ -423,9 +427,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
 
   function perspectiveRadius({ x, y, z }, camera, focalRadius) {
     const matrix = camera.matrixWorldInverse.elements;
-    // All four types of detail spheres fit within 1.5 radii of the pose.
-    // Use their nearest possible depth and include off-axis magnification.
-    const reach = 1.5 * radius;
+    // Include the beard's forward sweep when estimating the nearest depth of
+    // facial details, as well as off-axis magnification.
+    const reach = 1.70 * radius;
     const depth = -(matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) - reach;
     if (depth <= camera.near) return Infinity;
     const viewX = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
@@ -574,10 +578,14 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
       mouth.mesh.setColorAt(index, color.copy(mouthQuiet).lerp(mouthActive, .64 * bite));
       if (showDetail(beard, pose)) {
         const growth = Math.sqrt(signals[offset + 5] / 255);
-        const length = .05 + .40 * growth;
-        beardPitch.setFromAxisAngle(AXLE_AXIS, .18 * bite);
-        place(beard, beard.mesh.count++, 1.065 + recoil - .012 * bite, -.43 + bob - .047 * bite, 0,
-          .37, Math.min(length, .45 - .047 * bite), .23 + .77 * growth, beardPitch);
+        const length = .67 + .33 * growth;
+        const width = .55 + .45 * growth;
+        const beardIndex = beard.mesh.count++;
+        beardPitch.setFromAxisAngle(AXLE_AXIS, .11 * bite);
+        place(beard, beardIndex, BEARD_ANCHOR_X + recoil - .009 * bite,
+          BEARD_ANCHOR_Y - .06 * (1 - length) + bob - .034 * bite, 0,
+          1, Math.min(length, 1 - .064 * bite), width, beardPitch);
+        beard.mesh.setColorAt(beardIndex, color.copy(beardGray).lerp(beardSilver, growth));
       }
       if (noseVisible) {
         const sniff = motion && smell

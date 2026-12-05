@@ -18,33 +18,161 @@
 //! tests validate the raw buffers directly.
 
 use bevy::render::render_resource::VertexFormat;
-use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, Meshable, VertexAttributeValues};
+use bevy_mesh::{Indices, Mesh, MeshVertexAttribute};
 
-/// Sculpted beard with combed grooves and a curled tip. The mesh starts at
-/// the chin and extends down one unit, so growth never moves its attachment.
+pub(crate) const BEARD_ANCHOR: [f32; 2] = [1.125, -0.355];
+
+/// One mesh wraps the cheeks, frames the mouth with a swept moustache, and
+/// tapers into combed locks. The browser exports it with the rest of the face.
 pub(crate) fn creature_beard_mesh() -> Mesh {
-    let mut mesh = bevy::prelude::Sphere::new(0.5).mesh().uv(32, 20);
-    let mut colors = Vec::with_capacity(mesh.count_vertices());
-    if let Some(VertexAttributeValues::Float32x3(vertices)) =
-        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-    {
-        for [x, y, z] in vertices {
-            let down = (0.5 - *y).clamp(0.0, 1.0);
-            let groove = (0.5 + 0.5 * (*z * 31.0 + 2.2 * down).cos()).powi(2);
-            let front = (*x * 2.0).max(0.0);
-            // Keep the root tucked into the chin. The filaments on the face
-            // become more distinct as they leave the shadow under the mouth.
-            let highlight =
-                (0.69 + 0.21 * front + 0.10 * groove) * (0.83 + 0.17 * (down * 3.0).min(1.0));
-            colors.push([highlight, highlight * 0.98, highlight * 0.91, 1.0]);
-            *x += 0.52 * down.powi(3) + 0.13 * front * groove;
-            *y = -down;
-            *z = *z * (1.0 - 0.52 * down) + 0.085 * down.powi(3);
-        }
-    }
+    let BeardGeometry {
+        positions,
+        colors,
+        indices,
+    } = sculpt_beard();
+    let mut mesh = Mesh::new(
+        bevy::render::render_resource::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
     mesh.compute_smooth_normals();
     mesh
+}
+
+struct BeardGeometry {
+    positions: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+fn front_shell_x(y: f32, z: f32) -> f32 {
+    const HALF_CYLINDER: f32 = 2.35 * 0.8 / 2.6;
+    const CAP_LENGTH: f32 = 2.35 * 0.5 - HALF_CYLINDER;
+    const SHELL_RADIUS: f32 = 0.88;
+    let cap = (1.0 - (y * y + z * z) / SHELL_RADIUS.powi(2)).max(0.0).sqrt();
+    HALF_CYLINDER + CAP_LENGTH * cap
+}
+
+#[allow(clippy::cast_precision_loss, reason = "the mesh uses a fixed small grid")]
+fn sculpt_beard() -> BeardGeometry {
+    const RINGS: u32 = 10;
+    const SIDES: u32 = 40;
+    let [anchor_x, anchor_y] = BEARD_ANCHOR;
+    let count = ((RINGS + 1) * SIDES) as usize;
+    let mut positions = Vec::with_capacity(count);
+    let mut colors = Vec::with_capacity(count);
+    let mut indices = Vec::with_capacity(((RINGS + 1) * SIDES * 6) as usize);
+    for ring in 0..=RINGS {
+        let down = ring as f32 / RINGS as f32;
+        let fullness = (std::f32::consts::PI * down).sin().max(0.0);
+        let half_width = 0.68 * (1.0 - 0.52 * down);
+        let thickness = 0.005 + 0.074 * fullness + 0.033 * (1.0 - down);
+        for side in 0..SIDES {
+            let angle = std::f32::consts::TAU * side as f32 / SIDES as f32;
+            let (across, front) = angle.sin_cos();
+            let cheek = ((across.abs() - 0.30) / 0.52).clamp(0.0, 1.0);
+            let cheek = cheek * cheek * (3.0 - 2.0 * cheek);
+            let root_y = -0.156 + 0.317 * cheek;
+            let root_z = 0.68 * across;
+            let root_x = front_shell_x(root_y + anchor_y, root_z) - anchor_x - 0.020;
+
+            let locks = (0.5 + 0.5 * ((across - 0.08) * 3.1 * std::f32::consts::PI).cos()).powi(3);
+            let tip_y = -(0.29 + 0.151 * (1.0 - across.powi(2)) + 0.091 * locks);
+            let strands = 0.5 + 0.5 * (across * 21.0 + 2.0 * down).cos();
+            let sweep = down * down * (0.26 + 0.033 * across) + 0.103 * fullness;
+            positions.push([
+                root_x + sweep + thickness * front + 0.033 * strands * fullness * front.max(0.0),
+                root_y + (tip_y - root_y) * down,
+                half_width * across + 0.066 * down.powi(3),
+            ]);
+            let silver = (0.69 + 0.29 * (1.7 * down).min(1.0))
+                * (0.83 + 0.17 * strands)
+                * (0.92 + 0.08 * front.max(0.0));
+            colors.push([silver, silver * 0.98, silver * 0.93, 1.0]);
+            if ring < RINGS {
+                let a = ring * SIDES + side;
+                let b = ring * SIDES + (side + 1) % SIDES;
+                indices.extend([a, b, a + SIDES, b, b + SIDES, a + SIDES]);
+            }
+        }
+    }
+    // Stitch the matching front and back points at each end. Their shared
+    // endpoints need only one triangle. A fan would fill in the mouth notch.
+    for column in 0..SIDES / 2 {
+        let front_left = (SIDES * 3 / 4 + column) % SIDES;
+        let front_right = (front_left + 1) % SIDES;
+        let back_left = (SIDES * 3 / 2 - front_left) % SIDES;
+        let back_right = (SIDES * 3 / 2 - front_right) % SIDES;
+        let bottom = RINGS * SIDES;
+        if front_left != back_left {
+            indices.extend([front_left, back_left, front_right]);
+            indices.extend([bottom + front_left, bottom + front_right, bottom + back_left]);
+        }
+        if front_right != back_right {
+            indices.extend([front_right, back_left, back_right]);
+            indices.extend([bottom + front_right, bottom + back_right, bottom + back_left]);
+        }
+    }
+    let mut geometry = BeardGeometry {
+        positions,
+        colors,
+        indices,
+    };
+    append_moustache(&mut geometry);
+    geometry
+}
+
+#[allow(clippy::cast_precision_loss, reason = "the moustache uses a fixed small grid")]
+fn append_moustache(geometry: &mut BeardGeometry) {
+    const STEPS: u32 = 7;
+    const SIDES: u32 = 10;
+    let [anchor_x, anchor_y] = BEARD_ANCHOR;
+    for half in [-1.0_f32, 1.0] {
+        let first = u32::try_from(geometry.positions.len()).expect("the beard mesh is small");
+        let mut ends = [[0.0; 3]; 2];
+        for step in 0..=STEPS {
+            let sweep = step as f32 / STEPS as f32;
+            let bulge = (sweep * std::f32::consts::PI).sin().max(0.0);
+            let z = half * (0.012 + 0.705 * sweep);
+            let y = -0.247 - 0.068 * bulge + 0.111 * sweep.powi(3);
+            let x = front_shell_x(y, z) - anchor_x + 0.057 + 0.079 * sweep.powi(2);
+            let radius = 0.007 + (0.046 + 0.081 * bulge) * (1.0 - sweep).sqrt();
+            let center = [x, y - anchor_y, z];
+            if step == 0 {
+                ends[0] = center;
+            }
+            if step == STEPS {
+                ends[1] = center;
+            }
+            for side in 0..SIDES {
+                let angle = half * std::f32::consts::TAU * side as f32 / SIDES as f32;
+                let (up, front) = angle.sin_cos();
+                geometry.positions.push([
+                    center[0] + 1.12 * radius * front,
+                    center[1] + radius * up,
+                    center[2],
+                ]);
+                let silver = 0.76 + 0.20 * front.max(0.0) + 0.04 * up.max(0.0);
+                geometry.colors.push([silver, silver * 0.98, silver * 0.93, 1.0]);
+                if step < STEPS {
+                    let a = first + step * SIDES + side;
+                    let b = first + step * SIDES + (side + 1) % SIDES;
+                    geometry.indices.extend([a, b, a + SIDES, b, b + SIDES, a + SIDES]);
+                }
+            }
+        }
+        let left = first + (STEPS + 1) * SIDES;
+        geometry.positions.extend(ends);
+        geometry.colors.extend([[0.76, 0.74, 0.70, 1.0]; 2]);
+        for side in 0..SIDES {
+            let a = first + side;
+            let b = first + (side + 1) % SIDES;
+            geometry.indices.extend([left, b, a]);
+            geometry.indices.extend([left + 1, a + STEPS * SIDES, b + STEPS * SIDES]);
+        }
+    }
 }
 
 /// Custom per-vertex attribute carrying the [`CreaturePart::tag`] of each
