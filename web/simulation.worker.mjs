@@ -82,6 +82,7 @@ function publish(now, interval) {
   };
   const transfer = terrain ? [terrain.elevations.buffer] : [];
   if (creatureCues?.signals instanceof Uint8Array) transfer.push(creatureCues.signals.buffer);
+  if (creatureCues?.paint instanceof Uint8Array) transfer.push(creatureCues.paint.buffer);
   postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits,
     creatureCues, threads, fastForward }, transfer);
   terrainPublished = true;

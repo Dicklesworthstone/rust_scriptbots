@@ -39,7 +39,10 @@ use scriptbots_core::gallery::{
 };
 use scriptbots_core::permalink::{BuildMatch, Permalink, config_digest_with_diff};
 use scriptbots_core::rng_domains::RngDomain;
-use scriptbots_core::visual::{CreatureSenses, WorldVisualEvent, senior_appearance};
+use scriptbots_core::visual::{
+    AgentVisualInput, CreatureSenses, DAYLIGHT_NIGHT_FLOOR, WorldVisualEvent, agent_visual_params,
+    daylight_factor, senior_appearance,
+};
 use scriptbots_core::{
     AgentData, AgentId, BrainBinding, BrainRunner, DynamicWorldSnapshot as SimulationSnapshot,
     Generation, INPUT_SIZE, NUM_EYES, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream,
@@ -254,16 +257,19 @@ struct BrowserFrame<'a> {
 
 #[derive(Serialize)]
 struct BrowserCreatureCues {
-    signals: CreatureSignalBytes,
+    signals: CreatureBytes,
+    paint: CreatureBytes,
+    daylight: f32,
+    ambient: f32,
     events: Vec<BrowserCreatureCue>,
 }
 
 // Eye densities, scent, beard progress, eye bearings as turns, then hearing.
 // The browser receives a packed byte row rather than per-creature objects.
 const CREATURE_SIGNAL_BYTES: usize = 2 * NUM_EYES + 3;
-struct CreatureSignalBytes(Vec<u8>);
+struct CreatureBytes(Vec<u8>);
 
-impl Serialize for CreatureSignalBytes {
+impl Serialize for CreatureBytes {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(&self.0)
     }
@@ -292,6 +298,8 @@ impl BrowserCreatureCues {
             return None;
         }
         let mut signals = Vec::with_capacity(agents.len().saturating_mul(CREATURE_SIGNAL_BYTES));
+        let mut paint = Vec::with_capacity(agents.len().saturating_mul(6));
+        let config = &publication.config;
         for (handle, agent) in world.agents().iter_handles().zip(agents) {
             if world.agent_uid(handle) != Some(agent.uid) {
                 return None;
@@ -313,7 +321,35 @@ impl BrowserCreatureCues {
                 })
             }));
             signals.push(creature_signal_byte(senses.hearing));
+            // The same diet, age and health mapping used by the desktop.
+            // Only transfer the two colors this renderer consumes.
+            let appearance = agent_visual_params(&AgentVisualInput {
+                genome_color: agent.color,
+                health: agent.health,
+                age_ticks: u64::from(agent.age),
+                reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
+                herbivore_tendency: agent.herbivore_tendency,
+                ..Default::default()
+            });
+            paint.extend(appearance.body_color.map(creature_signal_byte));
+            paint.extend(appearance.stripe_color.map(creature_signal_byte));
         }
+        let render = &config.render;
+        let daylight = if render.day_night_active() {
+            let (period, start) = render.resolved_day_night();
+            ((daylight_factor(publication.world.tick, period, start) - DAYLIGHT_NIGHT_FLOOR)
+                / (1.0 - DAYLIGHT_NIGHT_FLOOR))
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let night_ambient = render
+            .day_night
+            .as_ref()
+            .and_then(|settings| settings.night_ambient)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.55)
+            .clamp(0.0, 1.0);
         let events = history
             .filter(|event| event.tick.0 <= publication.world.tick)
             .filter_map(|event| {
@@ -341,7 +377,10 @@ impl BrowserCreatureCues {
             })
             .collect();
         Some(Self {
-            signals: CreatureSignalBytes(signals),
+            signals: CreatureBytes(signals),
+            paint: CreatureBytes(paint),
+            daylight,
+            ambient: night_ambient + (1.0 - night_ambient) * daylight,
             events,
         })
     }

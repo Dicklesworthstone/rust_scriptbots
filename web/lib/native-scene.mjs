@@ -121,9 +121,12 @@ function landMaterial(photos, cell) {
   const land = float(1).sub(shares.x);
   const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17));
   const heightHint = dot(grass.rgb.mul(shares.y).add(stone.rgb.mul(shares.z)), luma);
-  const material = new THREE.MeshStandardNodeMaterial({ roughness: .75, metalness: 0 });
+  const material = new THREE.MeshPhysicalNodeMaterial({ roughness: .75, metalness: 0 });
   material.colorNode = base.mul(shares.z.mul(1.2).add(1)).mul(detail);
   material.roughnessNode = dot(shares, vec3(.62, .78, .64)).mul(mix(.92, 1.08, heightHint));
+  // Bevy uses .16 × reflectance² for these dielectrics. The browser's IOR
+  // of 1.5 gives .04, so scale that lobe to the same biome reflectances.
+  material.specularIntensityNode = dot(shares, vec3(.055, .07, .10)).pow(2).mul(4);
   material.emissiveNode = base.mul(dot(shares, vec3(.19, .25, .19)))
     .add(sqrt(max(base, vec3(0))).mul(vec3(.067, .050, .030)).mul(land));
   // Same surface-gradient relief as the desktop material. Use view-space
@@ -225,9 +228,10 @@ export async function desktopTerrain(scene, visual, key, world) {
   const grass = new THREE.MeshStandardNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97,
   });
-  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.28);
+  grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.36);
   const water = new THREE.MeshPhysicalMaterial({
-    vertexColors: true, roughness: .46, transparent: true, depthWrite: false,
+    vertexColors: true, roughness: .46, ior: 1.333, specularIntensity: .36,
+    transparent: true, depthWrite: false,
   });
   const materials = [land, land, grass, water];
   const surfaces = [];

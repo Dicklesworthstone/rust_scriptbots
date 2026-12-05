@@ -22,8 +22,11 @@ const specimen = byId("specimen");
 const viewButtons = ["perspective", "iso", "overhead", "frame"];
 const controls = [run, byId("step"), speed, byId("reset"), fastForwardButton, byId("camera-menu"), ...viewButtons.map(byId)];
 const scene = new THREE.Scene();
-const sun = new THREE.DirectionalLight("#ffefd3", 2.36);
-const sunOffset = new THREE.Vector3(-51, 76, 36);
+const sun = new THREE.DirectionalLight("#ffffff", 3.65);
+const sky = new THREE.HemisphereLight("#edf1e5", "#a29c83", 2.35);
+const daylightHorizon = new THREE.Color().setRGB(.58, .68, .74, THREE.SRGBColorSpace);
+const nightHorizon = new THREE.Color().setRGB(.16, .21, .30, THREE.SRGBColorSpace);
+const sunOffset = new THREE.Vector3(-50, 75, 37.5);
 const sunAxis = sunOffset.clone().normalize();
 const shadowRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), sunAxis).normalize();
 const shadowUp = new THREE.Vector3().crossVectors(sunAxis, shadowRight);
@@ -84,6 +87,8 @@ let viewRevision = 0;
 let submittedViewRevision = 0;
 let sceneTick;
 let presentedTick;
+let lightDay;
+let lightAmbient;
 let compactDrawMs = 0;
 let compactDraws = 0;
 let smoothCompact = false;
@@ -192,9 +197,31 @@ async function reviewCheckpoint(file, scientific, label, worldId) {
 }
 
 function configureScene() {
-  scene.background = new THREE.Color("#8ba3af");
-  scene.fog = new THREE.FogExp2("#8ba3af", .0048);
-  const sky = new THREE.HemisphereLight("#d2e9fa", "#908065", 1.54);
+  // Small, axisymmetric sky radiance field. FrankenThreeD filters the same
+  // source once for reflections on the water, plants and creature shells.
+  const width = 64;
+  const height = 32;
+  const pixels = new Uint16Array(width * height * 4);
+  const zenith = new THREE.Color().setRGB(.25, .43, .63, THREE.SRGBColorSpace);
+  const ground = daylightHorizon.clone().multiply(new THREE.Color(.22, .19, .13));
+  const band = new THREE.Color();
+  const half = THREE.DataUtils.toHalfFloat;
+  for (let row = 0; row < height; row++) {
+    const up = Math.sin(Math.PI * ((row + .5) / height - .5));
+    if (up >= 0) band.copy(daylightHorizon).lerp(zenith, Math.sqrt(up) * .8);
+    else band.copy(daylightHorizon).lerp(ground, -up);
+    const rgba = [half(band.r), half(band.g), half(band.b), half(1)];
+    for (let column = 0; column < width; column++) {
+      pixels.set(rgba, 4 * (row * width + column));
+    }
+  }
+  const backdrop = new THREE.DataTexture(pixels, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
+  backdrop.mapping = THREE.EquirectangularReflectionMapping;
+  backdrop.colorSpace = THREE.LinearSRGBColorSpace;
+  backdrop.needsUpdate = true;
+  scene.background = scene.environment = backdrop;
+  scene.fog = new THREE.FogExp2(daylightHorizon, .0018);
+  illuminateMeadow();
   sun.position.copy(sunOffset);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1536, 1536);
@@ -208,6 +235,19 @@ function configureScene() {
   sun.shadow.bias = -.00016;
   shadowCamera.updateProjectionMatrix();
   scene.add(sky, sun, sun.target);
+}
+
+function illuminateMeadow(cues) {
+  const day = cues?.daylight ?? 1;
+  const ambient = cues?.ambient ?? 1;
+  if (day === lightDay && ambient === lightAmbient) return;
+  lightDay = day;
+  lightAmbient = ambient;
+  sun.intensity = 3.65 * (.18 + .82 * day);
+  sky.intensity = 2.35 * ambient;
+  scene.environmentIntensity = .65 * ambient;
+  scene.backgroundIntensity = 1.4 * (.20 + .80 * day);
+  scene.fog.color.copy(nightHorizon).lerp(daylightHorizon, day);
 }
 
 function aimShadows() {
@@ -515,6 +555,7 @@ async function accept(frame, now, initialLink) {
 
 function applyCreatures(now, interpolate) {
   const { identity, snapshot, spikeTipLimits, creatureCues } = replay.current ?? latest;
+  illuminateMeadow(creatureCues);
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
   creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits,
@@ -573,7 +614,7 @@ async function updateScene(now) {
     const camera = cameraControls.camera;
     const revision = viewRevision;
     const tick = sceneTick;
-    scene.fog.density = camera.isOrthographicCamera ? .0012 : .0048;
+    scene.fog.density = camera.isOrthographicCamera ? .0009 : .0018;
     const drawStarted = performance.now();
     await renderer.renderAsync(scene, camera);
     measureCompactDraw(performance.now() - drawStarted);
@@ -972,6 +1013,10 @@ async function boot() {
   if (!startsLinked) void loadStartup();
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
+  // The source ACES operator divides exposure by .6. Bevy applies the
+  // same fitted curve to its scene color at unity gain.
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = .6;
   renderer.shadowMap.enabled = true;
   configureScene();
   const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; },

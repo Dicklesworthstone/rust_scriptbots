@@ -12,6 +12,7 @@ const SPIKE_TURN = BODY_TURN.clone().invert();
 const AXLE_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
 const EAR_TURN = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), .38);
 const SIGNALS_PER_CREATURE = 11;
+const PAINT_PER_CREATURE = 6;
 const HURT_TICKS = 13;
 const CHEW_TICKS = 23;
 const MOUTH_PIVOT_Y = -.38;
@@ -115,9 +116,9 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   const normal = new THREE.Vector3();
   const slope = new THREE.Quaternion();
   const color = new THREE.Color();
-  const warm = new THREE.Color("#a8666a");
-  const cool = new THREE.Color("#468ea5");
-  const stripeLight = new THREE.Color("#d5e6df");
+  const warm = new THREE.Color("#ff99eb");
+  const cool = new THREE.Color("#2edbff");
+  const stripeColor = new THREE.Color();
   const damageTint = new THREE.Color("#e55d4a");
   const mouthQuiet = new THREE.Color("#493238");
   const mouthActive = new THREE.Color("#a6534a");
@@ -148,6 +149,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
   let laidOut = false;
   let lastPerspective;
   let signals;
+  let paint;
   let sceneTick;
   let visibleEvents = [];
   let burstEvents = [];
@@ -210,6 +212,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
     grazePhase = Number(nextTick % 11n) * TURN / 11;
     hearingPhase = Number(nextTick % 18n) * TURN / 18;
     signals = cues?.signals?.length === agents.length * SIGNALS_PER_CREATURE ? cues.signals : undefined;
+    paint = cues?.paint?.length === agents.length * PAINT_PER_CREATURE ? cues.paint : undefined;
     const retainLoss = continuousCut && elapsed >= 0 && elapsed < HURT_TICKS;
     const measureLoss = elapsed === 1 || (playing && liveCues && retainLoss && elapsed > 0);
     liveCues = playing;
@@ -575,13 +578,21 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
         }
       }
       const wheelOffset = alignWithTerrain(pose);
-      color.setRGB(...agent.color, THREE.SRGBColorSpace)
-        .lerp(agent.herbivoreTendency >= .5 ? cool : warm, .60).lerp(damageTint, .43 * hurt);
+      if (paint) {
+        const at = pose.index * PAINT_PER_CREATURE;
+        color.setRGB(paint[at] / 255, paint[at + 1] / 255, paint[at + 2] / 255, THREE.SRGBColorSpace);
+        stripeColor.setRGB(paint[at + 3] * .90 / 255, paint[at + 4] * .90 / 255,
+          paint[at + 5] * .90 / 255, THREE.SRGBColorSpace);
+      } else {
+        stripeColor.copy(warm).lerp(cool, agent.herbivoreTendency);
+        color.copy(stripeColor);
+      }
+      color.lerp(damageTint, .43 * hurt);
       placeWheels(index, wheelOffset);
       place(shell, index, recoil, bob, 0, 1.76, 2.35 / 2.6, 1.76, BODY_TURN);
       shell.mesh.setColorAt(index, color);
       place(stripe, index, recoil, bob, 0, 1, 1, 1);
-      stripe.mesh.setColorAt(index, color.lerp(stripeLight, .36));
+      stripe.mesh.setColorAt(index, stripeColor);
       const stretch = 1 + 1.55 * bite;
       mouthPitch.setFromAxisAngle(AXLE_AXIS, -.245 * (1 - 1 / stretch));
       mouthAnchor.set(MOUTH_PIVOT_X, MOUTH_PIVOT_Y * stretch, 0).applyQuaternion(mouthPitch);
@@ -691,6 +702,7 @@ export function creatureLayer(scene, terrain, assets, radiusInWorld = 10, sun) {
 
   function clearCues() {
     signals = undefined;
+    paint = undefined;
     sceneTick = undefined;
     burstEvents = visibleEvents = [];
     liveCues = false;

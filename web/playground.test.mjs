@@ -88,7 +88,11 @@ class OwnerFixture {
       playback: { paused: this.state.speed === 0 },
       environment: { width: 1, height: 1, cells: [{ elevation: 0 }] },
       creatureCues: this.cuesEnabled
-        ? { signals: Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255, 91), events: [] }
+        ? {
+          signals: Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255, 91),
+          paint: Uint8Array.of(122, 151, 163, 159, 208, 232),
+          daylight: .75, ambient: .8875, events: [],
+        }
         : undefined,
     };
   }
@@ -406,9 +410,10 @@ test("field controls reject previous and missing world identities without stoppi
   assert.equal(harness.messages.some(({ type }) => type === "error"), false);
 });
 
-test("field frames transfer creature signals and restore them after fast-forward", async () => {
+test("field frames transfer creature signals and paint and restore them after fast-forward", async () => {
   const { frame, messages, owners, send } = await createSimulationHarness();
   assert.deepEqual(frame.creatureCues.signals, Uint8Array.of(15, 31, 0, 0, 12, 35, 64, 128, 191, 255, 91));
+  assert.deepEqual(frame.creatureCues.paint, Uint8Array.of(122, 151, 163, 159, 208, 232));
   send({ type: "ack" });
   send({ type: "fast-forward", enabled: true, speed: 1, worldId: 1 });
   assert.equal(owners[0].cuesEnabled, false);
@@ -419,6 +424,6 @@ test("field frames transfer creature signals and restore them after fast-forward
   send({ type: "ack" });
   send({ type: "fast-forward", enabled: false, speed: 1, worldId: 2 });
   assert.equal(owners[0].cuesEnabled, true);
-  assert.deepEqual(messages.findLast(({ type }) => type === "frame").creatureCues.signals, frame.creatureCues.signals);
+  assert.deepEqual(messages.findLast(({ type }) => type === "frame").creatureCues, frame.creatureCues);
   assert.equal(messages.some(({ type }) => type === "error"), false);
 });
