@@ -1,16 +1,14 @@
 import * as THREE from "../assets/engine.mjs";
 import { scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
+import { downloadAsset } from "./download.mjs";
 
 export const WORLD_SCALE = 1 / 44;
 const TERRAIN_SUBDIVISIONS = 4;
-const FIELD_LOAD_TIMEOUT_MS = 15_000;
 const asset = (file) => new URL("../assets/native/" + file, import.meta.url);
 
-async function meshBuffer(name, signal) {
-  const response = await fetch(asset(name + ".bin.gz"), { signal });
-  if (!response.ok) throw new Error("Could not load the desktop " + name + " geometry.");
-  return response.blob();
+function meshBuffer(name, onProgress) {
+  return downloadAsset(asset(name + ".bin.gz"), "blob", { onProgress });
 }
 
 async function unpack(blob, compact = false) {
@@ -63,7 +61,7 @@ async function unpack(blob, compact = false) {
   return meshes;
 }
 
-export async function loadDesktopScene(reportFieldStatus, startupField) {
+export async function loadDesktopScene(reportFieldStatus, startupField, onStartupProgress) {
   const maps = new Map(Object.entries(fields).map(([key, field]) => [key, { ...field }]));
   const byFile = new Map([...maps.values()].map((field) => [field.file, field]));
   const scenarioFields = [...maps.values()].filter(({ prewarm }) => prewarm !== false);
@@ -80,11 +78,11 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
     field.request = undefined;
     reportFields();
   }
-  function loadField(field) {
+  function loadField(field, onProgress) {
     if (!field) return Promise.resolve();
     if (!field.request) {
       field.state = "loading";
-      field.request = meshBuffer(field.file, AbortSignal.timeout(FIELD_LOAD_TIMEOUT_MS)).then((blob) => {
+      field.request = meshBuffer(field.file, onProgress).then((blob) => {
         field.state = "ready";
         reportFields();
         return blob;
@@ -99,7 +97,7 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
 
   // Start fetching the likely first map alongside the checkpoint. The owner
   // still selects the mesh by its terrain fingerprint, including after fallback.
-  if (startupField) void loadField(byFile.get(startupField)).catch(() => {});
+  if (startupField) void loadField(byFile.get(startupField), onStartupProgress).catch(() => {});
   const loader = new THREE.TextureLoader();
   const loadPhoto = async (name) => {
     const photo = await loader.loadAsync(asset(name + ".png").href);
@@ -115,7 +113,7 @@ export async function loadDesktopScene(reportFieldStatus, startupField) {
   return {
     creatures, photos, fields: maps, loadField, invalidateField,
     loadScenario(id) { return loadField(scenarioField(id)); },
-    prewarm() { return Promise.allSettled(scenarioFields.map(loadField)); },
+    prewarm() { return Promise.allSettled(scenarioFields.map((field) => loadField(field))); },
   };
 }
 

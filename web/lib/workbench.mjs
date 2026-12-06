@@ -5,6 +5,7 @@ import { NarrativeController } from "./narrative.js";
 import { presets, startupPreset } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
 import { genomePanel } from "./genome-panel.mjs";
+import { downloadAsset } from "./download.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -589,12 +590,11 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     byId("preset-description").textContent = shippedPresets.get(preset.value)?.description
       ?? "A world saved in this browser.";
   }
-  function fetchPreset({ id, sha256 }, options) {
+  function fetchPreset({ id, sha256 }, onProgress) {
     if (!shippedBuffers.has(id)) {
-      const pending = fetch(new URL("../assets/presets/" + id + ".sbworld", import.meta.url), options)
-        .then(async (response) => {
-          if (!response.ok) throw new Error("The evolved preset could not be downloaded.");
-          const bytes = await response.arrayBuffer();
+      const pending = downloadAsset(new URL("../assets/presets/" + id + ".sbworld", import.meta.url),
+        "arrayBuffer", { onProgress })
+        .then(async (bytes) => {
           const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
           const actual = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
           if (actual !== sha256) throw new Error("The evolved preset download is damaged. Open it again to retry.");
@@ -688,9 +688,8 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
 
   return {
-    loadStartupPreset() {
-      // A stuck checkpoint download must leave a route to the ordinary Meadow.
-      return fetchPreset(startupPreset, { signal: AbortSignal.timeout(15_000) });
+    loadStartupPreset(onProgress) {
+      return fetchPreset(startupPreset, onProgress);
     },
     async prewarmPresets() {
       const results = await Promise.allSettled(presets.filter(({ prewarm }) => prewarm !== false).map((item) => fetchPreset(item)));

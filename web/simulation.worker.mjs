@@ -432,7 +432,7 @@ async function boot({ module, mode = "normal", threads: poolSize, link, checkpoi
     }
   }
   if (!sim && !link) {
-    postMessage({ type: "notice",
+    postMessage({ type: "notice", retryDownload: true,
       message: "The evolved starting world could not be opened. Showing " + scenarios[defaultScenario].label + " instead." });
   }
   if (!sim) openScenario(defaultScenario);

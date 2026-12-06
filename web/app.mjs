@@ -149,8 +149,9 @@ function fail(error) {
   console.error(error);
 }
 
-function showNotice(text) {
+function showNotice(text, retryDownload = false) {
   byId("field-notice-text").textContent = text;
+  byId("field-notice-retry").hidden = !retryDownload;
   byId("field-notice").hidden = !text;
 }
 
@@ -748,6 +749,9 @@ async function start(frame, initialLink) {
   await renderMeadow(cameraControls.camera);
   await renderer.waitForGPU();
   if (!renderer.info.f3d.presentedRenders) throw new Error("The first 3D frame was not presented.");
+  if (!initialLink && frame.world.label === startupPreset.name && terrain.kind !== "desktop") {
+    showNotice("The evolved world is open with simplified terrain. Retry to load the detailed field.", true);
+  }
   presentedTick = sceneTick;
   new ResizeObserver(resized).observe(viewport);
   // Edge contact alone exposes no canvas pixels. Resume from the current
@@ -790,6 +794,7 @@ async function openAddressLink() {
 
 function bindControls() {
   byId("field-notice-close").addEventListener("click", () => showNotice(""));
+  byId("field-notice-retry").addEventListener("click", () => location.reload());
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
@@ -992,7 +997,7 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
   target.addEventListener("message", ({ data }) => {
     if (stopped || failed) return;
     if (data.type === "error") onFailure(new Error(data.message));
-    if (data.type === "notice") showNotice(data.message);
+    if (data.type === "notice") showNotice(data.message, data.retryDownload);
     if (data.type === "reply") {
       const entry = requests.get(data.id);
       if (!entry) return;
@@ -1029,7 +1034,17 @@ async function boot() {
   const wasmModule = compileSharedWasm();
   const startsLinked = Boolean(linkFromHash());
   let startupBytes;
-  const loadStartup = () => startupBytes ??= desk.loadStartupPreset().catch(() => undefined);
+  const received = { checkpoint: 0, terrain: 0 };
+  let shown = 0;
+  const report = (part) => (bytes) => {
+    if (failed || ready) return;
+    received[part] = bytes;
+    const tenths = Math.floor((received.checkpoint + received.terrain) / 100_000);
+    if (tenths === shown) return;
+    shown = tenths;
+    byId("scene-detail").textContent = "Downloading Evolved Meadow · " + (tenths / 10).toFixed(1) + " MB received";
+  };
+  const loadStartup = () => startupBytes ??= desk.loadStartupPreset(report("checkpoint")).catch(() => undefined);
   if (!startsLinked) void loadStartup();
   const Renderer = THREE.createWebGPURendererClass(THREE);
   renderer = new Renderer({ canvas, antialias: true, alpha: false });
@@ -1040,7 +1055,7 @@ async function boot() {
   renderer.shadowMap.enabled = true;
   configureScene();
   const desktopScene = loadDesktopScene((state) => { field.dataset.scenarioAssets = state; },
-    startsLinked ? undefined : startupPreset.desktopField);
+    startsLinked ? undefined : startupPreset.desktopField, report("terrain"));
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
   });

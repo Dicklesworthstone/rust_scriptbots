@@ -4,13 +4,68 @@
 // WASM, browser rendering, performance, or scientific behavior.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import test from "node:test";
 import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
+import { downloadAsset } from "./lib/download.mjs";
 
 const root = new URL("../", import.meta.url);
 const shared = new URL("crates/scriptbots-web/web/", root);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+async function downloadServer(t, serve) {
+  const server = createServer(serve).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  return new URL(`http://127.0.0.1:${server.address().port}/asset`);
+}
+
+test("startup asset can outlast the idle limit while bytes arrive", async (t) => {
+  const url = await downloadServer(t, (_request, response) => {
+    response.setHeader("Content-Type", "application/octet-stream");
+    let count = 0;
+    response.write("a");
+    const timer = setInterval(() => {
+      response.write("b");
+      if (++count === 7) response.end();
+    }, 65);
+    response.on("close", () => clearInterval(timer));
+  });
+  const progress = [];
+  const blob = await downloadAsset(url, "blob", { idleMs: 325, maxMs: 2500,
+    onProgress: (bytes) => progress.push(bytes) });
+  assert.equal(blob.type, "application/octet-stream");
+  assert.equal(await blob.text(), "abbbbbbb");
+  assert.ok(progress[0] < blob.size);
+  assert.equal(progress.at(-1), blob.size);
+});
+
+test("startup asset aborts with no headers or no more body bytes", async (t) => {
+  const url = await downloadServer(t, (request, response) => {
+    if (request.url.endsWith("/partial")) response.write("part");
+  });
+  for (const path of ["silent", "partial"]) {
+    await assert.rejects(downloadAsset(new URL(path, url), "arrayBuffer", { idleMs: 150, maxMs: 1500 }),
+      /stopped responding/);
+  }
+});
+
+test("startup asset has a hard limit even while receiving a trickle", async (t) => {
+  const url = await downloadServer(t, (_request, response) => {
+    response.write("part");
+    const timer = setInterval(() => response.write("part"), 55);
+    response.on("close", () => clearInterval(timer));
+  });
+  let received = 0;
+  await assert.rejects(downloadAsset(url, "arrayBuffer", { idleMs: 235, maxMs: 460,
+    onProgress: (bytes) => { received = bytes; } }), /took too long/);
+  assert.ok(received > 4, "The deadline should expire despite continuing progress");
+});
 
 function environment(values = {}) {
   let timerId = 0;
