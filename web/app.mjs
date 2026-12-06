@@ -1,5 +1,5 @@
 import * as THREE from "./assets/engine.mjs";
-import { buildTerrain } from "./lib/terrain.mjs";
+import { buildTerrain, noise } from "./lib/terrain.mjs";
 import { meadowCamera } from "./lib/camera.mjs";
 import { creatureLayer } from "./lib/creatures.mjs";
 import { workbench } from "./lib/workbench.mjs";
@@ -200,27 +200,48 @@ async function reviewCheckpoint(file, scientific, label, worldId) {
 }
 
 function configureScene() {
-  // Small, axisymmetric sky radiance field. FrankenThreeD filters the same
-  // source once for reflections on the water and creature shells.
-  const width = 64;
-  const height = 32;
+  // Bake one sky for the backdrop and FrankenThreeD's filtered reflections.
+  const width = 128;
+  const height = 64;
   const pixels = new Uint16Array(width * height * 4);
   const zenith = new THREE.Color().setRGB(.25, .43, .63, THREE.SRGBColorSpace);
+  const cloud = new THREE.Color().setRGB(.90, .93, .96, THREE.SRGBColorSpace);
+  const sunHaze = new THREE.Color().setRGB(.91, .82, .67, THREE.SRGBColorSpace);
   const ground = daylightHorizon.clone().multiply(new THREE.Color(.22, .19, .13));
+  const skyColor = new THREE.Color();
   const band = new THREE.Color();
   const half = THREE.DataUtils.toHalfFloat;
+  const smoothstep = THREE.MathUtils.smoothstep;
   for (let row = 0; row < height; row++) {
-    const up = Math.sin(Math.PI * ((row + .5) / height - .5));
+    const elevation = Math.PI * ((row + .5) / height - .5);
+    const up = Math.sin(elevation);
+    const horizontal = Math.cos(elevation);
     if (up >= 0) band.copy(daylightHorizon).lerp(zenith, Math.sqrt(up) * .8);
     else band.copy(daylightHorizon).lerp(ground, -up);
-    const rgba = [half(band.r), half(band.g), half(band.b), half(1)];
     for (let column = 0; column < width; column++) {
-      pixels.set(rgba, 4 * (row * width + column));
+      skyColor.copy(band);
+      if (up > 0) {
+        const azimuth = 2 * Math.PI * ((column + .5) / width - .5);
+        const x = Math.cos(azimuth) * horizontal;
+        const z = Math.sin(azimuth) * horizontal;
+        const sunward = Math.max(0, x * sunAxis.x + up * sunAxis.y + z * sunAxis.z);
+        const u = 6 * x / (.52 + up);
+        const v = 3 * z / (.52 + up);
+        const cover = noise(u + 14, v + 7) * .68 + noise(u * 2.7 - 9, v * 3.1 + 22) * .32;
+        skyColor.lerp(cloud, smoothstep(cover, .42, .67) * smoothstep(up, .002, .065) * .83);
+        skyColor.lerp(sunHaze, sunward ** 6 * .23);
+      }
+      const offset = 4 * (row * width + column);
+      pixels[offset] = half(skyColor.r);
+      pixels[offset + 1] = half(skyColor.g);
+      pixels[offset + 2] = half(skyColor.b);
+      pixels[offset + 3] = half(1);
     }
   }
   const backdrop = new THREE.DataTexture(pixels, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
   backdrop.mapping = THREE.EquirectangularReflectionMapping;
   backdrop.colorSpace = THREE.LinearSRGBColorSpace;
+  backdrop.magFilter = backdrop.minFilter = THREE.LinearFilter;
   backdrop.needsUpdate = true;
   skyRadiance = backdrop;
   scene.fog = new THREE.FogExp2(daylightHorizon, .0018);
@@ -260,10 +281,16 @@ function illuminateReflections(ambient) {
   // filtered sky lookup for the surfaces with a visible reflection.
   const intensity = .65 * ambient;
   creatures?.setReflectionIntensity(intensity);
-  if (terrain?.waterMesh) terrain.waterMesh.material.envMapIntensity = intensity;
+  if (terrain?.waterMaterial) terrain.waterMaterial.envMapIntensity = intensity;
 }
 
 function renderMeadow(camera) {
+  // Advance from the presented world tick, including replay seeks. A paused
+  // world keeps the same surface when the camera moves.
+  if (terrain?.waterPhase) {
+    terrain.waterPhase.value = reducedMotion.matches || !sceneTick ? 0
+      : Number(BigInt(sceneTick) % 4096n) * (2 * Math.PI / 4096);
+  }
   // An orthographic view has parallel rays and needs only a solid sky color.
   const orthographic = camera.isOrthographicCamera;
   scene.background = orthographic ? orthographicSky : skyRadiance;
@@ -706,7 +733,7 @@ async function mountWorld(frame) {
   }
   const group = new THREE.Group();
   terrain = await desktopTerrain(group, visualAssets, frame.terrain.desktopKey, frame.snapshot.world, skyRadiance)
-    ?? buildTerrain(group, frame.terrain, frame.snapshot.world);
+    ?? buildTerrain(group, frame.terrain, frame.snapshot.world, skyRadiance);
   creatures = creatureLayer(group, terrain, visualAssets.creatures, bodyRadius, sun, skyRadiance);
   illuminateReflections(lightAmbient);
   creatureRadius = bodyRadius;

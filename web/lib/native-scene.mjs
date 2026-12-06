@@ -2,6 +2,7 @@ import * as THREE from "../assets/engine.mjs";
 import { scenarios } from "../assets/meadow.mjs";
 import { fields } from "../assets/native-fields.mjs";
 import { downloadAsset } from "./download.mjs";
+import { waterSurfaceMaterial } from "./terrain.mjs";
 
 export const WORLD_SCALE = 1 / 44;
 const TERRAIN_SUBDIVISIONS = 4;
@@ -164,7 +165,7 @@ function distantTerrainTint(geometry, columns, rows, waterLevel) {
   return tint;
 }
 
-function landMaterial(photos, tintMap, sizeX, sizeZ) {
+function landMaterial(photos, tintMap, sizeX, sizeZ, waterLevel) {
   const { texture, uv, vertexColor, vertexStage, vec2, vec3, vec4, dot, max, mix,
     sqrt, float, Fn, normalView, positionView, positionWorld, smoothstep } = THREE.TSL;
   const cells = vec2(tintMap.image.width, tintMap.image.height);
@@ -191,12 +192,13 @@ function landMaterial(photos, tintMap, sizeX, sizeZ) {
   const distant = vertexStage(vec4(far.rgb, far.a.mul(perimeter)));
   const tint = mix(vertexColor().rgb, distant.rgb, smoothstep(8, 16, distanceCells).mul(distant.a));
   const land = float(1).sub(shares.x);
-  const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17));
+  const damp = float(1).sub(smoothstep(.02, .27, positionWorld.y.sub(waterLevel)));
+  const base = mix(tint, vec3(dot(tint, luma)), land.mul(.17)).mul(mix(1, .78, damp));
   const heightHint = dot(grass.rgb.mul(shares.y).add(stone.rgb.mul(shares.z)), luma);
   const material = new THREE.MeshPhysicalNodeMaterial({ roughness: .75, metalness: 0 });
   material.addEventListener("dispose", () => tintMap.dispose());
   material.colorNode = base.mul(shares.z.mul(1.2).add(1)).mul(detail);
-  material.roughnessNode = dot(shares, vec3(.62, .78, .64)).mul(mix(.92, 1.08, heightHint));
+  material.roughnessNode = dot(shares, vec3(.62, .78, .64)).mul(mix(.92, 1.08, heightHint)).mul(mix(1, .84, damp));
   // Bevy uses .16 × reflectance² for these dielectrics. The browser's IOR
   // of 1.5 gives .04, so scale that lobe to the same biome reflectances.
   material.specularIntensityNode = dot(shares, vec3(.055, .07, .10)).pow(2).mul(4);
@@ -306,7 +308,7 @@ export async function desktopTerrain(scene, visual, key, world, envMap) {
   const sizeZ = world.height * WORLD_SCALE;
   const waterLevel = field.waterline * WORLD_SCALE;
   const tint = distantTerrainTint(terrainGeometry, columns, rows, field.waterline);
-  const land = landMaterial(visual.photos, tint, sizeX, sizeZ);
+  const land = landMaterial(visual.photos, tint, sizeX, sizeZ, waterLevel);
   const grass = new THREE.MeshPhysicalNodeMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: .97, specularIntensity: .0784,
   });
@@ -314,10 +316,7 @@ export async function desktopTerrain(scene, visual, key, world, envMap) {
   // Use those normals so blades keep their shading as the camera circles.
   grass.normalNode = THREE.TSL.normalViewGeometry;
   grass.emissiveNode = THREE.TSL.vertexColor().rgb.mul(.75);
-  const water = new THREE.MeshPhysicalMaterial({
-    vertexColors: true, roughness: .46, ior: 1.333, specularIntensity: .36,
-    transparent: true, depthWrite: false, envMap,
-  });
+  const { material: water, phase: waterPhase } = waterSurfaceMaterial(envMap, true);
   const materials = [land, land, grass, water];
   const surfaces = [];
   let mesh;
@@ -360,6 +359,7 @@ export async function desktopTerrain(scene, visual, key, world, envMap) {
   }
   return {
     kind: "desktop", mesh, waterMesh, occluders: surfaces, sizeX, sizeZ, ground, waterLevel,
+    waterMaterial: water, waterPhase,
     grid: [columns, rows],
     surface(x, z) { return Math.max(ground(x, z), waterLevel); },
     point([x, y]) { return [x * WORLD_SCALE - sizeX / 2, sizeZ / 2 - y * WORLD_SCALE]; },

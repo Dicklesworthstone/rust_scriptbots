@@ -11,7 +11,7 @@ function randomSource(seed) {
   };
 }
 
-function noise(x, z, period = 0) {
+export function noise(x, z, period = 0) {
   const ix = Math.floor(x);
   const iz = Math.floor(z);
   const fracX = x - ix;
@@ -87,7 +87,40 @@ function surfaceGrain() {
   return texture;
 }
 
-function clipWater(ground, indices, halfX, halfZ) {
+export function waterSurfaceMaterial(envMap, transparent = false) {
+  const { cameraViewMatrix, float, mix, positionView, positionWorld, smoothstep, uniform,
+    vec2, vec3, vec4, vertexColor } = THREE.TSL;
+  const phase = uniform(0);
+  const surface = positionWorld.xz;
+  const wave = (direction, speed, offset = 0) =>
+    surface.dot(direction).add(phase.mul(speed)).add(offset).cos();
+  const drift = wave(vec2(.92, .53), 5);
+  const crossing = vec2(-4.2, 3.9);
+  const long = vec2(2.3, 8.7);
+  const short = vec2(12.3, -4.7);
+  const cross = wave(crossing, 22);
+  // The slow swell and crossing waves bend the smaller crests.
+  const waves = long.mul(wave(long, 14, drift.mul(1.9).add(cross.mul(.95))).mul(.016))
+    .add(short.mul(wave(short, 31, drift.mul(-1.6).add(cross.mul(.5))).mul(.010)))
+    .add(crossing.mul(cross.mul(.010)));
+  const depth = transparent ? smoothstep(.10, .84, vertexColor().a) : float(1);
+  // Fade detail before distant ripples become smaller than a pixel while orbiting.
+  const detail = float(1).sub(smoothstep(14, 42, positionView.length())).mul(mix(.28, 1, depth));
+  const gradient = waves.mul(detail);
+  const normal = vec3(gradient.x.negate(), 1, gradient.y.negate());
+  const material = new THREE.MeshPhysicalNodeMaterial({
+    vertexColors: true, ior: 1.333, roughness: .25, specularIntensity: .80,
+    transparent, depthWrite: !transparent, envMap,
+  });
+  material.normalNode = cameraViewMatrix.mul(vec4(normal, 0)).xyz.normalize();
+  // Keep the wave slopes legible outside the sun's narrow reflection.
+  const lightAcrossWaves = gradient.dot(vec2(-.60, .80));
+  material.colorNode = vec3(lightAcrossWaves.mul(.48).add(1));
+  material.emissiveNode = vec3(.015, .028, .028).mul(smoothstep(.12, .29, lightAcrossWaves));
+  return { material, phase };
+}
+
+function clipWater(ground, indices, halfX, halfZ, material) {
   const positions = [];
   const colors = [];
   const deep = new THREE.Color("#2b627b");
@@ -129,12 +162,7 @@ function clipWater(ground, indices, halfX, halfZ) {
       colors.push(deep.r, deep.g, deep.b);
     }
   }
-  const geometry = coloredGeometry(positions, colors);
-  return new THREE.Mesh(geometry, new THREE.MeshPhongMaterial({
-    vertexColors: true,
-    specular: 0x2c4c58,
-    shininess: 21,
-  }));
+  return new THREE.Mesh(coloredGeometry(positions, colors), material);
 }
 
 function coloredGeometry(vertices, colors, indices) {
@@ -146,7 +174,7 @@ function coloredGeometry(vertices, colors, indices) {
   return geometry;
 }
 
-export function buildTerrain(scene, environment, world) {
+export function buildTerrain(scene, environment, world, envMap) {
   const { width, height, elevations: cells } = environment;
   if (!width || !height || cells.length !== width * height) throw new Error("The simulation returned incomplete terrain.");
   const field = smoothField(cells, width, height);
@@ -230,7 +258,8 @@ export function buildTerrain(scene, environment, world) {
   }));
   mesh.receiveShadow = true;
   scene.add(mesh);
-  const water = clipWater(positions, indices, sizeX / 2 + fringe * stepX, sizeZ / 2 + fringe * stepZ);
+  const { material: waterMaterial, phase: waterPhase } = waterSurfaceMaterial(envMap);
+  const water = clipWater(positions, indices, sizeX / 2 + fringe * stepX, sizeZ / 2 + fringe * stepZ, waterMaterial);
   water.receiveShadow = true;
   if (water.geometry.getAttribute("position").count) scene.add(water);
 
@@ -251,7 +280,7 @@ export function buildTerrain(scene, environment, world) {
       : d * (dx + dz - 1) + b * (1 - dz) + c * (1 - dx);
   }
   const terrain = {
-    mesh, sizeX, sizeZ, ground, waterLevel: WATER_LEVEL + .012,
+    mesh, sizeX, sizeZ, ground, waterLevel: WATER_LEVEL + .012, waterMaterial, waterPhase,
     surface(x, z) { return Math.max(ground(x, z), WATER_LEVEL + 0.012); },
     point([x, z]) { return [x * SCALE - sizeX / 2, z * SCALE - sizeZ / 2]; },
   };
