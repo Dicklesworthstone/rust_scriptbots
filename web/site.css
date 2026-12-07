@@ -647,7 +647,7 @@ html.field-expanded .top { visibility: hidden; }
 .foot nav a { display: inline-flex; align-items: center; min-height: 2.75rem; color: var(--soft); }
 
 /* ---------- Layout ---------- */
-/* Nine chapters: numbers only where every label fits, then the guide, the rules, the results and the desktop. */
+/* Keep the guide and app downloads within reach on phones. */
 @media (max-width: 1600px) {
   .chapters .num, .chapters .joint { display: none; }
   .chapters a { padding-inline: .6rem; }
@@ -658,7 +658,7 @@ html.field-expanded .top { visibility: hidden; }
   .charts-pair { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 1240px) {
-  .chapters a:not([href="#guide"], [href="#rules"], [href="#results"], [href="#desktop"], [href="#faq"]) { display: none; }
+  .chapters a:not([href="#guide"], [href="#rules"], [href="#results"], [href="#desktop"], [href="#faq"], [href="#native-apps"]) { display: none; }
 }
 @media (max-width: 1100px) {
   .hero { grid-template-columns: minmax(0, 1fr); gap: 2.25rem; }
@@ -684,8 +684,10 @@ html.field-expanded .top { visibility: hidden; }
 }
 @media (max-width: 620px) {
   :root { --nav: 3.5rem; }
+  .bar { gap: .5rem; }
   .brand { font-size: 1rem; }
-  .chapters a { padding-inline: .55rem; }
+  .chapters a { min-height: 2.75rem; padding-inline: .55rem; }
+  .chapters a[href="#native-apps"] { color: var(--life-2); }
   .chapters .num, .chapters .joint { display: none; }
   .repo { margin-left: .25rem; }
   /* The field is the full width of the phone: every control keeps the room it was tested with. */
@@ -748,14 +750,13 @@ html.field-expanded .top { visibility: hidden; }
 @media (max-width: 560px) {
   .chapters a[href="#results"] { display: none; }
 }
+@media (max-width: 480px) {
+  .chapters a[href="#faq"], .top .repo { display: none; }
+}
 @media (max-width: 440px) {
-  .chapters a[href="#faq"] { display: none; }
   /* Formulas are written 38 characters wide at most, which fits a 360px phone at this size. */
   .eq { padding: .8rem .75rem; }
   .eq code { font-size: .72rem; }
-}
-@media (max-width: 400px) {
-  .chapters { display: none; }
 }
 @media (max-width: 340px) {
   .eq { padding-inline: .6rem; }
