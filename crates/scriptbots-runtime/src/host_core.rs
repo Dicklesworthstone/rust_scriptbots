@@ -7282,13 +7282,16 @@ impl HostCore {
     fn automatic_step(&mut self) -> Result<ApplyResult, HostAccessError> {
         self.ensure_journal_sequence_available()?;
         let previous_config = self.revisions.config;
-        let pause_was_active = self.latest_completed_summary.as_ref().is_some_and(|prior| {
-            AutoPauseRule::triggered(&self.world.config().control, prior).is_some()
-                && self.events.hot.load().entries.back().is_some_and(|entry| {
+        let previous_summary = self
+            .latest_completed_summary
+            .as_ref()
+            .filter(|prior| {
+                self.events.hot.load().entries.back().is_some_and(|entry| {
                     entry.event.tick == prior.tick
                         && entry.event.revisions.config == previous_config
                 })
-        });
+            })
+            .cloned();
         let next_scientific = self
             .revisions
             .scientific
@@ -7325,11 +7328,15 @@ impl HostCore {
         } = outcome;
         self.revisions.scientific = next_scientific;
         self.revisions.config = ConfigRevision::new(config_revision);
-        // Pause on entry into a condition. Run acknowledges the current
-        // episode while the active rules, scientific revision and journal
-        // retain their existing configuration identity.
-        if (!pause_was_active || previous_config != self.revisions.config)
-            && let Some(rule) = AutoPauseRule::triggered(&self.world.config().control, &summary)
+        // Run acknowledges each active rule independently. A different rule may
+        // still stop playback, and a cleared condition rearms when it recurs.
+        let prior = if previous_config == self.revisions.config {
+            previous_summary.as_ref()
+        } else {
+            None
+        };
+        if let Some(rule) =
+            AutoPauseRule::triggered(&self.world.config().control, &summary, prior)
         {
             self.auto_pause = Some(rule);
             self.playback.paused = true;
@@ -7764,7 +7771,11 @@ enum AutoPauseRule {
 }
 
 impl AutoPauseRule {
-    fn triggered(policy: &scriptbots_core::ControlSettings, summary: &TickSummary) -> Option<Self> {
+    fn triggered(
+        policy: &scriptbots_core::ControlSettings,
+        summary: &TickSummary,
+        previous_summary: Option<&TickSummary>,
+    ) -> Option<Self> {
         [
             policy.auto_pause_on_spike_hit.then_some(Self::SpikeHit),
             policy.auto_pause_age_above.map(Self::MaxAge),
@@ -7772,7 +7783,10 @@ impl AutoPauseRule {
         ]
         .into_iter()
         .flatten()
-        .find(|rule| rule.matches(summary))
+        .find(|rule| {
+            rule.matches(summary)
+                && previous_summary.is_none_or(|prior| !rule.matches(prior))
+        })
     }
 
     fn matches(self, summary: &TickSummary) -> bool {
@@ -14047,22 +14061,101 @@ mod tests {
             auto_pause_age_above: Some(10),
             auto_pause_population_below: Some(2),
         };
-        assert_eq!(AutoPauseRule::triggered(&policy, &summary), None);
+        assert_eq!(AutoPauseRule::triggered(&policy, &summary, None), None);
         summary.agent_count = 2;
         assert_eq!(
-            AutoPauseRule::triggered(&policy, &summary),
+            AutoPauseRule::triggered(&policy, &summary, None),
             Some(AutoPauseRule::LowPopulation(2))
         );
         summary.max_age = 10;
         assert_eq!(
-            AutoPauseRule::triggered(&policy, &summary),
+            AutoPauseRule::triggered(&policy, &summary, None),
             Some(AutoPauseRule::MaxAge(10))
         );
         summary.spike_hits = 1;
         assert_eq!(
-            AutoPauseRule::triggered(&policy, &summary),
+            AutoPauseRule::triggered(&policy, &summary, None),
             Some(AutoPauseRule::SpikeHit)
         );
+
+        let mut previous = summary.clone();
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            None
+        );
+        previous.agent_count = 3;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            Some(AutoPauseRule::LowPopulation(2))
+        );
+        previous.spike_hits = 0;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            Some(AutoPauseRule::SpikeHit)
+        );
+    }
+
+    #[test]
+    fn new_pause_rule_interrupts_an_acknowledged_population_condition() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 200,
+            world_height: 200,
+            food_cell_size: 20,
+            rng_seed: Some(0x5eed_cafe),
+            persistence_interval: 0,
+            closed: true,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            aging_tick_interval: 1,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            control: scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: true,
+                auto_pause_age_above: Some(3),
+                auto_pause_population_below: Some(1),
+            },
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world.try_spawn_agent(AgentData::default()).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa070), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            1
+        );
+        assert_eq!(core.world_tick(), Tick(1));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(1)));
+
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Resume), 100);
+        assert!(core.auto_pause_reason().is_none());
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps,
+            2,
+            "catch-up must stop when the independent age rule first matches"
+        );
+        assert_eq!(core.world_tick(), Tick(3));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::MaxAge(3)));
+        assert_eq!(
+            core.auto_pause_reason().as_deref(),
+            Some("Tick 3: maximum age 3 reached 3")
+        );
+        assert!(core.latest_snapshot().playback.paused);
+
+        settle_continuation_command(&mut core, envelope(2, HostCommand::Resume), 200);
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(300))
+                .unwrap()
+                .scientific_steps,
+            4
+        );
+        assert_eq!(core.world_tick(), Tick(7));
+        assert!(core.auto_pause_reason().is_none());
+        assert!(!core.latest_snapshot().playback.paused);
     }
 
     #[test]
