@@ -9627,15 +9627,6 @@ mod outbox_encoding {
 }
 
 #[derive(Debug)]
-struct RecoveredOutboxBatch {
-    run_id: RunId,
-    batch_id: PersistenceBatchId,
-    tick: u64,
-    payload_digest: String,
-    storage: StorageBuffer,
-}
-
-#[derive(Debug)]
 struct FlushAttemptError {
     source: FrankenError,
     commit_state: FailureCommitState,
@@ -24194,119 +24185,64 @@ impl Storage {
         ))
     }
 
-    fn load_outbox(&self) -> Result<Vec<RecoveredOutboxBatch>, StorageError> {
-        let has_outbox = !self
-            .connection()?
-            .query_with_params(
-                "SELECT 1 FROM storage_outbox WHERE run_id = ?1 LIMIT 1",
-                &[sqlite_run_id(self.run_id)],
-            )?
-            .is_empty();
-        if !has_outbox {
-            return Ok(Vec::new());
-        }
-        let rows = self.connection()?.query_with_params(
-            "SELECT outbox.batch_id, ledger.tick, ledger.payload_digest, outbox.payload
-             FROM storage_outbox AS outbox
-             JOIN storage_batch_ledger AS ledger
-               ON ledger.run_id = outbox.run_id AND ledger.batch_id = outbox.batch_id
-             WHERE outbox.run_id = ?1
-             ORDER BY outbox.batch_id ASC",
-            &[sqlite_run_id(self.run_id)],
-        )?;
-        let mut batches = Vec::with_capacity(rows.len());
-        for row in rows {
-            let batch_id = PersistenceBatchId::new(checked_u64(
-                "storage_outbox.batch_id",
-                decode(&row, 0, "storage_outbox.batch_id")?,
-            )?)?;
-            let tick = checked_u64(
-                "storage_batch_ledger.tick",
-                decode(&row, 1, "storage_batch_ledger.tick")?,
-            )?;
-            let payload_digest: String = decode(&row, 2, "storage_batch_ledger.payload_digest")?;
-            let payload: String = decode(&row, 3, "storage_outbox.payload")?;
-            let storage =
-                StorageBuffer::decode_outbox(&payload, self.run_id, tick, &payload_digest)?;
-            batches.push(RecoveredOutboxBatch {
-                run_id: self.run_id,
-                batch_id,
-                tick,
-                payload_digest,
-                storage,
-            });
-        }
-        Ok(batches)
-    }
-
     fn recover_outbox(&mut self) -> Result<(), StorageError> {
         let before = self.persistence_watermarks()?;
-        let batches = self.load_outbox()?;
-        let applied = before.applied_raw();
-        let admitted = before.admitted_raw();
-        let mut next_unapplied = applied + 1;
         let durable = before.durable_raw();
-        let mut highest_outbox = durable;
+        let admitted = before.admitted_raw();
+        let applied = before.applied_raw();
 
-        for (offset, batch) in batches.into_iter().enumerate() {
-            if batch.run_id != self.run_id {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.run_id",
-                    reason: format!(
-                        "storage is bound to run {}, outbox belongs to {}",
-                        self.run_id, batch.run_id
-                    ),
-                });
+        // Opening the writer validated the ledger and outbox prefixes under the
+        // exclusive lease. Read one exact batch at a time: fetching all payload
+        // strings in a single query retains an entire crash backlog in memory,
+        // including applied batches that only need validation and finalization.
+        for previous_id in durable..admitted {
+            let raw_id = previous_id + 1;
+            let batch_id =
+                PersistenceBatchId::new(checked_u64("storage_outbox.batch_id", raw_id)?)?;
+            let (tick, storage) = self.read_recovery_batch(batch_id)?;
+            if raw_id > applied {
+                self.validate_new_batch_identities(&storage, batch_id, tick)?;
+                self.append_staged(batch_id, storage)?;
             }
-            let offset = i64::try_from(offset).map_err(|error| StorageError::InvalidData {
-                context: "storage_outbox.batch_id",
-                reason: error.to_string(),
-            })?;
-            let next_outbox = durable
-                .checked_add(offset)
-                .and_then(|value| value.checked_add(1))
-                .ok_or(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: "outbox sequence overflow".to_owned(),
-                })?;
-            let raw_id = batch.batch_id.as_i64();
-            if raw_id != next_outbox {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: format!("outbox gap: expected batch {next_outbox}, found {raw_id}"),
-                });
-            }
-            highest_outbox = highest_outbox.max(raw_id);
-            if raw_id <= applied {
-                continue;
-            }
-            if raw_id != next_unapplied {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: format!("outbox gap: expected batch {next_unapplied}, found {raw_id}"),
-                });
-            }
-            debug_assert!(!batch.payload_digest.is_empty());
-            debug_assert_eq!(
-                batch.storage.ticks.last().map(|row| row.tick as u64),
-                Some(batch.tick)
-            );
-            self.validate_new_batch_identities(&batch.storage, batch.batch_id, batch.tick)?;
-            self.append_staged(batch.batch_id, batch.storage)?;
-            next_unapplied += 1;
         }
 
-        if admitted > durable && highest_outbox != admitted {
-            return Err(StorageError::InvalidData {
-                context: "storage_outbox",
-                reason: format!(
-                    "admitted watermark {admitted} has no complete outbox prefix (highest {highest_outbox})"
-                ),
-            });
-        }
+        // Keep all unapplied rows staged until the final payload and its
+        // cross-batch identities pass. A corrupt tail must not commit a prefix.
         self.flush()?;
         self.finalize_applied_outbox()?;
         Ok(())
+    }
+
+    fn read_recovery_batch(
+        &self,
+        batch_id: PersistenceBatchId,
+    ) -> Result<(u64, StorageBuffer), StorageError> {
+        let rows = self.connection()?.query_with_params(
+            "SELECT ledger.tick, ledger.payload_digest, outbox.payload
+             FROM storage_outbox AS outbox
+             JOIN storage_batch_ledger AS ledger
+               ON ledger.run_id = outbox.run_id AND ledger.batch_id = outbox.batch_id
+             WHERE outbox.run_id = ?1 AND outbox.batch_id = ?2",
+            &[sqlite_run_id(self.run_id), batch_id.as_i64().into()],
+        )?;
+        let [row] = rows.as_slice() else {
+            return Err(StorageError::InvalidData {
+                context: "storage_outbox.batch_id",
+                reason: format!(
+                    "expected one outbox payload for batch {}, found {}",
+                    batch_id.get(),
+                    rows.len()
+                ),
+            });
+        };
+        let tick = checked_u64(
+            "storage_batch_ledger.tick",
+            decode(row, 0, "storage_batch_ledger.tick")?,
+        )?;
+        let digest: String = decode(row, 1, "storage_batch_ledger.payload_digest")?;
+        let payload: String = decode(row, 2, "storage_outbox.payload")?;
+        let storage = StorageBuffer::decode_outbox(&payload, self.run_id, tick, &digest)?;
+        Ok((tick, storage))
     }
 
     /// Prepare a single-world batch; a single world IS island 0 under V15.
@@ -42346,6 +42282,17 @@ mod tests {
             assert!(!interrupted.enqueue_staged(admission.batch_id, prepared.storage)?);
             ids.push(admission.batch_id);
         }
+        // A crash between application and finalization leaves an applied head
+        // and an unapplied tail in the same outbox.
+        assert!(interrupted.flush_one()?);
+        assert_eq!(
+            interrupted.persistence_watermarks()?,
+            PersistenceWatermarks {
+                admitted: ids.last().copied(),
+                applied: ids.first().copied(),
+                durable: None,
+            }
+        );
         interrupted.abandon_after_error();
 
         let mut recovered = StoragePipeline::recover_existing(&path_string)?;
