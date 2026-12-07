@@ -88,6 +88,14 @@ Run, Pause, Step, speed and Reset are available in all three views.
   selected creature (a `disc` region from its position in the newest
   frame, up to half the shorter world side). Comparison arms run in a
   separate worker and leave the live owner independent.
+  **Add current action** composes an ordered comparison plan of up to 16
+  interventions. Added entries retain their exact values, selected region and
+  delay. Add in nondecreasing delay order; actions with the same delay can move
+  up or down to change their application order. Remove an entry or clear the
+  whole plan to edit it. Run comparison uses the added plan when present, or
+  the current action and delay when the plan is empty. The complete plan must
+  fit within the selected comparison horizon. Replacing the live world clears
+  this draft plan; reproducing an imported study always uses its saved plan.
   **Save study** downloads a portable `.sbstudy` file containing the exact
   captured checkpoint and complete ordered intervention schedule.
   **Open study** verifies the bounded file and its checksums without restoring

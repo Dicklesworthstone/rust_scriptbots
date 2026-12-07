@@ -410,7 +410,12 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .lab-receipt { padding: 9px 10px; border-radius: 10px; border: 1px solid rgb(74 222 128 / .2); background: rgb(74 222 128 / .08); margin-top: 9px; font-size: .83rem; }
 .lab-receipt[data-tone="error"] { border-color: #965b53; background: rgb(237 152 146 / .08); color: #ffd6ce; }
 .study-files { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; overflow-wrap: anywhere; }
-.study-files h5 { margin: 0 0 7px; font-size: .85rem; }
+.study-files h5, .comparison-plan h5 { margin: 0 0 7px; font-size: .85rem; }
+.comparison-plan { border-top: 1px solid var(--line); padding-top: 10px; overflow-wrap: anywhere; }
+.comparison-plan > p { margin: 8px 0; }
+.study-plan { padding-inline-start: 1.4rem; }
+.study-plan li { margin: 8px 0; }
+.study-plan button { margin: 4px 0 0 5px; }
 .study-files > p, .study-reference > p { margin: 8px 0; }
 .study-reference { margin-top: 10px; }
 .study-reference summary { cursor: pointer; font-size: .8rem; color: var(--muted); }

@@ -308,7 +308,7 @@ class ElementFixture {
   replaceChildren(...children) { this.children = children; }
 }
 
-async function createLabHarness(delayTicks = 0) {
+async function createLabHarness(delayTicks = 0, selection = () => null) {
   const simulation = await createSimulationHarness();
   const elements = new Map();
   const element = (id) => {
@@ -394,7 +394,7 @@ async function createLabHarness(delayTicks = 0) {
     requests.push({ action, data: structuredClone(data) });
     if (!liveAvailable) throw new Error("The live owner is unavailable in this test");
     return simulation.request(action, data, worldId);
-  }, worker);
+  }, worker, selection);
   api.frame(simulation.frame);
   api.enable(true);
   await studyContext.onmessage({ data: { type: "init" } });
@@ -472,6 +472,179 @@ async function openStudyFile(harness, file) {
   harness.chooseFile("study-file", file);
   await waitFor(() => !harness.element("reproduce-study").disabled, "The verified source must become repeatable");
 }
+
+
+function studyPlanControl(harness, index, action) {
+  const row = harness.element("study-plan").children[index];
+  assert.ok(row, "The scheduled intervention row must exist");
+  const control = row.children[1].children.find((button) => button.dataset.planAction === action);
+  assert.ok(control, "The plan must expose its " + action + " control");
+  return control;
+}
+
+test("an authored plan freezes selected regions and preserves tied order despite an invalid later draft", async () => {
+  let selected = "17";
+  const harness = await createLabHarness(1, () => selected);
+  const { element } = harness;
+  const frame = harness.simulation.frame;
+  harness.observeFrame({ ...frame, snapshot: { ...frame.snapshot, agents: [
+    { uid: "17", position: [12, 34] }, { uid: "23", position: [80, 20] },
+  ] } });
+  element("effect-region").value = "selected";
+  element("effect-region").emit("change");
+  element("effect-radius").value = "8";
+  element("add-study-action").emit("click");
+  const first = { delayTicks: 1, action: {
+    kind: "bloom", region: { shape: "disc", x: 12, y: 34, radius: 8 }, amount: 0.2,
+  } };
+  selected = "23";
+  harness.api.selection();
+  element("effect-radius").value = "9";
+  element("effect-strength").value = "0.4";
+  element("add-study-action").emit("click");
+  const second = { delayTicks: 1, action: {
+    kind: "bloom", region: { shape: "disc", x: 80, y: 20, radius: 9 }, amount: 0.4,
+  } };
+  element("effect-region").value = "all";
+  element("effect-region").emit("change");
+  element("study-delay").value = "4";
+  element("study-delay").emit("input");
+  element("add-study-action").emit("click");
+  assert.equal(element("study-plan").children.length, 3);
+  assert.equal(studyPlanControl(harness, 1, "down").disabled, true,
+    "An action cannot move across a different scientific delay");
+  assert.equal(studyPlanControl(harness, 2, "up").disabled, true);
+  studyPlanControl(harness, 0, "down").emit("click");
+  studyPlanControl(harness, 1, "up").emit("click");
+  studyPlanControl(harness, 1, "up").emit("click");
+  studyPlanControl(harness, 2, "remove").emit("click");
+  assert.equal(element("study-plan").children.length, 2);
+
+  // Every draft-only value is now unusable; Run must consult only the frozen plan.
+  selected = "missing";
+  element("effect-region").value = "selected";
+  element("effect-region").emit("change");
+  element("effect-strength").value = "not a number";
+  element("effect-strength").emit("input");
+  element("study-delay").value = "99";
+  element("study-delay").emit("input");
+  harness.api.selection();
+  assert.equal(element("run-study").disabled, false);
+  element("run-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "A valid frozen plan must ignore the invalid current draft");
+  const expected = [second, first];
+  const capture = harness.requests.find(({ action }) => action === "captureStudy");
+  assert.deepEqual(capture.data, { ticks: 6, schedule: expected });
+  assert.deepEqual(harness.posted[0].job.schedule, expected);
+  assert.equal(element("add-study-action").disabled, true);
+  assert.equal(element("clear-study-plan").disabled, true);
+  assert.equal(studyPlanControl(harness, 0, "remove").disabled, true);
+  await harness.runStudy();
+  assert.equal(element("study-status").textContent, "Both arms reached the requested endpoint.");
+  element("save-study").emit("click");
+  const decoded = await harness.protocol.readLocalStudyFile(harness.downloads[0].file, 1024 * 1024);
+  assert.deepEqual(structuredClone(decoded.job.schedule), expected);
+  assert.equal(harness.simulation.owners[0].calls.tick, 0);
+  assert.equal(harness.restored.length, 2);
+  assert.ok(harness.restored.every((owner) => owner.freed));
+  harness.api.enable(false);
+});
+
+test("plan authoring refuses reversed delays and over-capacity additions and validates the horizon before capture", async () => {
+  const harness = await createLabHarness(3);
+  const { element } = harness;
+  element("add-study-action").emit("click");
+  element("study-delay").value = "2";
+  element("study-delay").emit("input");
+  element("add-study-action").emit("click");
+  assert.equal(element("study-plan").children.length, 1);
+  assert.match(element("study-plan-status").textContent, /^Plan unchanged: .*nondecreasing delay order/);
+  element("study-delay").value = "3";
+  element("study-delay").emit("input");
+  for (let index = 1; index < 16; index++) element("add-study-action").emit("click");
+  assert.equal(element("study-plan").children.length, 16);
+  assert.equal(element("add-study-action").disabled, true);
+  assert.match(element("study-plan-status").textContent, /^16 of 16 interventions\./);
+  element("add-study-action").emit("click");
+  assert.equal(element("study-plan").children.length, 16);
+
+  element("study-ticks").value = "3";
+  element("study-ticks").emit("input");
+  assert.equal(element("run-study").disabled, true);
+  assert.match(element("study-plan-status").textContent, /^Cannot run this plan:/);
+  assert.equal(element("clear-study-plan").disabled, false);
+  assert.equal(studyPlanControl(harness, 15, "remove").disabled, false);
+  element("run-study").emit("click");
+  await flush();
+  assert.equal(harness.requests.some(({ action }) => action === "captureStudy"), false);
+  assert.equal(harness.posted.length, 0);
+  assert.equal(harness.simulation.owners[0].calls.checkpoint, 0);
+  studyPlanControl(harness, 15, "remove").emit("click");
+  assert.equal(element("study-plan").children.length, 15);
+  element("clear-study-plan").emit("click");
+  assert.equal(element("study-plan").children.length, 0);
+  assert.equal(element("study-plan-status").textContent,
+    "No ordered plan. Compare uses the current draft action and delay.");
+  element("study-delay").value = "99";
+  element("study-delay").emit("input");
+  element("run-study").emit("click");
+  await flush();
+  assert.equal(harness.requests.some(({ action }) => action === "captureStudy"), false,
+    "With no authored plan, the current draft still requires a valid delay");
+  element("study-ticks").value = "4";
+  element("study-ticks").emit("input");
+  element("study-delay").value = "3";
+  element("study-delay").emit("input");
+  element("run-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "Clearing the plan must restore the single-draft comparison");
+  const capture = harness.requests.find(({ action }) => action === "captureStudy");
+  assert.deepEqual(capture.data, { ticks: 4, schedule: [
+    { delayTicks: 3, action: { kind: "bloom", region: { shape: "all" }, amount: 0.2 } },
+  ] });
+  await harness.runStudy();
+  assert.equal(element("study-status").textContent, "Both arms reached the requested endpoint.");
+  harness.api.enable(false);
+});
+
+test("replacing the live world clears its authored plan without changing an imported comparison", async () => {
+  const harness = await createLabHarness(1);
+  harness.element("add-study-action").emit("click");
+  assert.equal(harness.element("study-plan").children.length, 1);
+  const saved = await prepareStudyFixture(harness, {
+    state: { sessionId: "42", tick: 23, scientificRevision: 23, publicationRevision: 23 },
+    ticks: 4,
+    schedule: [
+      { delayTicks: 2, action: { kind: "bloom", region: { shape: "all" }, amount: 0.1 } },
+      { delayTicks: 2, action: { kind: "bloom", region: { shape: "all" }, amount: 0.4 } },
+    ],
+  });
+  await openStudyFile(harness, saved.file);
+  await harness.simulation.request("scenario", { scenario: "meadow" }, 1);
+  harness.simulation.send({ type: "ack" });
+  harness.observeFrame(harness.simulation.messages.findLast((message) => message.type === "frame"));
+  await flush();
+  assert.equal(harness.element("study-plan").children.length, 0);
+  assert.equal(harness.element("reproduce-study").disabled, false);
+  harness.api.enable(true, false);
+  harness.failLiveRequests();
+  const requests = harness.requests.length;
+  const owner = harness.simulation.owners[1];
+  const state = structuredClone(owner.state);
+  const calls = { ...owner.calls };
+  harness.element("study-ticks").value = "999";
+  harness.element("study-ticks").emit("input");
+  harness.element("reproduce-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "Saved-source reproduction must ignore the live draft and plan");
+  assert.deepEqual(harness.posted[0].job, structuredClone(saved.job));
+  await harness.runStudy();
+  assert.match(harness.element("study-source").textContent, /viewing tick 27/);
+  assert.equal(harness.element("study-status").textContent, "Both arms reached the requested endpoint.");
+  assert.equal(harness.requests.length, requests);
+  assert.deepEqual(owner.state, state);
+  assert.deepEqual(owner.calls, calls);
+  assert.equal(harness.element("study-plan").children.length, 0);
+  harness.api.enable(false);
+});
 
 test("public Lab saves the exact source and repeats it independently of an unavailable or replaced live owner", async () => {
   const captured = await createLabHarness(3);

@@ -3,6 +3,7 @@ import {
   createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
   compareLocalStudySamples, compareTerminalDigest, validateLocalStudyJob,
   validateLocalStudyResult, validateLocalStudySchedule, MAX_LOCAL_STUDY_FILE_BYTES,
+  MAX_STUDY_INTERVENTIONS,
 } from "./local-study.js";
 
 const byId = (id) => document.getElementById(id);
@@ -63,6 +64,10 @@ export function labExperiments(request, worker, selection = () => null) {
   const cancelStudy = byId("cancel-study");
   const fileStatus = byId("study-file-status");
   const referenceStatus = byId("study-reference-status");
+  const addStudyAction = byId("add-study-action");
+  const clearStudyPlanButton = byId("clear-study-plan");
+  const studyPlanList = byId("study-plan");
+  const studyPlanStatus = byId("study-plan-status");
   let enabled = false;
   let ownerAvailable = true;
   let frame;
@@ -78,6 +83,10 @@ export function labExperiments(request, worker, selection = () => null) {
   let lateRead;
   let nextId = 0;
   let workerReady = false;
+  let authoredPlan = Object.freeze([]);
+  let planNotice = "";
+  let renderedPlan;
+  let renderedPlanEditable;
 
   const controller = new InterventionController({
     send: async (intervention) => (await request("intervene", { intervention })).value,
@@ -142,12 +151,105 @@ export function labExperiments(request, worker, selection = () => null) {
     if (description.textContent !== note) description.textContent = note;
   }
 
+  function canEditPlan() {
+    return enabled && ownerAvailable && Boolean(frame) && !pending && !controller.commandPending;
+  }
+
+  function planActionText(entry) {
+    const { action: planned } = entry;
+    if (planned.kind === "set_closed_world") return planned.closed ? "Stop arrivals" : "Restore arrivals";
+    const area = planned.region.shape === "all" ? "whole map"
+      : "disc centered at (" + planned.region.x + ", " + planned.region.y + "), radius " + planned.region.radius;
+    if (planned.kind === "bloom") return "Food bloom · " + planned.amount + " food per cell · " + area;
+    if (planned.kind === "drought") return "Drought · growth multiplier " + planned.growth_scale
+      + " for " + planned.ticks + " ticks · " + area;
+    if (planned.kind === "embargo") return "No grazing for " + planned.ticks + " ticks · " + area;
+    return "Meteor · health removed " + planned.lethality + ", food burned " + planned.scorch + " · " + area;
+  }
+
+  function editPlan(index, operation, displayedPlan) {
+    if (!canEditPlan() || authoredPlan !== displayedPlan || !authoredPlan[index]) return;
+    const next = [...authoredPlan];
+    if (operation === "remove") next.splice(index, 1);
+    else {
+      const other = operation === "up" ? index - 1 : index + 1;
+      if (!next[other] || next[other].delayTicks !== next[index].delayTicks) return;
+      [next[index], next[other]] = [next[other], next[index]];
+    }
+    // Existing entries are deeply frozen. Removal and tied-delay swaps preserve
+    // their admitted values even when a shorter draft horizon needs repair.
+    authoredPlan = Object.freeze(next);
+    planNotice = "";
+    render();
+  }
+
+  function renderPlan() {
+    const editable = canEditPlan();
+    let issue = "";
+    if (authoredPlan.length) {
+      try { validateLocalStudySchedule(authoredPlan, ticks.valueAsNumber); }
+      catch (error) { issue = text(error); }
+    }
+    addStudyAction.disabled = !editable || authoredPlan.length >= MAX_STUDY_INTERVENTIONS;
+    clearStudyPlanButton.disabled = !editable || !authoredPlan.length;
+    if (renderedPlan !== authoredPlan || renderedPlanEditable !== editable) {
+      const displayedPlan = authoredPlan;
+      const rows = authoredPlan.map((entry, index) => {
+        const row = document.createElement("li");
+        row.setAttribute("aria-label", "Scheduled intervention " + (index + 1));
+        const detail = document.createElement("span");
+        detail.textContent = "Delay " + entry.delayTicks + " · " + planActionText(entry);
+        const controls = document.createElement("div");
+        controls.className = "study-plan-actions";
+        for (const [operation, label] of [["up", "Up"], ["down", "Down"], ["remove", "Remove"]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.dataset.planAction = operation;
+          button.dataset.planIndex = String(index);
+          button.setAttribute("aria-label", operation === "remove" ? "Remove intervention " + (index + 1)
+            : "Move intervention " + (index + 1) + " " + operation);
+          const other = index + (operation === "up" ? -1 : 1);
+          button.disabled = !editable || (operation !== "remove"
+            && authoredPlan[other]?.delayTicks !== entry.delayTicks);
+          button.addEventListener("click", () => editPlan(index, operation, displayedPlan));
+          controls.append(button);
+        }
+        row.append(detail, controls);
+        return row;
+      });
+      studyPlanList.replaceChildren(...rows);
+      renderedPlan = authoredPlan;
+      renderedPlanEditable = editable;
+    }
+    studyPlanStatus.textContent = issue ? "Cannot run this plan: " + issue
+      : planNotice || (authoredPlan.length
+        ? authoredPlan.length + " of " + MAX_STUDY_INTERVENTIONS
+          + " interventions. Compare uses this plan; draft edits do not change it. Equal-delay actions run in listed order."
+        : "No ordered plan. Compare uses the current draft action and delay.");
+    return issue;
+  }
+
+  function addDraftToPlan() {
+    if (addStudyAction.disabled) return;
+    try {
+      if (!ticks.reportValidity() || !delay.reportValidity()) {
+        throw new Error("Choose a comparison horizon and a delay inside it.");
+      }
+      authoredPlan = validateLocalStudySchedule([...authoredPlan,
+        { delayTicks: delay.valueAsNumber, action: describeAction() }], ticks.valueAsNumber);
+      planNotice = "";
+    } catch (error) { planNotice = "Plan unchanged: " + text(error); }
+    render();
+  }
+
   function render() {
+    const planIssue = renderPlan();
     stage.disabled = !controller.canStage || Boolean(pending);
     retry.hidden = !controller.commandError || !controller.retained;
     retry.disabled = !controller.enabled || Boolean(controller.commandPending || pending);
     run.disabled = !enabled || !ownerAvailable || !workerReady || !frame?.playback.paused
-      || Boolean(pending || controller.commandPending);
+      || Boolean(pending || controller.commandPending || planIssue);
     saveStudy.disabled = !enabled || Boolean(pending) || !resultFile;
     saveResult.disabled = !enabled || Boolean(pending) || !result;
     openStudy.disabled = !enabled || !workerReady || Boolean(pending) || !globalThis.crypto?.subtle;
@@ -338,10 +440,15 @@ export function labExperiments(request, worker, selection = () => null) {
     fileStatus.textContent = "No completed comparison is available to save.";
     const job = begin("study", "current", "Capturing the paused world…");
     try {
-      if (!ticks.reportValidity() || !delay.reportValidity()) throw new Error("Choose a comparison horizon and a delay inside it.");
+      if (!ticks.reportValidity()) throw new Error("Choose a valid comparison horizon.");
       const horizon = ticks.valueAsNumber;
-      const schedule = validateLocalStudySchedule(
-        [{ delayTicks: delay.valueAsNumber, action: describeAction() }], horizon);
+      let schedule;
+      if (authoredPlan.length) schedule = validateLocalStudySchedule(authoredPlan, horizon);
+      else {
+        if (!delay.reportValidity()) throw new Error("Choose a comparison horizon and a delay inside it.");
+        schedule = validateLocalStudySchedule(
+          [{ delayTicks: delay.valueAsNumber, action: describeAction() }], horizon);
+      }
       const limit = await checkpointLimit(job);
       if (!active(job)) return;
       const { value } = await request("captureStudy", { schedule, ticks: horizon });
@@ -591,7 +698,18 @@ export function labExperiments(request, worker, selection = () => null) {
   byId("experiment-form").addEventListener("submit", (event) => event.preventDefault());
   action.addEventListener("change", fields);
   where.addEventListener("change", fields);
-  ticks.addEventListener("input", () => { delay.max = Math.max(0, (ticks.valueAsNumber || 1) - 1); });
+  ticks.addEventListener("input", () => {
+    delay.max = Math.max(0, (ticks.valueAsNumber || 1) - 1);
+    planNotice = "";
+    render();
+  });
+  addStudyAction.addEventListener("click", addDraftToPlan);
+  clearStudyPlanButton.addEventListener("click", () => {
+    if (clearStudyPlanButton.disabled) return;
+    authoredPlan = Object.freeze([]);
+    planNotice = "";
+    render();
+  });
   stage.addEventListener("click", async () => {
     try { await controller.stage(describeAction()); }
     catch (error) { byId("intervention-receipt").textContent = text(error); }
@@ -621,6 +739,10 @@ export function labExperiments(request, worker, selection = () => null) {
     },
     frame(next) {
       if (frame && frame.world.id !== next.world.id) {
+        if (authoredPlan.length) {
+          authoredPlan = Object.freeze([]);
+          planNotice = "The source world changed. Its authored study plan was cleared.";
+        }
         if (pending?.origin === "current") {
           cancelPending(pending.dispatched ? "The comparison belonged to the previous world."
             : "The source world changed before capture completed.");

@@ -345,6 +345,16 @@
               <p id="action-description" class="form-note subtle"></p>
               <label>Comparison ticks<input id="study-ticks" type="number" min="1" max="512" value="96" required></label>
               <label>Treatment delay<input id="study-delay" type="number" min="0" max="95" value="0" required></label>
+              <div class="comparison-plan form-note" role="group" aria-labelledby="study-plan-title">
+                <h5 id="study-plan-title">Comparison plan</h5>
+                <p class="subtle">Add actions in delay order to test a sequence. Each entry keeps its current values and region. Actions at the same delay run in their listed order.</p>
+                <div class="inline-actions">
+                  <button id="add-study-action" type="button" disabled>Add current action</button>
+                  <button id="clear-study-plan" type="button" disabled>Clear plan</button>
+                </div>
+                <ol id="study-plan" class="study-plan" aria-label="Ordered treatment actions"></ol>
+                <p id="study-plan-status" class="subtle" role="status">No actions added. Run comparison uses the current action and delay.</p>
+              </div>
               <div class="inline-actions">
                 <button id="stage-intervention" type="button" disabled>Stage action</button>
                 <button id="retry-intervention" type="button" hidden>Retry action</button>
