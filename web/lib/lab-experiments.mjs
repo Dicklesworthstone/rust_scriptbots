@@ -1,5 +1,9 @@
 import { InterventionController, interventionReceiptText } from "./interventions.js";
-import { validateLocalStudyResult } from "./local-study.js";
+import {
+  createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
+  compareLocalStudySamples, compareTerminalDigest, validateLocalStudyJob,
+  validateLocalStudyResult, validateLocalStudySchedule, MAX_LOCAL_STUDY_FILE_BYTES,
+} from "./local-study.js";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -48,10 +52,29 @@ export function labExperiments(request, worker, selection = () => null) {
   const run = byId("run-study");
   const cursor = byId("study-cursor");
   const studyStatus = byId("study-status");
+  const saveStudy = byId("save-study");
+  const saveResult = byId("save-study-result");
+  const openStudy = byId("open-study");
+  const studyFile = byId("study-file");
+  const reproduce = byId("reproduce-study");
+  const openReference = byId("open-study-reference");
+  const referenceFile = byId("study-reference");
+  const clearReferenceButton = byId("clear-study-reference");
+  const cancelStudy = byId("cancel-study");
+  const fileStatus = byId("study-file-status");
+  const referenceStatus = byId("study-reference-status");
   let enabled = false;
+  let ownerAvailable = true;
   let frame;
   let pending;
   let result;
+  let resultOrigin;
+  let resultFile;
+  let resultCheckpoint;
+  let imported;
+  let reference;
+  let referenceRefused = false;
+  let codecLimit;
   let lateRead;
   let nextId = 0;
   let workerReady = false;
@@ -123,9 +146,22 @@ export function labExperiments(request, worker, selection = () => null) {
     stage.disabled = !controller.canStage || Boolean(pending);
     retry.hidden = !controller.commandError || !controller.retained;
     retry.disabled = !controller.enabled || Boolean(controller.commandPending || pending);
-    run.disabled = !enabled || !workerReady || !frame?.playback.paused || Boolean(pending || controller.commandPending);
+    run.disabled = !enabled || !ownerAvailable || !workerReady || !frame?.playback.paused
+      || Boolean(pending || controller.commandPending);
+    saveStudy.disabled = !enabled || Boolean(pending) || !resultFile;
+    saveResult.disabled = !enabled || Boolean(pending) || !result;
+    openStudy.disabled = !enabled || !workerReady || Boolean(pending) || !globalThis.crypto?.subtle;
+    studyFile.disabled = openStudy.disabled;
+    reproduce.disabled = openStudy.disabled || !imported || referenceRefused;
+    openReference.disabled = openStudy.disabled || !imported;
+    referenceFile.disabled = openReference.disabled;
+    clearReferenceButton.disabled = !enabled || Boolean(pending) || (!reference && !referenceRefused);
+    cancelStudy.hidden = !pending;
+    cancelStudy.disabled = !pending || pending.cancelled;
+    cancelStudy.textContent = pending?.cancelled ? "Cancelling…" : "Cancel";
     const receipt = byId("intervention-receipt");
-    receipt.textContent = controller.commandError || (controller.receipt ? interventionReceiptText(controller.receipt)
+    receipt.textContent = !ownerAvailable ? "The live world is unavailable. Saved comparisons run independently."
+      : controller.commandError || (controller.receipt ? interventionReceiptText(controller.receipt)
       : controller.commandPending ? "Waiting for the paused owner…" : frame?.playback.paused
         ? "Stage the action, then Step or Run to apply it." : "Pause the world to stage an action or capture a comparison.");
     const last = controller.historyPage?.records.at(-1);
@@ -140,7 +176,7 @@ export function labExperiments(request, worker, selection = () => null) {
   }
 
   function schedulePausedRead() {
-    if (!enabled || !frame?.playback.paused || lateRead) return;
+    if (!enabled || !ownerAvailable || !frame?.playback.paused || lateRead) return;
     const revision = frame.identity.publicationRevision;
     const canRead = controller.lastHistoryPublication !== revision && !controller.historyPending;
     const canSettle = controller.receipt?.journalState === "pending"
@@ -150,7 +186,7 @@ export function labExperiments(request, worker, selection = () => null) {
     // is no later frame to trigger that read, so schedule one trailing observation.
     lateRead = setTimeout(() => {
       lateRead = undefined;
-      if (!enabled || !frame?.playback.paused) return;
+      if (!enabled || !ownerAvailable || !frame?.playback.paused) return;
       const current = frame.identity.publicationRevision;
       if (controller.lastHistoryPublication !== current) void controller.refreshHistory(true);
       if (controller.receipt?.journalState === "pending" && controller.lastStatusPublication !== current) {
@@ -192,70 +228,347 @@ export function labExperiments(request, worker, selection = () => null) {
     byId("study-measures").replaceChildren(...rows);
   }
 
+  function active(job) {
+    return pending === job && !job.cancelled && !job.abort.signal.aborted;
+  }
+
+  function clearResult() {
+    result = resultOrigin = resultFile = resultCheckpoint = undefined;
+    byId("study-result").hidden = true;
+  }
+
+  function clearReference() {
+    reference = undefined;
+    referenceRefused = false;
+    referenceStatus.textContent = imported
+      ? "Choose previous results from this saved comparison to check a repeated run."
+      : "Open a saved comparison before choosing its previous results.";
+  }
+
+  function begin(kind, origin, message) {
+    const job = { id: ++nextId, kind, origin, abort: new AbortController(), dispatched: false, cancelled: false };
+    pending = job;
+    if (kind === "study") clearResult();
+    if (message !== undefined) studyStatus.textContent = message;
+    render();
+    return job;
+  }
+
   function finish(job, status) {
     if (!job || pending !== job) return;
     pending = undefined;
-    studyStatus.textContent = status;
+    job.abort.abort();
+    if (status !== undefined) studyStatus.textContent = status;
+    render();
+  }
+
+  function cancelPending(message = "Comparison cancelled.") {
+    const job = pending;
+    if (!job || job.cancelled) return;
+    job.cancelled = true;
+    job.cancelMessage = message;
+    job.abort.abort();
+    if (job.dispatched) {
+      // The shared worker also owns checkpoint review. Keep its occupied slot
+      // until a terminal reply; cancellation here discards this study's result.
+      studyStatus.textContent = "Cancelling… waiting for the comparison worker to finish.";
+      render();
+      return;
+    }
+    if (job.kind === "file") fileStatus.textContent = "Saved comparison check cancelled. Choose the file again to retry.";
+    if (job.kind === "reference") {
+      referenceRefused = true;
+      referenceStatus.textContent = "Previous results check cancelled. Choose them again or clear the reference before repeating.";
+    }
+    finish(job, job.kind === "file" ? "Saved comparison check cancelled. No simulation was restored."
+      : job.kind === "reference" ? "Previous results check cancelled; the reference has not been accepted."
+        : message);
+  }
+
+  function checkpointLimit(job) {
+    if (codecLimit !== undefined) return Promise.resolve(codecLimit);
+    return new Promise((resolve, reject) => {
+      const complete = (ok, value) => {
+        if (job.limit !== waiting) return;
+        job.limit = undefined;
+        job.abort.signal.removeEventListener("abort", aborted);
+        if (ok) resolve(value);
+        else reject(value);
+      };
+      const aborted = () => complete(false, new Error("Study preparation cancelled."));
+      const waiting = {
+        resolve: (value) => complete(true, value),
+        reject: (error) => complete(false, error),
+      };
+      job.limit = waiting;
+      job.abort.signal.addEventListener("abort", aborted, { once: true });
+      if (!active(job)) { aborted(); return; }
+      try { worker.postMessage({ type: "study-limit", id: job.id }); }
+      catch (error) { waiting.reject(error); }
+    });
+  }
+
+  function sameInputs(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== "object" || typeof right !== "object"
+        || Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length
+      && keys.every((key) => Object.hasOwn(right, key) && sameInputs(left[key], right[key]));
+  }
+
+  function dispatch(job, prepared) {
+    if (!active(job)) return;
+    const { bytes, ...plan } = prepared.job;
+    job.plan = plan;
+    job.checkpoint = prepared.checkpoint;
+    job.file = prepared.file;
+    studyStatus.textContent = "Restoring independent comparison copies at tick " + count.format(BigInt(plan.source.tick)) + "…";
+    worker.postMessage({ id: job.id, job: prepared.job }, [bytes.buffer]);
+    job.dispatched = true;
     render();
   }
 
   async function compare() {
     if (run.disabled) return;
-    const job = { id: ++nextId };
-    pending = job;
-    byId("study-result").hidden = true;
-    result = undefined;
-    studyStatus.textContent = "Capturing the paused world…";
-    render();
+    // A new live capture replaces the selected study source; an older file or
+    // reference must not silently remain the next Reproduce target.
+    imported = undefined;
+    clearReference();
+    fileStatus.textContent = "No completed comparison is available to save.";
+    const job = begin("study", "current", "Capturing the paused world…");
     try {
       if (!ticks.reportValidity() || !delay.reportValidity()) throw new Error("Choose a comparison horizon and a delay inside it.");
-      const { value } = await request("captureStudy", {
-        schedule: [{ delayTicks: delay.valueAsNumber, action: describeAction() }], ticks: ticks.valueAsNumber,
-      });
-      if (pending !== job) return;
-      if (job.superseded) { finish(job, "The source world changed before capture completed."); return; }
-      const { bytes, ...plan } = value;
-      job.plan = plan;
-      worker.postMessage({ id: job.id, job: value }, [bytes.buffer]);
+      const horizon = ticks.valueAsNumber;
+      const schedule = validateLocalStudySchedule(
+        [{ delayTicks: delay.valueAsNumber, action: describeAction() }], horizon);
+      const limit = await checkpointLimit(job);
+      if (!active(job)) return;
+      const { value } = await request("captureStudy", { schedule, ticks: horizon });
+      if (!active(job)) return;
+      const captured = validateLocalStudyJob(value, limit);
+      if (captured.ticks !== horizon || !sameInputs(captured.schedule, schedule)) {
+        throw new Error("The captured comparison differs from the requested horizon or ordered interventions.");
+      }
+      const prepared = globalThis.crypto?.subtle
+        ? await createLocalStudyFile(captured, limit, { signal: job.abort.signal })
+        : { job: { ...captured, bytes: captured.bytes.slice() },
+          checkpoint: { bytes: captured.bytes.byteLength, sha256: null }, file: null };
+      dispatch(job, prepared);
     } catch (error) {
+      if (pending !== job) return;
+      fileStatus.textContent = "No completed comparison is available to save.";
       finish(job, text(error));
     }
   }
 
+  async function openSaved(file) {
+    if (openStudy.disabled || !file) return;
+    imported = undefined;
+    clearReference();
+    clearResult();
+    const job = begin("file", "file", "Checking the saved comparison. No simulation has been restored.");
+    fileStatus.textContent = "Checking the saved comparison and its embedded checkpoint…";
+    try {
+      if (!(file instanceof Blob) || !file.size || file.size > MAX_LOCAL_STUDY_FILE_BYTES) {
+        throw new Error("Choose a saved comparison within the supported file-size limit.");
+      }
+      const limit = await checkpointLimit(job);
+      if (!active(job)) return;
+      const loaded = await readLocalStudyFile(file, limit, { signal: job.abort.signal });
+      if (!active(job)) return;
+      const { source, ticks: horizon, schedule } = loaded.job;
+      // Keep the immutable Blob, not a transferable buffer that a run will detach.
+      imported = Object.freeze({ file, source, ticks: horizon, schedule, checkpoint: loaded.checkpoint });
+      fileStatus.textContent = "Saved comparison from tick " + count.format(BigInt(source.tick))
+        + " · " + horizon + " ticks per arm · checkpoint SHA-256 " + loaded.checkpoint.sha256
+        + ". Ordered plan: " + JSON.stringify(schedule)
+        + ". Ready to repeat; the live world has not been replaced.";
+      clearReference();
+      finish(job, "Saved comparison verified. Repeat to run independent copies; no simulation has been restored.");
+    } catch (error) {
+      if (pending !== job) return;
+      fileStatus.textContent = "Saved comparison refused: " + text(error);
+      finish(job, "The saved comparison was not opened. No simulation was restored.");
+    }
+  }
+
+  async function openPrevious(file) {
+    if (openReference.disabled || !file) return;
+    const selected = imported;
+    reference = undefined;
+    referenceRefused = true;
+    const job = begin("reference", "file");
+    referenceStatus.textContent = "Checking previous results against this checkpoint and ordered plan…";
+    try {
+      const checked = await readLocalStudyReference(file, selected, { signal: job.abort.signal });
+      if (!active(job) || imported !== selected) return;
+      reference = checked;
+      referenceRefused = false;
+      referenceStatus.textContent = "Previous results identify this checkpoint and ordered plan. Repeat to compare the observed samples and terminal digests.";
+      finish(job);
+    } catch (error) {
+      if (pending !== job) return;
+      referenceStatus.textContent = "Previous results refused: " + text(error)
+        + ". Choose matching results or clear the reference before repeating.";
+      finish(job);
+    }
+  }
+
+  async function repeatSaved() {
+    if (reproduce.disabled) return;
+    const selected = imported;
+    const job = begin("study", "file", "Reading the saved source and exact study inputs…");
+    job.prior = reference;
+    try {
+      const limit = await checkpointLimit(job);
+      if (!active(job)) return;
+      // Each run decodes a fresh buffer, so repeated transfers never detach
+      // the selected source or borrow current live-owner/form inputs.
+      const prepared = await readLocalStudyFile(selected.file, limit, { signal: job.abort.signal });
+      if (!active(job) || imported !== selected) return;
+      dispatch(job, prepared);
+    } catch (error) { finish(job, text(error)); }
+  }
+
+  function download(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    try {
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+    } finally {
+      link.remove();
+      // Let the browser consume the Blob after click() returns.
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
+  }
+
+  saveStudy.addEventListener("click", () => {
+    if (saveStudy.disabled) return;
+    try {
+      download(resultFile, "scriptbots-comparison-" + result.source.tick + "-" + result.control.finalTick + ".sbstudy");
+    } catch (error) { fileStatus.textContent = "Comparison download unavailable: " + text(error); }
+  });
+  saveResult.addEventListener("click", () => {
+    if (saveResult.disabled) return;
+    try {
+      download(new Blob([JSON.stringify({ ...result, checkpoint: resultCheckpoint }, null, 2) + "\n"],
+        { type: "application/json" }),
+      "scriptbots-comparison-" + result.source.tick + "-" + result.control.finalTick + ".json");
+    } catch (error) { studyStatus.textContent = "Results download unavailable: " + text(error); }
+  });
+  openStudy.addEventListener("click", () => { if (!openStudy.disabled) studyFile.click(); });
+  studyFile.addEventListener("change", () => {
+    const file = studyFile.files?.[0];
+    studyFile.value = "";
+    void openSaved(file);
+  });
+  openReference.addEventListener("click", () => { if (!openReference.disabled) referenceFile.click(); });
+  referenceFile.addEventListener("change", () => {
+    const file = referenceFile.files?.[0];
+    referenceFile.value = "";
+    void openPrevious(file);
+  });
+  clearReferenceButton.addEventListener("click", () => {
+    if (clearReferenceButton.disabled) return;
+    clearReference();
+    render();
+  });
+  reproduce.addEventListener("click", () => void repeatSaved());
+  cancelStudy.addEventListener("click", () => cancelPending());
+
   function unavailable(error) {
     workerReady = false;
     delete byId("field").dataset.studyReady;
-    if (pending) finish(pending, error);
-    else studyStatus.textContent = error;
+    const job = pending;
+    if (job?.kind === "file") {
+      fileStatus.textContent = "Saved comparison check unavailable: " + error;
+      finish(job, "The saved comparison could not be verified. No simulation was restored.");
+    } else if (job?.kind === "reference") {
+      referenceRefused = true;
+      referenceStatus.textContent = "Previous results check unavailable: " + error
+        + ". Choose them again or clear the reference before repeating.";
+      finish(job, "Previous results were not accepted.");
+    } else if (job) {
+      if (job.origin === "current") fileStatus.textContent = "No completed comparison is available to save.";
+      finish(job, error);
+    } else studyStatus.textContent = error;
     render();
   }
 
   worker.addEventListener("error", (event) => unavailable(event.message || "The comparison worker could not start."));
+  worker.addEventListener("messageerror", () => unavailable("The comparison worker returned an unreadable message."));
   worker.addEventListener("message", ({ data }) => {
-    if (data.ready) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    if (data.ready === true) {
       workerReady = true;
       byId("field").dataset.studyReady = "true";
+      if (!globalThis.crypto?.subtle) fileStatus.textContent = "Portable study files require Web Crypto on a secure connection. Current-world comparisons remain available.";
       render();
       return;
     }
-    if (data.unavailable) { unavailable(data.unavailable); return; }
+    if (data.unavailable) { unavailable(String(data.unavailable).slice(0, 1024)); return; }
     const job = pending;
     if (!job || data.id !== job.id) return;
-    if (data.progress) {
-      const { arm, done, total } = data.progress;
-      if (!job.superseded) studyStatus.textContent = (arm === "control" ? "Control" : "Treatment") + " · " + done + " / " + total + " ticks";
+    if (job.limit) {
+      if (Object.hasOwn(data, "error")) job.limit.reject(new Error(String(data.error).slice(0, 1024)));
+      else if (Object.hasOwn(data, "checkpointLimit")) {
+        if (!Number.isSafeInteger(data.checkpointLimit) || data.checkpointLimit < 1) {
+          job.limit.reject(new Error("The browser package did not provide a valid checkpoint byte limit."));
+        } else {
+          codecLimit = data.checkpointLimit;
+          job.limit.resolve(codecLimit);
+        }
+      }
       return;
     }
-    if (job.superseded) { finish(job, "The comparison belonged to the previous world."); return; }
-    if (data.error) { finish(job, data.error); return; }
+    if (job.kind !== "study" || !job.dispatched) return;
+    if (data.progress) {
+      const { arm, done, total } = data.progress;
+      if (!job.cancelled && ["control", "treatment"].includes(arm) && total === job.plan.ticks
+          && Number.isSafeInteger(done) && done >= 0 && done <= total) {
+        studyStatus.textContent = (arm === "control" ? "Control" : "Treatment") + " · " + done + " / " + total + " ticks";
+      }
+      return;
+    }
+    // Review responses and malformed metadata cannot release a busy study slot.
+    if (!Object.hasOwn(data, "result") && !Object.hasOwn(data, "error")) return;
+    if (job.cancelled) { finish(job, job.cancelMessage); return; }
+    if (Object.hasOwn(data, "error")) { finish(job, String(data.error).slice(0, 1024)); return; }
     try {
-      result = validateLocalStudyResult(data.result, job.plan);
+      const checked = validateLocalStudyResult(data.result, job.plan);
+      result = checked;
+      resultOrigin = job.origin;
+      resultFile = job.file;
+      resultCheckpoint = job.checkpoint;
       cursor.max = result.control.samples.length - 1;
       cursor.value = cursor.max;
+      let status = "Both arms reached the requested endpoint.";
+      if (job.prior) {
+        const { measurements, differences, first } = compareLocalStudySamples(job.prior, result);
+        if (first) {
+          status += " " + differences + " of " + measurements + " sampled measurements differ from the saved result."
+            + " First difference at tick " + first.tick + ", " + first.arm + " " + first.metric
+            + ": saved " + (first.expected ?? "unavailable") + ", repeated " + (first.actual ?? "unavailable") + ".";
+          cursor.value = String(result.control.samples.findIndex((sample) => sample.tick === first.tick));
+        } else status += " All " + measurements + " sampled measurements match the saved result across both arms.";
+        status += " Terminal scientific digest compared with each saved arm: control "
+          + compareTerminalDigest(job.prior.control.terminalDigest, result.control.terminalDigest)
+          + ", treatment " + compareTerminalDigest(job.prior.treatment.terminalDigest, result.treatment.terminalDigest) + ".";
+      }
       byId("study-result").hidden = false;
       showSample();
-      finish(job, "Both arms reached the requested endpoint.");
-    } catch (error) { finish(job, text(error)); }
+      if (!job.file) fileStatus.textContent = "Portable-file export requires Web Crypto on a secure connection. Results remain available with no verified checkpoint checksum.";
+      else if (job.origin === "current") fileStatus.textContent = "Save this comparison with its exact checkpoint and ordered plan."
+        + " Checkpoint SHA-256 " + job.checkpoint.sha256 + ".";
+      finish(job, status);
+    } catch (error) {
+      clearResult();
+      finish(job, text(error));
+    }
   });
 
   let shownStrength;
@@ -292,23 +605,33 @@ export function labExperiments(request, worker, selection = () => null) {
   return {
     /** The selection changed: a paused world sends no frame to say so. */
     selection: describe,
-    enable(value) {
+    enable(value, liveAvailable = true) {
       enabled = value;
-      if (!value) {
+      ownerAvailable = liveAvailable;
+      if (!ownerAvailable && pending?.origin === "current") {
+        cancelPending("The live world became unavailable; its comparison result was discarded.");
+      }
+      if (!value || !ownerAvailable) {
         clearTimeout(lateRead);
         lateRead = undefined;
       }
-      if (value && frame) controller.observe(frame, frame.world.id);
-      controller.setEnabled(value);
+      if (value && ownerAvailable && frame) controller.observe(frame, frame.world.id);
+      controller.setEnabled(value && ownerAvailable);
       render();
     },
     frame(next) {
       if (frame && frame.world.id !== next.world.id) {
-        if (pending) pending.superseded = true;
-        else studyStatus.textContent = "";
+        if (pending?.origin === "current") {
+          cancelPending(pending.dispatched ? "The comparison belonged to the previous world."
+            : "The source world changed before capture completed.");
+        } else if (!pending && resultOrigin !== "file") studyStatus.textContent = "";
         controller.reset();
-        result = undefined;
-        byId("study-result").hidden = true;
+        if (resultOrigin !== "file") {
+          clearResult();
+          if (!imported && pending?.origin !== "file") {
+            fileStatus.textContent = "Capture a new comparison or open a saved comparison to repeat it.";
+          }
+        }
       }
       frame = next;
       // A disc may reach at most half the shorter side, so it never covers a point twice.
@@ -316,7 +639,7 @@ export function labExperiments(request, worker, selection = () => null) {
       const reach = String(Math.max(1, Math.floor(Math.min(width, height) / 2)));
       if (radius.max !== reach) radius.max = reach;
       describe();
-      if (enabled) controller.observe(frame, frame.world.id);
+      if (enabled && ownerAvailable) controller.observe(frame, frame.world.id);
     },
   };
 }

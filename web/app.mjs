@@ -1095,8 +1095,12 @@ function launchSimulation(rendererReady, { module, checkpoint, threads = 0 }, fa
 }
 
 async function boot() {
-  if (!navigator.gpu) throw new Error("Use a browser with WebGPU and hardware acceleration enabled.");
+  // Saved comparisons need the serial owner, even when the live 3D field cannot start.
   const wasmModule = compileSharedWasm();
+  void wasmModule.then((module) => initializeWorker(studyWorker, { module })).catch((error) => {
+    studyWorker.dispatchEvent(new ErrorEvent("error", { message: error.message }));
+  });
+  if (!navigator.gpu) throw new Error("The live field requires WebGPU and hardware acceleration. Saved comparisons remain available in Lab once its worker is ready.");
   const startsLinked = Boolean(linkFromHash());
   let startupBytes;
   const received = { checkpoint: 0, terrain: 0 };
@@ -1123,9 +1127,6 @@ async function boot() {
     startsLinked ? undefined : startupPreset.desktopField, report("terrain"));
   const rendererReady = Promise.all([renderer.init(), desktopScene]).then(([, assets]) => {
     visualAssets = assets;
-  });
-  void wasmModule.then((module) => initializeWorker(studyWorker, { module })).catch((error) => {
-    studyWorker.dispatchEvent(new ErrorEvent("error", { message: error.message }));
   });
   desktopDisplay.addEventListener("change", syncPresentation);
   reducedMotion.addEventListener("change", () => { layout = true; });

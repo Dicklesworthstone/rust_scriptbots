@@ -349,6 +349,7 @@
                 <button id="stage-intervention" type="button" disabled>Stage action</button>
                 <button id="retry-intervention" type="button" hidden>Retry action</button>
                 <button id="run-study" class="secondary-action" type="button" disabled>Run comparison</button>
+                <button id="cancel-study" type="button" hidden disabled>Cancel</button>
               </div>
             </form>
             <p id="intervention-receipt" class="subtle" role="status"></p>
@@ -363,6 +364,28 @@
               <label for="study-cursor">Comparison interval</label><input id="study-cursor" type="range" min="0" max="0" value="0">
             </div>
             <p id="study-status" class="subtle" role="status"></p>
+            <div class="study-files" role="group" aria-labelledby="study-files-title">
+              <h5 id="study-files-title">Save or repeat a comparison</h5>
+              <p class="subtle">A study file contains the starting world and the complete intervention plan. Open a file to check it, then reproduce its two arms independently of the live world.</p>
+              <div class="inline-actions">
+                <button id="save-study" type="button" disabled>Save study</button>
+                <button id="open-study" type="button" disabled>Open study</button>
+                <button id="reproduce-study" class="secondary-action" type="button" disabled>Reproduce saved study</button>
+              </div>
+              <input id="study-file" type="file" accept=".sbstudy" aria-label="Open a saved comparison study" hidden disabled>
+              <p id="study-file-status" class="subtle" role="status">Run a comparison to save its source and plan, or open an existing .sbstudy file.</p>
+              <details class="study-reference">
+                <summary>Compare with saved results</summary>
+                <p class="subtle">Save the measurements separately as JSON. Open them alongside their study to compare a new run with the previous observations. Sample agreement and final simulation fingerprints are reported separately.</p>
+                <div class="inline-actions">
+                  <button id="save-study-result" type="button" disabled>Save results</button>
+                  <button id="open-study-reference" type="button" disabled>Open reference results</button>
+                  <button id="clear-study-reference" type="button" disabled>Clear reference</button>
+                </div>
+                <input id="study-reference" type="file" accept=".json,application/json" aria-label="Open saved reference results" hidden disabled>
+                <p id="study-reference-status" class="subtle" role="status">No reference results selected.</p>
+              </details>
+            </div>
           </section>
           <section class="instrument event-history" aria-labelledby="timeline-title">
             <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>

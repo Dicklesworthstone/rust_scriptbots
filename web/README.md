@@ -87,8 +87,29 @@ Run, Pause, Step, speed and Reset are available in all three views.
   embargo and meteor act on the whole map or on a disc around the
   selected creature (a `disc` region from its position in the newest
   frame, up to half the shorter world side). Comparison arms run in a
-  separate worker and leave the live owner independent. Save and load
-  browser continuations or compatible scientific world cuts using
+  separate worker and leave the live owner independent.
+  **Save study** downloads a portable `.sbstudy` file containing the exact
+  captured checkpoint and complete ordered intervention schedule.
+  **Open study** verifies the bounded file and its checksums without restoring
+  an owner. **Reproduce saved study** then runs both arms from that saved
+  source; the current action form, selected creature and live world's
+  playback do not change its plan. It uses the already prepared serial worker
+  and is available offline once that worker is ready. Lab remains reachable
+  if the live world fails, including when WebGPU is unavailable; live-world
+  controls stay disabled while saved comparisons use the independent worker.
+  **Save results** exports the observed series as JSON, with the checkpoint's
+  length and SHA-256 when portable export is available. Open that file under
+  **Compare with saved results** to compare a reproduction against the same
+  checkpoint and plan. The page reports exact sampled measurements separately
+  from each arm's terminal simulation digest, including unavailable,
+  incomparable and partial brain coverage. A checksum verifies file integrity;
+  it does not establish that another build will reproduce the observations.
+  A refused reference blocks reproduction until it is replaced or explicitly
+  cleared. **Cancel** discards the pending result; if computation has already
+  started, the comparison slot remains occupied until the shared worker
+  finishes. Imported studies and their results remain independent when the
+  live world is replaced.
+  Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
   **Review preset** open the saved state in the 3D field while the live world

@@ -110,6 +110,18 @@ self.onmessage = async ({ data }) => {
     prepare(data.module);
     return;
   }
+  if (data.type === "study-limit") {
+    const { id } = data;
+    if (!Number.isSafeInteger(id) || id < 1) return;
+    try {
+      // Use the prepared module; this read creates no simulation or checkpoint owner.
+      await initialize();
+      self.postMessage({ id, checkpointLimit: checkpoint_byte_limit() });
+    } catch (error) {
+      self.postMessage({ id, error: String(error?.message ?? error).slice(0, 1024) });
+    }
+    return;
+  }
   if (data.type === "close-checkpoint") {
     closeCheckpoint(data.sourceId);
     return;

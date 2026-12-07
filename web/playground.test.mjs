@@ -3,6 +3,7 @@
 // the canonical shared protocols. Owner and DOM fixtures do not qualify packaged
 // WASM, browser rendering, performance, or scientific behavior.
 import assert from "node:assert/strict";
+import { Blob } from "node:buffer";
 import { webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
@@ -14,6 +15,12 @@ import { downloadAsset } from "./lib/download.mjs";
 const root = new URL("../", import.meta.url);
 const shared = new URL("crates/scriptbots-web/web/", root);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 5000;
+  while (!predicate() && Date.now() < deadline) await flush();
+  assert.ok(predicate(), message);
+}
 
 async function downloadServer(t, serve) {
   const server = createServer(serve).listen(0, "127.0.0.1");
@@ -71,7 +78,7 @@ function environment(values = {}) {
   let timerId = 0;
   const timers = new Map();
   const context = createContext({
-    console, Uint8Array, Float32Array, ArrayBuffer, TextEncoder, TextDecoder,
+    console, Uint8Array, Float32Array, ArrayBuffer, Blob, TextEncoder, TextDecoder,
     structuredClone, AbortController, crypto: webcrypto,
     performance: { now: () => 1000 },
     setTimeout: (callback, delay) => {
@@ -278,6 +285,8 @@ class ElementFixture {
     this.textContent = "";
     this.attributes = {};
     this.events = new Map();
+    this.files = [];
+    this.clicks = 0;
   }
   get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
   reportValidity() {
@@ -292,6 +301,8 @@ class ElementFixture {
   emit(type) {
     for (const callback of this.events.get(type) ?? []) callback({ preventDefault() {} });
   }
+  click() { this.clicks++; this.emit("click"); }
+  remove() {}
   setAttribute(name, value) { this.attributes[name] = String(value); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
@@ -315,8 +326,11 @@ async function createLabHarness(delayTicks = 0) {
   element("study-result").hidden = true;
   const listeners = new Map();
   const posted = [];
+  const metadata = [];
+  const emitted = [];
   const restored = [];
   const emit = (data) => {
+    emitted.push(structuredClone(data));
     for (const callback of listeners.get("message") ?? []) callback({ data: structuredClone(data) });
   };
   const studyContext = environment({ postMessage: emit });
@@ -338,14 +352,48 @@ async function createLabHarness(delayTicks = 0) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(callback);
     },
-    postMessage(data, transfer = []) { posted.push(structuredClone(data, { transfer })); },
+    postMessage(data, transfer = []) {
+      const message = structuredClone(data, { transfer });
+      if (message.type === "study-limit") {
+        metadata.push(message);
+        void studyContext.onmessage({ data: message });
+      } else posted.push(message);
+    },
   };
-  simulation.context.document = { getElementById: element, createElement: () => new ElementFixture() };
+  const downloads = [];
+  const objectUrls = new Map();
+  let nextUrl = 0;
+  simulation.context.URL = class extends URL {
+    static createObjectURL(blob) {
+      assert.ok(blob instanceof Blob);
+      const url = "blob:study-fixture-" + ++nextUrl;
+      objectUrls.set(url, blob);
+      return url;
+    }
+    static revokeObjectURL(url) { objectUrls.delete(url); }
+  };
+  simulation.context.document = {
+    getElementById: element,
+    body: new ElementFixture(),
+    createElement: (tag) => {
+      const node = new ElementFixture();
+      if (tag === "a") node.click = () => {
+        const file = objectUrls.get(node.href);
+        assert.ok(file, "A download must refer to the controller's actual Blob");
+        downloads.push({ name: node.download, file });
+      };
+      return node;
+    },
+  };
   const { labExperiments } = await loadModule("web/lib/lab-experiments.mjs", simulation.context);
+  const protocol = await loadModule("crates/scriptbots-web/web/local-study.js", simulation.context);
   const requests = [];
+  let liveAvailable = true;
+  let worldId = simulation.frame.world.id;
   const api = labExperiments(async (action, data) => {
     requests.push({ action, data: structuredClone(data) });
-    return simulation.request(action, data);
+    if (!liveAvailable) throw new Error("The live owner is unavailable in this test");
+    return simulation.request(action, data, worldId);
   }, worker);
   api.frame(simulation.frame);
   api.enable(true);
@@ -353,7 +401,11 @@ async function createLabHarness(delayTicks = 0) {
   await flush();
   assert.equal(element("run-study").disabled, false);
   return {
-    simulation, api, element, requests, posted, restored,
+    simulation, api, element, requests, posted, restored, metadata, emitted, downloads, protocol,
+    emitStudy: emit,
+    failLiveRequests() { liveAvailable = false; },
+    observeFrame(next) { worldId = next.world.id; api.frame(next); },
+    chooseFile(id, file) { element(id).files = [file]; element(id).emit("change"); },
     async runStudy(index = 0) {
       assert.ok(posted[index], "The public Lab must dispatch the captured job");
       await studyContext.onmessage({ data: posted[index] });
@@ -369,7 +421,7 @@ for (const delayTicks of [0, 3]) {
     const live = simulation.owners[0];
     const before = structuredClone(live.state);
     element("run-study").emit("click");
-    await flush();
+    await waitFor(() => harness.posted.length === 1, "Capture and checksum must finish before dispatch");
     const capture = harness.requests.find((request) => request.action === "captureStudy");
     assert.deepEqual(capture.data, { ticks: 6,
       schedule: [{ delayTicks, action: { kind: "bloom", region: { shape: "all" }, amount: 0.2 } }] });
@@ -405,6 +457,287 @@ for (const delayTicks of [0, 3]) {
   });
 }
 
+
+async function prepareStudyFixture(harness, { state = {}, ticks = 6, schedule = [
+  { delayTicks: 3, action: { kind: "bloom", region: { shape: "all" }, amount: 0.2 } },
+] } = {}) {
+  const owner = new OwnerFixture(state);
+  return harness.protocol.createLocalStudyFile({
+    bytes: owner.checkpoint(), source: { ...owner.identity(), epoch: owner.frame().snapshot.epoch },
+    ticks, schedule,
+  }, 1024 * 1024);
+}
+
+async function openStudyFile(harness, file) {
+  harness.chooseFile("study-file", file);
+  await waitFor(() => !harness.element("reproduce-study").disabled, "The verified source must become repeatable");
+}
+
+test("public Lab saves the exact source and repeats it independently of an unavailable or replaced live owner", async () => {
+  const captured = await createLabHarness(3);
+  const live = captured.simulation.owners[0];
+  const before = structuredClone(live.state);
+  captured.element("run-study").emit("click");
+  await waitFor(() => captured.posted.length === 1, "The captured comparison must reach the worker");
+  const original = structuredClone(captured.posted[0].job);
+  await captured.runStudy();
+  for (const id of ["save-study", "save-study-result"]) {
+    assert.equal(captured.element(id).disabled, false);
+    captured.element(id).emit("click");
+  }
+  assert.equal(captured.downloads.length, 2);
+  const [source, previous] = captured.downloads;
+  assert.match(source.name, /\.sbstudy$/);
+  assert.match(previous.name, /\.json$/);
+  const decoded = await captured.protocol.readLocalStudyFile(source.file, 1024 * 1024);
+  assert.deepEqual(structuredClone(decoded.job), original);
+  const reference = await captured.protocol.readLocalStudyReference(previous.file,
+    { ...decoded.job, checkpoint: decoded.checkpoint });
+  assert.equal(reference.control.finalTick, "13");
+  assert.equal(reference.schema, "scriptbots.local-paired-study.v2",
+    "The named owner fixture supplies samples, not native scientific digests");
+  assert.deepEqual(live.state, before);
+  assert.equal(live.calls.checkpoint, 1);
+  assert.equal(live.calls.tick, 0);
+  captured.api.enable(false);
+
+  const opened = await createLabHarness();
+  opened.api.enable(true, false);
+  opened.failLiveRequests();
+  const requestCount = opened.requests.length;
+  const untouched = structuredClone(opened.simulation.owners[0].state);
+  assert.equal(opened.element("run-study").disabled, true);
+  assert.equal(opened.element("stage-intervention").disabled, true);
+  assert.equal(opened.element("open-study").disabled, false);
+  opened.element("open-study").emit("click");
+  assert.equal(opened.element("study-file").clicks, 1);
+  await openStudyFile(opened, source.file);
+  assert.equal(opened.metadata.length, 1, "The independent worker must supply the actual codec bound");
+  assert.equal(opened.posted.length, 0, "Opening verifies a file without dispatching a simulation");
+  assert.equal(opened.restored.length, 0, "The codec-bound request and file check must not restore an owner");
+  opened.chooseFile("study-reference", previous.file);
+  await waitFor(() => !opened.element("reproduce-study").disabled, "Matching previous results must be accepted");
+  assert.match(opened.element("study-reference-status").textContent, /identify this checkpoint and ordered plan/);
+  opened.element("intervention-kind").value = "meteor";
+  opened.element("study-ticks").value = "99";
+  opened.element("study-delay").value = "5";
+  opened.element("reproduce-study").emit("click");
+  await waitFor(() => opened.posted.length === 1, "The imported comparison must reach the independent worker");
+  assert.deepEqual(opened.posted[0].job, original, "Repeat must preserve every source byte and ordered input");
+  assert.deepEqual(opened.simulation.owners[0].state, untouched);
+  assert.equal(opened.simulation.owners[0].calls.checkpoint, 0);
+
+  // Replace the live world while the saved-source comparison is in flight.
+  await opened.simulation.request("scenario", { scenario: "meadow" }, 1);
+  opened.simulation.send({ type: "ack" });
+  const frame = opened.simulation.messages.findLast((message) => message.type === "frame");
+  assert.equal(frame.world.id, 2);
+  opened.observeFrame(frame);
+  const replacement = opened.simulation.owners[1];
+  const replacementState = structuredClone(replacement.state);
+  const replacementCalls = { ...replacement.calls };
+  await opened.runStudy();
+  assert.equal(opened.element("study-result").hidden, false);
+  assert.match(opened.element("study-source").textContent, /bloom at delay 3.*viewing tick 13/);
+  assert.match(opened.element("study-status").textContent, /All \d+ sampled measurements match.*both arms/);
+  assert.match(opened.element("study-status").textContent, /control unavailable, treatment unavailable/);
+  assert.deepEqual(replacement.state, replacementState);
+  assert.deepEqual(replacement.calls, replacementCalls);
+  assert.equal(opened.requests.length, requestCount, "Import, reference and repeat must never request the live owner");
+  assert.equal(opened.restored.length, 2);
+  assert.ok(opened.restored.every((owner) => owner.freed));
+  assert.equal(opened.element("run-study").disabled, true);
+  assert.equal(opened.element("stage-intervention").disabled, true);
+  opened.element("save-study").emit("click");
+  assert.deepEqual(new Uint8Array(await opened.downloads[0].file.arrayBuffer()),
+    new Uint8Array(await source.file.arrayBuffer()), "Re-export must retain the original canonical source");
+  opened.api.enable(false);
+});
+
+test("public Lab refuses corrupt and over-bound files before restoration and clears an older repeat source", async () => {
+  const harness = await createLabHarness();
+  harness.api.enable(true, false);
+  harness.failLiveRequests();
+  const requestCount = harness.requests.length;
+  const live = harness.simulation.owners[0];
+  const before = structuredClone(live.state);
+  const prepared = await prepareStudyFixture(harness);
+  await openStudyFile(harness, prepared.file);
+  const bytes = new Uint8Array(await prepared.file.arrayBuffer());
+  const corrupted = (offset) => {
+    const copy = bytes.slice();
+    copy[offset] ^= 1;
+    return new Blob([copy]);
+  };
+  class UnreadableOversizedBlob extends Blob {
+    slice() { throw new Error("An over-bound file must be refused before its first read"); }
+  }
+  for (const [file, expected] of [
+    [corrupted(0), /Unsupported study file version/],
+    [corrupted(12), /Study metadata checksum does not match/],
+    [corrupted(bytes.length - 1), /Study checkpoint checksum does not match/],
+    [new UnreadableOversizedBlob([new Uint8Array(2 * 1024 * 1024)]), /exceeds the bounded continuation size/],
+  ]) {
+    harness.chooseFile("study-file", file);
+    await waitFor(() => harness.element("study-file-status").textContent.startsWith("Saved comparison refused:"),
+      "A refused file must finish verification and show its reason");
+    assert.match(harness.element("study-file-status").textContent, expected);
+    assert.equal(harness.element("reproduce-study").disabled, true);
+    harness.element("reproduce-study").emit("click");
+    await flush();
+    assert.equal(harness.posted.length, 0, "Refusal must not leave the previously selected source repeatable");
+  }
+  assert.equal(harness.metadata.length, 1, "The checked codec bound should be cached");
+  assert.equal(harness.restored.length, 0);
+  assert.equal(harness.requests.length, requestCount);
+  assert.deepEqual(live.state, before);
+  assert.equal(live.calls.checkpoint, 0);
+  assert.equal(live.calls.tick, 0);
+  harness.api.enable(false);
+});
+
+test("public Lab blocks a result from another checkpoint until its reference is explicitly cleared", async () => {
+  const harness = await createLabHarness();
+  harness.api.enable(true, false);
+  harness.failLiveRequests();
+  const prepared = await prepareStudyFixture(harness);
+  await openStudyFile(harness, prepared.file);
+  harness.element("reproduce-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "The saved source must dispatch before collecting its result");
+  await harness.runStudy();
+  harness.element("save-study-result").emit("click");
+  assert.equal(harness.downloads.length, 1);
+  const wrong = JSON.parse(await harness.downloads[0].file.text());
+  wrong.checkpoint.sha256 = (wrong.checkpoint.sha256[0] === "0" ? "1" : "0") + wrong.checkpoint.sha256.slice(1);
+  harness.chooseFile("study-reference", new Blob([JSON.stringify(wrong)], { type: "application/json" }));
+  await waitFor(() => harness.element("study-reference-status").textContent.startsWith("Previous results refused:"),
+    "A mismatched checkpoint reference must be visibly refused");
+  assert.match(harness.element("study-reference-status").textContent, /does not identify the selected checkpoint bytes/);
+  assert.equal(harness.element("reproduce-study").disabled, true);
+  harness.element("reproduce-study").emit("click");
+  await flush();
+  assert.equal(harness.posted.length, 1);
+  assert.equal(harness.restored.length, 2);
+  assert.equal(harness.element("clear-study-reference").disabled, false);
+  harness.element("clear-study-reference").emit("click");
+  assert.equal(harness.element("reproduce-study").disabled, false);
+  harness.element("reproduce-study").emit("click");
+  await waitFor(() => harness.posted.length === 2, "Clearing the refused reference must permit a fresh comparison");
+  assert.deepEqual(harness.posted[1].job, structuredClone(prepared.job));
+  await harness.runStudy(1);
+  assert.equal(harness.element("study-status").textContent, "Both arms reached the requested endpoint.");
+  assert.ok(harness.restored.every((owner) => owner.freed));
+  assert.equal(harness.requests.some(({ action }) => action === "captureStudy"), false);
+  harness.api.enable(false);
+});
+
+test("public Lab drains a cancelled worker slot and ignores stale or unrelated replies", async () => {
+  const harness = await createLabHarness(3);
+  const live = harness.simulation.owners[0];
+  const before = structuredClone(live.state);
+  harness.element("run-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "The comparison must dispatch before cancellation");
+  const originalId = harness.posted[0].id;
+  harness.element("cancel-study").emit("click");
+  const cancelling = "Cancelling… waiting for the comparison worker to finish.";
+  assert.equal(harness.element("study-status").textContent, cancelling);
+  assert.equal(harness.element("run-study").disabled, true);
+  assert.equal(harness.element("open-study").disabled, true);
+  harness.element("run-study").emit("click");
+  for (const reply of [
+    { id: originalId + 100, error: "An unrelated job failed" },
+    { id: originalId, checkpointLimit: 1024 * 1024 },
+    { reviewId: originalId, result: {} },
+    { id: originalId, progress: { arm: "control", done: 1, total: 6 } },
+  ]) harness.emitStudy(reply);
+  assert.equal(harness.element("study-status").textContent, cancelling);
+  assert.equal(harness.posted.length, 1);
+  assert.equal(live.calls.checkpoint, 1, "A cancelled but occupied worker must not accept another capture");
+  await harness.runStudy();
+  const oldTerminal = harness.emitted.findLast((reply) => reply.id === originalId && reply.result);
+  assert.ok(oldTerminal);
+  assert.equal(harness.element("study-result").hidden, true);
+  assert.equal(harness.element("study-status").textContent, "Comparison cancelled.");
+  assert.equal(harness.element("run-study").disabled, false);
+
+  harness.element("study-ticks").value = "4";
+  harness.element("run-study").emit("click");
+  await waitFor(() => harness.posted.length === 2, "The worker slot should reopen only after the old terminal reply");
+  const running = harness.element("study-status").textContent;
+  harness.emitStudy(oldTerminal);
+  harness.emitStudy({ id: originalId, error: "A late failure must not cancel the next study" });
+  harness.emitStudy({ id: harness.posted[1].id, checkpointLimit: 1024 * 1024 });
+  assert.equal(harness.element("study-status").textContent, running);
+  assert.equal(harness.element("study-result").hidden, true);
+  assert.equal(harness.element("run-study").disabled, true);
+  await harness.runStudy(1);
+  assert.match(harness.element("study-source").textContent, /viewing tick 11/);
+  assert.equal(harness.element("study-status").textContent, "Both arms reached the requested endpoint.");
+  assert.deepEqual(live.state, before);
+  assert.equal(live.calls.tick, 0);
+  assert.equal(harness.restored.length, 4);
+  assert.ok(harness.restored.every((owner) => owner.freed));
+  harness.api.enable(false);
+});
+
+test("a cancelled file read cannot replace a newer saved source or reorder tied interventions", async () => {
+  const harness = await createLabHarness();
+  harness.api.enable(true, false);
+  harness.failLiveRequests();
+  const requestCount = harness.requests.length;
+  const first = await prepareStudyFixture(harness);
+  const second = await prepareStudyFixture(harness, {
+    state: { sessionId: "42", tick: 23, scientificRevision: 23, publicationRevision: 23 },
+    ticks: 4,
+    schedule: [
+      { delayTicks: 2, action: { kind: "bloom", region: { shape: "all" }, amount: 0.1 } },
+      { delayTicks: 2, action: { kind: "bloom", region: { shape: "all" }, amount: 0.4 } },
+    ],
+  });
+  let releaseRead;
+  let finishRead;
+  let reading = false;
+  const released = new Promise((resolve) => { releaseRead = resolve; });
+  const finished = new Promise((resolve) => { finishRead = resolve; });
+  class DelayedHeaderBlob extends Blob {
+    slice(start, end, type) {
+      const part = super.slice(start, end, type);
+      if (start !== 0) return part;
+      return new class extends Blob {
+        async arrayBuffer() {
+          reading = true;
+          await released;
+          try { return await super.arrayBuffer(); }
+          finally { finishRead(); }
+        }
+      }([part]);
+    }
+  }
+  harness.chooseFile("study-file", new DelayedHeaderBlob([first.file]));
+  await waitFor(() => reading, "The first file must be waiting inside the real codec's header read");
+  harness.element("cancel-study").emit("click");
+  assert.equal(harness.element("open-study").disabled, false, "Cancellation before dispatch releases the slot immediately");
+  assert.equal(harness.element("reproduce-study").disabled, true);
+  await openStudyFile(harness, second.file);
+  const selected = harness.element("study-file-status").textContent;
+  releaseRead();
+  await finished;
+  await flush();
+  assert.equal(harness.element("study-file-status").textContent, selected);
+  assert.equal(harness.element("reproduce-study").disabled, false);
+  assert.equal(harness.restored.length, 0);
+  harness.element("reproduce-study").emit("click");
+  await waitFor(() => harness.posted.length === 1, "Only the newer verified source may dispatch");
+  assert.deepEqual(harness.posted[0].job, structuredClone(second.job));
+  await harness.runStudy();
+  assert.match(harness.element("study-source").textContent, /viewing tick 27/);
+  assert.equal(harness.element("study-status").textContent, "Both arms reached the requested endpoint.");
+  assert.equal(harness.requests.length, requestCount);
+  assert.equal(harness.restored.length, 2);
+  assert.ok(harness.restored.every((owner) => owner.freed));
+  harness.api.enable(false);
+});
+
 test("public capture rejects malformed, obsolete and out-of-horizon schedules before checkpointing", async () => {
   const harness = await createSimulationHarness();
   const action = { kind: "bloom", region: { shape: "all" }, amount: 0.2 };
@@ -429,7 +762,7 @@ test("public capture rejects malformed, obsolete and out-of-horizon schedules be
 test("a completed comparison from a previous world cannot replace the current Lab", async () => {
   const harness = await createLabHarness(3);
   harness.element("run-study").emit("click");
-  await flush();
+  await waitFor(() => harness.posted.length === 1, "The comparison must be dispatched before replacing its world");
   assert.equal(harness.posted.length, 1);
   harness.api.frame({ ...harness.simulation.frame, world: { ...harness.simulation.frame.world, id: 2 } });
   await harness.runStudy();

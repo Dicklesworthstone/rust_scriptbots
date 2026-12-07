@@ -462,7 +462,12 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     receipt.hidden = !text;
   }
 
+  function canShow(view) {
+    return view === "world" || enabled || (view === "lab" && reviewReady);
+  }
+
   function updateLab() {
+    for (const tab of tabs) tab.disabled = !canShow(tab.dataset.view);
     start.disabled = load.disabled = busy || !enabled;
     save.disabled = busy || !enabled || !latest?.playback.paused;
     scenario.disabled = format.disabled = busy;
@@ -499,7 +504,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   }
 
   function show(view, focusTab = false) {
-    if (!enabled || view === active) return;
+    if (!canShow(view) || view === active) return;
     active = view;
     for (const tab of tabs) {
       const current = tab.dataset.view === active;
@@ -509,7 +514,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
       if (current && focusTab) tab.focus({ preventScroll: true });
     }
     changeView(view);
-    if (view === "lab" && latest) {
+    if (view === "lab" && enabled && latest) {
       if (!readSavedPresets) {
         readSavedPresets = true;
         savedPreset("readonly", (store) => store.getAllKeys()).then((names) => {
@@ -519,18 +524,20 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
       timeline.setEnabled(!document.hidden);
       observeTimeline(latest);
     } else timeline.setEnabled(false);
-    experiments.enable(view === "lab" && !document.hidden);
+    experiments.enable(view === "lab" && !document.hidden, enabled);
     void refresh(true);
   }
 
   for (const tab of tabs) {
     tab.addEventListener("click", () => show(tab.dataset.view));
     tab.addEventListener("keydown", (event) => {
-      const current = tabs.indexOf(tab);
-      const next = { ArrowLeft: (current + tabs.length - 1) % tabs.length, ArrowRight: (current + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+      const available = tabs.filter((item) => !item.disabled);
+      const current = available.indexOf(tab);
+      if (current < 0) return;
+      const next = { ArrowLeft: (current + available.length - 1) % available.length, ArrowRight: (current + 1) % available.length, Home: 0, End: available.length - 1 }[event.key];
       if (next == null) return;
       event.preventDefault();
-      show(tabs[next].dataset.view, true);
+      show(available[next].dataset.view, true);
     });
   }
   document.querySelector("[data-back-to-world]").addEventListener("click", () => show("world", true));
@@ -553,8 +560,8 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   });
   document.addEventListener("visibilitychange", () => {
     timeline.setEnabled(enabled && active === "lab" && !document.hidden);
-    if (active === "lab" && latest && !document.hidden) observeTimeline(latest);
-    experiments.enable(enabled && active === "lab" && !document.hidden);
+    if (enabled && active === "lab" && latest && !document.hidden) observeTimeline(latest);
+    experiments.enable(active === "lab" && !document.hidden, enabled);
     void refresh(true);
   });
   const brains = byId("founder-brains");
@@ -697,9 +704,8 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     },
     enable(value) {
       enabled = value;
-      for (const tab of tabs) tab.disabled = !value;
       if (!value) timeline.setEnabled(false);
-      if (!value) experiments.enable(false);
+      experiments.enable(active === "lab" && !document.hidden, enabled);
       updateLab();
     },
     show,
