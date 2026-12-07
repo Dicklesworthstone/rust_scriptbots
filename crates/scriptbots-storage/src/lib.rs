@@ -21352,19 +21352,31 @@ impl Storage {
         Ok(())
     }
 
-    /// Lifecycle and run-event identity checks for a batch about to be admitted.
+    /// Check lifecycle, run-event and narrative identities on one read snapshot.
     ///
     /// Identity lookups share one transaction snapshot, including the empty-run
-    /// check for a tick-zero founding cohort. Rolling it back after validation
-    /// avoids refreshing committed state for each lookup (see `RowReader`, bd-w1oi).
-    fn validate_new_batch_identities(&self, prepared: &StorageBuffer) -> Result<(), StorageError> {
+    /// check for a tick-zero founding cohort. End successful reads with COMMIT:
+    /// FrankenSQLite's rollback path reloads committed state (bd-w1oi).
+    fn validate_new_batch_identities(
+        &self,
+        prepared: &StorageBuffer,
+        batch_id: PersistenceBatchId,
+        tick: u64,
+    ) -> Result<(), StorageError> {
         let mut snapshot = self.connection()?.transaction()?;
         let result = self
             .validate_new_birth_identities(&snapshot, prepared)
             .and_then(|()| self.validate_new_death_uids(&snapshot, prepared))
             .and_then(|()| self.validate_new_ancestry_relationships(&snapshot, prepared))
-            .and_then(|()| self.validate_new_run_event_identities(&snapshot, prepared));
-        snapshot.rollback()?;
+            .and_then(|()| self.validate_new_run_event_identities(&snapshot, prepared))
+            .and_then(|()| {
+                self.validate_new_narrative_input_identities(&snapshot, prepared, batch_id, tick)
+            });
+        if result.is_ok() {
+            snapshot.commit()?;
+        } else {
+            snapshot.rollback()?;
+        }
         result
     }
 
@@ -21424,6 +21436,7 @@ impl Storage {
 
     fn previous_storage_batch_tick(
         &self,
+        snapshot: &Transaction<'_>,
         batch_id: PersistenceBatchId,
     ) -> Result<u64, StorageError> {
         let Some(previous_batch_id) = batch_id.get().checked_sub(1) else {
@@ -21432,7 +21445,7 @@ impl Storage {
         if previous_batch_id == 0 {
             return Ok(0);
         }
-        let rows = self.connection()?.query_with_params(
+        let rows = snapshot.query_with_params(
             "SELECT tick
              FROM storage_batch_ledger
              WHERE run_id = ?1 AND batch_id = ?2
@@ -21754,13 +21767,15 @@ impl Storage {
 
     fn validate_new_narrative_input_identities(
         &self,
+        snapshot: &Transaction<'_>,
         prepared: &StorageBuffer,
         batch_id: PersistenceBatchId,
         enclosing_tick: u64,
     ) -> Result<(), StorageError> {
-        let previous_batch_tick = self.previous_storage_batch_tick(batch_id)?;
+        let previous_batch_tick = self.previous_storage_batch_tick(snapshot, batch_id)?;
         for summary in &prepared.ticks {
             self.validate_new_island_narrative_input_identities(
+                snapshot,
                 prepared,
                 summary.island_id,
                 previous_batch_tick,
@@ -21772,6 +21787,7 @@ impl Storage {
 
     fn validate_new_island_narrative_input_identities(
         &self,
+        snapshot: &Transaction<'_>,
         prepared: &StorageBuffer,
         island: i64,
         previous_batch_tick: u64,
@@ -21792,7 +21808,7 @@ impl Storage {
             .max_by_key(|row| row.tick)
             .map(|row| narrative_input_record_from_row(row, false))
             .transpose()?;
-        let persisted_rows = self.connection()?.query_with_params(
+        let persisted_rows = snapshot.query_with_params(
             NARRATIVE_INPUT_SELECT_LAST,
             &[
                 sqlite_run_id(self.run_id),
@@ -21835,7 +21851,7 @@ impl Storage {
         }
 
         if previous.is_none() && first_candidate.is_none() {
-            let row = self.connection()?.query_row_with_params(
+            let row = snapshot.query_row_with_params(
                 "SELECT manifest_schema_version FROM runs WHERE run_id = ?1",
                 &[sqlite_run_id(self.run_id)],
             )?;
@@ -24086,8 +24102,7 @@ impl Storage {
         }
 
         let batch_id = PersistenceBatchId::new(self.next_batch_id)?;
-        self.validate_new_batch_identities(prepared)?;
-        self.validate_new_narrative_input_identities(prepared, batch_id, tick)?;
+        self.validate_new_batch_identities(prepared, batch_id, tick)?;
         let expected_previous = batch_id.as_i64() - 1;
         if before.admitted_raw() != expected_previous {
             return Err(StorageError::InvalidData {
@@ -24276,12 +24291,7 @@ impl Storage {
                 batch.storage.ticks.last().map(|row| row.tick as u64),
                 Some(batch.tick)
             );
-            self.validate_new_batch_identities(&batch.storage)?;
-            self.validate_new_narrative_input_identities(
-                &batch.storage,
-                batch.batch_id,
-                batch.tick,
-            )?;
+            self.validate_new_batch_identities(&batch.storage, batch.batch_id, batch.tick)?;
             self.append_staged(batch.batch_id, batch.storage)?;
             next_unapplied += 1;
         }
@@ -45283,6 +45293,7 @@ mod tests {
         let mut storage = Storage::unattributed_memory_with_thresholds(64, 4096, 1024, 1024)?;
         storage.persist(&sample_narrative_span_batch(1, 2, 7, 8))?;
         let after_first = storage.persistence_watermarks()?;
+        assert!(!storage.connection()?.in_transaction());
 
         assert!(matches!(
             storage.persist(&sample_batch(3, 1.0)),
@@ -45362,6 +45373,7 @@ mod tests {
             ))
         ));
         assert_eq!(storage.persistence_watermarks()?, after_first);
+        assert!(!storage.connection()?.in_transaction());
         storage.persist(&sample_narrative_batch(3, 1.0, 7, 8))?;
         storage.close()?;
 
