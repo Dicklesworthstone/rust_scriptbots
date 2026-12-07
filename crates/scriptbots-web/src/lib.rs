@@ -1439,7 +1439,7 @@ impl Simulation {
             .context("browser control revision is exhausted")?;
         let admitted = self
             .controls
-            .submit(command, None)
+            .submit(command, Some(before))
             .context("browser host command was not admitted")?;
         // A command boundary can clear journal backpressure at this timestamp.
         // Keep any resulting automatic catch-up out of the command turn.
@@ -1679,8 +1679,33 @@ impl SimHandle {
     }
 
     /// Replace the live owner's three automatic pause settings at its current boundary.
+    /// All three fields are required; null explicitly disables an age/population rule.
     #[wasm_bindgen(js_name = setPauseRules)]
     pub fn set_pause_rules_js(&self, rules: JsValue) -> Result<(), JsValue> {
+        const FIELDS: [&str; 3] = [
+            "auto_pause_on_spike_hit",
+            "auto_pause_age_above",
+            "auto_pause_population_below",
+        ];
+        let keys = js_sys::Reflect::own_keys(&rules)?;
+        if usize::try_from(keys.length()).map_err(js_error)? != FIELDS.len()
+            || keys.iter().any(|key| {
+                !key.as_string()
+                    .is_some_and(|name| FIELDS.contains(&name.as_str()))
+            })
+        {
+            return Err(js_error(
+                "pause rules require exactly the three control fields",
+            ));
+        }
+        // JS undefined must not silently disable a previously enabled rule.
+        for field in FIELDS {
+            if js_sys::Reflect::get(&rules, &JsValue::from_str(field))?.is_undefined() {
+                return Err(js_error(format!(
+                    "pause rule {field} requires an explicit value or null"
+                )));
+            }
+        }
         let rules = from_value(rules).map_err(js_error)?;
         self.inner
             .borrow_mut()
@@ -4160,6 +4185,112 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(first.core.world().active_effects(), []);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_pause_rules_preserve_a_preceding_queued_configuration() {
+        let mut simulation = checkpoint_world(None, SeedStrategy::None);
+        let mut preceding = simulation.core.world().config().clone();
+        preceding.food_max *= 2.0;
+        preceding.control.auto_pause_age_above = Some(123);
+        let expected_food_max = preceding.food_max;
+        let expected_rules = preceding.control.clone();
+        let queued = simulation
+            .controls
+            .submit(HostCommand::UpdateConfig(Box::new(preceding)), None)
+            .unwrap();
+
+        assert!(
+            simulation
+                .set_pause_rules(scriptbots_core::ControlSettings {
+                    auto_pause_on_spike_hit: true,
+                    auto_pause_age_above: None,
+                    auto_pause_population_below: None,
+                })
+                .is_err()
+        );
+        let status = simulation
+            .controls
+            .command_status(queued.command_id())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.application(), ApplicationState::Applied(_)));
+        let publication = simulation.core.latest_snapshot();
+        assert_eq!(publication.world.tick, 0);
+        assert_eq!(
+            publication.config.food_max.to_bits(),
+            expected_food_max.to_bits()
+        );
+        assert_eq!(publication.config.control, expected_rules);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn browser_pause_rules_js_rejects_incomplete_or_malformed_replacements() {
+        let mut simulation = checkpoint_world(None, SeedStrategy::None);
+        simulation
+            .set_pause_rules(scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: false,
+                auto_pause_age_above: Some(7),
+                auto_pause_population_below: Some(2),
+            })
+            .unwrap();
+        let before = simulation.core.latest_snapshot();
+        let handle = SimHandle {
+            inner: Rc::new(RefCell::new(simulation)),
+        };
+        for json in [
+            r#"{"auto_pause_on_spike_hit":false}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":null,"unknown":true}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":-1,"auto_pause_population_below":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":1.5,"auto_pause_population_below":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":4294967296}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":"3"}"#,
+            r#"{"auto_pause_on_spike_hit":"false","auto_pause_age_above":null,"auto_pause_population_below":null}"#,
+        ] {
+            assert!(
+                handle
+                    .set_pause_rules_js(js_sys::JSON::parse(json).unwrap())
+                    .is_err()
+            );
+            let publication = handle.inner.borrow().core.latest_snapshot();
+            assert_eq!(publication.revision, before.revision);
+            assert_eq!(publication.config.control, before.config.control);
+        }
+        let rules = js_sys::JSON::parse(
+            r#"{"auto_pause_on_spike_hit":true,"auto_pause_age_above":7,"auto_pause_population_below":null}"#,
+        )
+        .unwrap();
+        for invalid in [
+            JsValue::UNDEFINED,
+            JsValue::from_f64(f64::NAN),
+            JsValue::from_f64(f64::INFINITY),
+        ] {
+            js_sys::Reflect::set(
+                &rules,
+                &JsValue::from_str("auto_pause_age_above"),
+                &invalid,
+            )
+            .unwrap();
+            assert!(handle.set_pause_rules_js(rules.clone()).is_err());
+            let publication = handle.inner.borrow().core.latest_snapshot();
+            assert_eq!(publication.revision, before.revision);
+            assert_eq!(publication.config.control, before.config.control);
+        }
+        js_sys::Reflect::set(
+            &rules,
+            &JsValue::from_str("auto_pause_age_above"),
+            &JsValue::from_f64(f64::from(u32::MAX)),
+        )
+        .unwrap();
+        handle.set_pause_rules_js(rules).unwrap();
+        let publication = handle.inner.borrow().core.latest_snapshot();
+        assert!(publication.config.control.auto_pause_on_spike_hit);
+        assert_eq!(publication.config.control.auto_pause_age_above, Some(u32::MAX));
+        assert_eq!(publication.config.control.auto_pause_population_below, None);
+        assert_eq!(publication.world.tick, 0);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

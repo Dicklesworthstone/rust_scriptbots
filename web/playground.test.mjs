@@ -164,7 +164,7 @@ class OwnerFixture {
   maxAutomaticStepsPerDrive() { return 1; }
   setSpeed(value) {
     this.calls.setSpeed++;
-    this.state.pauseReason = null;
+    if (value > 0) this.state.pauseReason = null;
     this.state.speed = value;
     this.state.controlRevision++;
     this.state.publicationRevision++;
