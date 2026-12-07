@@ -826,7 +826,11 @@ impl HostCheckpointV1 {
     fn validate(&self) -> Result<(), HostCheckpointError> {
         let state = &self.state;
         validate_options(state.options)?;
-        if state.options.stop_at_tick.is_some_and(|limit| self.tick() > limit) {
+        if state
+            .options
+            .stop_at_tick
+            .is_some_and(|limit| self.tick() > limit)
+        {
             return Err(checkpoint_error(
                 "options.stop_at_tick",
                 "checkpoint science is beyond its terminal world tick",
@@ -3695,7 +3699,10 @@ impl HostCore {
         journal: Box<dyn JournalPort>,
         events: EventHub,
     ) -> Result<Self, HostCoreBuildError> {
-        if options.stop_at_tick.is_some_and(|limit| world.tick() > limit) {
+        if options
+            .stop_at_tick
+            .is_some_and(|limit| world.tick() > limit)
+        {
             return Err(HostCoreBuildError::InvalidOptions {
                 message: "stop_at_tick precedes the supplied world's current tick".to_owned(),
             });
@@ -4183,9 +4190,11 @@ impl HostCore {
     /// while the current sequence remains admissible before a successor is required.
     pub fn request_shutdown(&mut self) -> Result<CommandStatus, HostAccessError> {
         if self.journal_stall_terminal {
-            return self.shutdown_command_status().ok_or(HostAccessError::CommandEvidenceClosed {
-                lifecycle: self.lifecycle,
-            });
+            return self
+                .shutdown_command_status()
+                .ok_or(HostAccessError::CommandEvidenceClosed {
+                    lifecycle: self.lifecycle,
+                });
         }
         self.shared
             .borrow_mut()
@@ -4291,19 +4300,33 @@ impl HostCore {
         self.journal.shutdown_commit_requirement()
     }
 
-    /// The rule and observation that stopped automatic playback, including the exact tick.
+    /// The automatic-pause observation at the latest published stopped boundary.
     #[must_use]
     pub fn auto_pause_reason(&self) -> Option<String> {
         let rule = self.auto_pause?;
-        let summary = self.latest_completed_summary.as_ref()?;
+        let publication = self.snapshots.latest();
+        let summary = publication.completed_summary.as_ref()?;
+        if !self.playback.paused
+            || !publication.playback.paused
+            || publication.world.tick != summary.tick.0
+            || self.latest_completed_summary.as_ref() != Some(summary)
+        {
+            return None;
+        }
         let tick = summary.tick.0;
         Some(match rule {
             AutoPauseRule::SpikeHit => format!("Tick {tick}: {} spike hits", summary.spike_hits),
             AutoPauseRule::MaxAge(limit) => {
-                format!("Tick {tick}: maximum age {} reached {limit}", summary.max_age)
+                format!(
+                    "Tick {tick}: maximum age {} reached {limit}",
+                    summary.max_age
+                )
             }
             AutoPauseRule::LowPopulation(limit) => {
-                format!("Tick {tick}: population {} at or below {limit}", summary.agent_count)
+                format!(
+                    "Tick {tick}: population {} at or below {limit}",
+                    summary.agent_count
+                )
             }
         })
     }
@@ -5245,7 +5268,6 @@ impl HostCore {
         self.retained_journal.as_ref().map(Arc::clone)
     }
 
-
     /// Observe native journal liveness without advancing the scientific clock.
     ///
     /// Only the oldest obligation's required terminal receipt releases its deadline.
@@ -5253,7 +5275,10 @@ impl HostCore {
     /// An already executing synchronous adapter call cannot be interrupted here.
     #[cfg_attr(
         not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
-        allow(dead_code, reason = "the native channel adapter owns elapsed journal policy")
+        allow(
+            dead_code,
+            reason = "the native channel adapter owns elapsed journal policy"
+        )
     )]
     pub(crate) fn observe_journal_stall(
         &mut self,
@@ -5351,7 +5376,10 @@ impl HostCore {
     /// Remaining native budget for the oldest observed lossless obligation.
     #[cfg_attr(
         not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
-        allow(dead_code, reason = "the native channel adapter owns elapsed journal policy")
+        allow(
+            dead_code,
+            reason = "the native channel adapter owns elapsed journal policy"
+        )
     )]
     pub(crate) fn journal_stall_remaining_nanos(
         &self,
@@ -7335,8 +7363,7 @@ impl HostCore {
         } else {
             None
         };
-        if let Some(rule) =
-            AutoPauseRule::triggered(&self.world.config().control, &summary, prior)
+        if let Some(rule) = AutoPauseRule::triggered(&self.world.config().control, &summary, prior)
         {
             self.auto_pause = Some(rule);
             self.playback.paused = true;
@@ -7425,8 +7452,7 @@ impl HostCore {
         let step_limit = step_limit.min(self.options.max_automatic_steps_per_drive);
         let step_limit = self.options.stop_at_tick.map_or(step_limit, |limit| {
             step_limit.min(
-                usize::try_from(limit.0.saturating_sub(self.world.tick().0))
-                    .unwrap_or(usize::MAX),
+                usize::try_from(limit.0.saturating_sub(self.world.tick().0)).unwrap_or(usize::MAX),
             )
         });
         let total_credit = self
@@ -7512,8 +7538,8 @@ impl HostCore {
                 {
                     break;
                 }
-                let requests_science = self.next_command_requires_scientific_event()
-                    && !self.tick_limit_reached();
+                let requests_science =
+                    self.next_command_requires_scientific_event() && !self.tick_limit_reached();
                 if (self.scheduled_barrier.is_some() || requests_science)
                     && !self.service_due_config_patch(requests_science)?
                 {
@@ -7784,8 +7810,7 @@ impl AutoPauseRule {
         .into_iter()
         .flatten()
         .find(|rule| {
-            rule.matches(summary)
-                && previous_summary.is_none_or(|prior| !rule.matches(prior))
+            rule.matches(summary) && previous_summary.is_none_or(|prior| !rule.matches(prior))
         })
     }
 
@@ -14048,6 +14073,47 @@ mod tests {
     }
 
     #[test]
+    fn auto_pause_reason_waits_for_a_matching_stopped_publication() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let world = WorldState::new(config).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa071), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let publication = core.latest_snapshot();
+        assert!(!publication.playback.paused);
+        assert_eq!(publication.world.tick, 0);
+
+        let next_snapshot = core.next_snapshot;
+        core.next_snapshot = SnapshotRevision::new(u64::MAX);
+        assert!(matches!(
+            core.drive(ManualInstant::from_nanos(100)),
+            Err(HostAccessError::ProtocolViolation { message })
+                if message == "snapshot revision exhausted"
+        ));
+        assert_eq!(core.world_tick(), Tick(1));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(0)));
+        assert!(Arc::ptr_eq(&publication, &core.latest_snapshot()));
+        assert!(
+            core.auto_pause_reason().is_none(),
+            "an unpublished stop must not be attached to the old running frame"
+        );
+
+        core.next_snapshot = next_snapshot;
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            0
+        );
+        assert_eq!(core.latest_snapshot().world.tick, 1);
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(
+            core.auto_pause_reason().as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+    }
+
+    #[test]
     fn pause_reason_uses_completed_counts_and_inclusive_limits() {
         let (mut core, _) = host(false);
         core.drive(ManualInstant::from_nanos(0)).unwrap();
@@ -14420,34 +14486,43 @@ mod tests {
         let tail = attempts
             .iter()
             .find(|batch| {
-                batch.command().is_some_and(|command| {
-                    matches!(&command.command, HostCommand::Shutdown)
-                })
+                batch
+                    .command()
+                    .is_some_and(|command| matches!(&command.command, HostCommand::Shutdown))
             })
             .expect("ordinary shutdown journal batch");
         assert_eq!(tail.persistence().unwrap().summary.tick, Tick(2));
         assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
         assert_eq!(core.world_tick(), Tick(2));
         for batch in &attempts {
-            journal_state.borrow_mut().receipts.push_back(JournalReceipt::new(
-                batch.id(),
-                JournalReceiptState::CommittedVolatile,
-            ));
+            journal_state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::CommittedVolatile,
+                ));
         }
         core.drive(ManualInstant::from_nanos(2)).unwrap();
         assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
         assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
         assert_eq!(core.world_tick(), Tick(2));
         for batch in &attempts {
-            journal_state.borrow_mut().receipts.push_back(JournalReceipt::new(
-                batch.id(),
-                JournalReceiptState::Durable,
-            ));
+            journal_state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::Durable,
+                ));
         }
         core.drive(ManualInstant::from_nanos(3)).unwrap();
         assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
         assert_eq!(core.world_tick(), Tick(2));
-        assert_eq!(core.shutdown_command_status().unwrap().journal(), &JournalState::Durable);
+        assert_eq!(
+            core.shutdown_command_status().unwrap().journal(),
+            &JournalState::Durable
+        );
         assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(2)));
     }
 
@@ -14470,7 +14545,10 @@ mod tests {
         assert_eq!(decoded.encode().unwrap(), encoded);
         let mut invalid = decoded.host.clone();
         invalid.state.options.stop_at_tick = Some(Tick(0));
-        assert!(invalid.encode().is_err(), "past-horizon owner cuts must refuse");
+        assert!(
+            invalid.encode().is_err(),
+            "past-horizon owner cuts must refuse"
+        );
 
         let world = decoded
             .host_checkpoint()
@@ -14503,7 +14581,9 @@ mod tests {
         let unbounded = serde_json::to_value(options(true)).unwrap();
         assert!(unbounded.get("stop_at_tick").is_none());
         assert_eq!(
-            serde_json::from_value::<HostCoreOptions>(unbounded).unwrap().stop_at_tick,
+            serde_json::from_value::<HostCoreOptions>(unbounded)
+                .unwrap()
+                .stop_at_tick,
             None,
             "existing unbounded checkpoint options retain their canonical representation"
         );
@@ -15726,39 +15806,48 @@ mod tests {
         }
     }
 
-
     #[test]
     fn journal_watchdog_full_retry_preserves_payload_and_original_deadline() {
         let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
         let ReceiptPersistenceFixture {
-            mut core, mut port, state, sink_calls,
+            mut core,
+            mut port,
+            state,
+            sink_calls,
         } = receipt_persistence_fixture(
-            Some(authority.clone()), Some(authority),
-            ShutdownCommitRequirement::Durable, true,
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
         );
         state.borrow_mut().full = true;
         submit(&mut port, 1, HostCommand::Step);
         core.drive(ManualInstant::from_nanos(0)).unwrap();
         let batch = core.pending_journal_batch().unwrap();
         let persistence = Arc::clone(batch.persistence().unwrap());
-        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
         for now in [25, 50] {
             assert!(matches!(
                 core.retry_retained_journal().unwrap(),
                 Some(JournalAdmission::Full { .. })
             ));
-            core.observe_journal_stall(ManualInstant::from_nanos(now), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100)
+                .unwrap();
             assert!(Arc::ptr_eq(&batch, &core.pending_journal_batch().unwrap()));
             assert!(core.health().fault().is_none());
         }
         state.borrow_mut().full = false;
         core.retry_retained_journal().unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(99), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(99), 100)
+            .unwrap();
         assert!(core.pending_journal_batch().is_none());
         assert!(Arc::ptr_eq(
-            &persistence, &core.pending_journal_persistence.as_ref().unwrap().batch
+            &persistence,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
         ));
-        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
         assert!(matches!(
             core.health().fault(),
             Some(HostFault::Journal { batch_id, failure })
@@ -15769,7 +15858,8 @@ mod tests {
         assert_eq!(core.persistence.last_admitted_tick(), None);
         assert_eq!(*sink_calls.lock().unwrap(), 0);
         assert!(std::ptr::eq(
-            core.persistence.pending_batch().unwrap(), persistence.as_ref()
+            core.persistence.pending_batch().unwrap(),
+            persistence.as_ref()
         ));
         assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
         assert!(core.latest_snapshot().playback.paused);
@@ -15780,28 +15870,38 @@ mod tests {
     fn journal_watchdog_later_and_weaker_receipts_do_not_reset_oldest_commitment() {
         let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
         let ReceiptPersistenceFixture {
-            mut core, mut port, state, ..
+            mut core,
+            mut port,
+            state,
+            ..
         } = receipt_persistence_fixture(
-            Some(authority.clone()), Some(authority),
-            ShutdownCommitRequirement::Durable, true,
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
         );
         submit(&mut port, 1, HostCommand::Step);
         core.drive(ManualInstant::from_nanos(0)).unwrap();
         let science = state.borrow().attempts[0].id();
-        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
         submit(&mut port, 2, HostCommand::Pause);
         core.drive(ManualInstant::from_nanos(20)).unwrap();
         let control = state.borrow().attempts[1].id();
-        state.borrow_mut().receipts.push_back(JournalReceipt::new(
-            control, JournalReceiptState::Durable,
-        ));
-        core.observe_journal_stall(ManualInstant::from_nanos(40), 100).unwrap();
+        state
+            .borrow_mut()
+            .receipts
+            .push_back(JournalReceipt::new(control, JournalReceiptState::Durable));
+        core.observe_journal_stall(ManualInstant::from_nanos(40), 100)
+            .unwrap();
         assert_eq!(status(&mut port, 2).journal(), &JournalState::Durable);
         for now in [60, 99] {
             state.borrow_mut().receipts.push_back(JournalReceipt::new(
-                science, JournalReceiptState::CommittedVolatile,
+                science,
+                JournalReceiptState::CommittedVolatile,
             ));
-            core.observe_journal_stall(ManualInstant::from_nanos(now), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100)
+                .unwrap();
             assert!(core.health().fault().is_none());
             assert_eq!(core.persistence.last_admitted_tick(), None);
             assert_eq!(
@@ -15810,17 +15910,27 @@ mod tests {
             );
         }
         let digest = core.scientific_digest_v1().unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
         let fault = core.health().fault().cloned().unwrap();
-        assert_eq!(status(&mut port, 1).journal(), &JournalState::CommittedVolatile);
+        assert_eq!(
+            status(&mut port, 1).journal(),
+            &JournalState::CommittedVolatile
+        );
         assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
 
         // A real later terminal receipt may settle its original obligation, but
         // cannot erase the deadline or restart science on this terminal owner.
-        state.borrow_mut().receipts.push_back(JournalReceipt::new(
-            science, JournalReceiptState::Durable,
-        ));
-        assert_eq!(core.drive(ManualInstant::from_nanos(200)).unwrap().scientific_steps, 0);
+        state
+            .borrow_mut()
+            .receipts
+            .push_back(JournalReceipt::new(science, JournalReceiptState::Durable));
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps,
+            0
+        );
         assert_eq!(status(&mut port, 1).journal(), &JournalState::Durable);
         assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
         assert_eq!(core.health().fault(), Some(&fault));
@@ -15829,7 +15939,10 @@ mod tests {
         let refused = port.submit(envelope(3, HostCommand::Step));
         assert!(
             refused.is_err()
-                || refused.is_ok_and(|status| matches!(status.application(), ApplicationState::Rejected(_)))
+                || refused.is_ok_and(|status| matches!(
+                    status.application(),
+                    ApplicationState::Rejected(_)
+                ))
         );
     }
 
@@ -15841,30 +15954,46 @@ mod tests {
         ] {
             let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
             let ReceiptPersistenceFixture {
-                mut core, mut port, state, ..
+                mut core,
+                mut port,
+                state,
+                ..
             } = receipt_persistence_fixture(
-                Some(authority.clone()), Some(authority), requirement, true,
+                Some(authority.clone()),
+                Some(authority),
+                requirement,
+                true,
             );
             submit(&mut port, 1, HostCommand::Step);
             core.drive(ManualInstant::from_nanos(0)).unwrap();
             let first = state.borrow().attempts[0].id();
-            core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+                .unwrap();
             let committed = match requirement {
-                ShutdownCommitRequirement::CommittedVolatile => JournalReceiptState::CommittedVolatile,
+                ShutdownCommitRequirement::CommittedVolatile => {
+                    JournalReceiptState::CommittedVolatile
+                }
                 ShutdownCommitRequirement::Durable => JournalReceiptState::Durable,
             };
-            state.borrow_mut().receipts.push_back(JournalReceipt::new(first, committed));
-            core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+            state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(first, committed));
+            core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+                .unwrap();
             assert!(core.health().fault().is_none());
             assert!(core.journal_stall.is_none());
             assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
             submit(&mut port, 2, HostCommand::Step);
             core.drive(ManualInstant::from_nanos(101)).unwrap();
             let second = state.borrow().attempts[1].id();
-            core.observe_journal_stall(ManualInstant::from_nanos(101), 100).unwrap();
-            core.observe_journal_stall(ManualInstant::from_nanos(200), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(101), 100)
+                .unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(200), 100)
+                .unwrap();
             assert!(core.health().fault().is_none());
-            core.observe_journal_stall(ManualInstant::from_nanos(201), 100).unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(201), 100)
+                .unwrap();
             assert!(matches!(
                 core.health().fault(),
                 Some(HostFault::Journal { batch_id, failure })
@@ -15877,10 +16006,15 @@ mod tests {
     fn journal_watchdog_scientific_fault_drain_ends_without_replacing_first_diagnosis() {
         let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
         let ReceiptPersistenceFixture {
-            mut core, mut port, state, ..
+            mut core,
+            mut port,
+            state,
+            ..
         } = receipt_persistence_fixture(
-            Some(authority.clone()), Some(authority),
-            ShutdownCommitRequirement::Durable, true,
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
         );
         submit(&mut port, 1, HostCommand::Step);
         core.drive(ManualInstant::from_nanos(0)).unwrap();
@@ -15893,13 +16027,16 @@ mod tests {
         core.latched_fault = Some(scientific.clone());
         core.synchronize_health().unwrap();
         assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
-        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
         assert_eq!(core.health().fault(), Some(&scientific));
         assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
         assert_eq!(core.latest_snapshot().health.fault(), Some(&scientific));
         assert!(Arc::ptr_eq(
-            &payload, &core.pending_journal_persistence.as_ref().unwrap().batch
+            &payload,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
         ));
         assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
         assert!(!core.journal_full_retry_needed());
@@ -15916,16 +16053,22 @@ mod tests {
             message: "a real terminal receipt arrived after the host deadline".to_owned(),
         };
         state.borrow_mut().receipts.push_back(JournalReceipt::new(
-            batch_id, JournalReceiptState::Failed(failure.clone()),
+            batch_id,
+            JournalReceiptState::Failed(failure.clone()),
         ));
         core.drive(ManualInstant::from_nanos(200)).unwrap();
-        assert_eq!(status(&mut port, 1).journal(), &JournalState::Failed(failure.clone()));
+        assert_eq!(
+            status(&mut port, 1).journal(),
+            &JournalState::Failed(failure.clone())
+        );
         assert_eq!(core.health().fault(), Some(&scientific));
         assert!(Arc::ptr_eq(
-            &payload, &core.pending_journal_persistence.as_ref().unwrap().batch
+            &payload,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
         ));
         state.borrow_mut().receipts.push_back(JournalReceipt::new(
-            batch_id, JournalReceiptState::Failed(failure),
+            batch_id,
+            JournalReceiptState::Failed(failure),
         ));
         core.drive(ManualInstant::from_nanos(201)).unwrap();
         assert_eq!(core.health().fault(), Some(&scientific));
@@ -15936,43 +16079,54 @@ mod tests {
     fn journal_watchdog_timeout_outranks_unresolved_later_command_authority() {
         let ReceiptPersistenceFixture {
             mut core, mut port, ..
-        } = receipt_persistence_fixture(
-            None, None, ShutdownCommitRequirement::Durable, true,
-        );
+        } = receipt_persistence_fixture(None, None, ShutdownCommitRequirement::Durable, true);
         submit(&mut port, 1, HostCommand::Step);
         core.drive(ManualInstant::from_nanos(0)).unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
         let waiting = envelope(2, HostCommand::Step);
-        core.shared.borrow_mut().command_authority_reader = Some(Arc::new(ScriptedCommandAuthority {
-            outcomes: Mutex::new(HashMap::from([(
-                waiting.command_id,
-                VecDeque::from([crate::CommandAuthorityLookup::Failed(
-                    crate::CommandAuthorityLookupFailure::Pending,
-                )]),
-            )])),
-        }));
+        core.shared.borrow_mut().command_authority_reader =
+            Some(Arc::new(ScriptedCommandAuthority {
+                outcomes: Mutex::new(HashMap::from([(
+                    waiting.command_id,
+                    VecDeque::from([crate::CommandAuthorityLookup::Failed(
+                        crate::CommandAuthorityLookupFailure::Pending,
+                    )]),
+                )])),
+            }));
         assert!(matches!(
             port.submit(waiting.clone()),
             Err(HostAccessError::CommandAuthorityLookup {
-                failure: crate::CommandAuthorityLookupFailure::Pending, ..
+                failure: crate::CommandAuthorityLookupFailure::Pending,
+                ..
             })
         ));
         let cursor = core.admission_cursor();
-        core.observe_journal_stall(ManualInstant::from_nanos(100), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
         assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
         let lifecycle_sequence = core.next_lifecycle_command_sequence;
         assert!(matches!(
             core.request_shutdown(),
-            Err(HostAccessError::CommandEvidenceClosed { lifecycle: HostLifecycle::Stopping })
+            Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: HostLifecycle::Stopping
+            })
         ));
         assert!(matches!(
             core.request_persistence_flush(),
-            Err(HostAccessError::CommandEvidenceClosed { lifecycle: HostLifecycle::Stopping })
+            Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: HostLifecycle::Stopping
+            })
         ));
         assert_eq!(core.next_lifecycle_command_sequence, lifecycle_sequence);
         assert_eq!(core.admission_cursor(), cursor);
         assert_eq!(
-            core.shared.borrow().pending_command_authority.as_ref().unwrap().envelope,
+            core.shared
+                .borrow()
+                .pending_command_authority
+                .as_ref()
+                .unwrap()
+                .envelope,
             waiting
         );
         assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
@@ -15981,8 +16135,10 @@ mod tests {
     #[test]
     fn journal_watchdog_idle_owner_has_no_deadline_and_rejects_regressing_observations() {
         let mut core = HostCore::new(HostSessionId::new(919), world(0), options(true)).unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(0), 100).unwrap();
-        core.observe_journal_stall(ManualInstant::from_nanos(1_000), 100).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(1_000), 100)
+            .unwrap();
         assert!(core.health().fault().is_none());
         assert_eq!(core.drive_interest(), HostDriveInterest::WakeOnly);
         assert_eq!(
@@ -15990,7 +16146,10 @@ mod tests {
             None
         );
         let snapshot = core.latest_snapshot();
-        assert!(core.observe_journal_stall(ManualInstant::from_nanos(999), 100).is_err());
+        assert!(
+            core.observe_journal_stall(ManualInstant::from_nanos(999), 100)
+                .is_err()
+        );
         assert!(Arc::ptr_eq(&snapshot, &core.latest_snapshot()));
     }
 

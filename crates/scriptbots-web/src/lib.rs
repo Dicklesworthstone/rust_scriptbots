@@ -4268,12 +4268,8 @@ mod tests {
             JsValue::from_f64(f64::NAN),
             JsValue::from_f64(f64::INFINITY),
         ] {
-            js_sys::Reflect::set(
-                &rules,
-                &JsValue::from_str("auto_pause_age_above"),
-                &invalid,
-            )
-            .unwrap();
+            js_sys::Reflect::set(&rules, &JsValue::from_str("auto_pause_age_above"), &invalid)
+                .unwrap();
             assert!(handle.set_pause_rules_js(rules.clone()).is_err());
             let publication = handle.inner.borrow().core.latest_snapshot();
             assert_eq!(publication.revision, before.revision);
@@ -4288,7 +4284,10 @@ mod tests {
         handle.set_pause_rules_js(rules).unwrap();
         let publication = handle.inner.borrow().core.latest_snapshot();
         assert!(publication.config.control.auto_pause_on_spike_hit);
-        assert_eq!(publication.config.control.auto_pause_age_above, Some(u32::MAX));
+        assert_eq!(
+            publication.config.control.auto_pause_age_above,
+            Some(u32::MAX)
+        );
         assert_eq!(publication.config.control.auto_pause_population_below, None);
         assert_eq!(publication.world.tick, 0);
     }
