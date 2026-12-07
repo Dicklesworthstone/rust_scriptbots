@@ -275,6 +275,49 @@ try {
   await page.getByRole("button", { name: "Start scenario" }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "0"
     && document.getElementById("field-title").textContent === "Evolution Meadow");
+  // A deterministic, always-active threshold exercises the owner at a real 32× boundary.
+  await page.locator("#pause-population").fill("4294967295");
+  await page.getByRole("button", { name: "Apply pause rules" }).click();
+  await waitRead(() => document.getElementById("pause-rules-result").textContent === "Pause rules applied.");
+  await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "1"
+    && document.getElementById("run").textContent === "Run"
+    && !document.getElementById("pause-reason").hidden);
+  const triggerReason = await page.locator("#pause-reason").textContent();
+  const stoppedPopulation = Number((await page.locator("#population").textContent()).replaceAll(",", ""));
+  assert.equal(triggerReason, "Tick 1: population " + stoppedPopulation + " at or below 4294967295");
+  await page.getByRole("button", { name: "Show field", exact: true }).click();
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByLabel("Save format").selectOption("owner");
+  const [triggerCut] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Save checkpoint" }).click(),
+  ]);
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await waitRead(() => BigInt(document.getElementById("field").dataset.tick) > 2n);
+  assert(await page.locator("#pause-reason").isHidden(), "Run kept the prior trigger latched");
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Run", exact: true }).waitFor();
+  const manuallyPaused = await tick();
+  await page.getByRole("button", { name: "Step", exact: true }).click();
+  await waitRead((next) => document.getElementById("field").dataset.tick === next, String(manuallyPaused + 1n));
+  assert(await page.locator("#pause-reason").isHidden(), "Manual Step reported an automatic trigger");
+  const triggerFile = await triggerCut.path();
+  assert(triggerFile, "Chromium did not save the triggered continuation");
+  const preRestore = await page.locator("#field").getAttribute("data-world");
+  await page.locator("#checkpoint-file").setInputFiles(triggerFile);
+  await waitRead(({ preRestore, triggerReason }) => document.getElementById("field").dataset.world !== preRestore
+    && document.getElementById("field").dataset.tick === "1"
+    && document.getElementById("pause-reason").textContent === triggerReason, { preRestore, triggerReason });
+  assert.equal(await page.locator("#pause-population").inputValue(), "4294967295");
+  await page.getByRole("button", { name: "Run", exact: true }).click();
+  await waitRead(() => BigInt(document.getElementById("field").dataset.tick) > 2n);
+  await page.getByRole("tab", { name: "Lab", exact: true }).click();
+  await page.getByRole("button", { name: "Start scenario" }).click();
+  await waitRead(() => document.getElementById("field").dataset.tick === "0"
+    && document.getElementById("field-title").textContent === "Evolution Meadow");
+  assert.equal(await page.locator("#pause-population").inputValue(), "");
+  console.log("Automatic population pause at tick 1, Run override, manual Step and continuation restore passed.");
   await page.getByRole("tab", { name: "World", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).click();
   await waitRead(() => BigInt(document.getElementById("field").dataset.tick) >= 12n);
