@@ -84,6 +84,7 @@ function publish(now, interval) {
   if (creatureCues?.signals instanceof Uint8Array) transfer.push(creatureCues.signals.buffer);
   if (creatureCues?.paint instanceof Uint8Array) transfer.push(creatureCues.paint.buffer);
   postMessage({ type: "frame", snapshot, identity, playback, terrain, world, bodyRadius, spikeTipLimits,
+    pauseRules: frame.pauseRules, autoPauseReason: frame.autoPauseReason,
     creatureCues, threads, fastForward }, transfer);
   terrainPublished = true;
   revision = identity.publicationRevision;
@@ -272,6 +273,11 @@ function noteLinkBuild(link) {
 
 function handleRequest(data) {
   switch (data.action) {
+    case "pauseRules":
+      sim.setPauseRules(data.rules);
+      dirty = true;
+      lastFrame = -Infinity;
+      return null;
     case "diagnostics": return sim.ownerStatus();
     case "inspect": return sim.inspectAgent(data.uid);
     case "brain": return sim.inspectBrain(data.uid);
@@ -363,6 +369,8 @@ function handleMessage({ data }) {
       return;
     }
     if (data.type === "speed") {
+      // A slider edit based on an older frame must not acknowledge an auto-pause.
+      if (data.adjustOnly && sim.ownerStatus().paused) return;
       changeSpeed(fastForward && data.value > 0 ? FAST_FORWARD_SPEED : data.value);
     }
     if (data.type === "fast-forward") {

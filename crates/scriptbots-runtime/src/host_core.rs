@@ -483,6 +483,8 @@ struct HostCheckpointStateV1 {
     last_applied: Option<(AdmissionSequence, CommandId)>,
     visible_boundary: AppliedCommand,
     latest_completed_summary: Option<TickSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_pause: Option<AutoPauseRule>,
     step_traces: Vec<WorldStepTrace>,
     protocol_events: Vec<HostEvent>,
     events: super::EventHubCheckpointV1,
@@ -940,6 +942,13 @@ impl HostCheckpointV1 {
             || state.snapshot.revisions.control != state.revisions.control
             || state.snapshot.revisions.config != state.revisions.config
             || state.snapshot.playback != state.playback
+            || state.auto_pause.is_some_and(|rule| {
+                !state.playback.paused
+                    || !state
+                        .latest_completed_summary
+                        .as_ref()
+                        .is_some_and(|summary| rule.matches(summary))
+            })
             || state.snapshot.config.as_ref() != state.continuity.config()
             || !matches!(
                 state.health,
@@ -3460,6 +3469,7 @@ pub struct HostCore {
     applied_interventions: Arc<Vec<AppliedInterventionRecord>>,
     last_published_intervention_seq: u64,
     latest_completed_summary: Option<TickSummary>,
+    auto_pause: Option<AutoPauseRule>,
     step_traces: VecDeque<WorldStepTrace>,
     creature_cues: Option<CreatureCueHistory>,
     scientific_commands: VecDeque<AppliedScientificCommand>,
@@ -3836,6 +3846,7 @@ impl HostCore {
             applied_interventions,
             last_published_intervention_seq,
             latest_completed_summary,
+            auto_pause: None,
             step_traces: VecDeque::new(),
             creature_cues: None,
             scientific_commands: VecDeque::new(),
@@ -4280,6 +4291,23 @@ impl HostCore {
         self.journal.shutdown_commit_requirement()
     }
 
+    /// The rule and observation that stopped automatic playback, including the exact tick.
+    #[must_use]
+    pub fn auto_pause_reason(&self) -> Option<String> {
+        let rule = self.auto_pause?;
+        let summary = self.latest_completed_summary.as_ref()?;
+        let tick = summary.tick.0;
+        Some(match rule {
+            AutoPauseRule::SpikeHit => format!("Tick {tick}: {} spike hits", summary.spike_hits),
+            AutoPauseRule::MaxAge(limit) => {
+                format!("Tick {tick}: maximum age {} reached {limit}", summary.max_age)
+            }
+            AutoPauseRule::LowPopulation(limit) => {
+                format!("Tick {tick}: population {} at or below {limit}", summary.agent_count)
+            }
+        })
+    }
+
     /// Next admission sequence, exposed as a monotonic accounting cursor.
     #[must_use]
     pub(crate) fn admission_cursor(&self) -> AdmissionSequence {
@@ -4571,6 +4599,7 @@ impl HostCore {
             last_applied: shared.last_applied,
             visible_boundary: shared.visible_boundary,
             latest_completed_summary: self.latest_completed_summary.clone(),
+            auto_pause: self.auto_pause,
             step_traces: self.step_traces.iter().cloned().collect(),
             protocol_events: shared.events.iter().cloned().collect(),
             events,
@@ -4864,6 +4893,7 @@ impl HostCore {
             .map_or(0, |record| record.seq);
         self.latest_completed_summary
             .clone_from(&state.latest_completed_summary);
+        self.auto_pause = state.auto_pause;
         self.step_traces = state.step_traces.iter().cloned().collect();
         self.scientific_commands = scientific_commands;
         self.scientific_command_bytes = scientific_command_bytes;
@@ -5859,6 +5889,7 @@ impl HostCore {
         // preserve playback intent and resume after its retained batch clears.
         let playback_changed = self.latched_fault.is_some() && !self.playback.paused;
         if self.latched_fault.is_some() {
+            self.auto_pause = None;
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -6560,6 +6591,9 @@ impl HostCore {
         envelope: &CommandEnvelope,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
+        if !self.playback.paused {
+            self.auto_pause = None;
+        }
         self.revisions.control = next_control;
         self.complete_applied(envelope.command_id, admission)?;
         let blocked = self.offer_terminal_command_audit(envelope.command_id)?;
@@ -6834,6 +6868,7 @@ impl HostCore {
             }
         };
         self.playback.paused = true;
+        self.auto_pause = None;
         self.events.seal_genesis_origins();
         self.cadence_credit = 0;
         let scriptbots_core::StepCompletion {
@@ -7248,7 +7283,7 @@ impl HostCore {
         self.ensure_journal_sequence_available()?;
         let previous_config = self.revisions.config;
         let pause_was_active = self.latest_completed_summary.as_ref().is_some_and(|prior| {
-            auto_pause_triggered(&self.world.config().control, prior)
+            AutoPauseRule::triggered(&self.world.config().control, prior).is_some()
                 && self.events.hot.load().entries.back().is_some_and(|entry| {
                     entry.event.tick == prior.tick
                         && entry.event.revisions.config == previous_config
@@ -7294,8 +7329,9 @@ impl HostCore {
         // episode while the active rules, scientific revision and journal
         // retain their existing configuration identity.
         if (!pause_was_active || previous_config != self.revisions.config)
-            && auto_pause_triggered(&self.world.config().control, &summary)
+            && let Some(rule) = AutoPauseRule::triggered(&self.world.config().control, &summary)
         {
+            self.auto_pause = Some(rule);
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -7720,14 +7756,32 @@ fn validate_options(options: HostCoreOptions) -> Result<(), HostCoreBuildError> 
     Ok(())
 }
 
-fn auto_pause_triggered(policy: &scriptbots_core::ControlSettings, summary: &TickSummary) -> bool {
-    (policy.auto_pause_on_spike_hit && summary.spike_hits > 0)
-        || policy
-            .auto_pause_age_above
-            .is_some_and(|limit| summary.max_age >= limit)
-        || policy
-            .auto_pause_population_below
-            .is_some_and(|limit| summary.agent_count <= limit as usize)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum AutoPauseRule {
+    SpikeHit,
+    MaxAge(u32),
+    LowPopulation(u32),
+}
+
+impl AutoPauseRule {
+    fn triggered(policy: &scriptbots_core::ControlSettings, summary: &TickSummary) -> Option<Self> {
+        [
+            policy.auto_pause_on_spike_hit.then_some(Self::SpikeHit),
+            policy.auto_pause_age_above.map(Self::MaxAge),
+            policy.auto_pause_population_below.map(Self::LowPopulation),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|rule| rule.matches(summary))
+    }
+
+    fn matches(self, summary: &TickSummary) -> bool {
+        match self {
+            Self::SpikeHit => summary.spike_hits > 0,
+            Self::MaxAge(limit) => summary.max_age >= limit,
+            Self::LowPopulation(limit) => summary.agent_count <= limit as usize,
+        }
+    }
 }
 
 #[allow(
@@ -13977,6 +14031,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pause_reason_uses_completed_counts_and_inclusive_limits() {
+        let (mut core, _) = host(false);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let mut summary = core.latest_completed_summary.unwrap();
+        summary.max_age = 9;
+        summary.agent_count = 3;
+        summary.spike_hits = 0;
+        let policy = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(10),
+            auto_pause_population_below: Some(2),
+        };
+        assert_eq!(AutoPauseRule::triggered(&policy, &summary), None);
+        summary.agent_count = 2;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary),
+            Some(AutoPauseRule::LowPopulation(2))
+        );
+        summary.max_age = 10;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary),
+            Some(AutoPauseRule::MaxAge(10))
+        );
+        summary.spike_hits = 1;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary),
+            Some(AutoPauseRule::SpikeHit)
+        );
     }
 
     #[test]

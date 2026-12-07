@@ -245,6 +245,8 @@ struct BrowserFrame<'a> {
     schema: &'static str,
     identity: BrowserFrameIdentity,
     playback: BrowserRemotePlayback,
+    pause_rules: &'a scriptbots_core::ControlSettings,
+    auto_pause_reason: Option<String>,
     #[serde(serialize_with = "serialize_browser_snapshot")]
     snapshot: &'a SimulationSnapshot,
     body_radius: f32,
@@ -493,6 +495,7 @@ struct BrowserFrameIdentity {
 struct BrowserOwnerStatus<'a> {
     schema: &'static str,
     identity: BrowserFrameIdentity,
+    paused: bool,
     lifecycle: HostLifecycle,
     drive_interest: HostDriveInterest,
     health: &'static str,
@@ -549,6 +552,7 @@ impl<'a> BrowserOwnerStatus<'a> {
             schema: "scriptbots.browser-owner-status.v1",
             identity: RemoteFrameIdentity::from(publication).into(),
             lifecycle: publication.lifecycle,
+            paused: publication.playback.paused,
             drive_interest,
             health,
             blocker: publication
@@ -569,6 +573,8 @@ impl<'a> BrowserFrame<'a> {
                 paused: publication.playback.paused,
                 speed_multiplier: publication.playback.speed_multiplier,
             },
+            pause_rules: &publication.config.control,
+            auto_pause_reason: None,
             snapshot: &publication.world,
             body_radius: publication.config.bot_radius.max(1.0),
             spike_tip_limits: scriptbots_core::solid_spike_tip_limits(
@@ -1363,6 +1369,13 @@ impl Simulation {
         Ok(receipt)
     }
 
+    fn set_pause_rules(&mut self, rules: scriptbots_core::ControlSettings) -> Result<()> {
+        let mut config = self.core.world().config().clone();
+        config.control = rules;
+        self.apply_command(HostCommand::UpdateConfig(Box::new(config)))?;
+        Ok(())
+    }
+
     fn set_speed(&mut self, multiplier: f32) -> Result<CommandStatus> {
         ensure!(
             multiplier.is_finite() && (0.0..=32.0).contains(&multiplier),
@@ -1665,6 +1678,16 @@ impl SimHandle {
             .map_err(js_error)
     }
 
+    /// Replace the live owner's three automatic pause settings at its current boundary.
+    #[wasm_bindgen(js_name = setPauseRules)]
+    pub fn set_pause_rules_js(&self, rules: JsValue) -> Result<(), JsValue> {
+        let rules = from_value(rules).map_err(js_error)?;
+        self.inner
+            .borrow_mut()
+            .set_pause_rules(rules)
+            .map_err(js_error)
+    }
+
     /// Atomically apply speed and pause state through the canonical host command.
     /// The returned status preserves separate application and journal outcomes.
     #[wasm_bindgen(js_name = setSpeed)]
@@ -1774,6 +1797,7 @@ impl SimHandle {
             value
         };
         let mut frame = BrowserFrame::new(&publication);
+        frame.auto_pause_reason = simulation.core.auto_pause_reason();
         frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
         let frame = to_value(&frame).map_err(js_error)?;
         js_sys::Reflect::set(&frame, &JsValue::from_str("environment"), &environment_js)?;
@@ -1787,6 +1811,7 @@ impl SimHandle {
         let simulation = self.inner.borrow();
         let publication = simulation.core.latest_snapshot();
         let mut frame = BrowserFrame::new(&publication);
+        frame.auto_pause_reason = simulation.core.auto_pause_reason();
         frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
         to_value(&frame).map_err(js_error)
     }
@@ -4135,6 +4160,51 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(first.core.world().active_effects(), []);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_auto_pause_stops_catch_up_and_restores_the_observed_rule() {
+        let mut original = checkpoint_world(None, SeedStrategy::None);
+        original
+            .set_pause_rules(scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: false,
+                auto_pause_age_above: None,
+                auto_pause_population_below: Some(100),
+            })
+            .unwrap();
+        assert_eq!(original.core.world_tick().0, 0);
+        original.set_speed(32.0).unwrap();
+        assert_eq!(original.drive(1000.0).unwrap().scientific_steps, 1);
+        let count = original.snapshot().agents.len();
+        let reason = format!("Tick 1: population {count} at or below 100");
+        assert_eq!(
+            original.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        let mut restored = Simulation::from_checkpoint(&original.checkpoint().unwrap()).unwrap();
+        assert_eq!(
+            restored.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        // Opening a continuation in the worker requests a paused owner.
+        restored.set_speed(0.0).unwrap();
+        assert_eq!(
+            restored.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        restored.drive(1000.0).unwrap();
+        assert_eq!(restored.core.world_tick().0, 1);
+        restored.set_speed(32.0).unwrap();
+        assert!(restored.core.auto_pause_reason().is_none());
+        assert!(restored.drive(2000.0).unwrap().scientific_steps > 1);
+        assert!(!restored.core.latest_snapshot().playback.paused);
+        restored.set_speed(0.0).unwrap();
+        let paused_tick = restored.core.world_tick().0;
+        restored.tick(1).unwrap();
+        assert_eq!(restored.core.world_tick().0, paused_tick + 1);
+        assert!(restored.core.auto_pause_reason().is_none());
+        assert!(restored.core.latest_snapshot().playback.paused);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

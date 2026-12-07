@@ -266,6 +266,17 @@
               <p id="founder-brains-description" class="subtle">Founders split among the three brain families, which then compete.</p>
               <button type="button" id="start-scenario" class="secondary-action" disabled>Start scenario</button>
             </section>
+            <form id="pause-rules" class="instrument" aria-labelledby="pause-rules-title">
+              <div class="instrument-heading"><h4 id="pause-rules-title">Automatic pause</h4></div>
+              <label><input id="pause-spike" type="checkbox"> Pause on a spike hit</label>
+              <label for="pause-age">Maximum age at or above</label>
+              <input id="pause-age" type="number" min="0" max="4294967295" step="1" placeholder="Off">
+              <label for="pause-population">Population at or below</label>
+              <input id="pause-population" type="number" min="0" max="4294967295" step="1" placeholder="Off">
+              <p class="subtle">Leave a threshold empty to turn it off. Run continues past the current trigger.</p>
+              <button id="apply-pause-rules" type="submit" disabled>Apply pause rules</button>
+              <p id="pause-rules-result" role="status" class="subtle"></p>
+            </form>
             <section class="instrument" aria-labelledby="checkpoint-title">
               <div class="instrument-heading"><h4 id="checkpoint-title">Checkpoints</h4></div>
               <p class="subtle">Save a continuation with its history or exchange a scientific world cut with the desktop app.</p>
@@ -362,6 +373,7 @@
     <footer class="dock floating" aria-label="World controls">
       <div class="dock-world">
         <div class="dock-title"><h2>Live world</h2><span id="status" class="state" role="status"><i aria-hidden="true"></i> Opening world…</span></div>
+        <p id="pause-reason" role="status" hidden></p>
         <p class="dock-scene"><span id="field-title">Evolved Meadow · Long run</span><span id="seed-label">Seed <span id="seed">42</span></span></p>
         <dl class="telemetry" aria-label="Latest completed tick">
             <div><dt>Tick</dt><dd id="tick">—</dd></div>

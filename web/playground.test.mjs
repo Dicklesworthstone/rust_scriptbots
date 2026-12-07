@@ -141,6 +141,8 @@ class OwnerFixture {
         world: { width: 100, height: 100 }, agents: [],
         summary: { agentCount: 2, averageEnergy: this.state.energy, averageHealth: this.state.health } },
       playback: { paused: this.state.speed === 0 },
+      pauseRules: this.state.rules,
+      autoPauseReason: this.state.pauseReason,
       environment: { width: 1, height: 1, cells: [{ elevation: 0 }] },
       creatureCues: this.cuesEnabled
         ? {
@@ -152,7 +154,9 @@ class OwnerFixture {
     };
   }
   canvasFrame() { return this.frame(); }
-  ownerStatus() { return { identity: this.identity(), health: "healthy", lifecycle: "running" }; }
+  ownerStatus() {
+    return { identity: this.identity(), paused: this.state.speed === 0, health: "healthy", lifecycle: "running" };
+  }
   brainFamilies() { return ["MLP"]; }
   terrainSceneKey() { return "fixture"; }
   setCreatureCuesEnabled(enabled) { this.cuesEnabled = enabled; }
@@ -161,6 +165,11 @@ class OwnerFixture {
   setSpeed(value) {
     this.calls.setSpeed++;
     this.state.speed = value;
+    this.state.controlRevision++;
+    this.state.publicationRevision++;
+  }
+  setPauseRules(rules) {
+    this.state.rules = structuredClone(rules);
     this.state.controlRevision++;
     this.state.publicationRevision++;
   }
@@ -463,6 +472,25 @@ test("field controls reject previous and missing world identities without stoppi
   assert.equal(owner.calls.reset, calls.reset + 1);
   assert.equal(owner.state.tick, 0);
   assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+});
+
+test("pause-rule edits and the observed reason travel through the owning world", async () => {
+  const { request, owners, messages, send } = await createSimulationHarness();
+  const rules = { auto_pause_on_spike_hit: true, auto_pause_age_above: null, auto_pause_population_below: 0 };
+  const owner = owners[0];
+  owner.state.pauseReason = "Tick 7: 2 spike hits";
+  send({ type: "ack" });
+  await assert.rejects(request("pauseRules", { rules }, 2), /previous world/);
+  assert.equal(owner.state.rules, undefined);
+  await request("pauseRules", { rules });
+  const frame = messages.findLast(({ type }) => type === "frame");
+  assert.deepEqual(frame.pauseRules, rules);
+  assert.equal(frame.autoPauseReason, owner.state.pauseReason);
+  assert.equal(owner.state.tick, 7);
+  send({ type: "speed", value: 4, adjustOnly: true, worldId: 1 });
+  assert.equal(owner.state.speed, 0);
+  send({ type: "speed", value: 4, worldId: 1 });
+  assert.equal(owner.state.speed, 4);
 });
 
 test("field frames transfer creature signals and paint and restore them after fast-forward", async () => {

@@ -351,7 +351,23 @@ function resized() {
   layout = dirty = true;
 }
 
-function reportChanges({ identity, snapshot, playback, world }) {
+let pauseRulesRevision;
+let pauseRulesWorld;
+let pendingPauseRules = null;
+
+function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPauseReason }) {
+  const revision = world.id + ":" + identity.configRevision;
+  if (pauseRules && revision !== pauseRulesRevision) {
+    pauseRulesRevision = revision;
+    byId("pause-spike").checked = pauseRules.auto_pause_on_spike_hit;
+    byId("pause-age").value = pauseRules.auto_pause_age_above ?? "";
+    byId("pause-population").value = pauseRules.auto_pause_population_below ?? "";
+    if (pauseRulesWorld !== world.id) byId("pause-rules-result").textContent = "";
+    pauseRulesWorld = world.id;
+  }
+  byId("apply-pause-rules").disabled = !pauseRules || pendingPauseRules === world.id;
+  byId("pause-reason").hidden = !autoPauseReason;
+  byId("pause-reason").textContent = autoPauseReason ?? "";
   field.dataset.tick = identity.tick;
   field.dataset.world = world.id;
   byId("field-title").textContent = world.label;
@@ -832,8 +848,30 @@ function bindControls() {
     replay.exit();
     command("step");
   });
+  byId("pause-rules").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const worldId = latest?.world.id;
+    if (!ready || !latest?.pauseRules || pendingPauseRules === worldId) return;
+    const threshold = (id) => byId(id).value === "" ? null : byId(id).valueAsNumber;
+    pendingPauseRules = worldId;
+    byId("apply-pause-rules").disabled = true;
+    const result = byId("pause-rules-result");
+    try {
+      await request("pauseRules", { rules: {
+        auto_pause_on_spike_hit: byId("pause-spike").checked,
+        auto_pause_age_above: threshold("pause-age"),
+        auto_pause_population_below: threshold("pause-population"),
+      } }, [], worldId);
+      if (latest.world.id === worldId) result.textContent = "Pause rules applied.";
+    } catch (error) {
+      if (latest.world.id === worldId) result.textContent = error.message;
+    } finally {
+      if (pendingPauseRules === worldId) pendingPauseRules = null;
+      if (latest.world.id === worldId) byId("apply-pause-rules").disabled = false;
+    }
+  });
   speed.addEventListener("change", () => {
-    if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value) });
+    if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value), adjustOnly: true });
   });
   fastForwardButton.addEventListener("click", () => {
     if (requestedFastForward !== null) return;
