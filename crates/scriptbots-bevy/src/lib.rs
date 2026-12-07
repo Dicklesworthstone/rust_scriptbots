@@ -2023,6 +2023,52 @@ fn displayed_agent_position(
     })
 }
 
+/// Bounds in the rendered rectangle and in a second coordinate chart cut at
+/// the middle of the world. Any compact group crossing an edge is contiguous
+/// in that second chart. Both bounds are independent of agent iteration order.
+struct SelectionFraming {
+    min: Vec2,
+    max: Vec2,
+    shifted_min: Vec2,
+    shifted_max: Vec2,
+}
+
+impl Default for SelectionFraming {
+    fn default() -> Self {
+        Self {
+            min: Vec2::splat(f32::INFINITY),
+            max: Vec2::splat(f32::NEG_INFINITY),
+            shifted_min: Vec2::splat(f32::INFINITY),
+            shifted_max: Vec2::splat(f32::NEG_INFINITY),
+        }
+    }
+}
+
+impl SelectionFraming {
+    fn include(&mut self, position: Vec2, size: Vec2) {
+        self.min = self.min.min(position);
+        self.max = self.max.max(position);
+        let shifted = Vec2::select(position.cmpgt(size * 0.5), position - size, position);
+        self.shifted_min = self.shifted_min.min(shifted);
+        self.shifted_max = self.shifted_max.max(shifted);
+    }
+
+    fn bounds(&self) -> Option<(Vec2, Vec2)> {
+        self.min.is_finite().then_some((self.min, self.max))
+    }
+
+    fn follow_center(&self, size: Vec2) -> Option<Vec2> {
+        let (min, max) = self.bounds()?;
+        let span = self.shifted_max - self.shifted_min;
+        // For groups spread over half a world or more there is no compact
+        // side to follow. Keep the physical center, including exact ties.
+        let use_shifted = span.cmplt(size * 0.5) & span.cmplt(max - min);
+        let center = (self.shifted_min + self.shifted_max) * 0.5;
+        let wrapped = Vec2::select(center.cmplt(Vec2::ZERO), center + size, center);
+        Some(Vec2::select(use_shifted, wrapped, (min + max) * 0.5))
+    }
+}
+
 fn displayed_follow_target(
     snapshot: &WorldSnapshot,
     mode: FollowMode,
@@ -2033,7 +2079,7 @@ fn displayed_follow_target(
     }
     let mut has_display = false;
     let mut first = None;
-    let mut selected = None::<(Vec2, Vec2)>;
+    let mut selected = SelectionFraming::default();
     let mut oldest = None::<(u32, Vec2)>;
     for agent in &snapshot.agents {
         let displayed = position(agent);
@@ -2041,9 +2087,7 @@ fn displayed_follow_target(
         let position = displayed.unwrap_or(agent.position);
         first.get_or_insert(position);
         if agent.selection == SelectionState::Selected {
-            selected = Some(selected.map_or((position, position), |(min, max)| {
-                (min.min(position), max.max(position))
-            }));
+            selected.include(position, snapshot.world_size);
         }
         if oldest.is_none_or(|(age, _)| agent.age > age) {
             oldest = Some((agent.age, position));
@@ -2052,7 +2096,7 @@ fn displayed_follow_target(
     if !has_display {
         return None;
     }
-    let selected = selected.map(|(min, max)| (min + max) * 0.5);
+    let selected = selected.follow_center(snapshot.world_size);
     match mode {
         FollowMode::Off => None,
         FollowMode::Selected => selected,
@@ -11713,9 +11757,7 @@ pub(crate) fn sync_world(
     let world_size = snapshot.world_size;
     let world_center = Vec2::new(world_size.x * 0.5, world_size.y * 0.5);
 
-    let mut selection_min = Vec2::splat(f32::INFINITY);
-    let mut selection_max = Vec2::splat(f32::NEG_INFINITY);
-    let mut has_selection = false;
+    let mut selection = SelectionFraming::default();
     let mut oldest: Option<(Vec2, u32, Vec2)> = None;
     let mut first_agent = None;
     let mut first_lead = Vec2::ZERO;
@@ -11729,9 +11771,7 @@ pub(crate) fn sync_world(
             first_lead = lead;
         }
         if matches!(agent.selection, SelectionState::Selected) {
-            selection_min = selection_min.min(agent.position);
-            selection_max = selection_max.max(agent.position);
-            has_selection = true;
+            selection.include(agent.position, world_size);
             selection_lead += lead;
             selected_count += 1;
         }
@@ -11744,8 +11784,8 @@ pub(crate) fn sync_world(
         }
     }
 
-    let selection_bounds = has_selection.then_some((selection_min, selection_max));
-    let selection_center = selection_bounds.map(|(min, max)| (min + max) * 0.5);
+    let selection_bounds = selection.bounds();
+    let selection_center = selection.follow_center(world_size);
     let focus_point = selection_center.or(first_agent).unwrap_or(world_center);
 
     sync_terrain(
@@ -25603,10 +25643,9 @@ fn control_camera(
             }
             FitCommand::Selection => {
                 if let Some(bounds) = state.selection_bounds {
-                    let center = state
-                        .selection_center
-                        .unwrap_or_else(|| (bounds.0 + bounds.1) * 0.5);
-                    focus_override = Some(center);
+                    // Fit shows every selected mesh in the physical viewport,
+                    // including creatures rendered at opposite map edges.
+                    focus_override = Some((bounds.0 + bounds.1) * 0.5);
                     let extent = bounds_extent(bounds);
                     let distance = fit_distance_for_extent(extent, FIT_SELECTION_FACTOR);
                     rig.distance = distance;
@@ -32936,6 +32975,64 @@ mod terrain_tests {
             app.world().resource::<TransformChanges>().0,
             [(1, 1), (0, 0), (1, 1), (0, 1)]
         );
+    }
+
+    #[test]
+    fn group_follow_uses_the_nearby_seam_in_both_snapshot_and_display_coordinates() {
+        let mut snapshot = sample_world_snapshot();
+        let size = snapshot.world_size;
+        let head = Vec2::new(6.0, 2.0);
+        let tail = size - Vec2::new(2.0, 6.0);
+        let mut first = sample_agent_visual();
+        first.position = head;
+        let mut second = first.clone();
+        second.id = AgentId::from(KeyData::from_ffi(2));
+        second.uid = AgentUid(2);
+        second.position = tail;
+        snapshot.agents = vec![first, second];
+
+        let mut app = presentation_test_app();
+        app.insert_resource(SnapshotState {
+            latest: Some(snapshot),
+            ..default()
+        })
+        .add_systems(Update, sync_world);
+        app.update();
+        let state = app.world().resource::<SnapshotState>();
+        assert_eq!(state.selection_center, Some(Vec2::new(2.0, size.y - 2.0)));
+        assert_eq!(state.selection_bounds, Some((head, tail)));
+
+        let snapshot = state.latest.as_ref().unwrap();
+        let displayed = displayed_follow_target(snapshot, FollowMode::Selected, |agent| {
+            // Only the first mesh has an interpolated pose this frame.
+            (agent.uid == AgentUid(1)).then_some(Vec2::new(4.0, 8.0))
+        });
+        assert_eq!(displayed, Some(Vec2::ONE));
+
+        // Fit is a rectangular viewport operation; both physical mesh
+        // positions must contribute even though follow uses the short arc.
+        app.init_resource::<CameraRig>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Messages<MouseMotion>>()
+            .init_resource::<Messages<MouseWheel>>()
+            .add_systems(Update, control_camera.after(sync_world));
+        app.world_mut().spawn((PrimaryCamera, Transform::default()));
+        app.world_mut()
+            .resource_mut::<CameraRig>()
+            .queue_fit(FitCommand::Selection);
+        app.update();
+        assert_eq!(
+            app.world().resource::<CameraRig>().focus_smoothed,
+            (head + tail) * 0.5
+        );
+
+        // Ambiguous/dispersed groups retain the physical center on that axis.
+        let mut spread = SelectionFraming::default();
+        for point in [Vec2::ZERO, size * 0.5, size - Vec2::splat(2.0)] {
+            spread.include(point, size);
+        }
+        assert_eq!(spread.follow_center(size), Some(size * 0.5 - Vec2::ONE));
     }
 
     #[test]
