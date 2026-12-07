@@ -164,6 +164,7 @@ class OwnerFixture {
   maxAutomaticStepsPerDrive() { return 1; }
   setSpeed(value) {
     this.calls.setSpeed++;
+    this.state.pauseReason = null;
     this.state.speed = value;
     this.state.controlRevision++;
     this.state.publicationRevision++;
@@ -229,6 +230,11 @@ async function createSimulationHarness() {
       default: async () => {},
       default_config: () => ({}),
       checkpoint_byte_limit: () => 1024 * 1024,
+      restore_checkpoint: (bytes) => {
+        const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
+        owners.push(owner);
+        return owner;
+      },
       init_sim: () => {
         const owner = new OwnerFixture({ sessionId: String(18446744073709551617n + BigInt(owners.length)) });
         owners.push(owner);
@@ -491,6 +497,51 @@ test("pause-rule edits and the observed reason travel through the owning world",
   assert.equal(owner.state.speed, 0);
   send({ type: "speed", value: 4, worldId: 1 });
   assert.equal(owner.state.speed, 4);
+});
+
+test("restoring a paused continuation preserves its stop reason until an explicit playback command", async () => {
+  const harness = await createSimulationHarness();
+  const original = harness.owners[0];
+  original.state.rules = { auto_pause_on_spike_hit: false, auto_pause_age_above: null,
+    auto_pause_population_below: 3 };
+  original.state.pauseReason = "Tick 7: population 2 at or below 3";
+  const saved = original.checkpoint();
+  const restored = await harness.request("restore", { bytes: saved.buffer, scientific: false });
+  const owner = harness.owners.at(-1);
+  assert.equal(owner.calls.setSpeed, 0, "opening a paused file must not acknowledge its stop");
+  assert.equal(owner.calls.tick, 0);
+  assert.equal(owner.state.speed, 0);
+  assert.equal(owner.state.controlRevision, original.state.controlRevision);
+  assert.equal(owner.state.publicationRevision, original.state.publicationRevision);
+  assert.deepEqual(owner.state.rules, original.state.rules);
+  harness.send({ type: "ack" });
+  assert.equal(harness.messages.findLast(({ type }) => type === "frame").autoPauseReason,
+    original.state.pauseReason);
+  harness.send({ type: "speed", value: 1, worldId: restored.worldId });
+  assert.equal(owner.state.pauseReason, null);
+  assert.equal(owner.state.speed, 1);
+  assert.equal(owner.calls.tick, 0, "Run must not impersonate Step");
+  harness.send({ type: "step", worldId: restored.worldId });
+  assert.equal(owner.state.speed, 0);
+  assert.equal(owner.state.tick, 8);
+  assert.equal(owner.calls.tick, 1);
+  assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+});
+
+test("restoring a running continuation pauses it before publishing without advancing science", async () => {
+  const harness = await createSimulationHarness();
+  const original = harness.owners[0];
+  original.state.speed = 4;
+  const saved = original.checkpoint();
+  await harness.request("restore", { bytes: saved.buffer, scientific: false });
+  const owner = harness.owners.at(-1);
+  assert.equal(owner.calls.setSpeed, 1, "a running continuation must still be paused");
+  assert.equal(owner.state.speed, 0);
+  assert.equal(owner.state.tick, 7);
+  assert.equal(owner.calls.tick, 0);
+  harness.send({ type: "ack" });
+  assert.equal(harness.messages.findLast(({ type }) => type === "frame").playback.paused, true);
+  assert.equal(harness.messages.some(({ type }) => type === "error"), false);
 });
 
 test("field frames transfer creature signals and paint and restore them after fast-forward", async () => {

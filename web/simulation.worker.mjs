@@ -172,7 +172,9 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   // Brain family names, indexed by each creature's brainKey.
   let families;
   try {
-    next.setSpeed(playbackSpeed);
+    // Opening an already-paused continuation must preserve its saved automatic stop reason.
+    // A running continuation still receives Pause before it becomes the active world.
+    if (playbackSpeed !== 0 || !next.ownerStatus().paused) next.setSpeed(playbackSpeed);
     next.setCreatureCuesEnabled?.(!(keepFastForward && fastForward));
     families = next.brainFamilies();
   } catch (error) {
