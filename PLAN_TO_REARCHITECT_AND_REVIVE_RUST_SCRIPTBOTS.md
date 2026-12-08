@@ -9999,9 +9999,9 @@ bounded latest publication, revision-cached terrain and separate presentation
 acknowledgements. Entering World retains the batch panel's pause-on-hide policy;
 returning to Lab does not automatically resume the original batch. Live viewing,
 historical review and the local browser owner remain distinct. Native organism
-inspection remains a subsequent implementation
-gap. Native and packaged-browser acceptance remain open until their execution
-evidence exists.
+inspection is exposed separately in Lab through the control connection's source
+and its own selection. Native and packaged-browser acceptance remain open until
+their execution evidence exists.
 
 **[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
 The public native Lab exposes the existing recorded-run investigation service:
@@ -10044,6 +10044,16 @@ alone cannot supply that source. Queue application, journal outcomes and later
 global ecological effects remain separate observations. Uncertain originals
 stay in memory across same-owner reconnects and are never rebound to a new
 owner; reload persistence is not claimed for this intervention workflow.
+
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-08]**
+The public native Lab exposes the existing selected-creature inspection services:
+physiology, lineage, named senses and outputs, bounded brain activity and output
+explanations, and paged inherited genes with typed parent differences. Selection
+uses the live canvas's exact owner session and evolution epoch; saved observations
+and historical review remain independent. Reads retain their source boundaries,
+cancel when hidden or disconnected, and preserve explicit unavailable/clipped
+states. This browser integration does not close native or packaged-browser
+acceptance, or the separate native pause-rule projection and control work.
 
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations

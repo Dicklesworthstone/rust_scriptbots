@@ -222,6 +222,31 @@ Run, Pause, Step, speed and Reset are available in all three views.
   Keep the tab open: these intervention references are held in memory and do not
   survive a reload. **Forget intervention reference** only releases that local
   reference; it does not cancel an action already queued on the host.
+  **Inspect native creatures, brains and inheritance** reads the connected
+  owner's live population. Select a creature in its compact canvas, or enter
+  its exact stable UID. The inspector shows observed physiology, lineage,
+  inherited traits, 25 named senses and nine recorded outputs. Each response
+  retains its own source tick and revisions; an older observation is not
+  presented as the newest canvas state. Telemetry alone cannot establish the
+  evolution epoch needed for these reads, and imported or historical views
+  never become their live source.
+  Open **Brain activity and output explanations** to inspect bounded activity,
+  choose a layer and node, page retained weighted connections, and examine a
+  selected actuator's effective output and available input contributions.
+  The panel distinguishes retained evaluator activity from verified
+  feed-forward reconstruction, and explicitly reports unsupported, unavailable
+  or clipped observations. Weight-based contribution estimates do not establish
+  causation or reconstruct a complete recurrent history.
+  **Inherited genome and parent differences** pages through canonical genes
+  and typed parent differences using the owner's genome digest. It distinguishes
+  founders, available comparisons and unavailable parents. A comparison with
+  one parent does not attribute every difference to mutation. Genome reads occur
+  on selection, paging and explicit refresh; they do not poll each new frame.
+  Brain and genome panels read only while open. Hiding the inspection panel or
+  tab cancels its pending reads; disconnecting, changing owners or changing
+  evolution epochs clears the native selection. These read-only observations
+  do not require mutation authority and remain separate from the local world's
+  selected creature and playback.
   **Save host checkpoint** captures a completed native state through the
   existing owner service. It becomes available only after current owner
   health permits capture. A selected saved source can launch an unchanged

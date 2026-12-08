@@ -387,20 +387,21 @@ export function inspectionStatus(detail, frame) {
 }
 
 /** Update only the provenance sentence when the canvas advances between bounded reads. */
-export function renderInspectorSource(panel, state, frame) {
-  if (panel && state.status === "ready") panel.querySelector("#inspector-status").textContent = inspectionStatus(state.detail, frame);
+export function renderInspectorSource(panel, state, frame, prefix = "inspector-") {
+  if (panel && state.status === "ready") panel.querySelector(`#${prefix}status`).textContent = inspectionStatus(state.detail, frame);
 }
 
 /** Update text-only accessible scientific detail; never interpret owner strings as markup. */
-export function renderInspector(panel, state, frame) {
+export function renderInspector(panel, state, frame, prefix = "inspector-") {
   if (!panel) return;
+  const query = (id) => panel.querySelector(`#${prefix}${id}`);
   panel.dataset.state = state.status;
-  const status = panel.querySelector("#inspector-status");
-  const summary = panel.querySelector("#inspector-summary");
-  const signals = panel.querySelector("#inspector-signals");
-  const input = panel.querySelector("#inspector-uid");
-  panel.querySelector("#inspector-clear").disabled = state.uid === null;
-  panel.querySelector("#inspector-refresh").disabled = state.uid === null || state.status === "missing";
+  const status = query("status");
+  const summary = query("summary");
+  const signals = query("signals");
+  const input = query("uid");
+  query("clear").disabled = state.uid === null;
+  query("refresh").disabled = state.uid === null || state.status === "missing";
   const selected = state.uid ?? "";
   if (panel.dataset.selectedUid !== selected) input.value = selected;
   panel.dataset.selectedUid = selected;
@@ -423,7 +424,7 @@ export function renderInspector(panel, state, frame) {
   const source = detail.source;
   for (const field of ["sessionId", "epoch", "tick", "publicationRevision"]) panel.dataset[field] = source[field];
   panel.dataset.uid = detail.uid;
-  renderInspectorSource(panel, state, frame);
+  renderInspectorSource(panel, state, frame, prefix);
   const row = (name, value) => {
     const term = document.createElement("dt");
     const description = document.createElement("dd");
@@ -488,15 +489,16 @@ export function brainHeatmapShape(layer) {
 function paintBrainDetail(panel, view) {
   const detail = view.detail;
   if (!detail || detail.status !== "ready") return;
-  const layerSelect = panel.querySelector("#brain-layer");
-  const nodeInput = panel.querySelector("#brain-node");
+  const query = (id) => panel.querySelector(`#${view.prefix}${id}`);
+  const layerSelect = query("layer");
+  const nodeInput = query("node");
   const layerIndex = Math.min(Number(layerSelect.value) || 0, Math.max(0, detail.activations.layers.length - 1));
   const layer = detail.activations.layers[layerIndex];
   const node = Math.min(Math.max(0, Math.trunc(Number(nodeInput.value) || 0)), Math.max(0, (layer?.values.length ?? 0) - 1));
   if (Number(nodeInput.value) !== node) nodeInput.value = String(node);
   nodeInput.max = String(Math.max(0, (layer?.values.length ?? 0) - 1));
   nodeInput.disabled = !layer?.values.length;
-  const canvas = panel.querySelector("#brain-heatmap");
+  const canvas = query("heatmap");
   const { columns, rows } = brainHeatmapShape(layer);
   canvas.width = columns * 8;
   canvas.height = rows * 8;
@@ -517,7 +519,7 @@ function paintBrainDetail(panel, view) {
   canvas.setAttribute("aria-label", layer
     ? `${layer.name}: ${layer.values.length} retained activation values; select a node below for its exact value`
     : "No activation values retained");
-  panel.querySelector("#brain-node-value").textContent = layer?.values.length
+  query("node-value").textContent = layer?.values.length
     ? `${layer.name} · node ${node} = ${String(layer.values[node])}. Retained ${layer.values.length} of ${layer.width * layer.height} declared cells; compact row-major display.`
     : "No values were retained for this layer.";
 
@@ -525,12 +527,12 @@ function paintBrainDetail(panel, view) {
   const pages = Math.max(1, Math.ceil(edges.length / EDGE_PAGE_SIZE));
   view.edgePage = Math.min(view.edgePage, pages - 1);
   const start = view.edgePage * EDGE_PAGE_SIZE;
-  panel.querySelector("#brain-edge-page").textContent = edges.length
+  query("edge-page").textContent = edges.length
     ? `Connections ${start + 1}–${Math.min(start + EDGE_PAGE_SIZE, edges.length)} of ${edges.length} retained · flat node indices`
     : "No weighted connections were retained.";
-  panel.querySelector("#brain-edge-prev").disabled = view.edgePage === 0;
-  panel.querySelector("#brain-edge-next").disabled = view.edgePage + 1 >= pages;
-  const edgeRows = panel.querySelector("#brain-edges");
+  query("edge-prev").disabled = view.edgePage === 0;
+  query("edge-next").disabled = view.edgePage + 1 >= pages;
+  const edgeRows = query("edges");
   edgeRows.replaceChildren();
   for (const edge of edges.slice(start, start + EDGE_PAGE_SIZE)) {
     const row = document.createElement("tr");
@@ -542,7 +544,7 @@ function paintBrainDetail(panel, view) {
     edgeRows.append(row);
   }
 
-  const outputIndex = Math.min(8, Number(panel.querySelector("#brain-output").value) || 0);
+  const outputIndex = Math.min(8, Number(query("output").value) || 0);
   const output = detail.outputs[outputIndex];
   const method = output.method;
   const methodText = method === "one_hop_weight_activation" ? "Direct weight × activation estimate"
@@ -552,8 +554,8 @@ function paintBrainDetail(panel, view) {
   const effectiveText = effective.thresholded
     ? `${effective.thresholded.active ? "ON" : "OFF"} at threshold ${String(effective.thresholded.threshold)}`
     : String(effective.clamped?.applied ?? effective.continuous);
-  panel.querySelector("#brain-output-value").textContent = `Recorded ${String(output.raw_value)} · actuator ${effectiveText}. ${methodText}.`;
-  const inputs = panel.querySelector("#brain-contributions");
+  query("output-value").textContent = `Recorded ${String(output.raw_value)} · actuator ${effectiveText}. ${methodText}.`;
+  const inputs = query("contributions");
   inputs.replaceChildren();
   for (const input of output.inputs) {
     const row = document.createElement("tr");
@@ -565,33 +567,34 @@ function paintBrainDetail(panel, view) {
     }
     inputs.append(row);
   }
-  panel.querySelector("#brain-attribution-note").textContent = output.inputs.length
+  query("attribution-note").textContent = output.inputs.length
     ? "The shared core ranks up to three input contributions. These bounded weight estimates describe the exposed graph, not a causal intervention or full recurrent history."
     : "No input contribution is claimed for this output at this observation.";
-  if (output.non_finite_skipped) panel.querySelector("#brain-attribution-note").textContent += ` Core reported ${output.non_finite_skipped} non-finite input or arithmetic events.`;
+  if (output.non_finite_skipped) query("attribution-note").textContent += ` Core reported ${output.non_finite_skipped} non-finite input or arithmetic events.`;
 }
 
-export function renderBrainSource(panel, state, frame) {
-  if (panel && state.status === "ready") panel.querySelector("#brain-source").textContent = inspectionStatus(state.detail, frame);
+export function renderBrainSource(panel, state, frame, prefix = "brain-") {
+  if (panel && state.status === "ready") panel.querySelector(`#${prefix}source`).textContent = inspectionStatus(state.detail, frame);
 }
 
 /** Render a bounded activity graph without fetching or changing science from UI callbacks. */
-export function renderBrainInspector(panel, state, frame) {
+export function renderBrainInspector(panel, state, frame, prefix = "brain-") {
   if (!panel) return;
+  const query = (id) => panel.querySelector(`#${prefix}${id}`);
   let view = brainPanels.get(panel);
   if (!view) {
-    view = { detail: null, shape: "", edgePage: 0, columns: 1, layer: 0 };
+    view = { detail: null, shape: "", edgePage: 0, columns: 1, layer: 0, prefix };
     brainPanels.set(panel, view);
-    for (const id of ["brain-layer", "brain-node", "brain-output"]) {
-      panel.querySelector(`#${id}`).addEventListener("input", () => paintBrainDetail(panel, view));
+    for (const id of ["layer", "node", "output"]) {
+      query(id).addEventListener("input", () => paintBrainDetail(panel, view));
     }
-    for (const [id, change] of [["brain-edge-prev", -1], ["brain-edge-next", 1]]) {
-      panel.querySelector(`#${id}`).addEventListener("click", () => {
+    for (const [id, change] of [["edge-prev", -1], ["edge-next", 1]]) {
+      query(id).addEventListener("click", () => {
         view.edgePage = Math.max(0, view.edgePage + change);
         paintBrainDetail(panel, view);
       });
     }
-    panel.querySelector("#brain-heatmap").addEventListener("click", (event) => {
+    query("heatmap").addEventListener("click", (event) => {
       const layer = view.detail?.activations?.layers[view.layer];
       if (!layer?.values.length) return;
       const canvas = event.currentTarget;
@@ -600,17 +603,17 @@ export function renderBrainInspector(panel, state, frame) {
       const y = Math.floor((event.clientY - rect.top) / rect.height * canvas.height / 8);
       const node = y * view.columns + x;
       if (x < 0 || x >= view.columns || y < 0 || node >= layer.values.length) return;
-      panel.querySelector("#brain-node").value = String(node);
+      query("node").value = String(node);
       paintBrainDetail(panel, view);
     });
   }
   panel.dataset.state = state.status === "ready" ? state.detail.status : state.status;
-  const content = panel.querySelector("#brain-content");
-  const status = panel.querySelector("#brain-status");
-  panel.querySelector("#brain-refresh").disabled = !state.uid || ["missing", "inactive"].includes(state.status);
+  const content = query("content");
+  const status = query("status");
+  query("refresh").disabled = !state.uid || ["missing", "inactive"].includes(state.status);
   content.hidden = true;
   view.detail = null;
-  panel.querySelector("#brain-source").textContent = "";
+  query("source").textContent = "";
   if (state.status !== "ready") {
     const messages = { empty: "Select a creature to inspect its brain.", inactive: "Brain reads are stopped while this panel or page is hidden.",
       loading: "Reading bounded activity from the creature's owner…", missing: "The selected creature is no longer available in the displayed population.",
@@ -620,7 +623,7 @@ export function renderBrainInspector(panel, state, frame) {
   }
   const detail = state.detail;
   view.detail = detail;
-  renderBrainSource(panel, state, frame);
+  renderBrainSource(panel, state, frame, prefix);
   if (detail.status === "unavailable") {
     status.textContent = BRAIN_UNAVAILABLE[detail.reason];
     return;
@@ -631,15 +634,15 @@ export function renderBrainInspector(panel, state, frame) {
     : "Retained evaluator activity"}. ${build.retained_layers} layers, ${build.retained_values} values, ${build.retained_edges} weighted connections. ${build.truncated
       ? "CLIPPED by inspection bounds; the network is incomplete and input attribution is unavailable."
       : "No activity clipping reported."}`;
-  panel.querySelector("#brain-budget").textContent = `Owner work: ${build.source_scalars} source scalars; ${build.retained_payload_bytes} retained bytes. Limits: ${detail.limits.max_values} values, ${detail.limits.max_edges} connections, ${detail.limits.max_payload_bytes} bytes.`;
+  query("budget").textContent = `Owner work: ${build.source_scalars} source scalars; ${build.retained_payload_bytes} retained bytes. Limits: ${detail.limits.max_values} values, ${detail.limits.max_edges} connections, ${detail.limits.max_payload_bytes} bytes.`;
   const shape = JSON.stringify([detail.uid, detail.source.sessionId, detail.source.epoch,
     detail.activations.layers.map((layer) => [layer.name, layer.width, layer.height]), detail.outputs.map((output) => output.output_name)]);
   if (view.shape !== shape) {
     view.shape = shape;
     view.edgePage = 0;
-    for (const [id, names] of [["brain-layer", detail.activations.layers.map((layer) => layer.name)],
-      ["brain-output", detail.outputs.map((output) => output.output_name.replaceAll("_", " "))]]) {
-      const select = panel.querySelector(`#${id}`);
+    for (const [id, names] of [["layer", detail.activations.layers.map((layer) => layer.name)],
+      ["output", detail.outputs.map((output) => output.output_name.replaceAll("_", " "))]]) {
+      const select = query(id);
       select.replaceChildren();
       names.forEach((name, index) => {
         const option = document.createElement("option");
@@ -649,7 +652,7 @@ export function renderBrainInspector(panel, state, frame) {
       });
       select.disabled = names.length === 0;
     }
-    panel.querySelector("#brain-node").value = "0";
+    query("node").value = "0";
   }
   content.hidden = false;
   paintBrainDetail(panel, view);

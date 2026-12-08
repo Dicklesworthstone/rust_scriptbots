@@ -572,6 +572,106 @@
                 <p id="native-owner-recovery-help" class="subtle">Unresolved lookup keys are saved in this tab before sending when storage is available. Reloading never reconnects or repeats a command. Forgetting disconnects this client and discards its lookup references; it does not cancel or undo server work.</p>
               </section>
             </details>
+            <details id="native-creature-inspector" class="native-results native-creature-inspector">
+              <summary>Inspect native creatures, brains and inheritance</summary>
+              <p class="subtle">Select a creature in the live native world below, or enter its exact stable UID. These observations come from the connected owner. Each response identifies its own tick; it may differ from the displayed world.</p>
+              <div id="native-inspector-world"></div>
+              <p id="native-inspector-frame" class="subtle" role="status" aria-live="polite">Waiting for a verified native canvas publication.</p>
+              <section id="native-agent-inspector" aria-labelledby="native-inspector-heading" data-state="empty">
+                <h5 id="native-inspector-heading">Selected native creature</h5>
+                <form id="native-inspector-form" class="native-study-form">
+                  <label for="native-inspector-uid">Creature UID</label>
+                  <input id="native-inspector-uid" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" spellcheck="false" required disabled>
+                  <button id="native-inspector-select" type="submit" disabled>Inspect native creature</button>
+                  <p id="native-inspector-input-error" class="subtle" role="status" aria-live="polite"></p>
+                </form>
+                <p id="native-inspector-status" class="subtle" role="status" aria-live="polite">Select a creature to read its observed physiology.</p>
+                <div class="inline-actions">
+                  <button id="native-inspector-refresh" type="button" disabled>Refresh native creature</button>
+                  <button id="native-inspector-clear" type="button" disabled>Clear native selection</button>
+                </div>
+                <dl id="native-inspector-summary"></dl>
+                <details class="native-results">
+                  <summary>Recorded senses and outputs</summary>
+                  <div id="native-inspector-signals"></div>
+                </details>
+                <details id="native-brain-inspector" class="native-results" data-state="inactive">
+                  <summary>Brain activity and output explanations</summary>
+                  <p id="native-brain-status" class="subtle" role="status" aria-live="polite">Open to inspect the selected creature's bounded brain activity.</p>
+                  <p id="native-brain-source" class="subtle"></p>
+                  <button id="native-brain-refresh" type="button" disabled>Refresh native brain observation</button>
+                  <div id="native-brain-content" hidden>
+                    <p id="native-brain-budget" class="subtle"></p>
+                    <label for="native-brain-layer">Activation layer</label>
+                    <select id="native-brain-layer"></select>
+                    <canvas id="native-brain-heatmap" width="8" height="8" role="img" aria-label="Native brain activity"></canvas>
+                    <p class="subtle">Blue: positive · orange: negative · dark: zero. Color saturates for large magnitudes; select a cell or enter a node for its exact value.</p>
+                    <label for="native-brain-node">Node in this layer</label>
+                    <input id="native-brain-node" type="number" min="0" step="1" value="0">
+                    <p id="native-brain-node-value" class="subtle"></p>
+                    <h6>Retained weighted connections</h6>
+                    <p id="native-brain-edge-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-brain-edge-prev" type="button" disabled>Previous connections</button>
+                      <button id="native-brain-edge-next" type="button" disabled>Next connections</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Retained native brain connections">
+                      <table>
+                        <thead><tr><th scope="col">From</th><th scope="col">To</th><th scope="col">Weight</th></tr></thead>
+                        <tbody id="native-brain-edges"></tbody>
+                      </table>
+                    </div>
+                    <h6>Output explanation</h6>
+                    <label for="native-brain-output">Chosen actuator</label>
+                    <select id="native-brain-output"></select>
+                    <p id="native-brain-output-value" class="subtle"></p>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native brain input contributions">
+                      <table>
+                        <thead><tr><th scope="col">Input</th><th scope="col">Contribution</th><th scope="col">Weight</th><th scope="col">Activation</th></tr></thead>
+                        <tbody id="native-brain-contributions"></tbody>
+                      </table>
+                    </div>
+                    <p id="native-brain-attribution-note" class="subtle"></p>
+                  </div>
+                </details>
+                <details id="native-genome-inspector" class="native-results" data-state="inactive">
+                  <summary>Inherited genome and parent differences</summary>
+                  <p id="native-genome-status" class="subtle" role="status" aria-live="polite">Open to browse the selected creature's inherited genome.</p>
+                  <p id="native-genome-source" class="subtle"></p>
+                  <button id="native-genome-refresh" type="button" disabled>Refresh native genome from first page</button>
+                  <div id="native-genome-content" hidden>
+                    <p id="native-genome-digest" class="subtle"></p>
+                    <p id="native-genome-provenance" class="subtle"></p>
+                    <h6>Canonical genes</h6>
+                    <p id="native-genome-locus-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-genome-locus-prev" type="button" disabled>Previous genes</button>
+                      <button id="native-genome-locus-next" type="button" disabled>Next genes</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native inherited genome genes">
+                      <table>
+                        <thead><tr><th scope="col">Index</th><th scope="col">Gene</th><th scope="col">Type</th><th scope="col">Value</th></tr></thead>
+                        <tbody id="native-genome-loci"></tbody>
+                      </table>
+                    </div>
+                    <h6>Parent comparison</h6>
+                    <p id="native-genome-parent" class="subtle"></p>
+                    <p id="native-genome-delta-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-genome-delta-prev" type="button" disabled>Previous parent differences</button>
+                      <button id="native-genome-delta-next" type="button" disabled>Next parent differences</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native parent to child genome differences">
+                      <table>
+                        <thead><tr><th scope="col">Gene</th><th scope="col">Change</th><th scope="col">Parent</th><th scope="col">Child</th></tr></thead>
+                        <tbody id="native-genome-deltas"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </details>
+              </section>
+              <p class="subtle">Inspection only reads the native owner. Brain and genome reads stop while their panels are closed, and all inspection reads stop when this panel or tab is hidden. Disconnecting, changing owners or changing the evolution epoch clears this selection.</p>
+            </details>
             <details id="narrative-investigation" class="native-investigation" hidden>
               <summary>Investigate recorded populations and events</summary>
               <p class="subtle">Find the exact retained run and island, inspect their recorded population, and investigate events at a chosen tick.</p>

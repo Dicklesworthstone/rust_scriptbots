@@ -1559,7 +1559,7 @@ function nativeTabStorage() {
   };
 }
 
-async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview, onLive } = {}) {
+async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview, onLive, withCanvas = false } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
   // Node's injected structuredClone creates outer-realm plain objects. Browser
@@ -1603,6 +1603,16 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       const node = new NativeElementFixture();
       node.tagName = tag.toUpperCase();
       node.ownerDocument = document;
+      if (tag === "canvas" && withCanvas) {
+        node.width = 300;
+        node.height = 150;
+        node.draws = [];
+        const drawing = Object.fromEntries(["fillRect", "strokeRect", "beginPath", "fill", "drawImage",
+          "putImageData", "moveTo", "lineTo", "stroke", "arc"].map((name) =>
+          [name, (...args) => node.draws.push({ name, args })]));
+        node.getContext = (kind) => { assert.equal(kind, "2d"); return drawing; };
+        node.getBoundingClientRect = () => ({ left: 10, top: 20, width: node.width / 2, height: node.height / 2 });
+      }
       if (tag === "a") node.click = () => {
         const file = objectUrls.get(node.href);
         assert.ok(file instanceof Blob, "Native downloads must contain the actual verified Blob");
@@ -1633,6 +1643,9 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   panel.querySelector = document.querySelector;
   panel.open = false;
   element("native-host-url").value = NATIVE_ENDPOINT;
+  for (const id of ["native-creature-inspector", "native-agent-inspector", "native-brain-inspector", "native-genome-inspector"]) {
+    if (elements.has(id)) element(id).querySelector = document.querySelector;
+  }
   const nativeInterventions = elements.get("native-intervention-toolbox");
   if (nativeInterventions) {
     nativeInterventions.querySelector = document.querySelector;
@@ -1770,6 +1783,9 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       return response ?? defaultResponse(request);
     },
   });
+  if (withCanvas) context.ImageData = class {
+    constructor(data, width, height) { Object.assign(this, { data, width, height }); }
+  };
   const { nativeLab } = await loadModule("web/lib/native-lab.mjs", context);
   const api = nativeLab({ onReview(preview, source) {
     reviews.push({ preview, source });
@@ -1823,6 +1839,17 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
         controls.open = true;
         controls.emit("toggle");
       }
+    },
+    openInspector(...sections) {
+      for (const id of ["native-creature-inspector", ...sections.map((name) => "native-" + name + "-inspector")]) {
+        const details = element(id);
+        details.open = true;
+        details.emit("toggle");
+      }
+    },
+    inspectUid(uid) {
+      element("native-inspector-uid").value = uid;
+      element("native-inspector-form").emit("submit");
     },
     openInvestigation() { investigation.open = true; investigation.emit("toggle"); },
     openExperiments() {
@@ -3768,16 +3795,20 @@ function nativeInterventionSource(changes = {}) {
     controlRevision: "0", configRevision: "0", tick: "12", paused: true, ...changes };
 }
 
-function nativeInterventionCanvas(h, socket, source) {
+function nativeInterventionCanvas(h, socket, source, uids = null) {
   const { epoch, paused, ...identity } = source;
   const { snapshot, environment } = nativePreview(h.fixture.checkpoint).frame;
-  const agents = snapshot.agents.map((agent, index) => ({ ...agent, id: String(index + 1), velocity: [0, 0],
-    spikeLength: 0, boost: false, age: 1, generation: 0, herbivoreTendency: .5, brainKey: null }));
-  socket.frame({ schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
+  const agents = (uids ?? snapshot.agents.map((agent) => agent.uid)).map((uid, index) => ({
+    ...snapshot.agents[index % snapshot.agents.length], uid, id: String(index + 1), velocity: [0, 0],
+    spikeLength: 0, boost: false, age: 1, generation: uids ? 3 : 0, herbivoreTendency: .5,
+    brainKey: uids && uid === NATIVE_CREATURE_UID ? "1" : null }));
+  const frame = { schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
     identity, playback: { paused, speedMultiplier: 1 },
     environment: { ...environment, width: 4, cells: [...environment.cells, ...environment.cells.map((cell) => ({ ...cell }))] },
     payload: { ...snapshot, tick: Number(source.tick), epoch, world: { ...snapshot.world, closed: true },
-      summary: { ...snapshot.summary, totalEnergy: agents.length }, agents } });
+      summary: { ...snapshot.summary, agentCount: agents.length, totalEnergy: agents.length }, agents } };
+  socket.frame(frame);
+  return frame;
 }
 
 function nativeInterventionOwnerStatus(source, changes = {}) {
@@ -4119,6 +4150,314 @@ test("native intervention receipts stay separate from bounded effect history thr
   assert.equal(nativeControlMutations(socket).length, 0);
   h.assertLocalUnchanged();
   h.api.disconnect();
+});
+
+const NATIVE_CREATURE_UID = "9007199254740993";
+const NATIVE_OTHER_UID = "18446744073709551615";
+const NATIVE_GENOME_DIGEST = "1".repeat(64);
+const NATIVE_PARENT_DIGEST = "2".repeat(64);
+const NATIVE_OUTPUT_NAMES = ["wheel_left", "wheel_right", "color_red", "color_green", "color_blue",
+  "spike_target", "boost", "sound_level", "give_intent"];
+const NATIVE_SENSOR_NAMES = ["eye0_density", "eye0_red", "eye0_green", "eye0_blue", "food",
+  "eye1_density", "eye1_red", "eye1_green", "eye1_blue", "sound", "smell", "health",
+  "eye2_density", "eye2_red", "eye2_green", "eye2_blue", "clock1", "clock2", "hearing", "blood",
+  "temperature", "eye3_density", "eye3_red", "eye3_green", "eye3_blue"];
+const nativeInspectionReads = (h, kind) => h.requests.filter(({ url }) =>
+  url.pathname.startsWith("/lab/api/agents/") && (!kind || url.pathname.endsWith("/" + kind)));
+
+// These are native runtime/src/inspector.rs DTO fixtures. In particular their
+// published and inspected revisions differ from the flat canvas identity.
+function nativeInspectionSource(source) {
+  const revisions = { scientific: source.scientificRevision, control: source.controlRevision, config: source.configRevision };
+  return { sessionId: source.sessionId, epoch: source.epoch, tick: source.tick,
+    publicationRevision: source.publicationRevision, published: revisions, inspected: { ...revisions } };
+}
+
+function nativeAgentDetail(source, uid, changes = {}) {
+  return { schema: "scriptbots.agent-inspection.v1", source: nativeInspectionSource(source), uid,
+    brain: "MLP", brainBound: uid === NATIVE_CREATURE_UID, health: 1, age: 1, generation: 3,
+    energy: 1, foodDelta: .25, foodBalanceTotal: 2.5, herbivoreTendency: .5, temperaturePreference: .5,
+    soundOutput: .5, giveIntent: .5, reproductionCounter: .25, clockScales: [50, 60],
+    hybrid: false, lineage: ["9007199254740992", null], mutationRates: { primary: .125, secondary: .25 },
+    traitModifiers: { smell: .5, sound: .5, hearing: 1, eye: 1.5, blood: 1.5 },
+    eyeDirection: [0, .5, 1.5, 3.25], eyeFov: [.5, .25, .75, .5],
+    sensors: NATIVE_SENSOR_NAMES.map((name, index) => ({ name, value: index === 4 ? .5 : index / 32 })),
+    outputs: NATIVE_OUTPUT_NAMES.map((name) => ({ name, value: .5 })), ...changes };
+}
+
+function nativeBrainDetail(source, uid, { reason } = {}) {
+  const base = { schema: "scriptbots.brain-activity.v1", source: nativeInspectionSource(source), uid,
+    limits: { max_layers: 64, max_name_bytes: 1024, max_values: 4096, max_edges: 1024,
+      max_payload_bytes: 65536, max_source_scalars: 65536 } };
+  if (reason) return { ...base, status: "unavailable", reason };
+  return { ...base, status: "ready", activitySource: "reconstructed_feed_forward",
+    activations: { layers: [{ name: "state", width: 34, height: 1,
+      values: Array.from({ length: 34 }, (_, index) => index === 1 ? -.25 : .5) }],
+    connections: Array.from({ length: 9 }, (_, index) => ({ from: 4, to: index + 25, weight: -.25 })),
+    output_slots: Array.from({ length: 9 }, (_, index) => index + 25), truncated: false },
+    build: { source_scalars: 34, source_layers: 1, source_name_bytes: 5, source_values: 34, source_edges: 9,
+      retained_layers: 1, retained_name_bytes: 5, retained_values: 34, retained_edges: 9,
+      retained_payload_bytes: 493, truncated: false },
+    outputs: NATIVE_OUTPUT_NAMES.map((name, index) => ({ output_index: index, output_name: name,
+      raw_value: .5, effective: index === 6 ? { thresholded: { raw: .5, threshold: .5, active: false } }
+        : { clamped: { raw: .5, applied: .5 } }, method: "one_hop_weight_activation", non_finite_skipped: 0,
+      inputs: [{ input_index: 4, sensor_name: "food", contribution: -.125, weight: -.25, activation: .5 }] })) };
+}
+
+function nativeGenomeDetail(request, source, { digest = NATIVE_GENOME_DIGEST, parentUnavailable = false } = {}) {
+  const locusOffset = Number(request.url.searchParams.get("locus_offset"));
+  const deltaOffset = Number(request.url.searchParams.get("delta_offset"));
+  const total = 130, changed = 35;
+  const loci = Array.from({ length: Math.min(64, total - locusOffset) }, (_, offset) => {
+    const index = locusOffset + offset;
+    return { index, label: "cell " + index, locus: { Cell: index }, value: { Scalar: .5 } };
+  });
+  const deltas = Array.from({ length: Math.min(32, changed - deltaOffset) }, (_, offset) =>
+    ({ Scalar: { locus: { Cell: deltaOffset + offset }, before: 0, after: .5 } }));
+  return { schema: "scriptbots.genome-inspection.v2", source: nativeInspectionSource(source),
+    uid: request.url.searchParams.get("uid"), status: "ready", familyId: "assembly", schemaVersion: 1,
+    genomeDigest: digest, generation: 3, limits: { maxSourceLoci: 65536, locusPageSize: 64, deltaPageSize: 32, maxJsonBytes: 65536 },
+    provenance: { createdAt: "0", parentUids: ["9007199254740992", "9007199254740991"],
+      parentGenomeDigests: [NATIVE_PARENT_DIGEST, "3".repeat(64)], derivation: "CrossoverThenMutation" },
+    paging: { offset: locusOffset, limit: 64, total, hasMore: locusOffset + loci.length < total }, loci,
+    parentDiff: parentUnavailable ? { status: "unavailable", reason: "parent_unavailable" } : {
+      status: "ready", parentUid: "9007199254740992", parentGenomeDigest: NATIVE_PARENT_DIGEST,
+      primaryOnly: true, summary: { changed_loci: changed, total_loci: total, l1: 17.5, linf: .5, by_kind: { Scalar: changed } },
+      paging: { offset: deltaOffset, limit: 32, total: changed, hasMore: deltaOffset + deltas.length < changed }, deltas } };
+}
+
+test("native creature inspection requires a live canvas and preserves exact selection, physiology and opt-in brain activity", async () => {
+  const h = await createNativeLabHarness({ withCanvas: true });
+  const source = nativeInterventionSource({ epoch: "9007199254740995", publicationRevision: "9007199254740996",
+    scientificRevision: "9007199254740994", controlRevision: "9007199254740993", paused: false });
+  h.route((request) => {
+    const uid = request.url.searchParams.get("uid");
+    if (request.url.pathname === "/lab/api/agents/inspect") return h.json(nativeAgentDetail(source, uid));
+    if (request.url.pathname === "/lab/api/agents/brain") return h.json(nativeBrainDetail(source, uid,
+      uid === NATIVE_OTHER_UID ? { reason: "unbound_brain" } : {}));
+  });
+  const socket = await h.connect();
+  h.openInspector();
+  assert.equal(h.element("native-inspector-select").disabled, true);
+  h.inspectUid(NATIVE_CREATURE_UID);
+  const { epoch: _epoch, paused: _paused, ...identity } = source;
+  h.observe(socket, source.sessionId, 12, { identity, playback: { paused: source.paused, speedMultiplier: 1 },
+    payload: { tick: 12, agent_count: 3, epoch: source.epoch } });
+  h.inspectUid(NATIVE_CREATURE_UID);
+  assert.equal(nativeInspectionReads(h).length, 0, "Telemetry cannot invent the epoch needed for a creature read");
+  const observed = nativeInterventionCanvas(h, socket, source, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID, "3"]);
+  assert.equal(h.element("native-inspector-select").disabled, false);
+  assert.equal(h.element("native-inspector-frame").dataset.preview, "rendered");
+  h.inspectUid("09007199254740993");
+  assert.match(h.element("native-inspector-input-error").textContent, /exact canonical decimal/);
+  assert.equal(nativeInspectionReads(h).length, 0);
+  h.inspectUid(NATIVE_CREATURE_UID);
+  await waitFor(() => h.element("native-agent-inspector").dataset.state === "ready",
+    "Exact stable UID selection must read real native physiology");
+  assert.equal(h.element("native-agent-inspector").dataset.uid, NATIVE_CREATURE_UID);
+  assert.equal(h.element("native-agent-inspector").dataset.epoch, source.epoch);
+  assert.match(nativeText(h.element("native-inspector-summary")), /Lifetime food balance 2.5/);
+  assert.match(nativeText(h.element("native-inspector-signals")), /eye0 density/);
+  assert.match(nativeText(h.element("native-inspector-signals")), /color green/);
+  assert.equal(nativeInspectionReads(h, "brain").length, 0, "Selection alone cannot install a hidden brain probe");
+  assert.equal(nativeInspectionReads(h, "genome").length, 0);
+  h.openInspector("brain");
+  await waitFor(() => h.element("native-brain-inspector").dataset.state === "ready",
+    "Opening the brain panel must expose the actual bounded activity observation");
+  assert.match(h.element("native-brain-status").textContent, /Feed-forward activity reconstructed/);
+  assert.equal(h.element("native-brain-content").hidden, false);
+  h.element("native-brain-node").value = "1";
+  h.element("native-brain-node").emit("input");
+  assert.match(h.element("native-brain-node-value").textContent, /node 1 = -0.25/);
+  h.element("native-brain-output").value = "6";
+  h.element("native-brain-output").emit("input");
+  assert.match(h.element("native-brain-output-value").textContent, /OFF at threshold 0.5/);
+  assert.match(nativeText(h.element("native-brain-contributions")), /food -0.125 -0.25 0.5/);
+  assert.ok(h.element("native-brain-heatmap").draws.some((draw) => draw.name === "fillRect"));
+  const canvas = h.element("native-inspector-world").children[0], rect = canvas.getBoundingClientRect();
+  const position = observed.payload.agents[1].position;
+  canvas.emit("click", { type: "click", target: canvas, currentTarget: canvas,
+    clientX: rect.left + position[0] / observed.payload.world.width * rect.width,
+    clientY: rect.top + position[1] / observed.payload.world.height * rect.height });
+  await waitFor(() => h.element("native-agent-inspector").dataset.uid === NATIVE_OTHER_UID
+    && h.element("native-brain-inspector").dataset.state === "unavailable",
+  "Picking the CSS-scaled body must select its exact stable UID and show its typed brain refusal");
+  assert.equal(h.element("native-inspector-uid").value, NATIVE_OTHER_UID);
+  assert.match(h.element("native-brain-status").textContent, /no bound brain/);
+  assert.equal(h.element("native-brain-content").hidden, true);
+  for (const { url, options } of nativeInspectionReads(h)) {
+    assert.equal(url.searchParams.get("session_id"), source.sessionId);
+    assert.equal(url.searchParams.get("epoch"), source.epoch);
+    assert.equal(options.method, "GET");
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.body, undefined);
+  }
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native genome inspection pages exact loci and parent differences while binding immutable material across pages", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource(), digest = NATIVE_GENOME_DIGEST, parentUnavailable = false;
+  h.route((request) => {
+    if (request.url.pathname === "/lab/api/agents/inspect") return h.json(nativeAgentDetail(source, request.url.searchParams.get("uid"),
+      { brain: "Assembly", hybrid: true, lineage: ["9007199254740992", "9007199254740991"] }));
+    if (request.url.pathname === "/lab/api/agents/genome") return h.json(nativeGenomeDetail(request, source, { digest, parentUnavailable }));
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID]);
+  h.openInspector();
+  assert.equal(h.element("native-inspector-frame").dataset.preview, "unavailable");
+  h.inspectUid(NATIVE_CREATURE_UID);
+  await waitFor(() => h.element("native-agent-inspector").dataset.state === "ready",
+    "Exact UID entry must remain usable when a browser has no canvas preview");
+  assert.equal(nativeInspectionReads(h, "genome").length, 0);
+  h.openInspector("genome");
+  await waitFor(() => h.element("native-genome-inspector").dataset.state === "ready",
+    "Opening genome must request the first canonical page");
+  assert.equal(h.element("native-genome-loci").children.length, 64);
+  assert.equal(h.element("native-genome-deltas").children.length, 32);
+  assert.match(h.element("native-genome-digest").textContent, new RegExp(NATIVE_GENOME_DIGEST));
+  assert.match(h.element("native-genome-parent").textContent, /35 of 130 loci changed/);
+  assert.match(h.element("native-genome-parent").textContent, /does not attribute changes solely to mutation/);
+  h.element("native-genome-locus-next").emit("click");
+  await waitFor(() => h.element("native-genome-locus-page").textContent === "65–128 of 130",
+    "Locus paging must retain its independent exact offset");
+  h.element("native-genome-delta-next").emit("click");
+  await waitFor(() => h.element("native-genome-delta-page").textContent === "33–35 of 35",
+    "Parent differences must advance independently of the locus page");
+  const paged = nativeInspectionReads(h, "genome").at(-1);
+  assert.equal(paged.url.searchParams.get("locus_offset"), "64");
+  assert.equal(paged.url.searchParams.get("delta_offset"), "32");
+  assert.equal(h.element("native-genome-deltas").children.length, 3);
+  const reads = nativeInspectionReads(h, "genome").length;
+  source = { ...source, publicationRevision: "13", scientificRevision: "13", tick: "13" };
+  nativeInterventionCanvas(h, socket, source, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID]);
+  assert.equal(nativeInspectionReads(h, "genome").length, reads, "Publication churn must not repeatedly decode immutable genomes");
+  assert.match(h.element("native-genome-source").textContent, /Observed tick 12 · displayed tick 13/);
+  digest = "9".repeat(64);
+  h.element("native-genome-locus-next").emit("click");
+  await waitFor(() => h.element("native-genome-inspector").dataset.state === "error",
+    "A page from different genome material must be refused");
+  assert.match(h.element("native-genome-status").textContent, /material changed between pages/);
+  assert.equal(h.element("native-genome-content").hidden, true);
+  h.element("native-genome-refresh").emit("click");
+  await waitFor(() => h.element("native-genome-inspector").dataset.state === "ready",
+    "Explicit refresh must restart both independent pages and bind the newly observed material");
+  assert.equal(nativeInspectionReads(h, "genome").at(-1).url.searchParams.get("locus_offset"), "0");
+  assert.equal(nativeInspectionReads(h, "genome").at(-1).url.searchParams.get("delta_offset"), "0");
+  assert.equal(h.element("native-genome-digest").textContent, "Genome " + digest);
+  parentUnavailable = true;
+  h.element("native-genome-refresh").emit("click");
+  await waitFor(() => /Parent comparison unavailable/.test(h.element("native-genome-parent").textContent),
+    "Unavailable parent material must preserve the selected genome's actual loci");
+  assert.equal(h.element("native-genome-loci").children.length, 64);
+  assert.equal(h.element("native-genome-deltas").children.length, 0);
+  assert.equal(nativeInspectionReads(h, "brain").length, 0);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native creature inspection refuses stale or foreign replies and never rebinds a missing UID to a reused arena handle", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource(), response = "ready";
+  h.route((request) => {
+    if (request.url.pathname !== "/lab/api/agents/inspect") return;
+    const uid = request.url.searchParams.get("uid");
+    if (response === "missing") return h.json({ message: "creature is no longer present in this host" }, 404);
+    const from = response === "stale" ? { ...source, tick: "11", publicationRevision: "11", scientificRevision: "11" }
+      : response === "foreign" ? { ...source, sessionId: "19" } : source;
+    return h.json(nativeAgentDetail(from, response === "wrong-subject" ? NATIVE_OTHER_UID : uid));
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID, "3"]);
+  h.openInspector();
+  h.inspectUid(NATIVE_CREATURE_UID);
+  await waitFor(() => h.element("native-agent-inspector").dataset.state === "ready", "Select the actual stable UID");
+  for (const [kind, message] of [["stale", /predates/], ["foreign", /another host session/], ["wrong-subject", /subject changed/]]) {
+    response = kind;
+    h.element("native-inspector-refresh").emit("click");
+    await waitFor(() => h.element("native-agent-inspector").dataset.state === "error"
+      && message.test(h.element("native-inspector-status").textContent), "Refuse the " + kind + " owner response");
+    assert.equal(h.element("native-inspector-summary").children.length, 0);
+  }
+  response = "missing";
+  h.element("native-inspector-refresh").emit("click");
+  await waitFor(() => h.element("native-agent-inspector").dataset.state === "missing", "The actual owner404 must remain a missing observation");
+  assert.match(h.element("native-inspector-status").textContent, /absent when the owner answered/);
+  const reads = nativeInspectionReads(h).length;
+  source = { ...source, publicationRevision: "13", scientificRevision: "13", tick: "13" };
+  const replacement = nativeInterventionCanvas(h, socket, source, [NATIVE_OTHER_UID, "3"]);
+  assert.equal(replacement.payload.agents[0].id, "1");
+  assert.equal(h.element("native-agent-inspector").dataset.selectedUid, NATIVE_CREATURE_UID);
+  assert.match(h.element("native-inspector-status").textContent, /not in the displayed population/);
+  assert.equal(nativeInspectionReads(h).length, reads, "A reusable arena ID must not silently select the replacement creature");
+  response = "ready";
+  h.inspectUid(NATIVE_OTHER_UID);
+  await waitFor(() => h.element("native-agent-inspector").dataset.uid === NATIVE_OTHER_UID,
+    "Selecting the replacement is an explicit stable-UID action");
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native inspector aborts hidden and replaced-source reads and discards all late owner replies", async () => {
+  for (const action of ["brain panel", "genome panel", "parent panel", "hidden page", "disconnect", "socket close", "epoch", "session", "endpoint"]) {
+    const h = await createNativeLabHarness();
+    const source = nativeInterventionSource(), pending = [];
+    h.route((request) => {
+      if (!request.url.pathname.startsWith("/lab/api/agents/")) return;
+      const uid = request.url.searchParams.get("uid");
+      const detail = request.url.pathname.endsWith("/inspect") ? nativeAgentDetail(source, uid)
+        : request.url.pathname.endsWith("/brain") ? nativeBrainDetail(source, uid, { reason: "no_recorded_evaluation" })
+          : nativeGenomeDetail(request, source);
+      return new Promise((resolve) => pending.push({ request, finish: () => resolve(h.json(detail)) }));
+    });
+    const socket = await h.connect();
+    nativeInterventionCanvas(h, socket, source, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID]);
+    h.openInspector("brain", "genome");
+    h.inspectUid(NATIVE_CREATURE_UID);
+    await waitFor(() => pending.length === 3, action + ": establish one real pending read per requested panel");
+    if (action.endsWith("panel")) {
+      const id = action === "parent panel" ? "native-creature-inspector"
+        : "native-" + action.split(" ")[0] + "-inspector";
+      h.element(id).open = false;
+      h.element(id).emit("toggle");
+    } else if (action === "hidden page") h.visibility(true);
+    else if (action === "disconnect") h.api.disconnect();
+    else if (action === "socket close") socket.close(1006, "Connection lost");
+    else if (action === "epoch") nativeInterventionCanvas(h, socket, { ...source, epoch: "1",
+      tick: "13", publicationRevision: "13", scientificRevision: "13" }, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID]);
+    else if (action === "session") {
+      h.api.disconnect();
+      const next = await h.connect("19");
+      nativeInterventionCanvas(h, next, { ...source, sessionId: "19" }, [NATIVE_CREATURE_UID, NATIVE_OTHER_UID]);
+    } else if (action === "endpoint") {
+      h.element("native-host-url").value = "wss://other-native.example/lab/api/ws/stream";
+      h.element("native-connect").emit("click");
+      await waitFor(() => h.sockets.length === 2, "An explicit new endpoint must replace the original connection");
+    }
+    for (const entry of pending) {
+      const only = action === "brain panel" ? "brain" : action === "genome panel" ? "genome" : null;
+      assert.equal(entry.request.options.signal.aborted, !only || entry.request.url.pathname.endsWith("/" + only),
+        action + ": only the inactive source or panel cancels its own reads");
+      entry.finish();
+    }
+    await flush();
+    await flush();
+    if (action === "brain panel") assert.equal(h.element("native-brain-inspector").dataset.state, "inactive");
+    else if (action === "genome panel") assert.equal(h.element("native-genome-inspector").dataset.state, "inactive");
+    else for (const name of ["agent", "brain", "genome"]) {
+      assert.notEqual(h.element("native-" + name + "-inspector").dataset.state, "ready",
+        action + ": late detail must not revive a hidden or replaced inspection");
+    }
+    assert.equal(nativeInspectionReads(h).length, 3, action + ": there is no automatic replacement selection");
+    assert.equal(nativeControlMutations(socket).length, 0);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
 });
 
 test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {

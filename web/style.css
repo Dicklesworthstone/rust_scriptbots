@@ -472,6 +472,21 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 #native-intervention-original { overflow: auto; max-height: 14rem; font-size: .75rem; }
 #native-intervention-form-error, #native-intervention-history-gap { color: var(--warm); }
 #native-owner-notice, #native-owner-recovery-status[data-state="invalid"], #native-owner-recovery-status[data-state="conflict"] { color: var(--warm); }
+.native-creature-inspector > summary { font-size: .95rem; }
+.native-creature-inspector [hidden] { display: none; }
+.native-creature-inspector h6 { margin: 18px 0 8px; font-size: .8rem; }
+.native-creature-inspector button { white-space: normal; }
+#native-inspector-world canvas { display: block; max-width: 100%; height: auto; margin: 12px 0; cursor: crosshair; }
+#native-inspector-summary { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 2fr); gap: 6px 12px; margin: 14px 0; font-size: .8rem; }
+#native-inspector-summary dt { color: var(--muted); }
+#native-inspector-summary dd { margin: 0; }
+#native-inspector-signals { max-height: 24rem; overflow: auto; }
+#native-inspector-signals h3 { font-size: .8rem; }
+#native-brain-heatmap { display: block; width: auto; max-width: 100%; height: auto; margin: 12px 0; image-rendering: pixelated; cursor: crosshair; }
+.native-inspection-table { overflow: auto; max-height: 24rem; }
+.native-inspection-table table { min-width: 25rem; }
+.native-inspection-table:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+#native-inspector-input-error { color: var(--warm); }
 .native-experiments > summary { font-size: .95rem; }
 .native-experiments form { display: grid; gap: 8px; }
 .native-experiments fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 12px 0; padding: 12px; min-width: 0; }

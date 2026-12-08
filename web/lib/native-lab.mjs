@@ -4,6 +4,7 @@ import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { nativeExperiments } from "./native-experiments.mjs";
 import { nativeControls } from "./native-controls.mjs";
+import { nativeInspector } from "./native-inspector.mjs";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { bindNarrativeInvestigation } from "./narrative.js";
 
@@ -72,6 +73,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     connectTo: (url) => { address.value = url; connect(); },
     disconnect,
   });
+  const creatureInspector = nativeInspector({ getClient: () => client });
   const controller = new CheckpointLabController({
     tabStorage: () => window.sessionStorage,
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
@@ -424,6 +426,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     }
     const enabled = isVisible() && frameReady && client?.state === "connected";
     controls.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
+    creatureInspector.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
     experiments.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
     // Retained history is read only after an observed publication identifies the
     // native owner. Hiding the parent panel must also fence its nested queries.
@@ -452,6 +455,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     client = null;
     frameReady = false;
     controls.pause();
+    creatureInspector.reset();
     previous?.disconnect();
     controller.setOwnerWritable(false);
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
@@ -493,6 +497,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
           if (client !== next || request.generation !== generation) return;
           if (state.state !== "connected") {
             frameReady = false;
+            creatureInspector.reset();
             stopLive("Native watching ended because its owner connection is unavailable. Reconnect and choose Watch again.");
             // An accepted read can outlive the Lab panel, but not its source.
             if (controller.canvasPreview !== null || controller.reviewPending) controller.returnToLive();
@@ -512,6 +517,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
           experiments.observe(frame, next.url);
           frameReady = true;
           controls.observe(frame);
+          creatureInspector.observe(frame, generation);
           clearConnectionTimer();
           connectionStatus.textContent = "Connected to " + next.url + " · owner " + frame.identity.sessionId
             + " · observed tick " + frame.identity.tick + ".";
