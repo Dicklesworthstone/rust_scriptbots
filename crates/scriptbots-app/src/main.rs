@@ -4078,7 +4078,7 @@ enum AppSubcommand {
     BranchStudy(BranchStudyArgs),
     /// Execute or resume a bounded matched-seed experiment and export portable run bundles.
     Experiment(ExperimentArgs),
-    /// Replay an intervention journal or scripted experiment and verify against world characterization digest.
+    /// Replay an intervention journal, a scripted experiment, or a portable native checkpoint interval.
     Replay(ReplayArgs),
     /// Open a portable scientific world or a built-in evolved population.
     OpenPreset(OpenPresetArgs),
@@ -4193,9 +4193,12 @@ const EVOLVED_PRESETS: &[ScientificPreset] = &[
 ];
 
 fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_replay_input(path, scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES as u64, "scientific preset")
+}
+
+fn read_bounded_replay_input(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
-    let limit = scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES as u64;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -4209,13 +4212,13 @@ fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= limit,
-        "expected a regular .sbworld file of at most {limit} bytes"
+        "expected a regular {label} file of at most {limit} bytes"
     );
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= limit,
-        "the scientific preset exceeds {limit} bytes"
+        "the {label} exceeds {limit} bytes"
     );
     Ok(bytes)
 }
@@ -4780,6 +4783,12 @@ pub struct ReelArgs {
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 pub struct ReplayArgs {
+    /// Portable replay JSON exported from a native checkpoint and its recorded input history.
+    #[arg(long, requires = "target_tick", conflicts_with_all = ["journal", "script", "seed", "ticks"])]
+    pub package: Option<PathBuf>,
+    /// Absolute historical tick to reconstruct and verify from the portable interval.
+    #[arg(long, requires = "package")]
+    pub target_tick: Option<u64>,
     /// Path to the intervention journal JSONL file.
     #[arg(long)]
     pub journal: Option<PathBuf>,
@@ -4792,7 +4801,7 @@ pub struct ReplayArgs {
     /// Random seed for replaying scripts or verifying journal seed.
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Output file to write replay summary JSON.
+    /// Output JSON file. Package replay writes a native Lab observation for the selected tick.
     #[arg(long, short)]
     pub out: Option<PathBuf>,
 }
@@ -4969,6 +4978,26 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
 }
 
 fn run_replay_subcommand(args: &ReplayArgs) -> Result<()> {
+    if let Some(path) = &args.package {
+        let target_tick = args.target_tick.context("package replay requires --target-tick")?;
+        let bytes = read_bounded_replay_input(
+            path,
+            scriptbots_app::control::MAX_PORTABLE_REPLAY_BYTES as u64,
+            "portable replay package",
+        )?;
+        let observation = scriptbots_app::servers::portable_replay_observation(&bytes, target_tick)
+            .with_context(|| format!("could not verify {} at tick {target_tick}", path.display()))?;
+        if let Some(out) = &args.out {
+            if let Ok(existing) = out.canonicalize() {
+                ensure!(existing != path.canonicalize()?, "output would replace the replay package");
+            }
+            write_atomic_manifest_sidecar(out, &observation)
+                .with_context(|| format!("write replay observation to {}", out.display()))?;
+        } else {
+            io::stdout().lock().write_all(&observation)?;
+        }
+        return Ok(());
+    }
     if let Some(ref journal_path) = args.journal {
         let journal = scriptbots_core::interventions::InterventionJournal::from_file(journal_path)
             .with_context(|| {
@@ -5104,7 +5133,7 @@ fn run_replay_subcommand(args: &ReplayArgs) -> Result<()> {
         );
         Ok(())
     } else {
-        bail!("either --journal or --script must be specified for replay");
+        bail!("replay requires --journal, --script, or --package with --target-tick");
     }
 }
 
@@ -8772,6 +8801,23 @@ mod tests {
         let mut candidate = baseline.clone();
         candidate[0].census_after.clear();
         assert!(compare_archipelago_migrations(&baseline, &candidate, "census").is_err());
+    }
+
+    #[test]
+    fn portable_replay_cli_requires_one_source_and_an_absolute_target() {
+        let parse = |extra: &[&str]| {
+            AppCli::try_parse_from(["scriptbots-app", "replay"].into_iter().chain(extra.iter().copied()))
+        };
+        let cli = parse(&["--package", "meadow.sbreplay", "--target-tick", "18446744073709551615"]).unwrap();
+        let Some(AppSubcommand::Replay(args)) = cli.subcommand else {
+            panic!("expected replay subcommand");
+        };
+        assert_eq!(args.target_tick, Some(u64::MAX));
+        assert!(parse(&["--package", "meadow.sbreplay"]).is_err());
+        assert!(parse(&["--target-tick", "12"]).is_err());
+        for option in ["--journal", "--script", "--seed", "--ticks"] {
+            assert!(parse(&["--package", "meadow.sbreplay", "--target-tick", "12", option, "1"]).is_err());
+        }
     }
 
     #[test]

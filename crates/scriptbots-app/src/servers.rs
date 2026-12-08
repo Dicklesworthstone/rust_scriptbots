@@ -1779,6 +1779,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_checkpoint_by_id,
         get_v1_checkpoint_canvas,
         get_v1_checkpoint_replay,
+        get_v1_checkpoint_replay_package,
         get_v1_replay_source,
         post_v1_checkpoint_branches,
         get_v1_checkpoint_branches,
@@ -5444,21 +5445,50 @@ fn checkpoint_replay_response(
             captured_current_digest,
         },
     };
-    let frame_base64 = encode_checkpoint_canvas(&review.snapshot)?;
+    let response = replay_observation(checkpoint, &review.snapshot, verification)?;
     if handle.session_id() != expected_session {
         return Err(AppError::conflict(
             "checkpoint replay host session changed during reconstruction",
         ));
     }
+    Ok(response)
+}
+
+fn replay_observation(
+    checkpoint: CheckpointMetadataDto,
+    snapshot: &RenderSnapshot,
+    verification: CheckpointReplayVerification,
+) -> Result<CheckpointReplayResponse, AppError> {
     Ok(CheckpointReplayResponse {
         schema: CHECKPOINT_REPLAY_SCHEMA.to_owned(),
-        source_session_id: expected_session.get().to_string(),
+        source_session_id: snapshot.session_id.get().to_string(),
         checkpoint,
-        target_tick: target_tick.to_string(),
+        target_tick: snapshot.world.tick.to_string(),
         max_verification_ticks: crate::control::MAX_EVENT_REVIEW_TICKS.to_string(),
         verification,
-        frame_base64,
+        frame_base64: encode_checkpoint_canvas(snapshot)?,
     })
+}
+
+/// Re-execute a portable interval without a host and encode the selected tick
+/// in the same bounded observation format that the browser Lab already opens.
+pub fn portable_replay_observation(package: &[u8], target_tick: u64) -> anyhow::Result<Vec<u8>> {
+    let review = crate::control::seek_portable_replay(package, target_tick)?;
+    anyhow::ensure!(
+        review.snapshot.session_id == review.session_id && review.snapshot.world.tick == target_tick,
+        "reconstructed snapshot differs from the portable replay source or target"
+    );
+    let verification = if target_tick == review.checkpoint.tick {
+        CheckpointReplayVerification::SavedCut
+    } else {
+        CheckpointReplayVerification::CapturedInterval {
+            verified_through_tick: review.verified_through_tick.to_string(),
+            captured_current_digest: review.captured_current_digest,
+        }
+    };
+    let observation = replay_observation(review.checkpoint, &review.snapshot, verification)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    checkpoint_json_bytes(&observation).map_err(|error| anyhow::anyhow!(error.message))
 }
 
 #[utoipa::path(
@@ -5529,6 +5559,43 @@ async fn get_v1_checkpoint_replay(
     .await
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/checkpoints/{checkpoint_id}/replay-package",
+    tag = "checkpoints",
+    params(
+        ("checkpoint_id" = String, Path, description = "Saved source checkpoint"),
+        ("session_id" = String, Query, description = "Canonical decimal owner session"),
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Negotiated owner session")
+    ),
+    responses(
+        (status = 200, description = "Verified portable scientific checkpoint, recorded inputs and endpoint digest as JSON"),
+        (status = 400, description = "The interval cannot be reconstructed from retained inputs"),
+        (status = 404, description = "Saved checkpoint unavailable"),
+        (status = 409, description = "Owner or source identity changed"),
+        (status = 413, description = "Portable replay exceeds its resource bounds"),
+        (status = 503, description = "Reconstruction capacity or deadline unavailable")
+    )
+)]
+async fn get_v1_checkpoint_replay_package(
+    State(state): State<ApiState>,
+    axum::extract::Path(checkpoint_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointCanvasQuery>,
+) -> Result<Response, AppError> {
+    let expected_session = query.session()?;
+    if state.handle.session_id() != expected_session {
+        return Err(AppError::conflict("replay package source session changed"));
+    }
+    reconstruct_checkpoint_bytes(move || {
+        let bytes = state.handle.export_portable_replay(expected_session, &checkpoint_id)?;
+        if state.handle.session_id() != expected_session {
+            return Err(AppError::conflict("replay package source session changed during export"));
+        }
+        Ok(bytes)
+    })
+    .await
+}
+
 /// Saved-cut and interval reads share one worker/byte/deadline budget. A caller
 /// disappearing cannot admit another reconstruction while this one still runs.
 async fn reconstruct_checkpoint_canvas<T>(
@@ -5537,6 +5604,23 @@ async fn reconstruct_checkpoint_canvas<T>(
 where
     T: Serialize + Send + 'static,
 {
+    reconstruct_checkpoint_bytes(move || checkpoint_json_bytes(&reconstruct()?)).await
+}
+
+fn checkpoint_json_bytes(response: &impl Serialize) -> Result<Vec<u8>, AppError> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|error| AppError::internal(format!("checkpoint canvas encoding: {error}")))?;
+    if bytes.len() > MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES {
+        return Err(AppError::payload_too_large(
+            "checkpoint canvas response exceeds its 12 MiB transport bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn reconstruct_checkpoint_bytes(
+    reconstruct: impl FnOnce() -> Result<Vec<u8>, AppError> + Send + 'static,
+) -> Result<Response, AppError> {
     // Reject overload before queueing a blocking task. A cancelled request must
     // not release capacity while its non-cancellable reconstruction still runs.
     let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
@@ -5546,15 +5630,7 @@ where
     })?;
     let mut reconstruction = AbortOnDrop(tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let response = reconstruct()?;
-        let bytes = serde_json::to_vec(&response)
-            .map_err(|error| AppError::internal(format!("checkpoint canvas encoding: {error}")))?;
-        if bytes.len() > MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES {
-            return Err(AppError::payload_too_large(
-                "checkpoint canvas response exceeds its 12 MiB transport bound",
-            ));
-        }
-        Ok(bytes)
+        reconstruct()
     }));
     let bytes = tokio::time::timeout(CHECKPOINT_CANVAS_TIMEOUT, &mut reconstruction.0)
         .await
@@ -5872,6 +5948,10 @@ fn prepare_rest_server(
         .route(
             "/api/v1/checkpoints/{checkpoint_id}/replay",
             get(get_v1_checkpoint_replay),
+        )
+        .route(
+            "/api/v1/checkpoints/{checkpoint_id}/replay-package",
+            get(get_v1_checkpoint_replay_package),
         )
         .route("/api/v1/replay/source", get(get_v1_replay_source))
         .route(
@@ -9911,6 +9991,32 @@ mod tests {
                 captured_current_digest: live_digest.overall.clone(),
             }
         );
+        let package = get_v1_checkpoint_replay_package(
+            State(state.clone()),
+            axum::extract::Path(saved.checkpoint_id.clone()),
+            axum::extract::Query(CheckpointCanvasQuery {
+                session_id: handle.session_id().get().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let package = axum::body::to_bytes(package.into_body(), crate::control::MAX_PORTABLE_REPLAY_BYTES)
+            .await
+            .unwrap();
+        let offline: CheckpointReplayResponse = serde_json::from_slice(
+            &portable_replay_observation(&package, target.world.tick).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(offline.checkpoint, saved);
+        assert_eq!(offline.target_tick, response.target_tick);
+        assert_eq!(offline.source_session_id, response.source_session_id);
+        assert_eq!(offline.verification, response.verification);
+        let decoded = base64::engine::general_purpose::STANDARD.decode(offline.frame_base64).unwrap();
+        let decoded = scriptbots_runtime::remote::decode_remote_frame(&decoded).unwrap();
+        assert_eq!(decoded.identity.tick, target.world.tick);
+        assert_eq!(decoded.environment.unwrap().cells,
+            scriptbots_runtime::remote::RemoteEnvironmentSnapshot::capture(&target).unwrap().cells);
+        assert!(portable_replay_observation(&package, live.world.tick + 1).is_err());
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&response.frame_base64)
             .unwrap();

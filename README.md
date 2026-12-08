@@ -2749,6 +2749,27 @@ If saving cannot be confirmed, keep the tab open and copy its batch ID before
 reloading. Endpoints containing private query parameters or fragments remain
 in memory only; inspecting them never erases another saved reference.
 
+A connected native owner can export a saved checkpoint and the scientific inputs
+through its captured endpoint as one portable replay package. Select the saved
+checkpoint in the browser Lab and choose **Download replay package**, or request
+`GET /api/v1/checkpoints/{checkpoint_id}/replay-package?session_id={session_id}`
+with the exact decimal session of that owner. The export requires complete
+retained input history and a matching endpoint digest.
+
+After disconnecting the host, choose any tick between the saved cut and the
+exported endpoint, inclusive. For example, a package spanning tick 100 through
+tick 150 can reconstruct tick 125 with:
+
+```sh
+scriptbots-app replay --package meadow.sbreplay --target-tick 125 --out tick-125.json
+```
+
+The native executable restores an independent world, applies the recorded
+inputs, and checks the complete endpoint before writing the target observation.
+Open the output under **Recorded observation JSON** in the browser Lab. The
+package preserves the original checkpoint, so the same file can be reused to
+inspect another tick within its interval.
+
 `GET /api/v1/checkpoints` also reports actual file/SQL usage, observed file high-water counts,
 pending request identities, retained directory leases and their limit, and inventory/query errors. Checkpoint quota exhaustion returns
 HTTP 507; an unconfirmed file/storage receipt returns HTTP 503 and retains the exact request

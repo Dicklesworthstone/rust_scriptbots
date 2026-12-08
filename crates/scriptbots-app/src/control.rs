@@ -26,7 +26,13 @@ use scriptbots_runtime::{
 };
 use smallvec::SmallVec;
 
+mod portable_replay;
+mod step_batches;
 
+use portable_replay::ReplayScientificInput;
+pub use portable_replay::{
+    MAX_PORTABLE_REPLAY_BYTES, PORTABLE_REPLAY_SCHEMA, PortableReplayReview, seek_portable_replay,
+};
 pub use step_batches::{
     MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_BYTES, MAX_STEP_BATCH_PAGE_SIZE, StepBatchDto,
     StepBatchEntryDto, StepBatchPhase, StepBatchSubmissionState,
@@ -7657,7 +7663,7 @@ impl ControlHandle {
         &self,
         checkpoint_id: &str,
     ) -> Result<(CheckpointMetadataDto, Arc<RenderSnapshot>), ControlError> {
-        
+        let (metadata, checkpoint, _, _) = self.read_bounded_canvas_checkpoint(checkpoint_id)?;
         let snapshot = self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?;
         Ok((metadata, snapshot))
     }
@@ -8019,7 +8025,8 @@ impl ControlHandle {
                 "checkpoint replay belongs to a different owner session".into(),
             ));
         }
-        
+        let (metadata, checkpoint, directory, _) =
+            self.read_bounded_canvas_checkpoint(checkpoint_id)?;
         if target_tick < metadata.tick {
             return Err(ControlError::BadRequest(
                 "review target precedes the selected checkpoint".into(),
