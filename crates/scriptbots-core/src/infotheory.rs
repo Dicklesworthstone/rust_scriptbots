@@ -63,7 +63,7 @@ pub enum InfoTheoryError {
 /// Statistics describing a surrogate null distribution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurrogateStats {
-    /// Number of surrogate iterations run.
+    /// Number of null comparisons evaluated. Circular shifts are distinct.
     pub r: usize,
     /// Mean of the surrogate distribution.
     pub mean: f64,
@@ -797,7 +797,7 @@ pub fn validate_communication_study_matrix(
 pub struct MiParams {
     /// Number of uniform discretization bins (default 8, max 32).
     pub bins: usize,
-    /// Number of circular-shift surrogate iterations (default 200).
+    /// Surrogate budget (default 200). Circular tests use at most the available distinct shifts.
     pub surrogate_runs: usize,
     /// Number of bootstrap iterations for CI (default 1000).
     pub bootstrap_runs: usize,
@@ -1029,7 +1029,7 @@ pub fn compute_mi_with_surrogate(
     // Surrogate null: Circular Time-Shift
     let mut rng = SmallRngStream::seed_from_u64(params.seed);
     let r_runs = params.surrogate_runs.max(1);
-    let mut surrogates = Vec::with_capacity(r_runs);
+    let mut surrogates = Vec::new();
     let mut ge_count = 0usize;
 
     // bd-r4ja: the minimum shift is the emitter's measured decorrelation lag, not a fixed n/10,
@@ -1066,8 +1066,7 @@ pub fn compute_mi_with_surrogate(
         }
     } else if k_max > k_min {
         let mut shifted = vec![0.0f64; n];
-        for _ in 0..r_runs {
-            let shift = rng.random_range(k_min..=k_max);
+        for shift in circular_shifts(k_min, k_max, r_runs, &mut rng) {
             for i in 0..n {
                 shifted[i] = emitter[(i + shift) % n];
             }
@@ -1118,6 +1117,26 @@ pub fn compute_mi_with_surrogate(
         sufficient,
         saturated_fraction,
     })
+}
+
+/// Distinct admissible circular alignments. When the budget covers the finite
+/// null, enumerate it exactly. The unshifted observation supplies the +1 in
+/// the p-value. Duplicating an offset cannot improve a window's resolution.
+fn circular_shifts(
+    minimum: usize,
+    maximum: usize,
+    budget: usize,
+    rng: &mut SmallRngStream,
+) -> Vec<usize> {
+    let available = maximum - minimum + 1;
+    if budget >= available {
+        (minimum..=maximum).collect()
+    } else {
+        rand::seq::index::sample(rng, available, budget)
+            .into_iter()
+            .map(|offset| minimum + offset)
+            .collect()
+    }
 }
 
 #[expect(
@@ -1331,7 +1350,7 @@ pub fn compute_te_with_surrogate(
     // Surrogate null: Circular shift of E_curr relative to R
     let mut rng = SmallRngStream::seed_from_u64(params.seed);
     let r_runs = params.surrogate_runs.max(1);
-    let mut surrogates = Vec::with_capacity(r_runs);
+    let mut surrogates = Vec::new();
     let mut ge_count = 0usize;
 
     // bd-r4ja: same autocorrelation-grounded, n/4-bounded offset as `compute_mi`, measured on the
@@ -1341,8 +1360,7 @@ pub fn compute_te_with_surrogate(
     let mut shifted_e = vec![0.0f64; n];
 
     if k_max > k_min {
-        for _ in 0..r_runs {
-            let shift = rng.random_range(k_min..=k_max);
+        for shift in circular_shifts(k_min, k_max, r_runs, &mut rng) {
             for i in 0..n {
                 shifted_e[i] = e_curr[(i + shift) % n];
             }
@@ -1479,6 +1497,50 @@ fn calc_te_mm(r_next: &[f64], e_curr: &[f64], r_curr: &[f64], b: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_circular_null_cannot_manufacture_significance_by_repeating_shifts() {
+        let emitter = [
+            0., 0., 1., 0., 1., 1., 0., 1., 0., 0., 0., 1., 1., 1., 0., 1.,
+        ];
+        let receiver: Vec<_> = std::iter::once(0.0)
+            .chain(emitter.iter().copied().take(emitter.len() - 1))
+            .collect();
+        let params = MiParams {
+            bins: 2,
+            surrogate_runs: 5000,
+            bootstrap_runs: 10,
+            seed: 27,
+        };
+        let mi = compute_mi(&emitter, &emitter, &params).unwrap();
+        let te = compute_te(&emitter, &receiver, &params).unwrap();
+        for (n, count, p_value) in [
+            (mi.n, mi.surrogate.r, mi.p_value),
+            (te.n, te.surrogate.r, te.p_value),
+        ] {
+            let lag = decorrelation_lag(&emitter[..n], n / 2).clamp(1, (n / 4).max(1));
+            assert_eq!(count, n - 2 * lag + 1);
+            assert_eq!(p_value, 1.0 / f64::from(u32::try_from(count + 1).unwrap()));
+        }
+        let other = MiParams {
+            seed: 812,
+            surrogate_runs: 50,
+            ..params
+        };
+        assert_eq!(
+            mi.surrogate,
+            compute_mi(&emitter, &emitter, &other).unwrap().surrogate
+        );
+        assert_eq!(
+            te.surrogate,
+            compute_te(&emitter, &receiver, &other).unwrap().surrogate
+        );
+        let mut rng = SmallRngStream::seed_from_u64(9);
+        let sampled = circular_shifts(3, 500, 40, &mut rng);
+        assert_eq!(sampled.len(), 40);
+        assert!(sampled.iter().all(|value| (3..=500).contains(value)));
+        assert_eq!(sampled.into_iter().collect::<BTreeSet<_>>().len(), 40);
+    }
 
     #[test]
     fn test_analytic_copy_channel() {
