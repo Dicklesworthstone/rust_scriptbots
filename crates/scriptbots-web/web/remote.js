@@ -9,7 +9,7 @@ import { EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, parseExperimentJson,
 const VERSION = 1;
 const STREAM_VERSION = 2;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-const MAX_CHECKPOINT_CANVAS_BYTES = 12 * 1024 * 1024;
+export const MAX_CHECKPOINT_CANVAS_BYTES = 12 * 1024 * 1024;
 const MAX_CONTROL_BYTES = 16 * 1024;
 const MAX_SEND_BUFFER_BYTES = 64 * 1024;
 const MAX_REQUESTS = 32;
@@ -1328,6 +1328,54 @@ export function remoteCommandHistoryView(client, selectedRequestId = null) {
   });
 }
 
+/** Shared bounded binary decoder for saved cuts and verified historical targets. */
+function decodeCheckpointFrame(encoded, decodeFrame) {
+  if (typeof encoded !== "string" || encoded.length === 0 || encoded.length % 4 !== 0
+      || encoded.length > Math.ceil(MAX_FRAME_BYTES / 3) * 4 || /[^A-Za-z0-9+/=]/.test(encoded)) {
+    throw new Error("The saved-world frame exceeds its byte bound or has invalid base64");
+  }
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  if (encoded.length / 4 * 3 - padding > MAX_FRAME_BYTES) throw new Error("The saved-world frame exceeds its byte bound");
+  const binary = atob(encoded);
+  if (binary.length > MAX_FRAME_BYTES || btoa(binary) !== encoded) {
+    throw new Error("The saved-world frame exceeds its byte bound or has noncanonical base64");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  const decoded = decodeFrame(bytes);
+  if (decoded?.schema !== "scriptbots.remote-frame.v2" || decoded.kind !== "canvas"
+      || decoded.coalescedPublications !== "0") {
+    throw new Error("The saved-world response is not one complete reconstructed canvas");
+  }
+  return { schema: "scriptbots.browser-frame.v1", identity: decoded.identity, snapshot: decoded.payload,
+    playback: decoded.playback, environment: decoded.environment };
+}
+
+function decodeReplayObservation(result, expected, decodeFrame) {
+  if (result?.sourceSessionId !== expected.sessionId || !["scriptbots.checkpoint-replay.v1",
+    "scriptbots.checkpoint-canvas.v1"].includes(result?.schema) || result.schema !== expected.schema) {
+    throw new Error("The saved observation belongs to a different host or protocol");
+  }
+  const view = { schema: result.schema, sourceSessionId: result.sourceSessionId, checkpoint: result.checkpoint,
+    frame: decodeCheckpointFrame(result.frameBase64, decodeFrame) };
+  if (result.schema === "scriptbots.checkpoint-canvas.v1") return validateCheckpointCanvas(view, expected);
+  return validateCheckpointReplay({ ...view, targetTick: result.targetTick, maxVerificationTicks: result.maxVerificationTicks,
+    verification: result.verification }, expected);
+}
+
+/** Read one saved HTTP observation without contacting its host or starting a simulation. */
+export async function readReplayObservation(file, decodeFrame, signal) {
+  if (!(file instanceof Blob) || file.size < 1 || file.size > MAX_CHECKPOINT_CANVAS_BYTES) {
+    throw new Error("Choose a recorded replay JSON file between 1 byte and 12 MiB.");
+  }
+  signal?.throwIfAborted();
+  const bytes = await file.arrayBuffer();
+  signal?.throwIfAborted();
+  const result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  return decodeReplayObservation(result, { schema: result?.schema, sessionId: result?.sourceSessionId,
+    checkpoint: result?.checkpoint, targetTick: result?.targetTick }, decodeFrame);
+}
+
 /** Bounded browser WebSocket client. Reconnect and outcome recovery are explicit. */
 export class RemoteStreamClient {
   constructor({ url, decodeFrame, channels = CHANNELS, maxFps = 60,
@@ -1696,58 +1744,40 @@ export class RemoteStreamClient {
   }
 
   /** Decode a bounded saved-world projection without admitting it to the live stream cursor. */
-  async checkpointCanvas(checkpointId, { sessionId, expected, signal } = {}) {
+  async checkpointCanvas(checkpointId, { sessionId, expected, signal, includeObservationFile = false } = {}) {
     labIdentifier(checkpointId);
     validateLabCheckpoint(expected);
     if (expected.checkpoint_id !== checkpointId) throw new Error("Preview request differs from its selected checkpoint");
-    const result = await this.labJson(`/api/v1/checkpoints/${checkpointId}/canvas`, sessionId, MAX_CHECKPOINT_CANVAS_BYTES,
-      { signal, query: { session_id: sessionId }, timeoutMs: 35000 });
-    if (result?.schema !== "scriptbots.checkpoint-canvas.v1" || result.sourceSessionId !== sessionId) {
-      throw new Error("The saved-world response belongs to a different host or protocol");
-    }
-    const value = { schema: result.schema, sourceSessionId: result.sourceSessionId, checkpoint: result.checkpoint,
-      frame: this.decodeCheckpointFrame(result.frameBase64) };
-    return validateCheckpointCanvas(value, { sessionId, checkpoint: expected });
+    return this.checkpointObservation(`/api/v1/checkpoints/${checkpointId}/canvas`,
+      { schema: "scriptbots.checkpoint-canvas.v1", sessionId, checkpoint: expected },
+      { session_id: sessionId }, signal, includeObservationFile);
   }
 
   /** Historical reads reuse the scientific replay engine and never consume live stream credits. */
-  async checkpointReplay(checkpointId, { sessionId, expected, targetTick, signal } = {}) {
+  async checkpointReplay(checkpointId, { sessionId, expected, targetTick, signal, includeObservationFile = false } = {}) {
     labIdentifier(checkpointId);
     validateLabCheckpoint(expected);
     const target = parseReplayTarget(targetTick);
     if (expected.checkpoint_id !== checkpointId || target < BigInt(expected.tick)) {
       throw new Error("Replay request differs from its selected checkpoint or precedes its saved tick");
     }
-    const result = await this.labJson(`/api/v1/checkpoints/${checkpointId}/replay`, sessionId, MAX_CHECKPOINT_CANVAS_BYTES,
-      { signal, query: { session_id: sessionId, target_tick: targetTick }, timeoutMs: 35000 });
-    if (result?.schema !== "scriptbots.checkpoint-replay.v1" || result.sourceSessionId !== sessionId) {
-      throw new Error("The historical replay belongs to a different host or protocol");
-    }
-    const value = { schema: result.schema, sourceSessionId: result.sourceSessionId, checkpoint: result.checkpoint,
-      targetTick: result.targetTick, maxVerificationTicks: result.maxVerificationTicks, verification: result.verification,
-      frame: this.decodeCheckpointFrame(result.frameBase64) };
-    return validateCheckpointReplay(value, { sessionId, checkpoint: expected, targetTick });
+    return this.checkpointObservation(`/api/v1/checkpoints/${checkpointId}/replay`,
+      { schema: "scriptbots.checkpoint-replay.v1", sessionId, checkpoint: expected, targetTick },
+      { session_id: sessionId, target_tick: targetTick }, signal, includeObservationFile);
   }
 
-  /** Shared bounded binary decoder for saved cuts and verified historical targets. */
+  async checkpointObservation(path, expected, query, signal, includeObservationFile) {
+    let responseText;
+    const parse = includeObservationFile ? (text) => { responseText = text; return JSON.parse(text); } : JSON.parse;
+    const result = await this.labJson(path, expected.sessionId, MAX_CHECKPOINT_CANVAS_BYTES,
+      { signal, query, timeoutMs: 35000, parse });
+    const view = decodeReplayObservation(result, expected, this.decodeFrame);
+    if (includeObservationFile) view.observationFile = new Blob([responseText], { type: "application/json" });
+    return view;
+  }
+
   decodeCheckpointFrame(encoded) {
-    if (typeof encoded !== "string" || encoded.length === 0 || encoded.length % 4 !== 0
-        || encoded.length > Math.ceil(MAX_FRAME_BYTES / 3) * 4 || /[^A-Za-z0-9+/=]/.test(encoded)) {
-      throw new Error("The saved-world frame exceeds its byte bound or has invalid base64");
-    }
-    const binary = atob(encoded);
-    if (binary.length > MAX_FRAME_BYTES || btoa(binary) !== encoded) {
-      throw new Error("The saved-world frame exceeds its byte bound or has noncanonical base64");
-    }
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    const decoded = this.decodeFrame(bytes);
-    if (decoded?.schema !== "scriptbots.remote-frame.v2" || decoded.kind !== "canvas"
-        || decoded.coalescedPublications !== "0") {
-      throw new Error("The saved-world response is not one complete reconstructed canvas");
-    }
-    return { schema: "scriptbots.browser-frame.v1", identity: decoded.identity, snapshot: decoded.payload,
-      playback: decoded.playback, environment: decoded.environment };
+    return decodeCheckpointFrame(encoded, this.decodeFrame);
   }
 
   async listCheckpointBranches({ sessionId, cursor = null, limit = 12, signal } = {}) {

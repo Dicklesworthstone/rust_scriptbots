@@ -611,11 +611,22 @@
                 <button id="lab-replay-seek" type="button" disabled>Review exact tick in World</button>
                 <button id="native-review-live" type="button" disabled>Return to local live World</button>
                 <button id="lab-replay-world" type="button" disabled>Open accepted state in World</button>
+                <button id="lab-replay-save" type="button" disabled>Save observation</button>
                 <button id="lab-replay-close" type="button" disabled>Close review</button>
               </div>
               <p id="native-review-help" class="subtle">This is read-only review of the connected owner’s saved source. Editing a target does not seek until you request it. Neither live world is paused or replaced. Return to Lab to see the same accepted state below or choose another tick. The inline view remains available if the 3D field cannot start; Open accepted state in World retries that display without another host request. Closing review or disconnecting returns World to its local live state.</p>
               <div id="lab-replay-field"></div>
               <p id="lab-replay-caption" class="subtle" role="status"></p>
+            </section>
+            <section class="native-results" aria-labelledby="native-replay-file-title">
+              <h5 id="native-replay-file-title">Open a saved observation</h5>
+              <p class="subtle">Inspect a recorded scene and the evidence its host reported, even after disconnecting.</p>
+              <label for="lab-replay-file">Recorded observation JSON (up to 12 MiB)</label>
+              <input id="lab-replay-file" type="file" accept=".json,application/json">
+              <button id="lab-replay-file-close" type="button" disabled>Clear file review</button>
+              <p id="lab-replay-file-status" class="subtle" role="status"></p>
+              <div id="lab-replay-file-field"></div>
+              <p id="lab-replay-file-caption" class="subtle" role="status"></p>
             </section>
             <section class="native-results" aria-labelledby="native-create-title">
               <h5 id="native-create-title">Run a future from a saved world</h5>

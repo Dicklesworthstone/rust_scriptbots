@@ -2516,6 +2516,9 @@ test("recorded native review renders the requested tick and keeps its endpoint p
   }
   let complete, delay = false, badEndpoint = false, pendingSignal;
   h.route(({ url, options }) => {
+    if (url.pathname.endsWith("/canvas")) return reply(10).json().then((cut) => h.json({
+      schema: "scriptbots.checkpoint-canvas.v1", sourceSessionId: NATIVE_SESSION, checkpoint, frameBase64: cut.frameBase64,
+    }));
     if (!url.pathname.endsWith("/replay")) return;
     assert.equal(url.pathname, "/lab/api/v1/checkpoints/" + checkpoint.checkpoint_id + "/replay");
     assert.equal(url.searchParams.get("session_id"), NATIVE_SESSION);
@@ -2527,6 +2530,13 @@ test("recorded native review renders the requested tick and keeps its endpoint p
     }
     return reply(tick, badEndpoint ? "10" : "14");
   });
+  h.element("lab-checkpoint-review").emit("click");
+  await waitFor(() => !h.element("lab-replay-save").disabled, "Direct checkpoint review must be exportable");
+  h.element("lab-replay-save").emit("click");
+  const direct = h.downloads.at(-1);
+  assert.equal(JSON.parse(await direct.file.text()).schema, "scriptbots.checkpoint-canvas.v1");
+  h.element("lab-replay-close").emit("click");
+  arcs.length = 0;
   assert.equal(input.value, "10");
   seek.emit("click");
   await waitFor(() => field.children.length === 1, "A verified source should draw its saved population");
@@ -2541,6 +2551,11 @@ test("recorded native review renders the requested tick and keeps its endpoint p
   await waitFor(() => caption.textContent.includes("Viewing tick 12"), "A historical target must replace the saved cut");
   assert.match(caption.textContent, /1 creatures?.*Checkpoint ckpt-browser-source at tick 10.*through tick 14, endpoint digest c{16}/);
   assert.deepEqual(arcs.at(-1), [360, 180]);
+  h.element("lab-replay-save").emit("click");
+  const saved = h.downloads.at(-1);
+  assert.equal(saved.name, "scriptbots-replay-" + NATIVE_SESSION + "-tick-12.json");
+  const wireText = await saved.file.text(), wire = JSON.parse(wireText);
+  assert.equal(wireText, await reply(12).text(), "Saving preserves the original accepted HTTP JSON");
   const accepted = field.children[0];
   badEndpoint = true;
   edit("13"); seek.emit("click");
@@ -2559,6 +2574,59 @@ test("recorded native review renders the requested tick and keeps its endpoint p
   assert.deepEqual(queries, [10, 12, 13, 14]);
   h.assertLocalUnchanged();
   h.api.disconnect();
+
+  const offline = await createNativeLabHarness();
+  offline.openPanel();
+  const picker = offline.element("lab-replay-file"), fileStatus = offline.element("lab-replay-file-status");
+  const fileField = offline.element("lab-replay-file-field"), fileCaption = offline.element("lab-replay-file-caption");
+  const clear = offline.element("lab-replay-file-close");
+  const createOffline = offline.document.createElement;
+  offline.document.createElement = (tag) => tag === "canvas" ? h.document.createElement(tag) : createOffline(tag);
+  Object.assign(offline.context, { atob, btoa, ImageData: h.context.ImageData });
+  const choose = (file) => { picker.files = [file]; picker.emit("change"); };
+  let materialized = false;
+  choose(new class extends Blob {
+    get size() { return 12 * 1024 * 1024 + 1; }
+    async arrayBuffer() { materialized = true; }
+  }());
+  assert.equal(materialized, false);
+  assert.equal(offline.wasmLoads(), 0);
+  assert.match(fileStatus.textContent, /12 MiB/);
+  choose(saved.file);
+  await waitFor(() => fileField.children.length === 1, "A new disconnected Lab must draw the exported scene");
+  const imported = fileField.children[0];
+  assert.match(fileCaption.textContent, /Local observation.*Viewing tick 12 · 1 creature.*Host session/);
+  assert.match(fileCaption.textContent, /Checkpoint ckpt-browser-source at tick 10.*File reports host verification through tick 14, endpoint digest c{16}/);
+  assert.deepEqual(arcs.at(-1), [360, 180]);
+  for (const invalid of [
+    new Blob([Uint8Array.of(255)]),
+    new Blob([JSON.stringify({ ...wire, sourceSessionId: "999" })]),
+    new Blob([JSON.stringify({ ...wire, verification: { ...wire.verification, verifiedThroughTick: "11" } })]),
+  ]) {
+    choose(invalid);
+    await waitFor(() => !picker.disabled, "An invalid file should release the reader");
+    assert.match(fileStatus.textContent, /Observation unavailable/);
+    assert.equal(fileField.children[0], imported);
+  }
+  choose(direct.file);
+  await waitFor(() => fileCaption.textContent.includes("Viewing tick 10"), "The original canvas format opens a direct saved cut");
+  assert.match(fileCaption.textContent, /3 creatures.*File reports host verification of the saved cut/);
+  let release;
+  choose(new class extends Blob {
+    arrayBuffer() { return new Promise((resolve) => { release = resolve; }); }
+  }(["pending"]));
+  await waitFor(() => release, "Clearing a pending file must fence its result");
+  clear.emit("click");
+  release(await saved.file.arrayBuffer());
+  await waitFor(() => !picker.disabled, "A cancelled read must release its slot");
+  assert.equal(fileField.children.length, 0);
+  assert.equal(fileCaption.textContent, "");
+  assert.equal(clear.disabled, true);
+  assert.equal(offline.wasmLoads(), 1);
+  assert.equal(offline.requests.length, 0);
+  assert.equal(offline.sockets.length, 0);
+  assert.equal(offline.reviews.length, 0, "An imported file cannot replace the World view");
+  offline.assertLocalUnchanged();
 });
 
 test("public history cancels searches on abrupt transport loss before reconnecting to a new native owner", async () => {

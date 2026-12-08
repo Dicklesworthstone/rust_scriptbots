@@ -339,6 +339,12 @@ a native checkpoint and request an exact target tick to reconstruct recorded
 history. The host checks the interval through its captured endpoint; World and
 the Lab's inline canvas present the same accepted native state and distinguish
 the target tick, checkpoint digest and verified endpoint.
+**Save observation** downloads the original native response for the accepted scene
+(`scriptbots.checkpoint-canvas.v1` or `scriptbots.checkpoint-replay.v1`). In a
+loaded Lab, **Open a saved observation** reads this JSON without a host connection.
+It checks the frame identity, checkpoint and replay bounds, then draws the scene
+in a separate file review. The evidence describes the host’s verification at capture
+time. Opening the file does not rerun the simulation or authenticate that report.
 The public native panel also supports live-owner playback commands and outcome
 recovery, recorded population and event investigation, saved-source studies,
 checkpoint capture, retained study inspection, matched-seed

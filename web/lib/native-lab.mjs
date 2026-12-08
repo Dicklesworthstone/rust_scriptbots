@@ -1,4 +1,4 @@
-import { RemoteStreamClient, describeRemoteOwnerFault } from "./remote.js";
+import { RemoteStreamClient, describeRemoteOwnerFault, readReplayObservation, MAX_CHECKPOINT_CANVAS_BYTES } from "./remote.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
@@ -58,6 +58,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   let pollTimer = null;
   let downloadUrl = null;
   let pendingDownload = null;
+  let fileRead = null;
   let renderedReport;
   let renderedReplay;
   let renderedPreview = null;
@@ -73,9 +74,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
     save: (request, signal) => sourceClient(request).saveCheckpoint(request, { signal }),
     review: (request, signal) => sourceClient(request).checkpointCanvas(request.checkpoint.checkpoint_id,
-      { sessionId: request.sessionId, expected: request.checkpoint, signal }),
+      { sessionId: request.sessionId, expected: request.checkpoint, signal, includeObservationFile: true }),
     replay: (request, signal) => sourceClient(request).checkpointReplay(request.checkpoint.checkpoint_id,
-      { sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal }),
+      { sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal, includeObservationFile: true }),
     launch: (request, signal) => sourceClient(request).launchCheckpointBranch(request, { signal }),
     status: (request, signal) => sourceClient(request).checkpointBranchStatus(request.branchId,
       { sessionId: request.sessionId, signal }),
@@ -105,21 +106,26 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     const preview = controller.canvasPreview;
     byId("lab-replay-close").disabled = !preview && !controller.reviewPending;
     byId("lab-replay-world").disabled = !preview || typeof onReview !== "function";
+    byId("lab-replay-save").disabled = !preview?.observationFile;
     if (preview === renderedReplay) return;
     renderedReplay = preview;
-    const field = byId("lab-replay-field"), caption = byId("lab-replay-caption");
+    paintReplay(preview, byId("lab-replay-field"), byId("lab-replay-caption"));
+  }
+
+  function paintReplay(preview, field, caption, fromFile = false) {
     field.replaceChildren();
     caption.textContent = "";
     if (!preview) return;
     const { frame, checkpoint, verification = { kind: "saved_cut" } } = preview;
     const source = "Host session " + preview.sourceSessionId + ". Checkpoint " + checkpoint.checkpoint_id
       + " at tick " + checkpoint.tick + ", digest " + checkpoint.world_digest_v1 + ". ";
+    const evidence = fromFile ? "File reports host verification" : "Host verified";
     const proof = verification.kind === "captured_interval"
-      ? "Host verified through tick " + verification.verifiedThroughTick + ", endpoint digest "
+      ? evidence + " through tick " + verification.verifiedThroughTick + ", endpoint digest "
         + verification.capturedCurrentDigest + ". This is not a separate target-tick digest."
-      : "Host verified the saved cut.";
+      : evidence + (fromFile ? " of the saved cut." : " the saved cut.");
     const count = frame.snapshot.agents.length;
-    caption.textContent = "Viewing tick " + frame.identity.tick + " · " + count
+    caption.textContent = (fromFile ? "Local observation. " : "") + "Viewing tick " + frame.identity.tick + " · " + count
       + (count === 1 ? " creature. " : " creatures. ") + source + proof;
     try {
       const canvas = document.createElement("canvas");
@@ -218,6 +224,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   }
 
   function updateEnabled() {
+    if (!isVisible()) fileRead?.abort();
     if (!isVisible() && pendingConnection !== null) {
       disconnect("Connection preparation cancelled. Open this panel and connect explicitly to continue.");
       return;
@@ -328,20 +335,18 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   }
 
   function prepareDecoder() {
-    if (decoder !== null) { connectDecoded(); return; }
-    // One initialization remains in flight even if the user's connection intent
-    // changes. Its completion can only serve the latest explicit pending intent.
+    if (decoder !== null) return decoder.ready;
     const slot = { value: null };
     decoder = slot;
-    Promise.resolve().then(loadWasm).then((wasm) => {
+    slot.ready = Promise.resolve().then(loadWasm).then((wasm) => {
       if (typeof wasm?.decode_remote_frame_binary !== "function") throw new Error("The shared WASM remote-frame decoder is unavailable.");
       slot.value = wasm;
-      connectDecoded();
+      return wasm;
     }).catch((error) => {
-      if (decoder !== slot) return;
-      decoder = null;
-      if (pendingConnection !== null) disconnect("Native protocol unavailable: " + errorText(error));
+      if (decoder === slot) decoder = null;
+      throw error;
     });
+    return slot.ready;
   }
 
   function connect() {
@@ -359,7 +364,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
       }
     }, CONNECTION_DEADLINE_MS);
     render();
-    prepareDecoder();
+    void prepareDecoder().then(connectDecoded, (error) => {
+      if (pendingConnection === request) disconnect("Native protocol unavailable: " + errorText(error));
+    });
   }
 
   function action(id, operation) {
@@ -377,6 +384,17 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     });
   }
 
+  function saveDownload(blob, filename) {
+    revokeDownload();
+    downloadUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = downloadUrl;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
   function download(id, operation) {
     const button = byId(id);
     button.addEventListener("click", async () => {
@@ -392,14 +410,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
           downloadStatus.textContent = "Download unavailable. " + (controller.notice || "No verified artifact was returned.");
           return;
         }
-        revokeDownload();
-        downloadUrl = URL.createObjectURL(result.blob);
-        const link = document.createElement("a");
-        link.href = downloadUrl;
-        link.download = result.filename;
-        document.body.append(link);
-        link.click();
-        link.remove();
+        saveDownload(result.blob, result.filename);
         downloadStatus.textContent = result.filename + " is ready to save. Its bytes match the recorded size and SHA-256; your browser manages the final save.";
       } catch (error) {
         if (client === source && generation === revision && controller.generation === observation && controller.enabled) {
@@ -504,6 +515,49 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     ["lab-artifact-first", () => controller.firstArtifactPage()],
     ["lab-artifact-next", () => controller.nextArtifactPage()],
   ]) action(id, operation);
+  byId("lab-replay-save").addEventListener("click", () => {
+    const preview = controller.canvasPreview;
+    if (isVisible() && controller.enabled && preview?.observationFile) {
+      saveDownload(preview.observationFile, "scriptbots-replay-" + preview.sourceSessionId + "-tick-" + preview.frame.identity.tick + ".json");
+    }
+  });
+  const fileInput = byId("lab-replay-file"), fileStatus = byId("lab-replay-file-status");
+  const fileField = byId("lab-replay-file-field"), fileCaption = byId("lab-replay-file-caption");
+  const clearFile = byId("lab-replay-file-close");
+  clearFile.addEventListener("click", () => {
+    fileRead?.abort();
+    paintReplay(null, fileField, fileCaption);
+    fileStatus.textContent = "";
+    clearFile.disabled = true;
+  });
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!isVisible() || fileRead || !file) return;
+    if (!file.size || file.size > MAX_CHECKPOINT_CANVAS_BYTES) {
+      fileStatus.textContent = "Choose a recorded replay JSON file between 1 byte and 12 MiB.";
+      return;
+    }
+    const read = new AbortController();
+    fileRead = read;
+    fileInput.disabled = true;
+    clearFile.disabled = false;
+    fileStatus.textContent = "Reading observation…";
+    try {
+      const wasm = await prepareDecoder();
+      const preview = await readReplayObservation(file, wasm.decode_remote_frame_binary, read.signal);
+      if (read.signal.aborted || !isVisible()) return;
+      paintReplay(preview, fileField, fileCaption, true);
+      fileStatus.textContent = file.name || "Local replay observation";
+    } catch (error) {
+      if (!read.signal.aborted) fileStatus.textContent = "Observation unavailable: " + errorText(error);
+    } finally {
+      fileRead = null;
+      fileInput.disabled = false;
+      clearFile.disabled = !fileCaption.textContent;
+      if (read.signal.aborted) fileStatus.textContent = "";
+    }
+  });
   for (const [id, delta] of [["lab-replay-back-ten", -10], ["lab-replay-back-one", -1],
     ["lab-replay-forward-one", 1], ["lab-replay-forward-ten", 10]]) {
     const button = byId(id);
