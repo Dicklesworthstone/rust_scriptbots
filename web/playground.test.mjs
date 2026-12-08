@@ -1778,6 +1778,11 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       for (const callback of listeners.get("visibilitychange") ?? []) callback();
     },
     openPanel() { panel.open = true; panel.emit("toggle"); },
+    openControls() {
+      const controls = element("native-owner-controls");
+      controls.open = true;
+      controls.emit("toggle");
+    },
     openInvestigation() { investigation.open = true; investigation.emit("toggle"); },
     openExperiments() {
       const experiments = element("experiment-lab");
@@ -2131,6 +2136,290 @@ test("public history cancels searches on abrupt transport loss before reconnecti
   assert.equal(historyRequests(h, "/search").at(-1).options.headers["X-ScriptBots-Session"], "88");
   h.assertLocalUnchanged();
   h.api.disconnect();
+});
+
+const NATIVE_CONTROL_RECOVERY = "scriptbots.remote-command-recovery.v1";
+const nativeControlMutations = (socket) => socket.sent.filter((row) =>
+  ["pause", "resume", "step", "speed"].includes(row.command));
+const nativeControlLookups = (socket) => socket.sent.filter((row) =>
+  ["status", "status_by_key"].includes(row.command));
+
+function nativeControlReceipt(socket, requestId, changes = {}) {
+  socket.message({ protocol_version: 1, request_id: requestId, type: "receipt", receipt: {
+    command_id: "1234567890abcdef1234567890abcdef", application_state: "applied",
+    journal_state: "committed_volatile", settled: false, applied_tick: 12,
+    control_revision: 1, scientific_revision: 12, config_revision: 0, ...changes,
+  } });
+}
+
+test("native owner controls require current health, save original keys before send, and display observed playback", async () => {
+  const h = await createNativeLabHarness();
+  let healthRead, finishHealth, running = false;
+  h.route(async (request) => {
+    if (!request.url.pathname.endsWith("/owner/status")) return;
+    if (!healthRead) {
+      healthRead = request;
+      return new Promise((resolve) => { finishHealth = resolve; });
+    }
+    const status = await h.defaultResponse(request).json();
+    if (running) {
+      status.identity = { ...status.identity, publicationRevision: "13", scientificRevision: "13",
+        controlRevision: "1", tick: "13" };
+      status.playback.paused = false;
+    }
+    return h.json(status);
+  });
+  const socket = await h.connect();
+  h.openControls();
+  assert.ok(healthRead, "A consumed telemetry frame cannot substitute for current owner health");
+  for (const id of ["pause", "run", "step", "speed-apply"]) {
+    assert.equal(h.element("native-owner-" + id).disabled, true);
+    h.element("native-owner-" + id).emit("click");
+  }
+  h.element("native-owner-speed-form").emit("submit");
+  assert.equal(nativeControlMutations(socket).length, 0);
+  finishHealth(h.defaultResponse(healthRead));
+  await waitFor(() => !h.element("native-owner-run").disabled,
+    "Only a current healthy observation for the negotiated native owner enables commands");
+  const observedPaused = h.element("native-owner-playback").textContent;
+  assert.match(observedPaused, /paused/i);
+  const wireSend = socket.send.bind(socket);
+  socket.send = (value) => {
+    const request = JSON.parse(value);
+    if (["pause", "resume", "step", "speed"].includes(request.command)) {
+      const record = JSON.parse(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY));
+      const original = record.commands.find((row) => row.requestId === request.request_id);
+      assert.equal(record.url, NATIVE_ENDPOINT);
+      assert.ok(original, "The original recovery key must already be saved when socket.send begins");
+      assert.equal(original.sessionId, NATIVE_SESSION);
+      assert.equal(original.command, request.command);
+      assert.equal(original.commandId, null);
+      assert.equal(original.speed, request.command === "speed" ? request.speed : null);
+    }
+    wireSend(value);
+  };
+  h.element("native-owner-run").emit("click");
+  const resume = nativeControlMutations(socket)[0];
+  assert.equal(resume.command, "resume");
+  assert.equal(h.element("native-owner-playback").textContent, observedPaused,
+    "Sending Run must not claim that the owner has resumed");
+  nativeControlReceipt(socket, resume.request_id);
+  assert.match(h.element("native-owner-receipt").textContent, /application applied; journal committed_volatile/);
+  assert.match(h.element("native-owner-receipt").textContent, /Owner completion remains pending/);
+  assert.equal(h.element("native-owner-playback").textContent, observedPaused,
+    "An application receipt is independent from the most recent playback observation");
+  nativeControlReceipt(socket, resume.request_id, { journal_state: "durable", settled: true });
+  assert.equal(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY), null);
+  assert.equal(h.element("native-owner-playback").textContent, observedPaused);
+
+  running = true;
+  h.visibility(true);
+  assert.equal(h.element("native-owner-step").disabled, true);
+  h.visibility(false);
+  await waitFor(() => /running/.test(h.element("native-owner-playback").textContent),
+    "A new actual owner-status observation must update playback independently of the command receipt");
+  await waitFor(() => !h.element("native-owner-speed-apply").disabled,
+    "Reopening the page requires a fresh healthy status before another mutation");
+  const beforeInvalid = nativeControlMutations(socket).length;
+  for (const value of ["", " ", "-1", "33", "Infinity", "0x10", "1e-100"]) {
+    h.element("native-owner-speed").value = value;
+    h.element("native-owner-speed").emit("input");
+    h.element("native-owner-speed-form").emit("submit");
+    assert.equal(nativeControlMutations(socket).length, beforeInvalid,
+      "Invalid or non-representable native speed must never reach the owner: " + JSON.stringify(value));
+  }
+  for (const value of ["0", "1.25", "32"]) {
+    h.element("native-owner-speed").value = value;
+    h.element("native-owner-speed").emit("input");
+    h.element("native-owner-speed-form").emit("submit");
+    assert.equal(nativeControlMutations(socket).at(-1).command, "speed");
+    assert.equal(nativeControlMutations(socket).at(-1).speed, Number(value));
+  }
+  assert.equal(nativeControlMutations(socket).length, beforeInvalid + 3);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native command recovery survives a lost first receipt and reload using read-only outcome lookups", async () => {
+  const storage = nativeTabStorage();
+  const first = await createNativeLabHarness({ tabStorage: storage });
+  const originalSocket = await first.connect();
+  first.openControls();
+  await waitFor(() => !first.element("native-owner-step").disabled, "Current health must enable a native single step");
+  first.element("native-owner-step").emit("click");
+  const original = nativeControlMutations(originalSocket)[0];
+  assert.equal(original.command, "step");
+  const saved = JSON.parse(storage.getItem(NATIVE_CONTROL_RECOVERY));
+  assert.deepEqual(saved.commands, [{ requestId: original.request_id, sessionId: NATIVE_SESSION,
+    command: "step", speed: null, commandId: null }]);
+  first.api.disconnect();
+  first.assertLocalUnchanged();
+
+  const reloaded = await createNativeLabHarness({ tabStorage: storage });
+  reloaded.openPanel();
+  reloaded.openControls();
+  assert.equal(reloaded.sockets.length, 0, "Reading the saved reference never reconnects automatically");
+  const socket = await reloaded.connect();
+  await waitFor(() => !reloaded.element("native-owner-recover").disabled,
+    "The same observed native session must make its saved original available for explicit lookup");
+  assert.equal(nativeControlMutations(socket).length, 0, "Reconnect must never replay an attempted mutation");
+  assert.equal(nativeControlLookups(socket).length, 0, "Outcome reads remain explicit after reload");
+  reloaded.element("native-owner-recover").emit("click");
+  const missing = nativeControlLookups(socket)[0];
+  assert.equal(missing.command, "status_by_key");
+  assert.equal(missing.idempotency_key, original.request_id);
+  assert.equal(missing.session_id, NATIVE_SESSION);
+  assert.notEqual(missing.request_id, original.request_id);
+  assert.equal(reloaded.element("native-owner-recover").disabled, true,
+    "A pending outcome lookup has one independent correlation slot");
+  socket.message({ protocol_version: 1, request_id: missing.request_id, type: "error",
+    status: 404, message: "No retained command receipt" });
+  await waitFor(() => !reloaded.element("native-owner-recover").disabled,
+    "A missing retained receipt permits another read without resending the original command");
+  assert.equal(JSON.parse(storage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0].requestId, original.request_id);
+  reloaded.element("native-owner-recover").emit("click");
+  const recovered = nativeControlLookups(socket)[1];
+  assert.equal(recovered.command, "status_by_key");
+  assert.equal(recovered.idempotency_key, original.request_id);
+  assert.notEqual(recovered.request_id, missing.request_id);
+  nativeControlReceipt(socket, recovered.request_id);
+  assert.match(reloaded.element("native-owner-receipt").textContent, /application applied; journal committed_volatile/);
+  assert.match(reloaded.element("native-owner-receipt").textContent, /Owner completion remains pending/);
+  const admitted = JSON.parse(storage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0];
+  assert.equal(admitted.requestId, original.request_id);
+  assert.equal(admitted.commandId, "1234567890abcdef1234567890abcdef");
+  assert.equal(reloaded.element("native-owner-refresh").disabled, false);
+  reloaded.element("native-owner-refresh").emit("click");
+  const completion = nativeControlLookups(socket)[2];
+  assert.equal(completion.command, "status");
+  assert.equal(completion.command_id, admitted.commandId);
+  nativeControlReceipt(socket, completion.request_id, { journal_state: "durable", settled: true });
+  assert.match(reloaded.element("native-owner-receipt").textContent, /application applied; journal durable/);
+  assert.equal(storage.getItem(NATIVE_CONTROL_RECOVERY), null,
+    "The recovery reference can disappear only after actual owner settlement is observed");
+  assert.equal(nativeControlMutations(originalSocket).length, 1);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  reloaded.assertLocalUnchanged();
+  reloaded.api.disconnect();
+});
+
+test("native command recovery preserves memory-only originals after an attempted send fails", async () => {
+  const storage = nativeTabStorage();
+  storage.setItem = () => { throw new Error("This tab cannot save storage"); };
+  const h = await createNativeLabHarness({ tabStorage: storage });
+  const socket = await h.connect();
+  h.openControls();
+  await waitFor(() => !h.element("native-owner-pause").disabled, "Current health must authorize a native pause");
+  const send = socket.send.bind(socket);
+  socket.send = (value) => {
+    send(value);
+    if (JSON.parse(value).command === "pause") throw new Error("Connection failed after this send was attempted");
+  };
+  h.element("native-owner-pause").emit("click");
+  const original = nativeControlMutations(socket)[0];
+  assert.equal(original.command, "pause");
+  assert.equal(storage.getItem(NATIVE_CONTROL_RECOVERY), null);
+  assert.equal(h.element("native-owner-history-summary").dataset.unresolvedCount, "1");
+  assert.equal(h.element("native-owner-receipt").dataset.requestId, original.request_id);
+  assert.equal(h.element("native-owner-recovery-status").dataset.state, "unavailable");
+  assert.match(h.element("native-owner-notice").textContent, /Command delivery is unconfirmed/);
+
+  h.element("native-host-url").value = "wss://another-native.example/api/ws/stream";
+  h.element("native-connect").emit("click");
+  await flush();
+  assert.equal(h.sockets.length, 1, "Switching endpoints must not discard a memory-only original");
+  assert.match(h.element("native-connection-status").textContent, /Unresolved native commands belong to another endpoint/);
+  h.element("native-owner-recovery-connect").emit("click");
+  await waitFor(() => h.sockets.length === 2, "Explicit recovery must reconnect to the original endpoint");
+  const replacement = h.sockets[1];
+  assert.equal(replacement.url, NATIVE_ENDPOINT);
+  replacement.open();
+  h.acknowledge(replacement);
+  h.observe(replacement);
+  await waitFor(() => !h.element("native-owner-recover").disabled,
+    "Same-endpoint replacement must inherit originals even when browser storage failed");
+  assert.equal(h.element("native-owner-receipt").dataset.requestId, original.request_id);
+  assert.equal(h.element("native-owner-receipt").dataset.commandId, "");
+  nativeControlReceipt(socket, original.request_id, { journal_state: "durable", settled: true });
+  assert.equal(h.element("native-owner-receipt").dataset.commandId, "",
+    "A late reply from the abandoned connection cannot settle the replacement's history");
+  assert.equal(h.element("native-owner-history-summary").dataset.unresolvedCount, "1");
+  h.element("native-owner-recover").emit("click");
+  const lookup = nativeControlLookups(replacement)[0];
+  assert.equal(lookup.command, "status_by_key");
+  assert.equal(lookup.idempotency_key, original.request_id);
+  assert.equal(lookup.session_id, NATIVE_SESSION);
+  nativeControlReceipt(replacement, lookup.request_id, { journal_state: "durable", settled: true });
+  assert.equal(h.element("native-owner-history-summary").dataset.unresolvedCount, "0");
+  assert.match(h.element("native-owner-receipt").textContent, /application applied; journal durable/);
+  assert.equal(nativeControlMutations(socket).length, 1);
+  assert.equal(nativeControlMutations(replacement).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native owner faults and hidden panels block mutations without granting recovery to replacement sessions", async () => {
+  const storage = nativeTabStorage();
+  const h = await createNativeLabHarness({ tabStorage: storage });
+  const socket = await h.connect();
+  h.openControls();
+  await waitFor(() => !h.element("native-owner-step").disabled, "Current health must authorize an original step");
+  h.element("native-owner-step").emit("click");
+  const original = nativeControlMutations(socket)[0];
+  h.visibility(true);
+  for (const name of ["pause", "run", "step", "recover", "refresh"]) {
+    assert.equal(h.element("native-owner-" + name).disabled, true);
+    h.element("native-owner-" + name).emit("click");
+  }
+  h.element("native-owner-speed-form").emit("submit");
+  assert.equal(nativeControlMutations(socket).length, 1);
+  assert.equal(nativeControlLookups(socket).length, 0);
+  h.route(async (request) => {
+    if (!request.url.pathname.endsWith("/owner/status")) return;
+    const status = await h.defaultResponse(request).json();
+    // The new fault is a new publication; its coherent scientific world can
+    // remain at tick 12 even though the owner fault boundary is tick 13.
+    return h.json({ ...status, identity: { ...status.identity, publicationRevision: "13" },
+      health: "faulted", fault: { kind: "scientific", code: "step_failed",
+      message: "Observed native scientific fault", diagnostic_truncated: false, tick: "13" } });
+  });
+  h.visibility(false);
+  await waitFor(() => h.element("native-owner-status").dataset.state === "faulted",
+    "A fault must come from the separate native owner's actual status response");
+  for (const name of ["pause", "run", "step", "speed-apply"]) {
+    assert.equal(h.element("native-owner-" + name).disabled, true);
+    h.element("native-owner-" + name).emit("click");
+  }
+  h.element("native-owner-speed-form").emit("submit");
+  assert.equal(nativeControlMutations(socket).length, 1);
+  assert.equal(h.element("native-owner-recover").disabled, false,
+    "Faulted-owner mutation authority must not block read-only inspection of an earlier original");
+  h.element("native-owner-recover").emit("click");
+  const lookup = nativeControlLookups(socket)[0];
+  assert.equal(lookup.command, "status_by_key");
+  assert.equal(lookup.idempotency_key, original.request_id);
+  socket.message({ protocol_version: 1, request_id: lookup.request_id, type: "error",
+    status: 503, message: "Owner command status temporarily unavailable" });
+  assert.equal(h.element("native-owner-history-summary").dataset.unresolvedCount, "1");
+  h.api.disconnect();
+  h.assertLocalUnchanged();
+
+  const replacement = await createNativeLabHarness({ tabStorage: storage });
+  const newSocket = await replacement.connect("19");
+  replacement.openControls();
+  assert.equal(replacement.element("native-owner-receipt").dataset.requestId, original.request_id);
+  assert.match(replacement.element("native-owner-receipt").textContent, new RegExp(NATIVE_SESSION));
+  assert.equal(replacement.element("native-owner-recover").disabled, true);
+  assert.equal(replacement.element("native-owner-refresh").disabled, true);
+  replacement.element("native-owner-recover").emit("click");
+  replacement.element("native-owner-refresh").emit("click");
+  replacement.select("native-owner-command-history", original.request_id);
+  assert.equal(nativeControlLookups(newSocket).length, 0,
+    "A replacement native owner cannot look up the original owner's idempotency key");
+  assert.equal(nativeControlMutations(newSocket).length, 0);
+  assert.equal(JSON.parse(storage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0].sessionId, NATIVE_SESSION);
+  replacement.assertLocalUnchanged();
+  replacement.api.disconnect();
 });
 
 test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {

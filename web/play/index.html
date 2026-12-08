@@ -399,7 +399,7 @@
           </section>
           <details id="native-lab" class="instrument event-history native-lab">
             <summary>Native host studies and history</summary>
-            <p class="subtle">Connect to your running desktop server to explore recorded populations and events, saved worlds, and study results. Your local world and portable comparisons stay independent.</p>
+            <p class="subtle">Connect to your running desktop server to operate its live world and explore recorded populations and events, saved worlds, studies and experiments. Your local world and portable comparisons stay independent.</p>
             <label for="native-host-url">Host stream URL</label>
             <input id="native-host-url" type="url" value="ws://127.0.0.1:8088/api/ws/stream" spellcheck="false" autocomplete="off" aria-describedby="native-host-help">
             <p id="native-host-help" class="subtle">Use a ws:// or wss:// URL ending in /api/ws/stream. The host must allow this page’s browser Origin. Remote hosts require a secure wss:// connection.</p>
@@ -409,6 +409,47 @@
             </div>
             <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
             <p id="native-owner-status" class="subtle" role="status" aria-live="polite"></p>
+            <details id="native-owner-controls" class="native-results native-owner-controls">
+              <summary>Operate the native world</summary>
+              <p class="subtle">These controls change the connected host's live world. Its observed health must permit commands. Your browser's local world has its own controls.</p>
+              <p id="native-owner-playback" class="subtle" role="status" aria-live="polite">Waiting for the native owner's observed playback state.</p>
+              <div class="inline-actions">
+                <button id="native-owner-pause" type="button" disabled>Pause native world</button>
+                <button id="native-owner-run" type="button" disabled>Run native world</button>
+                <button id="native-owner-step" type="button" disabled>Step native world once</button>
+              </div>
+              <form id="native-owner-speed-form" class="native-owner-speed-form">
+                <label for="native-owner-speed">Native speed multiplier (0–32)
+                  <input id="native-owner-speed" type="number" min="0" max="32" step="any" value="1" required disabled aria-describedby="native-owner-speed-help">
+                </label>
+                <button id="native-owner-speed-apply" type="submit" disabled>Apply native speed</button>
+              </form>
+              <p id="native-owner-speed-help" class="subtle">Changing the speed preserves the owner's pause setting. Zero stops automatic advancement; Run and Pause control the pause setting separately. Run restores normal speed when the native rate is zero.</p>
+              <p id="native-owner-notice" class="subtle" role="status" aria-live="polite"></p>
+              <section class="native-results" aria-labelledby="native-owner-command-title">
+                <h5 id="native-owner-command-title">Command outcomes</h5>
+                <label for="native-owner-command-history">Retained native command</label>
+                <select id="native-owner-command-history" disabled aria-describedby="native-owner-history-summary"><option value="">No retained native commands</option></select>
+                <p id="native-owner-history-summary" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-owner-recover" type="button" disabled>Recover selected outcome</button>
+                  <button id="native-owner-refresh" type="button" disabled>Refresh selected receipt</button>
+                </div>
+                <p id="native-owner-receipt" class="subtle" role="status" aria-live="polite"></p>
+                <p class="subtle">A request, its application, and its journal commitment are separate observations. Recover reads the original command's outcome without repeating the action. If an outcome lookup stalls, use Connect to establish a fresh connection to the same owner.</p>
+              </section>
+              <section class="native-results" aria-labelledby="native-owner-recovery-title">
+                <h5 id="native-owner-recovery-title">Retained command recovery</h5>
+                <p id="native-owner-recovery-status" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-owner-recovery-connect" type="button" disabled>Reconnect original host</button>
+                  <button id="native-owner-recovery-refresh" type="button">Read saved references</button>
+                  <button id="native-owner-recovery-save" type="button" hidden disabled>Retry saving references</button>
+                  <button id="native-owner-recovery-clear" type="button" disabled aria-describedby="native-owner-recovery-help">Forget command references</button>
+                </div>
+                <p id="native-owner-recovery-help" class="subtle">Unresolved lookup keys are saved in this tab before sending when storage is available. Reloading never reconnects or repeats a command. Forgetting disconnects this client and discards its lookup references; it does not cancel or undo server work.</p>
+              </section>
+            </details>
             <details id="narrative-investigation" class="native-investigation" hidden>
               <summary>Investigate recorded populations and events</summary>
               <p class="subtle">Find the exact retained run and island, inspect their recorded population, and investigate events at a chosen tick.</p>

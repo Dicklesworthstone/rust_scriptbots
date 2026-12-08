@@ -449,6 +449,11 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .native-results > summary { cursor: pointer; }
 #lab-replay-field canvas { display: block; max-width: 100%; height: auto; margin-top: 12px; }
 #lab-form-error, #lab-recovery-warning { color: var(--warm); }
+.native-owner-controls > summary { font-size: .95rem; }
+.native-owner-speed-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+.native-owner-speed-form label { flex: 1 1 14rem; margin: 0; }
+.native-owner-controls button { white-space: normal; }
+#native-owner-notice, #native-owner-recovery-status[data-state="invalid"], #native-owner-recovery-status[data-state="conflict"] { color: var(--warm); }
 .native-experiments > summary { font-size: .95rem; }
 .native-experiments form { display: grid; gap: 8px; }
 .native-experiments fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 12px 0; padding: 12px; min-width: 0; }

@@ -10012,6 +10012,13 @@ The same connection also exposes the existing matched-seed experiment
 service: ordered arm authoring, portable plans, retained batch recovery,
 verified run bundles, and server-computed paired and whole-experiment reports.
 
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
+Expose the connected native owner's playback controls and recoverable step
+batches in the public Lab. Use the existing owner-health gate, command receipts,
+original command lookup keys, and bounded batch controller. Keep requested
+actions separate from observed application and journal outcomes, retain uncertain
+requests across reconnects, and leave the local browser world independent.
+
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations
 under `bd-2z0.12.3`. Bounded `sbb1` launch recipes retain the effective config,

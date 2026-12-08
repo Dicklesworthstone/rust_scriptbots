@@ -3,6 +3,7 @@ import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { nativeExperiments } from "./native-experiments.mjs";
+import { nativeControls } from "./native-controls.mjs";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { bindNarrativeInvestigation } from "./narrative.js";
 
@@ -60,6 +61,11 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   let renderedReport;
   let renderedReplay;
 
+  const controls = nativeControls({
+    getClient: () => client,
+    connectTo: (url) => { address.value = url; connect(); },
+    disconnect,
+  });
   const controller = new CheckpointLabController({
     tabStorage: () => window.sessionStorage,
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
@@ -155,6 +161,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     const connecting = pendingConnection !== null || ["connecting", "subscribing"].includes(client?.state);
     connectButton.disabled = !isVisible() || connecting;
     disconnectButton.disabled = pendingConnection === null && client === null;
+    controls.render();
   }
 
   function clearConnectionTimer() {
@@ -187,6 +194,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
       return;
     }
     const enabled = isVisible() && frameReady && client?.state === "connected";
+    controls.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
     experiments.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
     // Retained history is read only after an observed publication identifies the
     // native owner. Hiding the parent panel must also fence its nested queries.
@@ -217,6 +225,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     previous?.disconnect();
     controller.setOwnerWritable(false);
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
+    controls.enable(isVisible(), false);
     experiments.reset();
     experiments.enable(isVisible(), false);
     investigation.setSource(null, null);
@@ -239,6 +248,12 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
         channels: ["telemetry"],
         maxFps: 1,
         decodeFrame: decoder.value.decode_remote_frame_binary,
+        onControlHistoryChange: (observed) => {
+          if (client === next && request.generation === generation) controls.changed(observed);
+        },
+        onReceipt: (reply) => {
+          if (client === next && request.generation === generation) controls.receipt(next, reply);
+        },
         onOwnerStatus: (observed) => {
           if (client !== next || request.generation !== generation) return;
           controller.setOwnerWritable(Boolean(frameReady && observed.ownerAllowsMutation));
@@ -265,6 +280,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
           return true;
         },
       });
+      controls.prepare(next);
       client = next;
       connectionTimer = setTimeout(() => {
         if (client === next && request.generation === generation && !frameReady) {
@@ -298,7 +314,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   function connect() {
     if (!isVisible() || connectButton.disabled) return;
     let url;
-    try { url = endpoint(address.value); }
+    try { url = endpoint(address.value); controls.assertEndpoint(url); }
     catch (error) { connectionStatus.textContent = errorText(error); return; }
     disconnect("Preparing the native host protocol…");
     address.value = url;

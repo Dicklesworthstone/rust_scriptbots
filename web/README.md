@@ -133,6 +133,30 @@ Run, Pause, Step, speed and Reset are available in all three views.
   Disconnecting cancels pending reads and invalidates their source; reconnect
   explicitly to continue. The native panel remains reachable even when both
   local WebGPU startup and the comparison worker are unavailable.
+  **Operate the native world** adds Pause, Run, one Step, and a speed multiplier
+  from 0 to 32 for the connected native owner. These commands require both a
+  verified publication from the current connection and current owner health
+  that permits mutation. The native owner applies the commands; the browser
+  does not advance its clock. Changing speed preserves its pause setting;
+  zero stops automatic advancement, and Run restores normal speed when the
+  native rate is zero. The displayed tick, pause setting and speed remain
+  observed state, rather than changing optimistically when a button is clicked.
+  **Command outcomes** retains up to 32 original command references with their
+  separate application and journal receipts. Choose a command to inspect its
+  exact observed outcome. **Recover selected outcome** reads by the original
+  request key or known command identity. It never repeats Pause, Run, Step or
+  Speed, including after a lost reply or a missing retained outcome. A faulted
+  owner can still answer these outcome reads while new mutations stay disabled.
+  Unresolved command references are saved in this tab before the socket send
+  when session storage is available. Reloading does not reconnect or query
+  outcomes automatically. **Reconnect original host** restores the references
+  for an explicit connection; recovery requires the same observed owner session.
+  In-memory command evidence survives disconnect and reconnect even if storage
+  is unavailable. Switching endpoints while references remain unresolved is
+  refused, and invalid or conflicting saved data is preserved for review.
+  **Read saved references** refreshes that observation; **Retry saving references**
+  retries storage. **Forget command references** explicitly disconnects this
+  client and discards its lookup keys without cancelling or undoing server work.
   **Save host checkpoint** captures a completed native state through the
   existing owner service. It becomes available only after current owner
   health permits capture. A selected saved source can launch an unchanged
@@ -269,8 +293,9 @@ under **Review recorded history**. Choose **Review tick** to draw its creatures
 and environment. For later ticks, the host replays its retained inputs and
 checks the interval through its captured endpoint. The caption identifies the
 displayed tick, checkpoint digest and verified endpoint separately.
-The public native panel also supports recorded population and event investigation, saved-source
-studies, checkpoint capture, and retained study inspection, as well as matched-seed
+The public native panel also supports live-owner playback commands and outcome
+recovery, recorded population and event investigation, saved-source studies,
+checkpoint capture, and retained study inspection, as well as matched-seed
 experiment authoring, batch control, statistical reports and verified artifact downloads.
 
 ### Connect a native study host
