@@ -426,6 +426,36 @@
               </form>
               <p id="native-owner-speed-help" class="subtle">Changing the speed preserves the owner's pause setting. Zero stops automatic advancement; Run and Pause control the pause setting separately. Run restores normal speed when the native rate is zero.</p>
               <p id="native-owner-notice" class="subtle" role="status" aria-live="polite"></p>
+              <details id="native-batch-controls" class="native-results native-batch-controls">
+                <summary>Run a bounded batch of steps</summary>
+                <p class="subtle">Ask the native owner to apply a specific number of Step commands. Each step retains its own application and journal outcome. A paused continuation keeps its original batch identity.</p>
+                <label for="native-batch-count">Requested native steps (1–100,000)</label>
+                <input id="native-batch-count" type="number" min="1" max="100000" step="1" value="100" required disabled>
+                <div class="inline-actions">
+                  <button id="native-batch-run" type="button" disabled>Run new batch</button>
+                  <button id="native-batch-resume" type="button" disabled>Resume retained batch</button>
+                  <button id="native-batch-pause" type="button" disabled>Pause continuation</button>
+                </div>
+                <p class="subtle">Pause stops further requests from this browser. It cannot undo or cancel a step the host already admitted. Hiding this panel or losing owner authority also pauses continuation; resume it explicitly.</p>
+                <p id="native-batch-status" class="subtle" role="status" aria-live="polite"></p>
+                <p id="native-batch-progress" class="subtle" role="status" aria-live="polite"></p>
+                <label for="native-batch-id">Retained native batch ID</label>
+                <input id="native-batch-id" type="text" maxlength="64" spellcheck="false" autocomplete="off" disabled aria-describedby="native-batch-recovery-help">
+                <div class="inline-actions">
+                  <button id="native-batch-open" type="button" disabled>Open batch ID</button>
+                  <button id="native-batch-refresh" type="button" disabled>Refresh outcome</button>
+                  <button id="native-batch-first" type="button" disabled>First receipts</button>
+                  <button id="native-batch-latest" type="button" disabled>Latest receipt</button>
+                  <button id="native-batch-next" type="button" disabled>Next receipts</button>
+                </div>
+                <ol id="native-batch-receipts" aria-label="Observed native step receipts"></ol>
+                <div class="inline-actions">
+                  <button id="native-batch-reconnect" type="button" disabled>Reconnect batch owner</button>
+                  <button id="native-batch-reference-refresh" type="button" disabled>Read saved reference</button>
+                  <button id="native-batch-reference-clear" type="button" disabled>Forget batch reference</button>
+                </div>
+                <p id="native-batch-recovery-help" class="subtle">The original reservation and batch ID are saved in this tab when storage is available. Reloading never reconnects or resumes a batch. If the reservation reply was lost, Resume retries its unchanged original request. Reading receipts never submits a step. Copy the batch ID before forgetting its reference; forgetting does not cancel server work.</p>
+              </details>
               <section class="native-results" aria-labelledby="native-owner-command-title">
                 <h5 id="native-owner-command-title">Command outcomes</h5>
                 <label for="native-owner-command-history">Retained native command</label>

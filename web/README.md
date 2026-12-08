@@ -157,6 +157,28 @@ Run, Pause, Step, speed and Reset are available in all three views.
   **Read saved references** refreshes that observation; **Retry saving references**
   retries storage. **Forget command references** explicitly disconnects this
   client and discards its lookup keys without cancelling or undoing server work.
+  **Run a bounded batch of steps** reserves 1–100,000 native Step commands and
+  advances the retained batch through bounded continuation requests. The
+  original reservation key is saved before creation, and the returned batch ID
+  is retained before any step is requested. A lost creation reply can be
+  recovered with **Resume retained batch**, which uses the unchanged original
+  reservation even after the count field is edited or the page is reloaded.
+  Reload and reconnect do not automatically query or resume a batch.
+  Continuation windows are bounded; choose Resume again when a window ends.
+  **Pause continuation**, hiding the panel or tab, disconnecting, or losing
+  owner authority stops further continuation requests. An already admitted
+  step can still apply. A step with an indeterminate outcome blocks later
+  steps until the host can establish its outcome; the browser never creates
+  a replacement batch to conceal missing evidence.
+  The batch view reports requested, attempted, admitted, applied and settled
+  counts separately. **Refresh outcome** and receipt paging only read retained
+  outcomes, including while the owner is faulted. Every receipt preserves its
+  own journal state; a completed batch does not imply disk durability.
+  Paste a retained ID into **Open batch ID** to inspect it on its original
+  host. **Reconnect batch owner** uses the retained endpoint; lookup and resume
+  require the original owner session. Saved-reference conflicts remain visible
+  and block continuation until explicitly reviewed. Copy the ID before choosing
+  **Forget batch reference**; forgetting does not cancel or undo server work.
   **Save host checkpoint** captures a completed native state through the
   existing owner service. It becomes available only after current owner
   health permits capture. A selected saved source can launch an unchanged

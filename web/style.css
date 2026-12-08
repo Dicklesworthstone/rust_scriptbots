@@ -460,6 +460,9 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .native-owner-speed-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
 .native-owner-speed-form label { flex: 1 1 14rem; margin: 0; }
 .native-owner-controls button { white-space: normal; }
+.native-batch-controls > summary { font-size: .9rem; }
+#native-batch-receipts { max-height: 18rem; overflow: auto; padding-left: 1.4rem; font-size: .85rem; line-height: 1.5; }
+#native-batch-receipts li + li { margin-top: 8px; }
 #native-owner-notice, #native-owner-recovery-status[data-state="invalid"], #native-owner-recovery-status[data-state="conflict"] { color: var(--warm); }
 .native-experiments > summary { font-size: .95rem; }
 .native-experiments form { display: grid; gap: 8px; }

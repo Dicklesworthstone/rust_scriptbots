@@ -10018,11 +10018,13 @@ service: ordered arm authoring, portable plans, retained batch recovery,
 verified run bundles, and server-computed paired and whole-experiment reports.
 
 **[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
-Expose the connected native owner's playback controls and recoverable step
-batches in the public Lab. Use the existing owner-health gate, command receipts,
-original command lookup keys, and bounded batch controller. Keep requested
-actions separate from observed application and journal outcomes, retain uncertain
-requests across reconnects, and leave the local browser world independent.
+The public Lab exposes the connected native owner's playback controls and
+recoverable step batches through the existing owner-health gate, command
+receipts, original lookup keys, and bounded batch controller. Requested actions
+remain separate from observed application and journal outcomes. Uncertain
+commands and batch reservations retain their original identities across
+reconnects; continuing a batch is explicit. The local browser world remains
+independent. Native execution and packaged-browser acceptance remain open.
 
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations

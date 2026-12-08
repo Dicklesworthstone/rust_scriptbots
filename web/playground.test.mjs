@@ -1786,6 +1786,13 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       controls.open = true;
       controls.emit("toggle");
     },
+    openBatches() {
+      for (const id of ["native-owner-controls", "native-batch-controls"]) {
+        const controls = element(id);
+        controls.open = true;
+        controls.emit("toggle");
+      }
+    },
     openInvestigation() { investigation.open = true; investigation.emit("toggle"); },
     openExperiments() {
       const experiments = element("experiment-lab");
@@ -2867,6 +2874,264 @@ test("native owner faults and hidden panels block mutations without granting rec
   assert.equal(JSON.parse(storage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0].sessionId, NATIVE_SESSION);
   replacement.assertLocalUnchanged();
   replacement.api.disconnect();
+});
+
+const NATIVE_BATCH_REFERENCE = "scriptbots.remote-step-batch.v1";
+const nativeBatchRequests = (h, suffix = "") => h.requests.filter(({ url }) =>
+  url.pathname.startsWith("/lab/api/control/step-batches") && url.pathname.endsWith(suffix));
+
+// Explicit retained-service observations. These fixtures do not simulate steps;
+// the real public adapter, batch controller and HTTP validators consume them.
+function nativeBatchPage(changes = {}) {
+  return { batch_id: "retained-public-batch", session_id: NATIVE_SESSION, requested_count: 2,
+    attempted_count: 0, admitted_count: 0, applied_count: 0, settled_count: 0,
+    phase: "reserved", advancing: false, offset: 0, next_offset: null, blocking_index: null,
+    entries: [], ...changes };
+}
+
+function nativeBatchEntry(index, changes = {}) {
+  const command_id = (index + 1).toString(16).padStart(32, "0");
+  return { index, command_id, submission_state: "observed", observation_error: null, receipt: {
+    command_id, application_state: "applied", journal_state: "durable", settled: true,
+    applied_tick: 13 + index, scientific_revision: 13 + index, control_revision: index + 1,
+    config_revision: 0, ...changes,
+  } };
+}
+
+function nativeCompletedBatch(count, offset = 0) {
+  const end = Math.min(count, offset + 16);
+  return nativeBatchPage({ requested_count: count, attempted_count: count, admitted_count: count,
+    applied_count: count, settled_count: count, phase: "complete", offset,
+    next_offset: end < count ? end : null,
+    entries: Array.from({ length: end - offset }, (_, index) => nativeBatchEntry(offset + index,
+      offset + index === 0 ? { journal_state: "committed_volatile" } : {})) });
+}
+
+test("native retained batches persist reservation and batch identity before advancing and page exact step outcomes", async () => {
+  const h = await createNativeLabHarness();
+  const socket = await h.connect();
+  h.openBatches();
+  await waitFor(() => !h.element("native-batch-run").disabled,
+    "A native batch requires a visible panel and current healthy owner");
+  let beforeReservation, beforeAdvance;
+  h.route((request) => {
+    const path = request.url.pathname;
+    if (path === "/lab/api/control/step-batches") {
+      beforeReservation = JSON.parse(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE));
+      return h.json(nativeBatchPage({ requested_count: 17 }));
+    }
+    if (path === "/lab/api/control/step-batches/retained-public-batch/advance") {
+      beforeAdvance = JSON.parse(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE));
+      return h.json(nativeCompletedBatch(17));
+    }
+    if (path === "/lab/api/control/step-batches/retained-public-batch") {
+      return h.json(nativeCompletedBatch(17, Number(request.url.searchParams.get("offset"))));
+    }
+  });
+  for (const value of ["", "0", "1.5", "100001", "Infinity"]) {
+    h.element("native-batch-count").value = value;
+    h.element("native-batch-count").emit("input");
+    h.element("native-batch-run").emit("click");
+    assert.equal(nativeBatchRequests(h).length, 0, "Invalid batch count cannot reserve or advance: " + value);
+  }
+  h.element("native-batch-count").value = "17";
+  h.element("native-batch-count").emit("input");
+  h.element("native-batch-run").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "complete"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "The actual batch controller must consume the retained completed response");
+  const [reservation, advance] = nativeBatchRequests(h);
+  const creation = JSON.parse(reservation.options.body);
+  assert.equal(creation.count, 17);
+  assert.match(creation.idempotency_key, /^web-step-batch-[0-9a-f]{32}$/);
+  assert.equal(reservation.options.method, "POST");
+  assert.deepEqual(beforeReservation, { url: NATIVE_ENDPOINT, sessionId: NATIVE_SESSION,
+    creation, batchId: null });
+  assert.deepEqual(beforeAdvance, { ...beforeReservation, batchId: "retained-public-batch" });
+  assert.equal(advance.options.method, "POST");
+  assert.equal(advance.options.body, undefined, "Advancing uses the retained server batch, never a replacement count/key");
+  assert.ok(nativeBatchRequests(h).every(({ options }) => options.headers["X-ScriptBots-Session"] === NATIVE_SESSION));
+  assert.equal(h.element("native-batch-progress").dataset.requestedCount, "17");
+  assert.equal(h.element("native-batch-progress").dataset.appliedCount, "17");
+  assert.equal(h.element("native-batch-progress").dataset.settledCount, "17");
+  assert.equal(h.element("native-batch-receipts").children.length, 16);
+  assert.match(nativeText(h.element("native-batch-receipts")), /application applied; journal committed_volatile/);
+  assert.match(nativeText(h.element("native-batch-receipts")), /application applied; journal durable/);
+  assert.equal(h.element("native-batch-next").disabled, false);
+  h.element("native-batch-next").emit("click");
+  await waitFor(() => h.element("native-batch-receipts").children[0]?.dataset.index === "16"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "Receipt paging must use the host's exact next offset");
+  const page = nativeBatchRequests(h).at(-1);
+  assert.equal(page.options.method ?? "GET", "GET");
+  assert.equal(page.url.searchParams.get("offset"), "16");
+  assert.equal(page.url.searchParams.get("limit"), "16");
+  assert.equal(h.element("native-batch-receipts").children.length, 1);
+  assert.match(nativeText(h.element("native-batch-receipts")), /Applied at tick 29/);
+  assert.equal(h.element("native-batch-next").disabled, true);
+  h.element("native-batch-first").emit("click");
+  await waitFor(() => h.element("native-batch-receipts").children[0]?.dataset.index === "0"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "Returning to earlier receipts is another bounded read");
+  assert.equal(nativeBatchRequests(h).filter(({ options }) => options.method === "POST").length, 2);
+  assert.equal(nativeControlMutations(socket).length, 0, "A retained batch never becomes a browser-side loop of Step commands");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native batch reload retries the exact lost reservation and resumes only through explicit retained requests", async () => {
+  const storage = nativeTabStorage();
+  const first = await createNativeLabHarness({ tabStorage: storage });
+  await first.connect();
+  first.openBatches();
+  first.route(({ url }) => url.pathname === "/lab/api/control/step-batches"
+    ? first.json({ message: "Reservation response was lost after admission" }, 503) : undefined);
+  await waitFor(() => !first.element("native-batch-run").disabled, "Current health must permit the initial reservation");
+  first.element("native-batch-count").value = "3";
+  first.element("native-batch-count").emit("input");
+  first.element("native-batch-run").emit("click");
+  await waitFor(() => first.element("native-batch-status").dataset.state === "unconfirmed"
+    && first.element("native-batch-status").dataset.pending === "false",
+  "A lost reservation response must retain the original without inventing a batch ID");
+  const original = nativeBatchRequests(first)[0].options.body;
+  const saved = JSON.parse(storage.getItem(NATIVE_BATCH_REFERENCE));
+  assert.deepEqual(saved.creation, JSON.parse(original));
+  assert.equal(saved.batchId, null);
+  assert.equal(nativeBatchRequests(first, "/advance").length, 0);
+  first.api.disconnect();
+  first.assertLocalUnchanged();
+
+  const h = await createNativeLabHarness({ tabStorage: storage });
+  h.openPanel();
+  h.openBatches();
+  assert.equal(h.sockets.length, 0);
+  assert.equal(nativeBatchRequests(h).length, 0, "Restoring a reference must not contact the owner");
+  let advances = 0;
+  const observedFirst = (settled) => nativeBatchPage({ requested_count: 3, phase: settled ? "ready" : "indeterminate",
+    attempted_count: 1, admitted_count: 1, applied_count: 1, settled_count: settled ? 1 : 0,
+    blocking_index: settled ? null : 0,
+    entries: [nativeBatchEntry(0, { journal_state: settled ? "durable" : "pending", settled })] });
+  h.route(({ url }) => {
+    if (url.pathname === "/lab/api/control/step-batches") return h.json(nativeBatchPage({ requested_count: 3 }));
+    if (url.pathname === "/lab/api/control/step-batches/retained-public-batch/advance") {
+      if (++advances === 1) return h.json(observedFirst(false));
+      const completed = nativeCompletedBatch(3);
+      completed.entries[0] = nativeBatchEntry(0);
+      return h.json(completed);
+    }
+    if (url.pathname === "/lab/api/control/step-batches/retained-public-batch") return h.json(observedFirst(true));
+  });
+  const socket = await h.connect();
+  await waitFor(() => !h.element("native-batch-resume").disabled,
+    "The same observed healthy owner must permit explicit recovery of the original reservation");
+  assert.equal(nativeBatchRequests(h).length, 0, "Connecting cannot reserve or resume a saved batch automatically");
+  h.element("native-batch-resume").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "indeterminate"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "An unknown attempted-step outcome must stop continuation before another advance");
+  const recovered = nativeBatchRequests(h)[0];
+  assert.equal(recovered.options.body, original, "Reservation recovery preserves the byte-for-byte count and idempotency key");
+  assert.equal(JSON.parse(storage.getItem(NATIVE_BATCH_REFERENCE)).batchId, "retained-public-batch");
+  assert.equal(advances, 1);
+  assert.match(nativeText(h.element("native-batch-receipts")), /application applied; journal pending/);
+  assert.match(nativeText(h.element("native-batch-receipts")), /Owner completion remains pending/);
+  h.element("native-batch-refresh").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "ready"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "Explicit refresh can observe the first step's settlement without requesting later steps");
+  assert.equal(advances, 1);
+  assert.equal(nativeBatchRequests(h).at(-1).options.method ?? "GET", "GET");
+  h.element("native-batch-resume").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "complete"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "A second explicit continuation must finish the same retained batch");
+  assert.equal(advances, 2);
+  assert.equal(nativeBatchRequests(h).filter(({ url }) => url.pathname === "/lab/api/control/step-batches").length, 1);
+  const beforeForget = nativeBatchRequests(h).length;
+  h.element("native-batch-reference-clear").emit("click");
+  assert.equal(storage.getItem(NATIVE_BATCH_REFERENCE), null);
+  assert.equal(nativeBatchRequests(h).length, beforeForget, "Forgetting a local reference sends no cancellation or replacement work");
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native batch continuation aborts when hidden while faulted-owner receipts remain readable and source-bound", async () => {
+  const h = await createNativeLabHarness();
+  const socket = await h.connect();
+  h.openBatches();
+  let pendingAdvance, faulted = false;
+  const stopped = nativeBatchPage({ phase: "stopped", attempted_count: 1, admitted_count: 1,
+    applied_count: 1, settled_count: 1, blocking_index: 0, entries: [nativeBatchEntry(0, {
+      journal_state: "failed", journal_failure: { code: "disk_full", message: "Retained journal write failed",
+        diagnostic_truncated: false },
+    })] });
+  h.route(async (request) => {
+    const path = request.url.pathname;
+    if (path.endsWith("/owner/status") && faulted) {
+      const status = await h.defaultResponse(request).json();
+      return h.json({ ...status, identity: { ...status.identity, publicationRevision: "13", scientificRevision: "13",
+        controlRevision: "1", tick: "13" },
+        health: "faulted", fault: { kind: "journal", code: "disk_full", message: "Observed journal failure",
+          diagnostic_truncated: false, session_id: NATIVE_SESSION, batch_sequence: "3" } });
+    }
+    if (path === "/lab/api/control/step-batches") return h.json(nativeBatchPage());
+    if (path === "/lab/api/control/step-batches/retained-public-batch/advance") {
+      pendingAdvance = request;
+      return new Promise((_resolve, reject) => {
+        request.options.signal.addEventListener("abort", () => reject(new Error("The fixture transport was aborted")), { once: true });
+      });
+    }
+    if (path === "/lab/api/control/step-batches/retained-public-batch") return h.json(stopped);
+  });
+  await waitFor(() => !h.element("native-batch-run").disabled, "Current health must authorize a bounded native batch");
+  h.element("native-batch-count").value = "2";
+  h.element("native-batch-count").emit("input");
+  h.element("native-batch-run").emit("click");
+  await waitFor(() => pendingAdvance, "The retained batch must reach its first actual HTTP advance request");
+  const reference = h.tabStorage.getItem(NATIVE_BATCH_REFERENCE);
+  h.element("native-batch-controls").open = false;
+  h.element("native-batch-controls").emit("toggle");
+  assert.equal(pendingAdvance.options.signal.aborted, true);
+  await waitFor(() => h.element("native-batch-status").dataset.pending === "false",
+    "Closing the batch panel must release its aborted continuation without losing the retained original");
+  assert.equal(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE), reference);
+  assert.equal(nativeBatchRequests(h, "/advance").length, 1);
+  faulted = true;
+  h.visibility(true);
+  h.openBatches();
+  h.visibility(false);
+  await waitFor(() => h.element("native-owner-status").dataset.state === "faulted",
+    "The actual later owner publication must gate continuation after a journal fault");
+  assert.equal(h.element("native-batch-run").disabled, true);
+  assert.equal(h.element("native-batch-resume").disabled, true);
+  h.element("native-batch-resume").emit("click");
+  assert.equal(nativeBatchRequests(h, "/advance").length, 1);
+  assert.equal(h.element("native-batch-refresh").disabled, false,
+    "A faulted owner still permits read-only inspection of an already attempted step");
+  h.element("native-batch-refresh").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "stopped"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "Refreshing must show the actual applied step and its independent journal failure");
+  assert.match(nativeText(h.element("native-batch-receipts")), /application applied; journal failed/);
+  assert.match(nativeText(h.element("native-batch-receipts")), /Journal failure \(disk_full\): Retained journal write failed/);
+  assert.equal(h.element("native-batch-progress").dataset.appliedCount, "1");
+  assert.equal(nativeBatchRequests(h, "/advance").length, 1);
+  const beforeReplacement = nativeBatchRequests(h).length;
+  h.api.disconnect();
+  faulted = false;
+  const replacement = await h.connect("19");
+  assert.equal(h.element("native-batch-status").dataset.sessionId, NATIVE_SESSION);
+  assert.equal(h.element("native-batch-refresh").disabled, true);
+  assert.equal(h.element("native-batch-resume").disabled, true);
+  h.element("native-batch-refresh").emit("click");
+  h.element("native-batch-resume").emit("click");
+  assert.equal(nativeBatchRequests(h).length, beforeReplacement,
+    "A replacement owner must not inspect or advance another session's batch");
+  assert.equal(nativeControlMutations(socket).length, 0);
+  assert.equal(nativeControlMutations(replacement).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
 });
 
 test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {

@@ -1,5 +1,5 @@
 import { remoteCommandHistoryView, describeRemoteCommandReceipt,
-  REMOTE_CONTROL_RECOVERY_LIMITS } from "./remote.js";
+  REMOTE_CONTROL_RECOVERY_LIMITS, RemoteStepBatchController, STEP_BATCH_LIMITS } from "./remote.js";
 import { RemoteCommandRecoveryStore } from "./continuation-store.js";
 
 const errorText = (error) => String(error?.message || error || "Unknown native command failure").slice(0, 1024);
@@ -10,6 +10,8 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   const byId = (name) => document.getElementById("native-owner-" + name);
   const panel = byId("controls");
   const history = byId("command-history");
+  const batchElement = (name) => document.getElementById("native-batch-" + name);
+  const batchPanel = batchElement("controls");
   const recovery = new RemoteCommandRecoveryStore(() => window.sessionStorage);
   let visible = false;
   let available = false;
@@ -18,11 +20,92 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   let notice = null;
 
   recovery.read();
+  const batch = new RemoteStepBatchController({
+    getClient,
+    canAdvance: () => isBatchVisible() && canMutate(),
+    onChange: renderBatch,
+    tabStorage: () => window.sessionStorage,
+  });
 
   function isVisible() { return visible && panel.open && !document.hidden; }
+  function isBatchVisible() { return isVisible() && batchPanel.open; }
   function historyClient() { return getClient() ?? retainedClient; }
   function canRead() { return isVisible() && available && getClient()?.state === "connected"; }
   function canMutate() { return canRead() && getClient().ownerAllowsMutation; }
+
+  function renderBatch() {
+    // Hidden or replaced sources also abort read-only requests. The canonical
+    // controller separately interrupts continuation when mutation authority is lost.
+    if (batch.pending && (!isBatchVisible() || !canRead() || !batch.connected)) {
+      batch.pause("Batch request paused because its native source or panel is unavailable. Reconnect to the original owner and inspect its retained outcome before resuming.");
+    }
+    batch.syncAuthority();
+    const shown = isBatchVisible(), pending = Boolean(batch.pending);
+    const live = shown && canMutate();
+    const readable = shown && canRead() && batch.connected && Boolean(batch.batchId) && !pending;
+    batchElement("count").disabled = !shown || !batch.canStart;
+    batchElement("run").disabled = !live || !batch.canStart;
+    batchElement("resume").disabled = !live || !batch.canResume;
+    batchElement("pause").disabled = !shown || !batch.pending?.continuation || batch.pending.abort.signal.aborted;
+    batchElement("refresh").disabled = !readable;
+    batchElement("first").disabled = !readable || !batch.page?.offset;
+    batchElement("latest").disabled = !readable || !batch.page?.attempted_count;
+    batchElement("next").disabled = !readable || batch.page?.next_offset == null;
+    const id = batchElement("id");
+    id.disabled = !shown || pending;
+    if (id.dataset.boundId !== (batch.batchId ?? "")) {
+      id.value = batch.batchId ?? "";
+      id.dataset.boundId = batch.batchId ?? "";
+    }
+    batchElement("open").disabled = !shown || !canRead() || pending || !id.value.trim();
+    batchElement("reference-refresh").disabled = !shown || !batch.canRefreshReference;
+    batchElement("reference-clear").disabled = !shown || !batch.canClearReference;
+    batchElement("reconnect").disabled = !shown || pending || !batch.source;
+
+    const conflict = batch.conflictingSavedReference;
+    const conflictText = conflict
+      ? "Saved conflict: " + conflict.source.url + "; owner " + conflict.source.sessionId
+        + "; original request " + (conflict.creation?.idempotency_key ?? "not retained")
+        + "; requested steps " + (conflict.creation?.count ?? "not retained")
+        + "; batch ID " + (conflict.batchId ?? "not retained")
+        + ". Forget first removes this saved conflict and keeps the current reference. Server work remains unchanged."
+      : "";
+    const status = batchElement("status");
+    status.textContent = [batch.notice, batch.recoveryWarning, conflictText].filter(Boolean).join(" ");
+    status.dataset.state = batch.missing ? "missing" : batch.page?.phase ?? (batch.source ? "unconfirmed" : "idle");
+    status.dataset.batchId = batch.batchId ?? "";
+    status.dataset.sessionId = batch.source?.sessionId ?? "";
+    status.dataset.pending = String(pending);
+    const page = batch.page, progress = batchElement("progress");
+    progress.dataset.requestedCount = String(page?.requested_count ?? batch.creation?.count ?? "");
+    progress.dataset.appliedCount = String(page?.applied_count ?? "");
+    progress.dataset.attemptedCount = String(page?.attempted_count ?? "");
+    progress.dataset.settledCount = String(page?.settled_count ?? "");
+    progress.textContent = page
+      ? "Batch " + batch.batchId + "; owner " + batch.source.sessionId + ". "
+        + page.applied_count + "/" + page.requested_count + " steps applied; "
+        + page.attempted_count + " attempted; " + page.admitted_count + " admitted; "
+        + page.settled_count + " settled. State: " + page.phase
+        + (page.advancing ? " (advance in progress)" : "") + "."
+        + (page.blocking_index == null ? "" : " Waiting at step " + (page.blocking_index + 1) + ".")
+      : batch.creation ? "Requested " + batch.creation.count + " steps; owner " + batch.source.sessionId
+        + ". The original creation request is retained unchanged until its outcome is known."
+        : batch.batchId ? "Retained batch " + batch.batchId + "; owner " + batch.source.sessionId
+          + ". No current receipt page has been read." : "";
+    const receipts = batchElement("receipts");
+    receipts.replaceChildren();
+    for (const entry of page?.entries ?? []) {
+      const item = document.createElement("li"), error = entry.observation_error;
+      item.dataset.index = String(entry.index);
+      item.dataset.commandId = entry.command_id;
+      item.textContent = "Step " + (entry.index + 1) + ": " + (entry.receipt
+        ? describeRemoteCommandReceipt(entry.receipt)
+        : "submission " + entry.submission_state + "; command " + entry.command_id + "; no authoritative receipt available.")
+        + (error ? " Receipt observation (" + error.code + "): " + error.message
+          + (error.diagnostic_truncated ? " [diagnostic truncated]" : "") + "." : "");
+      receipts.append(item);
+    }
+  }
 
   function renderHistory() {
     const view = remoteCommandHistoryView(historyClient(), selectedRequestId);
@@ -117,6 +200,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
       : "Connect to the native host and wait for current owner health before controlling it.";
     renderHistory();
     renderRecovery();
+    renderBatch();
   }
 
   function assertEndpoint(url) {
@@ -213,12 +297,48 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
     notice = null;
     render();
   });
+  async function performBatch(operation) {
+    try { await operation(); }
+    catch (error) { batch.notice = errorText(error); }
+    renderBatch();
+  }
+  for (const [name, operation] of [
+    ["run", () => {
+      const raw = batchElement("count").value.trim();
+      if (!/^[0-9]+$/.test(raw)) throw new Error("Choose a whole number of native steps from 1 through " + STEP_BATCH_LIMITS.count + ".");
+      return batch.start(Number(raw));
+    }],
+    ["resume", () => batch.resume()],
+    ["pause", () => batch.pause()],
+    ["open", () => batch.open(batchElement("id").value.trim())],
+    ["refresh", () => batch.refresh()],
+    ["first", () => batch.refresh(0)],
+    ["latest", () => batch.refresh(Math.max(0, batch.page.attempted_count - 1))],
+    ["next", () => batch.refresh(batch.page.next_offset)],
+    ["reference-refresh", () => batch.refreshReference()],
+    ["reference-clear", () => {
+      if (window.confirm("Forget the selected batch reference? This does not cancel, undo, or repeat server work. Copy its batch ID before forgetting; an unconfirmed creation may become unavailable in this tab.")) {
+        batch.clearReference();
+      }
+    }],
+    ["reconnect", () => connectTo(batch.source.url)],
+  ]) {
+    const button = batchElement(name);
+    button.addEventListener("click", () => {
+      if (!button.disabled && isBatchVisible()) void performBatch(operation);
+    });
+  }
+  batchElement("id").addEventListener("input", renderBatch);
+  batchPanel.addEventListener("toggle", renderBatch);
   panel.addEventListener("toggle", render);
   document.addEventListener("visibilitychange", render);
   render();
 
   return {
     assertEndpoint,
+    pause() {
+      batch.pause("Native connection changed. Reconnect to the original owner and inspect the retained batch outcome before resuming.");
+    },
     prepare(next) {
       assertEndpoint(next.url);
       const prior = historyClient(), state = recovery.state;

@@ -250,6 +250,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     const previous = client;
     client = null;
     frameReady = false;
+    controls.pause();
     previous?.disconnect();
     controller.setOwnerWritable(false);
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
