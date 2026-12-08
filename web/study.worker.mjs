@@ -34,7 +34,6 @@ function prepare(module) {
 function releaseReviewOwner(review) {
   const owner = review.owner;
   review.owner = undefined;
-  review.terrainConfig = undefined;
   owner?.free();
 }
 
@@ -51,6 +50,7 @@ function closeCheckpoint(sourceId) {
 
 async function restoreReview(review) {
   requireCurrentReview(review);
+  // Keep the terrain revision already sent to the view when rewinding this review.
   releaseReviewOwner(review);
   const bytes = new Uint8Array(await review.file.arrayBuffer());
   requireCurrentReview(review);
@@ -134,6 +134,7 @@ async function seekCheckpoint({ sourceId, tick }) {
     return { frame };
   } catch (error) {
     releaseReviewOwner(review);
+    review.terrainConfig = undefined;
     throw error;
   } finally { review.busy = false; }
 }

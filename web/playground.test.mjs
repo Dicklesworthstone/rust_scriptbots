@@ -1224,6 +1224,8 @@ test("failed checkpoint seeks restore a clean owner and terrain while invalid ti
   const rewind = h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 13, tick: "7" });
   await rewind;
   assert.equal(h.reply(13).result.frame.identity.tick, "7");
+  assert.equal(h.reply(13).result.frame.terrain, undefined,
+    "Rewinding over unchanged terrain must preserve the mounted scene and camera");
   assert.equal(h.owners[1].freeCount, 1);
   assert.equal(h.owners[2].calls.tick, 0);
   await h.send({ type: "close-checkpoint", sourceId: 1 });
