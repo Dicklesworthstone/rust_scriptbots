@@ -431,6 +431,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     byId("lab-replay-close").disabled = !preview && !controller.reviewPending;
     byId("lab-replay-world").disabled = !preview || typeof onReview !== "function";
     byId("lab-replay-save").disabled = !preview?.observationFile;
+    byId("lab-replay-package").disabled = !controller.canOperate || !controller.selected;
     if (preview === renderedReplay) return;
     renderedReplay = preview;
     paintReplay(preview, byId("lab-replay-field"), byId("lab-replay-caption"));
@@ -865,6 +866,17 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     ["lab-artifact-first", () => controller.firstArtifactPage()],
     ["lab-artifact-next", () => controller.nextArtifactPage()],
   ]) action(id, operation);
+  action("lab-replay-package", async () => {
+    const checkpoint = controller.selected;
+    const sessionId = controller.source.sessionId;
+    await controller.run("Download replay package", (signal) =>
+      sourceClient({ sessionId }).downloadReplayPackage(checkpoint, { sessionId, signal }), (blob) => {
+      if (controller.selected?.checkpoint_id !== checkpoint.checkpoint_id
+          || controller.selected.checksum_blake3 !== checkpoint.checksum_blake3) return;
+      saveDownload(blob, "scriptbots-" + checkpoint.checkpoint_id + ".sbreplay");
+      controller.notice = "Replay package ready to save. Use scriptbots-app replay --package with --target-tick to reconstruct another tick offline.";
+    });
+  });
   byId("lab-replay-save").addEventListener("click", () => {
     const preview = controller.canvasPreview;
     if (isVisible() && controller.enabled && preview?.observationFile) {

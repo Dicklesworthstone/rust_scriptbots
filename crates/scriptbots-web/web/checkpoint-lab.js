@@ -61,7 +61,7 @@ export function validateLabCheckpoint(value) {
   return value;
 }
 
-function sameCheckpoint(left, right) {
+export function sameCheckpoint(left, right) {
   return ["checkpoint_id", "tick", "agent_count", "byte_size", "world_digest_v1", "checksum_blake3", "checksum_sha256", "schema", "created_at_utc", "description"]
     .every((key) => left[key] === right[key]);
 }

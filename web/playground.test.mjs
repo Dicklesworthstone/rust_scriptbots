@@ -6716,6 +6716,52 @@ test("native catalog metadata and artifact bytes must pass their independent val
   h.api.disconnect();
 });
 
+test("portable native replay downloads keep exact scientific bytes and refuse a replacement source", async () => {
+  const h = await createNativeLabHarness();
+  await h.connect();
+  const checkpoint = h.fixture.checkpoint;
+  h.select("lab-checkpoint-select", checkpoint.checkpoint_id);
+  const button = h.element("lab-replay-package");
+  const envelope = { schema: "scriptbots.portable-replay.v1", checksum_blake3: "f".repeat(64),
+    payload: { source_session_id: NATIVE_SESSION, checkpoint, scientific_commands: [] } };
+  const text = JSON.stringify(envelope, null, 2).replace('"scientific_commands": []',
+    '"scientific_commands": [{"command_id":18446744073709551615}]') + "\n";
+  const originalBytes = new TextEncoder().encode("\uFEFF" + text);
+  let read, finish, response = originalBytes, status = 200;
+  h.route((request) => {
+    if (!request.url.pathname.endsWith("/replay-package")) return;
+    read = request;
+    return response === null
+      ? new Promise((resolve) => { finish = resolve; })
+      : new Response(response, { status, headers: { "Content-Type": "application/json" } });
+  });
+  button.emit("click");
+  await waitFor(() => h.downloads.length === 1, "Selected native package must download");
+  assert.equal(read.url.searchParams.get("session_id"), NATIVE_SESSION);
+  assert.equal(read.options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+  assert.equal(h.downloads[0].name, "scriptbots-" + checkpoint.checkpoint_id + ".sbreplay");
+  assert.deepEqual(new Uint8Array(await h.downloads[0].file.arrayBuffer()), originalBytes);
+  response = JSON.stringify({ ...envelope, payload: { ...envelope.payload, source_session_id: "999" } });
+  button.emit("click");
+  await waitFor(() => /differs from the selected checkpoint/.test(h.element("lab-notice").textContent),
+    "Foreign replay package must be refused");
+  status = 400;
+  response = JSON.stringify({ error: "Recorded scientific inputs have a retention gap" });
+  button.emit("click");
+  await waitFor(() => /Recorded scientific inputs have a retention gap/.test(h.element("lab-notice").textContent),
+    "The Lab must show the host’s replay refusal reason");
+  status = 200;
+  response = null;
+  button.emit("click");
+  await waitFor(() => !!finish, "Wait for the pending source-bound read");
+  h.api.disconnect();
+  assert.equal(read.options.signal.aborted, true);
+  finish(new Response(text));
+  await flush();
+  assert.equal(h.downloads.length, 1);
+  h.assertLocalUnchanged();
+});
+
 test("a verified native download finishing after disconnect cannot trigger a browser save", async () => {
   const h = await createNativeLabHarness();
   await h.connect();

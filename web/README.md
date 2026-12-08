@@ -398,8 +398,14 @@ Run, Pause, Step, speed and Reset are available in all three views.
   a cancelled or obsolete response cannot reopen it. The field uses the native
   positions and a smoothed elevation overview, with simplified creature glyphs
   and a fixed display radius because the compact protocol omits native body size,
-  contact limits and detailed activity. This connected reconstruction does not
-  provide a portable offline native-run replay file.
+  contact limits and detailed activity.
+  **Download replay package** saves the selected native checkpoint and its
+  recorded scientific inputs through the captured endpoint in a `.sbreplay`
+  file. After disconnecting, run
+  `scriptbots-app replay --package meadow.sbreplay --target-tick 125 --out tick-125.json`
+  with a tick inside that file's captured interval. Open the resulting JSON
+  under **Recorded observation JSON** to view the independently verified frame
+  in World. You can repeat the command at another tick using the same package.
   A completed paired comparison can also open either arm in World at its selected
   sample. For an offline review, open the original `.sbstudy` and its matching
   results JSON, then choose **Review saved control in World** or **Review saved

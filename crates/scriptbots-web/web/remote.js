@@ -1,7 +1,7 @@
 // Remote presentation never owns or drives a local SimHandle. Binary decoding is
 // supplied by the shared Rust/WASM protocol; this module owns connection and
 // consumer cursors, with no queue of historical canvas frames.
-import { MAX_LAB_ARTIFACT_BYTES, parseReplayTarget, validateCheckpointCanvas, validateCheckpointReplay,
+import { MAX_LAB_ARTIFACT_BYTES, parseReplayTarget, sameCheckpoint, validateCheckpointCanvas, validateCheckpointReplay,
   validateLabArtifact, validateLabCheckpoint, validateLabIntervention, validateLabTreatmentDelay } from "./checkpoint-lab.js";
 import { EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, parseExperimentJson,
   prepareExperimentRequest, prepareExperimentComparisonFamilyRequest } from "./experiment-protocol.js";
@@ -160,13 +160,16 @@ async function boundedOwnerJson(url, byteLimit, { signal, method = "GET", body, 
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     let detail;
-    try { detail = parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      detail = response.ok ? parse(text, bytes) : JSON.parse(text);
+    }
     catch (error) {
       if (!response.ok) throw new RemoteOwnerHttpError(response.status, `Remote owner request failed (${response.status})`);
       throw error;
     }
-    if (response.status === 404 && missingMessage && detail.message === missingMessage) return null;
-    if (!response.ok) throw new RemoteOwnerHttpError(response.status, detail.error || detail.message || `Remote owner request failed (${response.status})`);
+    if (response.status === 404 && missingMessage && detail?.message === missingMessage) return null;
+    if (!response.ok) throw new RemoteOwnerHttpError(response.status, detail?.error || detail?.message || `Remote owner request failed (${response.status})`);
     return detail;
   } finally {
     clearTimeout(timeout);
@@ -1764,6 +1767,26 @@ export class RemoteStreamClient {
     return this.checkpointObservation(`/api/v1/checkpoints/${checkpointId}/replay`,
       { schema: "scriptbots.checkpoint-replay.v1", sessionId, checkpoint: expected, targetTick },
       { session_id: sessionId, target_tick: targetTick }, signal, includeObservationFile);
+  }
+
+  /** Keep the original scientific JSON bytes, including all full-width journal identities. */
+  async downloadReplayPackage(checkpoint, { sessionId, signal } = {}) {
+    validateLabCheckpoint(checkpoint);
+    const id = labIdentifier(checkpoint.checkpoint_id);
+    return this.labJson(`/api/v1/checkpoints/${id}/replay-package`, sessionId, 32 * 1024 * 1024, {
+      query: { session_id: sessionId }, signal, timeoutMs: 35000,
+      parse(text, bytes) {
+        const envelope = JSON.parse(text);
+        const payload = envelope?.payload;
+        if (envelope?.schema !== "scriptbots.portable-replay.v1"
+            || !/^[a-f0-9]{64}$/.test(envelope.checksum_blake3 || "")
+            || payload?.source_session_id !== sessionId || !payload.checkpoint
+            || !sameCheckpoint(validateLabCheckpoint(payload.checkpoint), checkpoint)) {
+          throw new Error("The portable replay package differs from the selected checkpoint or host session");
+        }
+        return new Blob([bytes], { type: "application/json" });
+      },
+    });
   }
 
   async checkpointObservation(path, expected, query, signal, includeObservationFile) {
