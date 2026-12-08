@@ -625,7 +625,7 @@ try {
     "The independent continuation diverged from the live step");
   await target.fill(String(savedTick - 1n));
   await review.getByRole("button", { name: "Seek", exact: true }).click();
-  await waitRead(() => /outside/.test(document.querySelector(".checkpoint-range").textContent));
+  await review.getByRole("status").filter({ hasText: /outside/ }).waitFor({ timeout: 15_000 });
   assert.equal((await observe()).presentedTick, String(savedTick + 1n));
   await review.getByRole("button", { name: "Previous checkpoint tick" }).click();
   assertSameVisibleCreatures((await presentedAt(savedTick)).visible, reviewedStart.visible,
