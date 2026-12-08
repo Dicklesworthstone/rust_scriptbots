@@ -6580,11 +6580,11 @@ fn run_replay_cli(
     if let Some(compare_path) = cli.compare_db.as_ref() {
         let compare_display = compare_path.display().to_string();
         let other = match cli.compare_run_id {
-            Some(run_id) => StorageReader::open_for_run(&compare_display, run_id),
-            None => StorageReader::open(&compare_display),
+            Some(run_id) => StorageReader::open_finished_for_run(&compare_display, run_id),
+            None => StorageReader::open_finished(&compare_display),
         }
         .with_context(|| format!(
-            "failed to open comparison database {compare_display} (select a run in a multi-run file with --compare-run-id)"
+            "failed to open comparison database {compare_display} as a finished run (select a run in a multi-run file with --compare-run-id)"
         ))?;
         let candidate_run = other.run_id();
         require_single_world_replay(&other)

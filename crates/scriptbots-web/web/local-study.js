@@ -65,6 +65,7 @@ function plan({ source, ticks, schedule }) {
   if (BigInt(source.tick) + BigInt(ticks) > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error("Study would exceed the exact browser tick range");
   }
+  epochAtTick(source, BigInt(source.tick) + BigInt(ticks));
   return freeze(structuredClone({ source, ticks, schedule: checked }));
 }
 
@@ -273,7 +274,7 @@ function sampleOffsets(ticks, schedule) {
 function epochAtTick(source, tick) {
   const ticksPerEpoch = 10_000n;
   const completedEpochs = BigInt(tick) / ticksPerEpoch - BigInt(source.tick) / ticksPerEpoch;
-  return String(BigInt(source.epoch) + completedEpochs);
+  return exactIdentity(String(BigInt(source.epoch) + completedEpochs));
 }
 
 function checkReceiptOrder(receipt, previous, source, delayTicks) {

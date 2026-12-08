@@ -1055,6 +1055,12 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
     let early = produce("early-meteor", Some(2), true, HORIZON);
     let no_digest = produce("no-digest", None, false, HORIZON);
     let longer = produce("longer", None, true, HORIZON + 1);
+    let active = produce("writer-candidate", None, true, HORIZON);
+    let finished = StorageReader::open_finished(active.to_str().unwrap()).unwrap();
+    let active_run_id = finished.run_id();
+    finished.close().unwrap();
+    let mut candidate_writer =
+        Some(StoragePipeline::recover_existing(active.to_str().unwrap()).unwrap());
     let reader = StorageReader::open(baseline.to_str().unwrap()).unwrap();
     let baseline_events = reader.load_replay_events().unwrap();
     reader.close().unwrap();
@@ -1077,6 +1083,10 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
     let cases = [
         ("full-baseline", &baseline, None, None, true),
         ("prefix-baseline", &baseline, None, Some(PREFIX), true),
+        ("prefix-active", &baseline, Some(&active), Some(PREFIX), false),
+        ("prefix-active-selected", &baseline, Some(&active), Some(PREFIX), false),
+        ("prefix-after-close", &baseline, Some(&active), Some(PREFIX), true),
+        ("prefix-self", &baseline, Some(&baseline), Some(PREFIX), true),
         ("prefix-late", &baseline, Some(&late), Some(PREFIX), true),
         ("prefix-early", &baseline, Some(&early), Some(PREFIX), false),
         ("full-early", &baseline, Some(&early), None, false),
@@ -1093,6 +1103,9 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
     ];
     let mut observations = Vec::new();
     for (name, source, compare, limit, expected) in cases {
+        if name == "prefix-after-close" {
+            candidate_writer.take().unwrap().shutdown().unwrap();
+        }
         let mut command = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
         command
             .arg("--replay-db")
@@ -1103,11 +1116,23 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
         if let Some(path) = compare {
             command.arg("--compare-db").arg(path);
         }
+        if matches!(name, "prefix-active-selected" | "prefix-after-close") {
+            command.arg("--compare-run-id").arg(active_run_id.to_string());
+        }
         if let Some(tick) = limit {
             command.arg("--tick-limit").arg(tick.to_string());
         }
         let output = retained_host_output(&directory, name, &mut command);
         let text = strip_ansi(&format!("{}{}", stdout_text(&output), stderr_text(&output)));
+        if matches!(name, "prefix-active" | "prefix-active-selected") {
+            assert!(
+                text.contains("Replay matched")
+                    && text.contains("failed to open comparison database")
+                    && text.contains("as a finished run")
+                    && !text.contains("Event streams are identical"),
+                "the comparison must refuse the writer-owned candidate after verifying the baseline: {text}"
+            );
+        }
         if name == "missing-digest" {
             assert!(
                 text.contains("vacuous nonzero run"),

@@ -150,6 +150,8 @@ test("a checkpoint study can stage treatments before, at and after an epoch roll
   assert.equal(result.control.finalTick, "10003");
   assert.equal(result.treatment.finalTick, "10003");
   assert.equal(f.live.frame().identity.tick, "9998");
+  const overflow = { ...job, source: { ...job.source, epoch: "18446744073709551615" } };
+  assert.throws(() => validateLocalStudyJob(overflow), /exact canonical/);
   const stale = structuredClone(result);
   stale.treatment.receipts[1].source.epoch = "2";
   assert.throws(() => validateLocalStudyResult(stale, job), /requested scientific tick/);
