@@ -268,12 +268,20 @@ function sampleOffsets(ticks, schedule) {
   return offsets;
 }
 
+// WorldState::advance_tick increments the epoch on completed ticks divisible by 10,000.
+// Start from the captured epoch so restored cuts retain their original clock identity.
+function epochAtTick(source, tick) {
+  const ticksPerEpoch = 10_000n;
+  const completedEpochs = BigInt(tick) / ticksPerEpoch - BigInt(source.tick) / ticksPerEpoch;
+  return String(BigInt(source.epoch) + completedEpochs);
+}
+
 function checkReceiptOrder(receipt, previous, source, delayTicks) {
   const checked = validateInterventionReceipt(receipt,
     { sessionId: source.sessionId, epoch: source.epoch, identity: source });
   const queueTick = (BigInt(source.tick) + BigInt(delayTicks)).toString();
   if (checked.ownerError || checked.applicationState !== "applied" || checked.applicationBoundary.tick !== queueTick
-      || checked.source.tick !== queueTick || checked.source.epoch !== source.epoch || checked.source.paused !== true
+      || checked.source.tick !== queueTick || checked.source.epoch !== epochAtTick(source, queueTick) || checked.source.paused !== true
       || !["committed_volatile", "durable"].includes(checked.journalState)) {
     throw new Error("The treatment was not confirmed at its requested scientific tick");
   }
@@ -310,8 +318,8 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
             // A preceding command at this same tick changes control authority.
             // Read it again before constructing the next request, without a tick.
             const boundary = observation(owner);
-            if (boundary.identity.tick !== String(Number(source.tick) + done)
-                || boundary.identity.sessionId !== source.sessionId || boundary.snapshot.epoch !== source.epoch) {
+            if (boundary.identity.tick !== String(Number(source.tick) + done) || boundary.identity.sessionId !== source.sessionId
+                || boundary.snapshot.epoch !== epochAtTick(source, boundary.identity.tick)) {
               throw new Error("The treatment owner left its requested scientific boundary");
             }
             const receipt = queueTreatment(owner, boundary, entry.action);
@@ -325,7 +333,7 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
         }
         owner.tick(offsets[index] - done);
         end = observation(owner);
-        if (end.identity.sessionId !== source.sessionId || end.snapshot.epoch !== source.epoch
+        if (end.identity.sessionId !== source.sessionId || end.snapshot.epoch !== epochAtTick(source, end.identity.tick)
             || end.snapshot.tick !== start.snapshot.tick + offsets[index]) {
           throw new Error(`The ${name} arm did not reach its requested scientific tick`);
         }

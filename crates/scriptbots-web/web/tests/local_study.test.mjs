@@ -57,11 +57,12 @@ function fixture(maxBatch = 16) {
 
 // A controlled owner with noncommuting actions makes execution order observable.
 // These simple measurement updates test scheduling, not native ecological physics.
-function scheduleFixture({ failAt = null } = {}) {
+function scheduleFixture({ failAt = null, startTick = 71 } = {}) {
   const bytes = Uint8Array.of(9, 2), released = [], submissions = [];
   let captures = 0;
   function owner() {
-    let tick = 71, control = 3, energy = 1, sequence = 0, committed = false, pending = [];
+    let tick = startTick, control = 3, energy = 1, sequence = 0, committed = false, pending = [];
+    const epoch = () => String(2 + Math.floor(tick / 10000) - Math.floor(startTick / 10000));
     let current = null;
     const identity = () => ({ sessionId: "340282366920938463463374607431768211455", tick: String(tick),
       scientificRevision: String(tick), controlRevision: String(control), configRevision: "0",
@@ -69,13 +70,14 @@ function scheduleFixture({ failAt = null } = {}) {
     const receipt = () => ({ schema: "scriptbots.browser-intervention-receipt.v1", commandId: sequence.toString(16).padStart(32, "0"),
       applicationState: "applied", journalState: sequence === failAt ? "failed" : committed ? "committed_volatile" : "pending",
       admissionSequence: String(control), applicationBoundary: current,
-      source: { ...identity(), epoch: "2", paused: true }, ownerError: null, message: null, messageTruncated: false });
+      source: { ...identity(), epoch: epoch(), paused: true }, ownerError: null, message: null, messageTruncated: false });
     return {
-      frame: () => ({ identity: identity(), playback: { paused: true }, snapshot: { epoch: "2", tick,
+      frame: () => ({ identity: identity(), playback: { paused: true }, snapshot: { epoch: epoch(), tick,
         summary: { agentCount: 12, averageEnergy: energy, averageHealth: 0.5 } } }),
       ownerStatus: () => ({ health: "healthy", lifecycle: "running", identity: identity() }),
       checkpoint() { captures++; return bytes.slice(); },
       intervene(request) {
+        assert.equal(request.epoch, epoch());
         assert.equal(request.expectedControlRevision, String(control), "each action must use the newly observed owner authority");
         assert.equal(request.sessionId, identity().sessionId);
         assert.ok(sequence === 0 || committed, "the previous receipt must settle before another action");
@@ -136,6 +138,39 @@ test("ordered multi-phase treatments use exact boundaries and fresh authority fo
   const changed = runLocalStudy(captureLocalStudy(other.live, reversed, 10, 1024), other.owner);
   assert.equal(changed.treatment.end.averageEnergy, 21.5, "same-tick order is scientifically observable and cannot be sorted away");
   assert.throws(() => validateLocalStudyResult(changed, job), /selected source or intervention/);
+});
+
+test("a checkpoint study can stage treatments before, at and after an epoch rollover", () => {
+  const f = scheduleFixture({ startTick: 9998 });
+  const schedule = [1, 2, 3].map(delayTicks => ({ delayTicks, action }));
+  const job = captureLocalStudy(f.live, schedule, 5, 1024);
+  const result = validateLocalStudyResult(runLocalStudy(job, f.owner), job);
+  assert.deepEqual(result.treatment.receipts.map(receipt => [receipt.source.tick, receipt.source.epoch]),
+    [["9999", "2"], ["10000", "3"], ["10001", "3"]]);
+  assert.equal(result.control.finalTick, "10003");
+  assert.equal(result.treatment.finalTick, "10003");
+  assert.equal(f.live.frame().identity.tick, "9998");
+  const stale = structuredClone(result);
+  stale.treatment.receipts[1].source.epoch = "2";
+  assert.throws(() => validateLocalStudyResult(stale, job), /requested scientific tick/);
+});
+
+test("a missing or excessive epoch increment invalidates an independently restored arm", () => {
+  for (const wrongEpoch of ["2", "4"]) {
+    const f = scheduleFixture({ startTick: 9999 });
+    const job = captureLocalStudy(f.live, [{ delayTicks: 1, action }], 2, 1024);
+    assert.throws(() => runLocalStudy(job, () => {
+      const owner = f.owner();
+      const frame = owner.frame;
+      owner.frame = () => {
+        const observed = frame();
+        if (observed.snapshot.tick >= 10000) observed.snapshot.epoch = wrongEpoch;
+        return observed;
+      };
+      return owner;
+    }), /did not reach its requested scientific tick/);
+    assert.deepEqual(f.released, [10000]);
+  }
 });
 
 test("schedule admission bounds count, timing, exact shape and order before capturing or restoring", () => {
