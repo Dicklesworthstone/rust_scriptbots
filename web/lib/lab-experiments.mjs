@@ -385,9 +385,9 @@ export function labExperiments(request, worker, selection = () => null) {
     job.cancelMessage = message;
     job.abort.abort();
     if (job.dispatched) {
-      // The shared worker also owns checkpoint review. Keep its occupied slot
-      // until a terminal reply; cancellation here discards this study's result.
-      studyStatus.textContent = "Cancelling… waiting for the comparison worker to finish.";
+      // The worker releases the restored owner before acknowledging cancellation.
+      studyStatus.textContent = "Cancelling comparison…";
+      worker.postMessage({ type: "cancel-study", id: job.id });
       render();
       return;
     }
@@ -656,6 +656,7 @@ export function labExperiments(request, worker, selection = () => null) {
       return;
     }
     // Review responses and malformed metadata cannot release a busy study slot.
+    if (job.cancelled && data.cancelled === true) { finish(job, job.cancelMessage); return; }
     if (!Object.hasOwn(data, "result") && !Object.hasOwn(data, "error")) return;
     if (job.cancelled) { finish(job, job.cancelMessage); return; }
     if (Object.hasOwn(data, "error")) { finish(job, String(data.error).slice(0, 1024)); return; }

@@ -1,12 +1,13 @@
 import init, {
   checkpoint_byte_limit, import_world_checkpoint, restore_checkpoint, world_checkpoint_byte_limit,
 } from "./assets/wasm/scriptbots_web.js";
-import { runLocalStudy, validateLocalStudyJob } from "./lib/local-study.js";
+import { localStudyProgress, validateLocalStudyJob } from "./lib/local-study.js";
 
 let prepared = false;
 let compiled;
 let instance;
 let checkpoint;
+let activeStudy;
 const MAX_SEEK_TICKS = 256n;
 const SEEK_BATCH_TICKS = 8;
 const MAX_TICK = (1n << 64n) - 1n;
@@ -116,6 +117,22 @@ async function seekCheckpoint({ sourceId, tick }) {
   } finally { review.busy = false; }
 }
 
+async function runStudy(job, active) {
+  const study = localStudyProgress(job, restore_checkpoint);
+  try {
+    while (!active.cancelled) {
+      const step = study.next();
+      if (step.done) return { result: step.value };
+      self.postMessage({ id: active.id, progress: step.value });
+      // Process cancellation and independent checkpoint messages between observed samples.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    return { cancelled: true };
+  } finally {
+    study.return();
+  }
+}
+
 self.onmessage = async ({ data }) => {
   if (data.type === "init") {
     prepare(data.module);
@@ -151,15 +168,26 @@ self.onmessage = async ({ data }) => {
     return;
   }
   const { id } = data;
+  if (!Number.isSafeInteger(id) || id < 1) return;
+  if (data.type === "cancel-study") {
+    if (activeStudy?.id === id) activeStudy.cancelled = true;
+    return;
+  }
+  if (activeStudy) {
+    if (activeStudy.id !== id) self.postMessage({ id, error: "Another comparison is running." });
+    return;
+  }
+  const active = { id, cancelled: false };
+  activeStudy = active;
   try {
     const job = validateLocalStudyJob(data.job);
     await initialize();
-    const result = runLocalStudy(job, restore_checkpoint, (arm, done, total) => {
-      self.postMessage({ id, progress: { arm, done, total } });
-    });
-    self.postMessage({ id, result });
+    const outcome = await runStudy(job, active);
+    self.postMessage({ id, ...outcome });
   } catch (error) {
     self.postMessage({ id, error: String(error?.message ?? error).slice(0, 1024) });
+  } finally {
+    activeStudy = undefined;
   }
 };
 self.onmessageerror = () => { prepare(); };

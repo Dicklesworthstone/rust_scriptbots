@@ -343,7 +343,7 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
     emitted.push(structuredClone(data));
     for (const callback of listeners.get("message") ?? []) callback({ data: structuredClone(data) });
   };
-  const studyContext = environment({ postMessage: emit });
+  const studyContext = environment({ postMessage: emit, setTimeout: setImmediate });
   await loadModule("web/study.worker.mjs", studyContext, {
     [new URL("web/assets/wasm/scriptbots_web.js", root).href]: {
       default: async () => {},
@@ -357,6 +357,8 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
       },
     },
   });
+  const queuedCancellations = new Set();
+  let runningId;
   const worker = {
     addEventListener(type, callback) {
       if (!listeners.has(type)) listeners.set(type, []);
@@ -367,6 +369,9 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
       if (message.type === "study-limit") {
         metadata.push(message);
         void studyContext.onmessage({ data: message });
+      } else if (message.type === "cancel-study") {
+        if (runningId === message.id) void studyContext.onmessage({ data: message });
+        else queuedCancellations.add(message.id);
       } else posted.push(message);
     },
   };
@@ -413,14 +418,20 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
   return {
     simulation, api, element, requests, posted, restored, metadata, emitted, downloads, protocol,
     emitStudy: emit,
-    sendReview(data) { return studyContext.onmessage({ data }); },
-    yieldReviewWith(schedule) { studyContext.setTimeout = schedule; },
+    sendWorker(data) { return studyContext.onmessage({ data }); },
+    yieldWorkerWith(schedule) { studyContext.setTimeout = schedule; },
     failLiveRequests() { liveAvailable = false; },
     observeFrame(next) { worldId = next.world.id; api.frame(next); },
     chooseFile(id, file) { element(id).files = [file]; element(id).emit("change"); },
     async runStudy(index = 0) {
       assert.ok(posted[index], "The public Lab must dispatch the captured job");
-      await studyContext.onmessage({ data: posted[index] });
+      runningId = posted[index].id;
+      const execution = studyContext.onmessage({ data: posted[index] });
+      if (queuedCancellations.delete(runningId)) {
+        await studyContext.onmessage({ data: { type: "cancel-study", id: runningId } });
+      }
+      await execution;
+      runningId = undefined;
       await flush();
     },
   };
@@ -432,13 +443,13 @@ test("a replaced checkpoint seek stops between batches without advancing the new
   const liveBefore = structuredClone(live.state);
   const file = new Blob([JSON.stringify({ tick: 43 })]);
   let continueSeek;
-  h.yieldReviewWith((resume) => { continueSeek = resume; });
-  await h.sendReview({ type: "open-checkpoint", sourceId: 1, reviewId: 1, file });
+  h.yieldWorkerWith((resume) => { continueSeek = resume; });
+  await h.sendWorker({ type: "open-checkpoint", sourceId: 1, reviewId: 1, file });
   const old = h.restored.at(-1);
-  const seek = h.sendReview({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "299" });
+  const seek = h.sendWorker({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "299" });
   const stoppedAt = old.state.tick;
   assert.ok(stoppedAt > 43 && stoppedAt < 299);
-  await h.sendReview({ type: "open-checkpoint", sourceId: 2, reviewId: 3, file });
+  await h.sendWorker({ type: "open-checkpoint", sourceId: 2, reviewId: 3, file });
   const next = h.restored.at(-1);
   assert.notEqual(next, old);
   assert.ok(old.freed);
@@ -448,10 +459,10 @@ test("a replaced checkpoint seek stops between batches without advancing the new
   assert.match(h.emitted.find((reply) => reply.reviewId === 2).error, /closed/);
   assert.equal(next.state.tick, 43);
   assert.equal(next.freed, false);
-  h.yieldReviewWith(setImmediate);
-  await h.sendReview({ type: "seek-checkpoint", sourceId: 2, reviewId: 4, tick: "61" });
+  h.yieldWorkerWith(setImmediate);
+  await h.sendWorker({ type: "seek-checkpoint", sourceId: 2, reviewId: 4, tick: "61" });
   assert.equal(h.emitted.find((reply) => reply.reviewId === 4).result.frame.identity.tick, "61");
-  await h.sendReview({ type: "close-checkpoint", sourceId: 2 });
+  await h.sendWorker({ type: "close-checkpoint", sourceId: 2 });
   assert.ok(next.freed);
   assert.deepEqual(live.state, liveBefore);
   h.api.enable(false);
@@ -873,15 +884,25 @@ test("public Lab blocks a result from another checkpoint until its reference is 
   harness.api.enable(false);
 });
 
-test("public Lab drains a cancelled worker slot and ignores stale or unrelated replies", async () => {
+test("public Lab cancels the running arm, preserves checkpoint review and ignores stale replies", async () => {
   const harness = await createLabHarness(3);
   const live = harness.simulation.owners[0];
   const before = structuredClone(live.state);
+  const file = new Blob([JSON.stringify({ tick: 43 })]);
+  await harness.sendWorker({ type: "open-checkpoint", sourceId: 1, reviewId: 1, file });
+  const review = harness.restored[0];
   harness.element("run-study").emit("click");
   await waitFor(() => harness.posted.length === 1, "The comparison must dispatch before cancellation");
   const originalId = harness.posted[0].id;
+  let resume;
+  harness.yieldWorkerWith((callback) => { resume = callback; });
+  const execution = harness.runStudy();
+  await waitFor(() => resume, "The control arm must reach its first observation before cancellation");
+  const control = harness.restored[1];
+  const stoppedAt = control.state.tick;
+  assert.ok(stoppedAt > before.tick && stoppedAt < before.tick + 6);
   harness.element("cancel-study").emit("click");
-  const cancelling = "Cancelling… waiting for the comparison worker to finish.";
+  const cancelling = "Cancelling comparison…";
   assert.equal(harness.element("study-status").textContent, cancelling);
   assert.equal(harness.element("run-study").disabled, true);
   assert.equal(harness.element("open-study").disabled, true);
@@ -895,8 +916,17 @@ test("public Lab drains a cancelled worker slot and ignores stale or unrelated r
   assert.equal(harness.element("study-status").textContent, cancelling);
   assert.equal(harness.posted.length, 1);
   assert.equal(live.calls.checkpoint, 1, "A cancelled but occupied worker must not accept another capture");
-  await harness.runStudy();
-  const oldTerminal = harness.emitted.findLast((reply) => reply.id === originalId && reply.result);
+  // Review the independent saved owner while the comparison is awaiting its next turn.
+  await harness.sendWorker({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "44" });
+  assert.equal(review.state.tick, 44);
+  assert.equal(review.freed, false);
+  resume();
+  await execution;
+  assert.equal(control.state.tick, stoppedAt);
+  assert.ok(control.freed);
+  assert.equal(harness.restored.length, 2, "Cancelling the control arm must skip restoring the treatment");
+  assert.equal(harness.emitted.some(reply => reply.id === originalId && reply.result), false);
+  const oldTerminal = harness.emitted.findLast((reply) => reply.id === originalId && reply.cancelled);
   assert.ok(oldTerminal);
   assert.equal(harness.element("study-result").hidden, true);
   assert.equal(harness.element("study-status").textContent, "Comparison cancelled.");
@@ -912,14 +942,48 @@ test("public Lab drains a cancelled worker slot and ignores stale or unrelated r
   assert.equal(harness.element("study-status").textContent, running);
   assert.equal(harness.element("study-result").hidden, true);
   assert.equal(harness.element("run-study").disabled, true);
+  harness.yieldWorkerWith(setImmediate);
   await harness.runStudy(1);
   assert.match(harness.element("study-source").textContent, /viewing tick 11/);
   assert.equal(harness.element("study-status").textContent, "Both arms reached the requested endpoint.");
   assert.deepEqual(live.state, before);
   assert.equal(live.calls.tick, 0);
   assert.equal(harness.restored.length, 4);
+  assert.equal(review.freed, false);
+  await harness.sendWorker({ type: "close-checkpoint", sourceId: 1 });
   assert.ok(harness.restored.every((owner) => owner.freed));
   harness.api.enable(false);
+});
+
+test("cancelling during treatment releases the altered owner and retains the live source", async () => {
+  const h = await createLabHarness(0);
+  const live = h.simulation.owners[0];
+  const before = structuredClone(live.state);
+  h.element("run-study").emit("click");
+  await waitFor(() => h.posted.length === 1, "The comparison must dispatch");
+  const { id } = h.posted[0];
+  let resume;
+  h.yieldWorkerWith((callback) => {
+    if (h.emitted.at(-1)?.progress?.arm === "treatment") resume = callback;
+    else setImmediate(callback);
+  });
+  const execution = h.runStudy();
+  await h.sendWorker({ type: "cancel-study", id: id + 1 });
+  await waitFor(() => resume, "The requested intervention must already have run");
+  const [control, treatment] = h.restored;
+  assert.ok(control.freed);
+  assert.equal(control.state.tick, before.tick + 6);
+  assert.equal(treatment.state.tick, before.tick + 1);
+  assert.ok(treatment.state.energy > before.energy);
+  h.element("cancel-study").emit("click");
+  resume();
+  await execution;
+  assert.equal(treatment.state.tick, before.tick + 1);
+  assert.ok(treatment.freed);
+  assert.equal(h.emitted.filter(reply => reply.id === id && reply.cancelled).length, 1);
+  assert.equal(h.emitted.some(reply => reply.id === id && reply.result), false);
+  assert.deepEqual(live.state, before);
+  h.api.enable(false);
 });
 
 test("a cancelled file read cannot replace a newer saved source or reorder tied interventions", async () => {

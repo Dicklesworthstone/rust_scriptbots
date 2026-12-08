@@ -336,11 +336,11 @@ function checkReceiptOrder(receipt, previous, source, delayTicks) {
   return checked;
 }
 
-/** Called in a dedicated worker. Release the control owner before restoring the treatment. */
-export function runLocalStudy(input, restore, onProgress = () => {}) {
+/** Each yield is a completed observation. Closing the iterator releases the current owner. */
+export function* localStudyProgress(input, restore) {
   const { bytes, source, ticks, schedule } = validateLocalStudyJob(input);
   const offsets = sampleOffsets(ticks, schedule);
-  function runArm(name) {
+  function* runArm(name) {
     const owner = restore(bytes);
     try {
       const start = observation(owner);
@@ -377,7 +377,7 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
           throw new Error(`The ${name} arm did not reach its requested scientific tick`);
         }
         samples.push({ tick: end.identity.tick, ...metrics(end) });
-        onProgress(name, offsets[index], ticks);
+        yield { arm: name, done: offsets[index], total: ticks };
       }
       const digest = terminalDigest(owner, end.identity.tick);
       return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples,
@@ -386,8 +386,8 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
       owner.free();
     }
   }
-  const control = runArm("control");
-  const treatment = runArm("treatment");
+  const control = yield* runArm("control");
+  const treatment = yield* runArm("treatment");
   const keys = Object.keys(control.end);
   const queueTick = BigInt(source.tick) + BigInt(schedule[0].delayTicks);
   for (const [i, sample] of control.samples.entries()) {
@@ -408,6 +408,21 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
   const schema = components ? "scriptbots.local-paired-study.v4"
     : control.terminalDigest ? "scriptbots.local-paired-study.v3" : "scriptbots.local-paired-study.v2";
   return { schema, source, ticks, schedule, control, treatment, difference };
+}
+
+export function runLocalStudy(input, restore, onProgress = () => {}) {
+  const study = localStudyProgress(input, restore);
+  try {
+    let step = study.next();
+    while (!step.done) {
+      const { arm, done, total } = step.value;
+      onProgress(arm, done, total);
+      step = study.next();
+    }
+    return step.value;
+  } finally {
+    study.return();
+  }
 }
 
 /** Refuse a stale/malformed worker response before presenting it as the selected study. */
