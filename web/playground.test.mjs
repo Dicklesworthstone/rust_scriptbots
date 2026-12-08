@@ -2580,6 +2580,13 @@ test("native World playback uses the matching owner and waits for an observed re
       return new Promise((resolve) => { finishHealth = resolve; });
     }
   });
+  const schedule = h.context.setTimeout;
+  let runPoll, clock = 1000;
+  h.context.performance.now = () => clock;
+  h.context.setTimeout = (callback, delay) => {
+    if (delay === 1000) runPoll = callback;
+    return schedule(callback, delay);
+  };
   const owner = await h.connect();
   const observer = await openNativeWatch(h);
   observer.frame(nativeLivePublication({ paused: false, speed: 0 }));
@@ -2595,7 +2602,22 @@ test("native World playback uses the matching owner and waits for an observed re
   assert.equal(h.api.livePlayback().stopped, true, "Clicking Run must not change observed playback");
   assert.equal(h.api.livePlayback().enabled, false);
   assert.equal(JSON.parse(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0].command, "resume");
-  nativeControlReceipt(owner, nativeControlMutations(owner)[0].request_id, { control_revision: 2 });
+  const resume = nativeControlMutations(owner)[0];
+  nativeControlReceipt(owner, resume.request_id, {
+    application_state: "admitted", journal_state: "pending", applied_tick: undefined, control_revision: 1,
+  });
+  clock += 1000;
+  runPoll();
+  const lookups = nativeControlLookups(owner);
+  assert.deepEqual(lookups.map((request) => [request.command, request.command_id]), [
+    ["status", "1234567890abcdef1234567890abcdef"],
+  ], "Admission must trigger a bounded read of the exact command, without sending another mutation");
+  clock += 1000;
+  runPoll();
+  assert.equal(nativeControlLookups(owner).length, 1, "Only one lookup may be in flight");
+  assert.equal(nativeControlMutations(owner).length, 1);
+  assert.equal(nativeControlLookups(observer).length, 0);
+  nativeControlReceipt(owner, lookups[0].request_id, { journal_state: "pending", control_revision: 2 });
   observer.frame(nativeLivePublication({ tick: 13, controlRevision: "1", speed: 1 }));
   assert.equal(h.api.livePlayback().enabled, false, "An older frame cannot settle the applied command");
   observer.frame(nativeLivePublication({ tick: 14, controlRevision: "2", speed: 1 }));
@@ -2613,6 +2635,9 @@ test("native World playback uses the matching owner and waits for an observed re
   const step = nativeControlMutations(owner)[2];
   assert.equal(step.command, "step");
   owner.message({ protocol_version: 1, request_id: step.request_id, type: "error", status: 503, message: "Outcome unavailable" });
+  clock += 1000;
+  runPoll();
+  assert.equal(nativeControlLookups(owner).length, 1, "Uncertain admission remains an explicit recovery");
   h.api.controlLivePlayback("step");
   assert.equal(nativeControlMutations(owner).length, 3, "Only recovery may resolve the uncertain step");
   assert.match(h.api.livePlayback().message, /Open Lab to recover/);

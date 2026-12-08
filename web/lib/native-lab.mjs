@@ -9,6 +9,7 @@ import { CanvasRenderer } from "./renderers/canvas.js";
 import { bindNarrativeInvestigation } from "./narrative.js";
 
 const CONNECTION_DEADLINE_MS = 20000;
+const PLAYBACK_RECEIPT_TIMEOUT_MS = 20000;
 const POLL_MS = 1000;
 const LIVE_MAX_FPS = 20;
 const errorText = (error) => String(error?.message || error || "Unknown host failure").slice(0, 1024);
@@ -125,6 +126,25 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
       && watch.frame !== null && watch.deliveryEnabled ? watch : null;
   }
 
+  function playbackRequest(watch) {
+    const requestId = watch.playbackAttempt?.requestId;
+    return requestId ? watch.owner.controlRequests().find((request) => request.requestId === requestId) : null;
+  }
+
+  function pollPlaybackReceipt(watch) {
+    const attempt = watch.playbackAttempt;
+    if (!attempt?.requestId || performance.now() - attempt.startedAt >= PLAYBACK_RECEIPT_TIMEOUT_MS) return;
+    const request = playbackRequest(watch);
+    if (request?.receipt?.application_state !== "admitted" || request.error) return;
+    // The initial response can report admission before the owner applies the
+    // command. Read its retained outcome on the existing control connection.
+    try { watch.owner.retryControl(request.requestId); }
+    catch {
+      // An earlier lookup may still occupy the shared slot. The next poll can
+      // retry the read, and Lab keeps the original reference if it times out.
+    }
+  }
+
   function livePlayback() {
     const watch = playbackWatch();
     if (!watch) return null;
@@ -134,7 +154,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     let message = attempt?.message ?? "";
     let pending = false;
     if (attempt?.requestId) {
-      const request = watch.owner.controlRequests().find(({ requestId }) => requestId === attempt.requestId);
+      const request = playbackRequest(watch);
       const receipt = request?.receipt;
       if (receipt?.application_state === "applied") {
         const revision = receipt.control_revision;
@@ -150,7 +170,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
         watch.playbackAttempt = { message };
       } else {
         pending = true;
-        message = request?.error || message || performance.now() - attempt.startedAt >= CONNECTION_DEADLINE_MS
+        message = request?.error || message || performance.now() - attempt.startedAt >= PLAYBACK_RECEIPT_TIMEOUT_MS
           ? "Native command unconfirmed. Open Lab to recover its outcome."
           : "Waiting for the native playback command.";
       }
@@ -523,8 +543,10 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
 
   function poll() {
     pollTimer = null;
-    if (!controller.enabled && !playbackWatch()) return;
+    const watch = playbackWatch();
+    if (!controller.enabled && !watch) return;
     void client?.pollOwnerStatus();
+    if (watch) pollPlaybackReceipt(watch);
     if (controller.enabled) {
       controller.poll();
       experiments.poll();
