@@ -297,9 +297,9 @@ export class InterventionController {
 }
 
 const renderedHistory = new WeakMap();
-export function renderInterventions(panel, controller) {
+export function renderInterventions(panel, controller, prefix = "intervention-") {
   if (!panel) return;
-  const query = (id) => panel.querySelector(`#intervention-${id}`);
+  const query = (id) => panel.querySelector(`#${prefix}${id}`);
   const { frame, retained, receipt, commandPending, commandError, historyPage, historyError, attachmentError } = controller;
   query("stage").disabled = !controller.canStage;
   query("retry").disabled = !controller.enabled || !controller.mutationAllowed || !retained || !!commandPending;

@@ -179,6 +179,33 @@ Run, Pause, Step, speed and Reset are available in all three views.
   require the original owner session. Saved-reference conflicts remain visible
   and block continuation until explicitly reviewed. Copy the ID before choosing
   **Forget batch reference**; forgetting does not cancel or undo server work.
+  **Live ecological interventions** stages whole-world droughts, food intake
+  embargoes, food blooms, meteor effects, and open/closed population injection
+  policy changes on the native owner. Drought scales food regrowth; embargo
+  prevents creatures from eating for its duration. Bloom adds food per cell;
+  meteor removes creature health and destroys a chosen fraction of food.
+  The compact live canvas and boundary description come from an actual native
+  canvas publication. Telemetry summaries alone cannot authorize an intervention:
+  they do not carry the evolution epoch. Staging requires both an observed paused
+  canvas frame and current owner health and playback that permit the action.
+  **Pause native world**, **Step native world once**, and **Run native world** use
+  the same native command history and recovery as the main playback controls.
+  An applied intervention receipt means its action was queued at the observed
+  completed boundary. Step or Run lets the native owner apply its ecological
+  effect on a subsequent scientific tick. The bounded **Observed ecological
+  effects** pages show actual retained effects and expiry records, with explicit
+  gaps where earlier records are no longer retained. These global records are
+  not linked to a particular command receipt, and queue application does not
+  establish journal durability or prove an ecological effect occurred.
+  An uncertain intervention keeps its original action, request identity,
+  session, epoch and control-revision guard in this page. **Retry unchanged
+  original request** sends that exact guarded request, including after form
+  edits and same-owner reconnection. A replacement owner cannot inherit it.
+  **Inspect the retained original request** exposes the exact payload for review;
+  **Refresh command outcome** reads a known receipt without staging another action.
+  Keep the tab open: these intervention references are held in memory and do not
+  survive a reload. **Forget intervention reference** only releases that local
+  reference; it does not cancel an action already queued on the host.
   **Save host checkpoint** captures a completed native state through the
   existing owner service. It becomes available only after current owner
   health permits capture. A selected saved source can launch an unchanged
@@ -356,8 +383,8 @@ In **Lab › Native host studies, history and World review**, enter the native s
 endpoint, such as `ws://127.0.0.1:8088/api/ws/stream` for a local server, or
 `wss://lab.example/api/ws/stream` for a secure remote endpoint. Choose
 **Connect**. The browser initializes the shared WASM binary decoder lazily,
-negotiates a telemetry-only subscription at one frame per second, and reads
-the catalogs for that observed session. Merely opening the panel sends no
+requests telemetry and canvas publications with `max_fps: 1`, and reads the
+catalogs for that observed session. Merely opening the panel sends no
 network request to a native host.
 
 The native control server must explicitly allow the page's exact Origin. For

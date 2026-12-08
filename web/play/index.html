@@ -456,6 +456,85 @@
                 </div>
                 <p id="native-batch-recovery-help" class="subtle">The original reservation and batch ID are saved in this tab when storage is available. Reloading never reconnects or resumes a batch. If the reservation reply was lost, Resume retries its unchanged original request. Reading receipts never submits a step. Copy the batch ID before forgetting its reference; forgetting does not cancel server work.</p>
               </details>
+              <details id="native-intervention-toolbox" class="native-results native-intervention-toolbox">
+                <summary>Live ecological interventions</summary>
+                <p class="subtle">Apply an action across the connected native world. Pause it and wait for an observed paused world frame before staging. The native owner queues the action at that boundary; its ecological effect occurs on the next scientific tick.</p>
+                <div id="native-intervention-world"></div>
+                <p id="native-intervention-frame" class="subtle" role="status" aria-live="polite"></p>
+                <p id="native-intervention-owner" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-pause" type="button" disabled>Pause native world</button>
+                  <button id="native-intervention-step" type="button" disabled>Step native world once</button>
+                  <button id="native-intervention-resume" type="button" disabled>Run native world</button>
+                </div>
+                <form id="native-intervention-form" class="native-study-form">
+                  <label for="native-intervention-kind">Whole-world action</label>
+                  <select id="native-intervention-kind">
+                    <option value="drought">Drought: reduce food regrowth</option>
+                    <option value="embargo">Food intake embargo: prevent feeding</option>
+                    <option value="bloom">Food bloom: add food to each cell</option>
+                    <option value="meteor">Meteor: damage creatures and scorch food</option>
+                    <option value="set_closed_world">Change automatic population injection policy</option>
+                  </select>
+                  <fieldset data-native-intervention-kinds="drought embargo">
+                    <legend>Duration</legend>
+                    <label for="native-intervention-ticks">Native scientific ticks (1–4,294,967,295)</label>
+                    <input id="native-intervention-ticks" type="number" min="1" max="4294967295" step="1" value="120" required>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="drought">
+                    <legend>Drought</legend>
+                    <label for="native-intervention-growth-scale">Food regrowth multiplier (0–1)</label>
+                    <input id="native-intervention-growth-scale" type="number" min="0" max="1" step="any" value="0.1" required>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="bloom" hidden>
+                    <legend>Food bloom</legend>
+                    <label for="native-intervention-amount">Food added per cell</label>
+                    <input id="native-intervention-amount" type="number" min="0" step="any" value="0.25" required disabled>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="meteor" hidden>
+                    <legend>Meteor</legend>
+                    <label for="native-intervention-lethality">Health removed from each creature</label>
+                    <input id="native-intervention-lethality" type="number" min="0" step="any" value="0.25" required disabled>
+                    <label for="native-intervention-scorch">Fraction of food destroyed (0–1)</label>
+                    <input id="native-intervention-scorch" type="number" min="0" max="1" step="any" value="0.5" required disabled>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="set_closed_world" hidden>
+                    <legend>Automatic population injection</legend>
+                    <label for="native-intervention-closed">World policy</label>
+                    <select id="native-intervention-closed" disabled>
+                      <option value="true">Closed: no automatic population injections</option>
+                      <option value="false">Open: allow configured population injections</option>
+                    </select>
+                  </fieldset>
+                  <button id="native-intervention-stage" type="submit" disabled>Stage native intervention</button>
+                  <p id="native-intervention-form-error" class="subtle" role="status" aria-live="polite"></p>
+                </form>
+                <p id="native-intervention-request" class="subtle" role="status"></p>
+                <p id="native-intervention-receipt" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-status-refresh" type="button" disabled>Refresh command outcome</button>
+                  <button id="native-intervention-retry" type="button" disabled>Retry unchanged original request</button>
+                </div>
+                <details class="native-results">
+                  <summary>Inspect the retained original request</summary>
+                  <pre id="native-intervention-original">No native intervention retained.</pre>
+                </details>
+                <p id="native-intervention-recovery-status" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-reconnect" type="button" disabled>Reconnect intervention owner</button>
+                  <button id="native-intervention-forget" type="button" disabled>Forget intervention reference</button>
+                </div>
+                <p class="subtle">The original action and its source guard stay in this page across reconnects. Editing the form does not change a retry. Keep this tab open: intervention references are not saved for reload. Forgetting a reference does not cancel or undo an action already queued by the owner.</p>
+                <h5>Observed ecological effects</h5>
+                <p id="native-intervention-history-source" class="subtle" role="status"></p>
+                <p id="native-intervention-history-gap" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-history-refresh" type="button" disabled>Refresh effects</button>
+                  <button id="native-intervention-history-first" type="button" disabled>Oldest retained effects</button>
+                  <button id="native-intervention-history-next" type="button" disabled>Next effects page</button>
+                </div>
+                <ol id="native-intervention-history" aria-label="Observed native ecological effects"></ol>
+              </details>
               <section class="native-results" aria-labelledby="native-owner-command-title">
                 <h5 id="native-owner-command-title">Command outcomes</h5>
                 <label for="native-owner-command-history">Retained native command</label>

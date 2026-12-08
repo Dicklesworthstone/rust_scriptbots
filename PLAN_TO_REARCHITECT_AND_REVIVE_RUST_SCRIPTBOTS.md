@@ -10025,6 +10025,13 @@ remain separate from observed application and journal outcomes. Uncertain
 commands and batch reservations retain their original identities across
 reconnects; continuing a batch is explicit. The local browser world remains
 independent. Native execution and packaged-browser acceptance remain open.
+The same native controls expose whole-world ecological interventions and
+bounded effect history. Their guarded requests use a verified paused canvas
+publication's exact session, epoch and control revision; telemetry summaries
+alone cannot supply that source. Queue application, journal outcomes and later
+global ecological effects remain separate observations. Uncertain originals
+stay in memory across same-owner reconnects and are never rebound to a new
+owner; reload persistence is not claimed for this intervention workflow.
 
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations

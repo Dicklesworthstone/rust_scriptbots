@@ -1633,6 +1633,26 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   panel.querySelector = document.querySelector;
   panel.open = false;
   element("native-host-url").value = NATIVE_ENDPOINT;
+  const nativeInterventions = elements.get("native-intervention-toolbox");
+  if (nativeInterventions) {
+    nativeInterventions.querySelector = document.querySelector;
+    const fields = [...html.matchAll(/<fieldset\b[^>]*data-native-intervention-kinds="([^"]+)"[^>]*>([\s\S]*?)<\/fieldset>/g)].map((match) => {
+      const field = document.createElement("fieldset");
+      field.dataset.nativeInterventionKinds = match[1];
+      for (const input of match[2].matchAll(/<(?:input|select)\b[^>]*\bid="([^"]+)"/g)) field.append(element(input[1]));
+      field.querySelectorAll = (selector) => {
+        assert.equal(selector, "input, select");
+        return field.children;
+      };
+      element("native-intervention-form").append(field);
+      return field;
+    });
+    nativeInterventions.querySelectorAll = (selector) => {
+      assert.equal(selector, "[data-native-intervention-kinds]");
+      return fields;
+    };
+    element("native-intervention-form").reportValidity = () => true;
+  }
   const investigation = element("narrative-investigation");
   investigation.querySelector = document.querySelector;
   for (const kind of ["search", "context"]) {
@@ -1764,7 +1784,8 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     socket.frame({ schema: "scriptbots.remote-frame.v2", kind: "telemetry", coalescedPublications: "0",
       identity: { sessionId, tick: String(tick), publicationRevision: String(tick),
         scientificRevision: String(tick), controlRevision: "0", configRevision: "0" },
-      playback: { paused: true, speedMultiplier: 1 }, payload: { tick, epoch: "0", agentCount: 3 }, ...changes });
+      playback: { paused: true, speedMultiplier: 1 }, payload: { tick, agent_count: 3, births: 0, deaths: 0,
+        total_energy: 3, average_energy: 1, average_health: 1, max_age: tick, spike_hits: 0 }, ...changes });
   };
   const acknowledge = (socket, sessionId = NATIVE_SESSION) => {
     const subscription = socket.sent.findLast((row) => row.command === "subscribe");
@@ -1788,6 +1809,13 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     },
     openBatches() {
       for (const id of ["native-owner-controls", "native-batch-controls"]) {
+        const controls = element(id);
+        controls.open = true;
+        controls.emit("toggle");
+      }
+    },
+    openInterventions() {
+      for (const id of ["native-owner-controls", "native-intervention-toolbox"]) {
         const controls = element(id);
         controls.open = true;
         controls.emit("toggle");
@@ -3202,6 +3230,369 @@ test("native batch continuation aborts when hidden while faulted-owner receipts 
   h.api.disconnect();
 });
 
+const nativeInterventionPosts = (h) => h.requests.filter(({ url, options }) =>
+  url.pathname === "/lab/api/control/browser-intervention" && options.method === "POST");
+const nativeInterventionHistories = (h) => h.requests.filter(({ url }) =>
+  url.pathname === "/lab/api/interventions/browser");
+
+function nativeInterventionSource(changes = {}) {
+  return { sessionId: NATIVE_SESSION, epoch: "0", publicationRevision: "12", scientificRevision: "12",
+    controlRevision: "0", configRevision: "0", tick: "12", paused: true, ...changes };
+}
+
+function nativeInterventionCanvas(h, socket, source) {
+  const { epoch, paused, ...identity } = source;
+  const { snapshot, environment } = nativePreview(h.fixture.checkpoint).frame;
+  const agents = snapshot.agents.map((agent, index) => ({ ...agent, id: String(index + 1), velocity: [0, 0],
+    spikeLength: 0, boost: false, age: 1, generation: 0, herbivoreTendency: .5, brainKey: null }));
+  socket.frame({ schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
+    identity, playback: { paused, speedMultiplier: 1 },
+    environment: { ...environment, width: 4, cells: [...environment.cells, ...environment.cells.map((cell) => ({ ...cell }))] },
+    payload: { ...snapshot, tick: Number(source.tick), epoch, world: { ...snapshot.world, closed: true },
+      summary: { ...snapshot.summary, totalEnergy: agents.length }, agents } });
+}
+
+function nativeInterventionOwnerStatus(source, changes = {}) {
+  const { epoch: _epoch, paused, ...identity } = source;
+  return { schema: "scriptbots.remote-owner-status.v1", identity, lifecycle: "running", health: "healthy",
+    blocker: null, fault: null, playback: { paused, speedMultiplier: 1 }, ...changes };
+}
+
+function nativeInterventionReceipt(request, { source = nativeInterventionSource({ sessionId: request.sessionId,
+  epoch: request.epoch, controlRevision: request.expectedControlRevision }), state = "applied", journal = "durable", changes = {} } = {}) {
+  const applied = state === "applied";
+  const add = (value, amount) => (BigInt(value) + BigInt(amount)).toString();
+  const observed = { ...source, publicationRevision: add(source.publicationRevision, applied ? 2 : 1),
+    controlRevision: add(source.controlRevision, applied ? 1 : 0),
+    scientificRevision: add(source.scientificRevision, applied ? 1 : 0) };
+  return { schema: "scriptbots.browser-intervention-receipt.v1", commandId: "d78bce3980d94a5bb851b15b0f7b0471",
+    admissionSequence: "9007199254740994", applicationState: state, journalState: journal,
+    applicationBoundary: applied ? { tick: source.tick, controlRevision: observed.controlRevision,
+      scientificRevision: observed.scientificRevision, configRevision: observed.configRevision } : null,
+    message: null, messageTruncated: false, ownerError: null, source: observed, ...changes };
+}
+
+function nativeInterventionHistory(request, source, changes = {}) {
+  const after = request.url.searchParams.get("after_seq");
+  return { schema: "scriptbots.browser-intervention-history.v1", source, closed: true,
+    afterSeq: after, earliestRetained: "1", latestSeq: after, nextAfterSeq: after,
+    hasMore: false, gap: null, records: [], ...changes };
+}
+
+function nativeInterventionRecord(seq, tick, changes = {}) {
+  return { seq: String(seq), tick, kind: "bloom", region: { shape: "all" },
+    agentsAffected: "0", cellsAffected: "8", expiresAt: null, expired: false, ...changes };
+}
+
+function nativeInterventionDraft(h, kind, fields = {}) {
+  h.select("native-intervention-kind", kind);
+  for (const [name, value] of Object.entries(fields)) h.element("native-intervention-" + name).value = String(value);
+}
+
+test("native interventions require a real paused canvas and owner health before submitting five canonical actions", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource(), healthSource = source, healthRead, finishHealth;
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status")) {
+      if (!healthRead) {
+        healthRead = request;
+        return new Promise((resolve) => { finishHealth = resolve; });
+      }
+      return h.json(nativeInterventionOwnerStatus(healthSource));
+    }
+    if (request.url.pathname === "/lab/api/interventions/browser") return h.json(nativeInterventionHistory(request, source));
+    if (request.url.pathname === "/lab/api/control/browser-intervention") {
+      return h.json(nativeInterventionReceipt(JSON.parse(request.options.body), { source,
+        changes: { commandId: "8" + nativeInterventionPosts(h).length.toString(16).padStart(31, "0") } }));
+    }
+  });
+  const socket = await h.connect();
+  h.openInterventions();
+  assert.ok(healthRead);
+  assert.equal(h.element("native-intervention-stage").disabled, true);
+  h.element("native-intervention-form").emit("submit");
+  assert.equal(nativeInterventionPosts(h).length, 0);
+  finishHealth(h.json(nativeInterventionOwnerStatus(healthSource)));
+  await waitFor(() => h.element("native-owner-status").dataset.state === "healthy", "Current owner health must be observed separately");
+  assert.equal(h.element("native-intervention-stage").disabled, true,
+    "Real native telemetry has no epoch and cannot authorize an intervention");
+  source = { ...source, publicationRevision: "13" };
+  h.observe(socket, NATIVE_SESSION, 12, { identity: { sessionId: source.sessionId, publicationRevision: "13",
+    scientificRevision: "12", controlRevision: "0", configRevision: "0", tick: "12" },
+    payload: { tick: 12, epoch: "999", agent_count: 3 } });
+  assert.equal(h.element("native-intervention-stage").disabled, true,
+    "An injected telemetry epoch must not bypass the required verified canvas channel");
+  nativeInterventionCanvas(h, socket, source);
+  await waitFor(() => !h.element("native-intervention-stage").disabled, "The actual paused canvas supplies the owner epoch");
+  source = { ...source, publicationRevision: "14", controlRevision: "1", paused: false };
+  nativeInterventionCanvas(h, socket, source);
+  assert.equal(h.element("native-intervention-stage").disabled, true,
+    "A running canvas cannot borrow an earlier paused health observation");
+  healthSource = source;
+  h.visibility(true); h.visibility(false);
+  await waitFor(() => /Observed native owner: running/.test(h.element("native-owner-playback").textContent),
+    "The owner status must independently observe running playback");
+  source = { ...source, publicationRevision: "15", controlRevision: "2", paused: true };
+  nativeInterventionCanvas(h, socket, source);
+  assert.equal(h.element("native-intervention-stage").disabled, true,
+    "A paused canvas cannot override current running owner health");
+  healthSource = source;
+  h.visibility(true); h.visibility(false);
+  await waitFor(() => !h.element("native-intervention-stage").disabled,
+    "Both observed paused sources are required before an ecological action can be staged");
+  for (const [kind, fields] of [
+    ["drought", { ticks: "", "growth-scale": ".5" }],
+    ["drought", { ticks: "4294967296", "growth-scale": ".5" }],
+    ["drought", { ticks: "1.5", "growth-scale": ".5" }],
+    ["drought", { ticks: "5", "growth-scale": "1.1" }],
+    ["bloom", { amount: "1e100" }], ["bloom", { amount: "-1" }],
+    ["meteor", { lethality: "2", scorch: "1.1" }],
+    ["set_closed_world", { closed: "unknown" }],
+  ]) {
+    nativeInterventionDraft(h, kind, fields);
+    h.element("native-intervention-form").emit("submit");
+    assert.equal(nativeInterventionPosts(h).length, 0, "Invalid ecological values cannot reach the native owner");
+  }
+  const cases = [
+    ["drought", { ticks: "5", "growth-scale": ".25" }, { kind: "drought", region: { shape: "all" }, ticks: 5, growth_scale: .25 }],
+    ["embargo", { ticks: "4294967295" }, { kind: "embargo", region: { shape: "all" }, ticks: 4294967295 }],
+    ["bloom", { amount: ".5" }, { kind: "bloom", region: { shape: "all" }, amount: .5 }],
+    ["meteor", { lethality: "2", scorch: ".5" }, { kind: "meteor", region: { shape: "all" }, lethality: 2, scorch: .5 }],
+    ["set_closed_world", { closed: "false" }, { kind: "set_closed_world", closed: false }],
+  ];
+  for (const [kind, fields, action] of cases) {
+    nativeInterventionDraft(h, kind, fields);
+    h.element("native-intervention-form").emit("submit");
+    await waitFor(() => h.element("native-intervention-receipt").dataset.applicationState === "applied"
+      && h.element("native-intervention-request").textContent.includes(kind.replaceAll("_", " ")),
+    "The native owner must return the actual receipt for " + kind);
+    const posted = nativeInterventionPosts(h).at(-1), request = JSON.parse(posted.options.body);
+    assert.deepEqual(request.intervention, action);
+    assert.equal(request.sessionId, NATIVE_SESSION);
+    assert.equal(request.epoch, source.epoch);
+    assert.equal(request.expectedControlRevision, source.controlRevision);
+    assert.match(request.requestId, /^web-intervention-[0-9a-f]{32}$/);
+    assert.equal(posted.options.credentials, "omit");
+    assert.equal(h.element("native-intervention-stage").disabled, true,
+      "Queue application alone does not permit a second ecological experiment at the same science tick");
+    source = { ...source, tick: String(Number(source.tick) + 1), publicationRevision: String(Number(source.publicationRevision) + 3),
+      scientificRevision: String(Number(source.scientificRevision) + 2), controlRevision: String(Number(source.controlRevision) + 1) };
+    nativeInterventionCanvas(h, socket, source);
+    await waitFor(() => !h.element("native-intervention-stage").disabled, "Only the next observed science tick releases the action slot");
+  }
+  assert.equal(nativeInterventionPosts(h).length, 5);
+  assert.equal(new Set(nativeInterventionPosts(h).map(({ options }) => JSON.parse(options.body).requestId)).size, 5);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native intervention recovery preserves the exact original canvas guard across form edits and reconnects", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource({ publicationRevision: "9007199254740996",
+    controlRevision: "9007199254740993", epoch: "9007199254740995" });
+  let originalReceipt;
+  h.route((request) => {
+    const path = request.url.pathname;
+    if (path.endsWith("/owner/status")) return h.json(nativeInterventionOwnerStatus({ ...source,
+      sessionId: request.options.headers["X-ScriptBots-Session"] }));
+    if (path === "/lab/api/interventions/browser") return h.json(nativeInterventionHistory(request, source));
+    if (path === "/lab/api/control/browser-intervention") {
+      const submitted = JSON.parse(request.options.body);
+      if (!originalReceipt) {
+        originalReceipt = nativeInterventionReceipt(submitted, { source, journal: "committed_volatile" });
+        return h.json({ message: "The reply was lost after admission may have occurred" }, 503);
+      }
+      return h.json({ ...originalReceipt, source: { ...source, publicationRevision: (BigInt(source.publicationRevision) + 1n).toString() } });
+    }
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source);
+  h.openInterventions();
+  await waitFor(() => !h.element("native-intervention-stage").disabled, "The exact wide canvas source must authorize the first action");
+  const { epoch: _epoch, paused: _paused, ...identity } = source;
+  h.observe(socket, NATIVE_SESSION, 12, { identity });
+  nativeInterventionDraft(h, "drought", { ticks: "5", "growth-scale": ".25" });
+  h.element("native-intervention-form").emit("submit");
+  await waitFor(() => /Delivery outcome unconfirmed/.test(h.element("native-intervention-receipt").textContent),
+    "A lost first response must retain the original rather than claim non-admission");
+  const originalBody = nativeInterventionPosts(h)[0].options.body;
+  const original = JSON.parse(originalBody);
+  assert.equal(original.epoch, "9007199254740995");
+  assert.equal(original.expectedControlRevision, "9007199254740993");
+  assert.deepEqual(JSON.parse(h.element("native-intervention-original").textContent), original);
+  assert.equal(h.element("native-intervention-stage").disabled, true);
+  nativeInterventionDraft(h, "meteor", { lethality: "99", scorch: "1" });
+  h.element("native-intervention-form").emit("submit");
+  assert.equal(nativeInterventionPosts(h).length, 1);
+  h.api.disconnect();
+  source = { ...source, publicationRevision: "9007199254741000", controlRevision: "9007199254740994", scientificRevision: "13" };
+  const reconnected = await h.connect();
+  assert.equal(nativeInterventionPosts(h).length, 1, "Reconnect must not replay the retained original");
+  assert.equal(h.element("native-intervention-retry").disabled, true,
+    "Negotiated telemetry cannot restore the missing intervention canvas after reconnect");
+  nativeInterventionCanvas(h, reconnected, nativeInterventionSource());
+  assert.equal(h.element("native-intervention-retry").disabled, true,
+    "An older same-owner canvas cannot overwrite the retained exact epoch or revisions");
+  assert.deepEqual(JSON.parse(h.element("native-intervention-original").textContent), original);
+  nativeInterventionCanvas(h, reconnected, source);
+  await waitFor(() => !h.element("native-intervention-retry").disabled,
+    "A coherent canvas from the same observed owner must permit explicit retry of the original");
+  h.element("native-intervention-retry").emit("click");
+  await waitFor(() => h.element("native-intervention-receipt").dataset.applicationState === "applied",
+    "The original command's authoritative queue receipt must be recovered");
+  assert.equal(nativeInterventionPosts(h).length, 2);
+  assert.equal(nativeInterventionPosts(h)[1].options.body, originalBody,
+    "Retry preserves the entire original action, identity, epoch and control guard despite edited fields");
+  assert.equal(h.element("native-intervention-request").dataset.requestId, original.requestId);
+  assert.match(h.element("native-intervention-receipt").textContent, /Queued at completed tick 12/);
+  assert.match(h.element("native-intervention-receipt").textContent, /committed volatile/);
+  assert.equal(h.element("native-intervention-stage").disabled, true,
+    "A recovered queued action still waits for the next scientific tick");
+  const priorPosts = nativeInterventionPosts(h).length, priorHistory = nativeInterventionHistories(h).length;
+  h.api.disconnect();
+  const replacement = await h.connect("19");
+  nativeInterventionCanvas(h, replacement, { ...source, sessionId: "19" });
+  assert.equal(h.element("native-intervention-recovery-status").dataset.state, "source-mismatch");
+  for (const name of ["stage", "retry", "status-refresh", "history-refresh"]) {
+    assert.equal(h.element("native-intervention-" + name).disabled, true);
+    h.element("native-intervention-" + name).emit("click");
+  }
+  assert.equal(nativeInterventionPosts(h).length, priorPosts);
+  assert.equal(nativeInterventionHistories(h).length, priorHistory,
+    "The replacement session cannot query or resubmit the retained original owner's intervention");
+  assert.deepEqual(JSON.parse(h.element("native-intervention-original").textContent), original);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  assert.equal(nativeControlMutations(reconnected).length, 0);
+  assert.equal(nativeControlMutations(replacement).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native intervention receipts stay separate from bounded effect history through faults and hidden reads", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource(), applied, effects = false, faulted = false;
+  let delayedHistory = false, foreignHistory = false, pendingHistory, releaseHistory;
+  h.route((request) => {
+    const path = request.url.pathname;
+    if (path.endsWith("/owner/status")) return h.json(nativeInterventionOwnerStatus(faulted
+      ? { ...source, publicationRevision: "16" } : source, faulted ? { health: "faulted",
+        fault: { kind: "scientific", code: "step_failed", message: "Observed later scientific fault",
+          diagnostic_truncated: false, tick: "14" } } : {}));
+    if (path === "/lab/api/control/browser-intervention") {
+      const original = JSON.parse(request.options.body);
+      applied = nativeInterventionReceipt(original, { source, journal: "committed_volatile" });
+      return h.json(nativeInterventionReceipt(original, { source, state: "admitted", journal: "pending" }));
+    }
+    if (path.startsWith("/lab/api/control/browser-intervention/")) return h.json(faulted
+      ? { ...applied, journalState: "durable", source: { ...source, publicationRevision: "16" } } : applied);
+    if (path === "/lab/api/interventions/browser") {
+      const after = request.url.searchParams.get("after_seq");
+      const page = nativeInterventionHistory(request, faulted ? { ...source, publicationRevision: "16" } : source,
+        !effects ? {} : after === "0"
+        ? { earliestRetained: "4", latestSeq: "36", nextAfterSeq: "35", hasMore: true,
+          gap: { firstMissing: "1", lastMissing: "3" },
+          records: Array.from({ length: 32 }, (_, index) => nativeInterventionRecord(index + 4, "13",
+            index === 1 ? { kind: "expiry:drought", expired: true, cellsAffected: "0" } : {})) }
+        : { earliestRetained: "4", latestSeq: "36", nextAfterSeq: "36",
+          records: [nativeInterventionRecord(36, "13", { kind: "embargo", agentsAffected: "3", expiresAt: "18" })] });
+      if (foreignHistory) page.source = { ...page.source, sessionId: "19" };
+      if (delayedHistory) {
+        pendingHistory = request;
+        return new Promise((resolve) => {
+          releaseHistory = () => resolve(h.json({ ...page,
+            records: [nativeInterventionRecord(36, "13", { kind: "meteor", agentsAffected: "3" })] }));
+        });
+      }
+      return h.json(page);
+    }
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source);
+  h.openInterventions();
+  await waitFor(() => !h.element("native-intervention-stage").disabled, "A real paused native canvas must enable the toolbox");
+  nativeInterventionDraft(h, "bloom", { amount: ".5" });
+  h.element("native-intervention-form").emit("submit");
+  await waitFor(() => h.element("native-intervention-receipt").dataset.applicationState === "admitted",
+    "Admission is an owner observation, not queue application or an ecological effect");
+  assert.match(h.element("native-intervention-receipt").textContent, /queue application has not yet been observed/);
+  assert.equal(h.element("native-intervention-stage").disabled, true);
+  assert.equal(h.element("native-intervention-history").children.length, 0);
+  h.element("native-intervention-status-refresh").emit("click");
+  await waitFor(() => h.element("native-intervention-receipt").dataset.applicationState === "applied",
+    "A read-only command status must identify the actual queue boundary");
+  assert.match(h.element("native-intervention-receipt").textContent, /Queued at completed tick 12/);
+  assert.match(h.element("native-intervention-receipt").textContent, /next scientific tick/);
+  assert.match(h.element("native-intervention-receipt").textContent, /does not identify an effect-history row/);
+  assert.match(h.element("native-intervention-receipt").textContent, /committed volatile/);
+  assert.equal(h.element("native-intervention-stage").disabled, true);
+  assert.equal(h.element("native-intervention-history").children.length, 0,
+    "A queue receipt cannot manufacture an ecological result");
+  source = { ...source, tick: "13", publicationRevision: "15", scientificRevision: "14", controlRevision: "1" };
+  effects = true;
+  nativeInterventionCanvas(h, socket, source);
+  assert.equal(h.element("native-intervention-stage").disabled, false);
+  h.element("native-intervention-history-refresh").emit("click");
+  await waitFor(() => h.element("native-intervention-history").children.length === 32,
+    "The actual bounded history page must disclose its exact retained prefix and cursor");
+  assert.match(h.element("native-intervention-history-gap").textContent, /effects #1–#3/);
+  assert.match(h.element("native-intervention-history-source").textContent, /not correlated to the command above/);
+  assert.match(nativeText(h.element("native-intervention-history")), /#4 · tick 13 · bloom/);
+  assert.match(nativeText(h.element("native-intervention-history")), /#5 · tick 13 · expiry:drought expired/);
+  h.element("native-intervention-history-next").emit("click");
+  await waitFor(() => h.element("native-intervention-history").children.length === 1
+    && nativeText(h.element("native-intervention-history")).includes("#36"),
+  "The next page must use the canonical exact history cursor");
+  assert.equal(nativeInterventionHistories(h).at(-1).url.searchParams.get("after_seq"), "35");
+  assert.equal(h.element("native-intervention-history-next").disabled, true);
+  assert.equal(h.element("native-intervention-history-gap").textContent, "");
+  assert.match(nativeText(h.element("native-intervention-history")), /embargo.*expiry tick 18/);
+
+  faulted = true;
+  h.visibility(true); h.visibility(false);
+  await waitFor(() => h.element("native-owner-status").dataset.state === "faulted",
+    "A later fault publication must disable native ecological mutations");
+  assert.equal(h.element("native-intervention-stage").disabled, true);
+  assert.equal(h.element("native-intervention-retry").disabled, true);
+  assert.equal(h.element("native-intervention-status-refresh").disabled, false);
+  h.element("native-intervention-status-refresh").emit("click");
+  await waitFor(() => h.element("native-intervention-receipt").dataset.journalState === "durable",
+    "Faulted-owner inspection must still reveal the existing command's later journal outcome");
+  const outcomeRead = h.requests.findLast(({ url }) => url.pathname.startsWith("/lab/api/control/browser-intervention/"));
+  assert.equal(outcomeRead.url.pathname, "/lab/api/control/browser-intervention/" + applied.commandId);
+  assert.equal(outcomeRead.url.searchParams.get("session_id"), NATIVE_SESSION);
+  assert.equal(outcomeRead.options.method ?? "GET", "GET");
+  const acceptedHistory = nativeText(h.element("native-intervention-history"));
+  delayedHistory = true;
+  h.element("native-intervention-history-refresh").emit("click");
+  await waitFor(() => pendingHistory, "An explicit history read must occupy the actual HTTP request slot");
+  h.element("native-intervention-toolbox").open = false;
+  h.element("native-intervention-toolbox").emit("toggle");
+  assert.equal(pendingHistory.options.signal.aborted, true);
+  releaseHistory();
+  await flush();
+  await flush();
+  assert.equal(nativeText(h.element("native-intervention-history")), acceptedHistory,
+    "A hidden read's late response must not replace the accepted global effects");
+  delayedHistory = false;
+  foreignHistory = true;
+  h.openInterventions();
+  await waitFor(() => /belongs to another owner/.test(h.element("native-intervention-history-source").textContent),
+    "A substituted history source must be refused by the shared validator");
+  assert.equal(nativeText(h.element("native-intervention-history")), acceptedHistory);
+  for (const { url, options } of nativeInterventionHistories(h)) {
+    assert.equal(url.searchParams.get("session_id"), NATIVE_SESSION);
+    assert.equal(url.searchParams.get("epoch"), "0");
+    assert.equal(url.searchParams.get("limit"), "32");
+    assert.equal(options.method ?? "GET", "GET");
+    assert.equal(options.body, undefined);
+  }
+  assert.equal(nativeInterventionPosts(h).length, 1);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
 test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {
   const h = await createNativeLabHarness();
   assert.equal(h.wasmLoads(), 0);
@@ -3212,7 +3603,7 @@ test("public native Lab negotiates read-only telemetry and displays verified stu
   const socket = await h.connect();
   assert.equal(h.wasmLoads(), 1);
   assert.equal(socket.url, NATIVE_ENDPOINT);
-  assert.deepEqual(socket.sent[0].channels, ["telemetry"]);
+  assert.deepEqual(socket.sent[0].channels, ["telemetry", "canvas"]);
   assert.equal(socket.sent[0].max_fps, 1);
   assert.match(h.element("lab-source").textContent, new RegExp(NATIVE_SESSION));
   assert.ok(h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id));

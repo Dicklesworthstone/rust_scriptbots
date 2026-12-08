@@ -1,6 +1,8 @@
 import { remoteCommandHistoryView, describeRemoteCommandReceipt,
   REMOTE_CONTROL_RECOVERY_LIMITS, RemoteStepBatchController, STEP_BATCH_LIMITS } from "./remote.js";
 import { RemoteCommandRecoveryStore } from "./continuation-store.js";
+import { InterventionController, renderInterventions, validateInterventionAction } from "./interventions.js";
+import { CanvasRenderer } from "./renderers/canvas.js";
 
 const errorText = (error) => String(error?.message || error || "Unknown native command failure").slice(0, 1024);
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -12,12 +14,21 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   const history = byId("command-history");
   const batchElement = (name) => document.getElementById("native-batch-" + name);
   const batchPanel = batchElement("controls");
+  const interventionField = (name) => document.getElementById("native-intervention-" + name);
+  const interventionPanel = interventionField("toolbox");
   const recovery = new RemoteCommandRecoveryStore(() => window.sessionStorage);
   let visible = false;
   let available = false;
   let retainedClient = null;
   let selectedRequestId = null;
   let notice = null;
+  let interventionEndpoint = null;
+  let interventionFrame = null;
+  let interventionGeneration = 0;
+  let interventionNeedsAttach = true;
+  let interventionConflict = null;
+  let renderedInterventionFrame = null;
+  let interventionCanvasError = null;
 
   recovery.read();
   const batch = new RemoteStepBatchController({
@@ -26,12 +37,171 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
     onChange: renderBatch,
     tabStorage: () => window.sessionStorage,
   });
+  const interventions = new InterventionController({
+    send: (request, signal) => interventionClient(request.sessionId, true).intervene(request, { signal }),
+    status: (commandId, sessionId, signal) => interventionClient(sessionId).interventionStatus(commandId, { sessionId, signal }),
+    history: (request, signal) => interventionClient(request.sessionId).interventionHistory({ ...request, signal }),
+    onChange: renderInterventionView,
+  });
 
   function isVisible() { return visible && panel.open && !document.hidden; }
   function isBatchVisible() { return isVisible() && batchPanel.open; }
+  function isInterventionVisible() { return isVisible() && interventionPanel.open; }
   function historyClient() { return getClient() ?? retainedClient; }
   function canRead() { return isVisible() && available && getClient()?.state === "connected"; }
   function canMutate() { return canRead() && getClient().ownerAllowsMutation; }
+
+  function canReadInterventions() {
+    const client = getClient();
+    return isInterventionVisible() && canRead() && !interventionNeedsAttach && !interventionConflict
+      && !interventions.attachmentError && interventions.frame && client.url === interventionEndpoint
+      && client.tracker.sessionId === interventions.frame.identity.sessionId;
+  }
+
+  function canStageInterventions() {
+    return canReadInterventions() && canMutate() && interventions.frame.playback?.paused === true
+      && getClient().ownerStatus?.playback.paused === true;
+  }
+
+  function interventionClient(sessionId, mutation = false) {
+    const client = getClient();
+    if (!canReadInterventions() || client.tracker.sessionId !== sessionId
+        || (mutation && !canStageInterventions())) {
+      throw new Error("Reconnect to the intervention's original native owner; staging also requires current health and its observed paused frame.");
+    }
+    return client;
+  }
+
+  function renderInterventionView() {
+    renderInterventions(interventionPanel, interventions, "native-intervention-");
+    const frame = interventions.frame, frameStatus = interventionField("frame");
+    const world = interventionField("world");
+    if (!isInterventionVisible() || !frame) {
+      if (renderedInterventionFrame !== null) world.replaceChildren();
+      renderedInterventionFrame = null;
+      interventionCanvasError = null;
+    } else if (renderedInterventionFrame !== frame) {
+      renderedInterventionFrame = frame;
+      interventionCanvasError = null;
+      world.replaceChildren();
+      try {
+        const canvas = document.createElement("canvas");
+        const { width, height } = frame.snapshot.world;
+        const scale = Math.min(480 / width, 320 / height);
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        canvas.setAttribute("aria-label", "Observed native world at tick " + frame.identity.tick);
+        new CanvasRenderer(canvas).render(frame.snapshot, { environment: frame.environment, identity: frame.identity });
+        world.append(canvas);
+      } catch (error) { interventionCanvasError = errorText(error); }
+    }
+    frameStatus.dataset.state = frame ? canReadInterventions() ? "current" : "last-observed" : "unavailable";
+    frameStatus.dataset.preview = interventionCanvasError ? "unavailable" : world.children.length ? "rendered" : "inactive";
+    frameStatus.textContent = frame
+      ? (canReadInterventions() ? "Observed native canvas frame: " : "Last observed native canvas frame: ")
+        + interventionEndpoint + "; owner " + frame.identity.sessionId + ", epoch " + frame.snapshot.epoch
+        + ", tick " + frame.identity.tick + ", " + (frame.playback.paused ? "paused" : "running")
+        + ", control revision " + frame.identity.controlRevision + "."
+        + (canReadInterventions() ? "" : " This observation does not currently authorize intervention requests.")
+      : "Waiting for a verified native canvas frame. Telemetry alone cannot authorize an ecological intervention.";
+    if (interventionCanvasError) frameStatus.textContent += " Canvas preview unavailable: " + interventionCanvasError
+      + ". The displayed source boundary remains verified for whole-world actions.";
+    // Pausing a running owner must remain available while ecological staging is
+    // waiting for a paused frame. These buttons use the same native command history.
+    const playback = canReadInterventions() && canMutate();
+    interventionField("pause").disabled = !playback || interventions.frame?.playback.paused === true;
+    for (const action of ["step", "resume"]) interventionField(action).disabled = !playback
+      || interventions.frame?.playback.paused !== true || Boolean(interventions.commandPending);
+    const retained = interventions.retained, receipt = interventions.receipt;
+    interventionField("request").dataset.requestId = retained?.request.requestId ?? "";
+    interventionField("request").dataset.sessionId = retained?.request.sessionId ?? "";
+    interventionField("receipt").dataset.applicationState = receipt?.applicationState ?? "";
+    interventionField("receipt").dataset.journalState = receipt?.journalState ?? "";
+    interventionField("original").textContent = retained ? JSON.stringify(retained.request, null, 2) : "No retained native intervention request.";
+    const recoveryStatus = interventionField("recovery-status");
+    recoveryStatus.dataset.state = interventionConflict ? "source-mismatch"
+      : !interventions.enabled ? "inactive" : retained ? "retained" : "ready";
+    recoveryStatus.textContent = retained
+      ? "Original request retained in this page for " + interventionEndpoint + "; owner " + retained.request.sessionId
+        + ". Retry preserves its complete original payload and revision guard. Reloading or closing this page loses this intervention reference."
+      : "Native interventions apply to the connected host. Their original request is retained in this page only; it is not saved for reload.";
+    if (interventionConflict) recoveryStatus.textContent += " " + interventionConflict;
+    else if (interventions.attachmentError) recoveryStatus.textContent += " " + interventions.attachmentError;
+    interventionField("reconnect").disabled = !isInterventionVisible() || !retained || !interventionEndpoint;
+    interventionField("forget").disabled = !isInterventionVisible() || !retained;
+  }
+
+  function syncInterventions() {
+    interventions.setMutationAllowed(Boolean(canStageInterventions()));
+    interventions.setEnabled(Boolean(canReadInterventions()));
+    renderInterventionView();
+  }
+
+  function observeIntervention(frame) {
+    const client = getClient();
+    if (!client || client.state !== "connected" || client.tracker.sessionId !== frame.identity.sessionId) return;
+    interventionFrame = frame;
+    const original = interventions.retained?.request;
+    if (original && (interventionEndpoint !== client.url || original.sessionId !== frame.identity.sessionId)) {
+      interventions.setEnabled(false);
+      interventions.setMutationAllowed(false);
+      interventionConflict = "The connected source differs from this retained request. Reconnect to its original endpoint and owner session, or explicitly forget it before staging on another owner.";
+      renderInterventionView();
+      return;
+    }
+    if (interventionEndpoint !== client.url) {
+      interventions.setEnabled(false);
+      interventions.reset();
+      interventionNeedsAttach = true;
+    }
+    interventionEndpoint = client.url;
+    interventionConflict = null;
+    if (interventionNeedsAttach) {
+      // A new presentation generation must not reset a same-owner original.
+      interventionNeedsAttach = !interventions.reattachOwner(frame, interventionGeneration);
+    } else interventions.observe(frame, interventionGeneration);
+    syncInterventions();
+  }
+
+  function updateInterventionFields() {
+    const kind = interventionField("kind").value;
+    for (const fields of interventionPanel.querySelectorAll("[data-native-intervention-kinds]")) {
+      fields.hidden = !fields.dataset.nativeInterventionKinds.split(" ").includes(kind);
+      fields.disabled = fields.hidden;
+      for (const input of fields.querySelectorAll("input, select")) input.disabled = fields.hidden;
+    }
+    interventionField("form-error").textContent = "";
+  }
+
+  function interventionNumber(name) {
+    const raw = interventionField(name).value.trim();
+    if (!raw || !DECIMAL.test(raw)) throw new Error("Enter a decimal " + name.replaceAll("-", " ") + ".");
+    const value = Number(raw), scalar = Math.fround(value);
+    // Native durations are u32; ecological amounts are f32. The shared action
+    // validator supplies semantic bounds after rejecting malformed or lost scalars.
+    if (!Number.isFinite(value) || !Number.isFinite(scalar) || (value !== 0 && scalar === 0)
+        || (value === 0 && /[1-9]/.test(raw.split(/[eE]/)[0]))) {
+      throw new Error("The " + name.replaceAll("-", " ") + " must remain finite and representable by the native owner.");
+    }
+    return value;
+  }
+
+  function interventionAction() {
+    const kind = interventionField("kind").value;
+    let action;
+    if (kind === "set_closed_world") {
+      const policy = interventionField("closed").value;
+      if (!["true", "false"].includes(policy)) throw new Error("Choose an open or closed population injection policy.");
+      action = { kind, closed: policy === "true" };
+    } else {
+      action = { kind, region: { shape: "all" } };
+      if (["drought", "embargo"].includes(kind)) action.ticks = interventionNumber("ticks");
+      if (kind === "drought") action.growth_scale = interventionNumber("growth-scale");
+      if (kind === "bloom") action.amount = interventionNumber("amount");
+      if (kind === "meteor") Object.assign(action, { lethality: interventionNumber("lethality"), scorch: interventionNumber("scorch") });
+    }
+    return validateInterventionAction(action);
+  }
 
   function renderBatch() {
     // Hidden or replaced sources also abort read-only requests. The canonical
@@ -201,6 +371,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
     renderHistory();
     renderRecovery();
     renderBatch();
+    syncInterventions();
   }
 
   function assertEndpoint(url) {
@@ -330,14 +501,59 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   }
   batchElement("id").addEventListener("input", renderBatch);
   batchPanel.addEventListener("toggle", renderBatch);
+  interventionField("kind").addEventListener("change", updateInterventionFields);
+  interventionField("form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (interventionField("stage").disabled || !canStageInterventions()) return;
+    interventionField("form-error").textContent = "";
+    try { await interventions.stage(interventionAction()); }
+    catch (error) { interventionField("form-error").textContent = "Action was not submitted: " + errorText(error); }
+  });
+  for (const [name, operation] of [
+    ["retry", () => interventions.retry()],
+    ["status-refresh", () => interventions.refreshReceipt()],
+    ["history-refresh", () => interventions.refreshHistory(true)],
+    ["history-first", () => interventions.historyPageAfter("0")],
+    ["history-next", () => interventions.historyPageAfter(interventions.historyPage.nextAfterSeq)],
+  ]) {
+    const button = interventionField(name);
+    button.addEventListener("click", () => {
+      if (!button.disabled && canReadInterventions()) void operation();
+    });
+  }
+  for (const command of ["pause", "step", "resume"]) {
+    interventionField(command).addEventListener("click", () => {
+      if (!interventionField(command).disabled && canReadInterventions()) send(command);
+    });
+  }
+  interventionField("reconnect").addEventListener("click", () => {
+    if (!interventionField("reconnect").disabled && isInterventionVisible()) connectTo(interventionEndpoint);
+  });
+  interventionField("forget").addEventListener("click", () => {
+    if (interventionField("forget").disabled || !isInterventionVisible()) return;
+    if (!window.confirm("Forget this native intervention's original request? It may already be queued or applied. Forgetting does not cancel or undo native work, and its outcome may become unavailable in this page.")) return;
+    interventions.setEnabled(false);
+    interventions.reset();
+    interventionEndpoint = null;
+    interventionConflict = null;
+    interventionNeedsAttach = true;
+    if (interventionFrame && getClient()?.state === "connected") observeIntervention(interventionFrame);
+    else syncInterventions();
+  });
+  interventionPanel.addEventListener("toggle", syncInterventions);
   panel.addEventListener("toggle", render);
   document.addEventListener("visibilitychange", render);
+  updateInterventionFields();
   render();
 
   return {
     assertEndpoint,
     pause() {
       batch.pause("Native connection changed. Reconnect to the original owner and inspect the retained batch outcome before resuming.");
+      interventions.setEnabled(false);
+      interventions.setMutationAllowed(false);
+      interventionFrame = null;
+      interventionNeedsAttach = true;
     },
     prepare(next) {
       assertEndpoint(next.url);
@@ -347,6 +563,14 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
       retainedClient = next;
       recovery.save(next);
       notice = null;
+      interventionGeneration += 1;
+      interventionNeedsAttach = true;
+    },
+    observe(frame) {
+      // Native telemetry has no epoch. Only the canonical full canvas payload
+      // can supply the source guard for an ecological intervention.
+      if (frame.kind === "canvas") observeIntervention({ identity: frame.identity,
+        playback: frame.playback, snapshot: frame.payload, environment: frame.environment });
     },
     changed(next) {
       if (next !== retainedClient) return;

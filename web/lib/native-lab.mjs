@@ -281,7 +281,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     try {
       const next = new RemoteStreamClient({
         url: request.url,
-        channels: ["telemetry"],
+        channels: ["telemetry", "canvas"],
         maxFps: 1,
         decodeFrame: decoder.value.decode_remote_frame_binary,
         onControlHistoryChange: (observed) => {
@@ -313,6 +313,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
           controller.observe({ identity: frame.identity, snapshot: frame.payload }, next.url);
           experiments.observe(frame, next.url);
           frameReady = true;
+          controls.observe(frame);
           clearConnectionTimer();
           connectionStatus.textContent = "Connected to " + next.url + " · owner " + frame.identity.sessionId
             + " · observed tick " + frame.identity.tick + ".";
