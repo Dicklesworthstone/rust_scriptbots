@@ -8,6 +8,7 @@ let compiled;
 let instance;
 let checkpoint;
 const MAX_SEEK_TICKS = 256n;
+const SEEK_BATCH_TICKS = 8;
 const MAX_TICK = (1n << 64n) - 1n;
 
 function initialize() {
@@ -32,6 +33,7 @@ function prepare(module) {
 function closeCheckpoint(sourceId) {
   if (checkpoint?.id !== sourceId) return;
   checkpoint.owner?.free();
+  checkpoint.owner = undefined;
   checkpoint = undefined;
 }
 
@@ -93,8 +95,17 @@ async function seekCheckpoint({ sourceId, tick }) {
   review.busy = true;
   try {
     if (!review.owner || target < BigInt(review.owner.ownerStatus().identity.tick)) await restoreReview(review);
-    const steps = Number(target - BigInt(review.owner.ownerStatus().identity.tick));
-    if (steps) review.owner.tick(steps);
+    let remaining = Number(target - BigInt(review.owner.ownerStatus().identity.tick));
+    while (remaining > 0) {
+      const count = Math.min(remaining, SEEK_BATCH_TICKS);
+      review.owner.tick(count);
+      remaining -= count;
+      if (remaining > 0) {
+        // Let a queued close or replacement reclaim this owner before more science runs.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (checkpoint !== review) throw new Error("The checkpoint review was closed.");
+      }
+    }
     const frame = reviewFrame(review, false);
     if (frame.identity.tick !== tick) throw new Error("The independent simulation did not reach that tick.");
     return { frame };

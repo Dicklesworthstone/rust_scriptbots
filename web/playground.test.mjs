@@ -413,6 +413,8 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
   return {
     simulation, api, element, requests, posted, restored, metadata, emitted, downloads, protocol,
     emitStudy: emit,
+    sendReview(data) { return studyContext.onmessage({ data }); },
+    yieldReviewWith(schedule) { studyContext.setTimeout = schedule; },
     failLiveRequests() { liveAvailable = false; },
     observeFrame(next) { worldId = next.world.id; api.frame(next); },
     chooseFile(id, file) { element(id).files = [file]; element(id).emit("change"); },
@@ -423,6 +425,37 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
     },
   };
 }
+
+test("a replaced checkpoint seek stops between batches without advancing the new or live owner", async () => {
+  const h = await createLabHarness();
+  const live = h.simulation.owners[0];
+  const liveBefore = structuredClone(live.state);
+  const file = new Blob([JSON.stringify({ tick: 43 })]);
+  let continueSeek;
+  h.yieldReviewWith((resume) => { continueSeek = resume; });
+  await h.sendReview({ type: "open-checkpoint", sourceId: 1, reviewId: 1, file });
+  const old = h.restored.at(-1);
+  const seek = h.sendReview({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "299" });
+  const stoppedAt = old.state.tick;
+  assert.ok(stoppedAt > 43 && stoppedAt < 299);
+  await h.sendReview({ type: "open-checkpoint", sourceId: 2, reviewId: 3, file });
+  const next = h.restored.at(-1);
+  assert.notEqual(next, old);
+  assert.ok(old.freed);
+  continueSeek();
+  await seek;
+  assert.equal(old.state.tick, stoppedAt);
+  assert.match(h.emitted.find((reply) => reply.reviewId === 2).error, /closed/);
+  assert.equal(next.state.tick, 43);
+  assert.equal(next.freed, false);
+  h.yieldReviewWith(setImmediate);
+  await h.sendReview({ type: "seek-checkpoint", sourceId: 2, reviewId: 4, tick: "61" });
+  assert.equal(h.emitted.find((reply) => reply.reviewId === 4).result.frame.identity.tick, "61");
+  await h.sendReview({ type: "close-checkpoint", sourceId: 2 });
+  assert.ok(next.freed);
+  assert.deepEqual(live.state, liveBefore);
+  h.api.enable(false);
+});
 
 for (const delayTicks of [0, 3]) {
   test("public Lab captures, runs and displays a comparison at delay " + delayTicks, async () => {
