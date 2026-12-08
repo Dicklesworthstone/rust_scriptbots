@@ -73,6 +73,63 @@ pub struct SurrogateStats {
     pub q95: f64,
 }
 
+/// Resampling rule used to construct a percentile confidence interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapMethod {
+    /// Sample aligned observations independently with replacement.
+    PairedRows,
+    /// Sample circular blocks of adjacent, aligned observations with replacement.
+    CircularMovingBlocks,
+}
+
+/// Reproducible interval design. TE block lengths count observed one-step transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapDesign {
+    /// How rows are grouped for resampling.
+    pub method: BootstrapMethod,
+    /// Number of adjacent observations per full block.
+    pub block_length: usize,
+    /// Actual number of bootstrap replicates.
+    pub replicates: usize,
+}
+
+impl BootstrapDesign {
+    fn for_series(n: usize, requested_runs: usize, surrogate: SurrogateKind) -> Self {
+        // ceil(cube_root(n)) is a deterministic bandwidth for weakly dependent
+        // time series. The estimator does not measure a mixing time.
+        let mut block_length = 1_usize;
+        let method = match surrogate {
+            SurrogateKind::CircularShift => {
+                while block_length.saturating_pow(3) < n {
+                    block_length += 1;
+                }
+                BootstrapMethod::CircularMovingBlocks
+            }
+            SurrogateKind::PairingPermutation => BootstrapMethod::PairedRows,
+        };
+        Self {
+            method,
+            block_length,
+            replicates: requested_runs.max(10),
+        }
+    }
+
+    /// Emit exactly n row indices. All components of an observed pair or
+    /// transition use the same source index, including at block boundaries.
+    fn sample_rows(self, n: usize, rng: &mut SmallRngStream, mut take: impl FnMut(usize, usize)) {
+        let mut written = 0;
+        while written < n {
+            let start = rng.random_range(0..n);
+            let count = self.block_length.min(n - written);
+            for offset in 0..count {
+                take(written + offset, (start + offset) % n);
+            }
+            written += count;
+        }
+    }
+}
+
 /// Full Mutual Information estimate report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MiEstimate {
@@ -125,6 +182,9 @@ pub struct MiEstimate {
     pub surrogate: SurrogateStats,
     /// p-value against the circular time-shift surrogate null.
     pub p_value: f64,
+    /// Interval provenance. Older saved reports omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<BootstrapDesign>,
     /// Lower bound of the 95% bootstrap confidence interval.
     pub ci_lo: f64,
     /// Upper bound of the 95% bootstrap confidence interval.
@@ -274,6 +334,7 @@ impl CommunicationMiWindowReport {
             surrogate_sd = self.estimate.surrogate.sd,
             surrogate_q95 = self.estimate.surrogate.q95,
             p_value = self.estimate.p_value,
+            bootstrap = ?self.estimate.bootstrap,
             ci_lo = self.estimate.ci_lo,
             ci_hi = self.estimate.ci_hi,
             sufficient = self.estimate.sufficient,
@@ -350,7 +411,10 @@ pub struct TeEstimate {
     pub surrogate: SurrogateStats,
     /// p-value against the surrogate null.
     pub p_value: f64,
-    /// Lower bound of 95% bootstrap CI.
+    /// Interval provenance. Older saved reports omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<BootstrapDesign>,
+    /// Lower bound of the 95% bootstrap confidence interval.
     pub ci_lo: f64,
     /// Upper bound of 95% bootstrap CI.
     pub ci_hi: f64,
@@ -1096,7 +1160,8 @@ pub fn compute_mi_with_surrogate(
     }
 
     let (p_value, surrogate_stats) = summarize_surrogates(&surrogates, ge_count);
-    let (ci_lo, ci_hi) = bootstrap_mi(emitter, receiver, params, &mut rng);
+    let bootstrap = BootstrapDesign::for_series(n, params.bootstrap_runs, surrogate);
+    let (ci_lo, ci_hi) = bootstrap_mi(emitter, receiver, b, bootstrap, &mut rng);
 
     Ok(MiEstimate {
         bits_plugin: plugin,
@@ -1112,6 +1177,7 @@ pub fn compute_mi_with_surrogate(
         bin_edges: uniform_bin_edges(b),
         surrogate: surrogate_stats,
         p_value,
+        bootstrap: Some(bootstrap),
         ci_lo,
         ci_hi,
         sufficient,
@@ -1183,21 +1249,21 @@ fn sorted_quantile(sorted: &[f64], quantile: f64) -> f64 {
 fn bootstrap_mi(
     emitter: &[f64],
     receiver: &[f64],
-    params: &MiParams,
+    bins: usize,
+    bootstrap: BootstrapDesign,
     rng: &mut SmallRngStream,
 ) -> (f64, f64) {
     let n = emitter.len();
-    let boot_runs = params.bootstrap_runs.max(10);
+    let boot_runs = bootstrap.replicates;
     let mut boot_mis = Vec::with_capacity(boot_runs);
     let mut boot_e = vec![0.0f64; n];
     let mut boot_r = vec![0.0f64; n];
     for _ in 0..boot_runs {
-        for i in 0..n {
-            let idx = rng.random_range(0..n);
+        bootstrap.sample_rows(n, rng, |i, idx| {
             boot_e[i] = emitter[idx];
             boot_r[i] = receiver[idx];
-        }
-        let (_, b_corr) = calc_mi_mm(&boot_e, &boot_r, params.bins);
+        });
+        let (_, b_corr) = calc_mi_mm(&boot_e, &boot_r, bins);
         boot_mis.push(b_corr.max(0.0));
     }
     boot_mis.sort_by(f64::total_cmp);
@@ -1381,7 +1447,8 @@ pub fn compute_te_with_surrogate(
     }
 
     let (p_value, surrogate_stats) = summarize_surrogates(&surrogates, ge_count);
-    let (ci_lo, ci_hi) = bootstrap_te(&r_next, &e_curr, &r_curr, params, &mut rng);
+    let bootstrap = BootstrapDesign::for_series(n, params.bootstrap_runs, surrogate);
+    let (ci_lo, ci_hi) = bootstrap_te(&r_next, &e_curr, &r_curr, b, bootstrap, &mut rng);
 
     Ok(TeEstimate {
         te_bits,
@@ -1394,6 +1461,7 @@ pub fn compute_te_with_surrogate(
         bin_edges: uniform_bin_edges(b),
         surrogate: surrogate_stats,
         p_value,
+        bootstrap: Some(bootstrap),
         ci_lo,
         ci_hi,
         sufficient,
@@ -1404,27 +1472,27 @@ fn bootstrap_te(
     r_next: &[f64],
     e_curr: &[f64],
     r_curr: &[f64],
-    params: &MiParams,
+    bins: usize,
+    bootstrap: BootstrapDesign,
     rng: &mut SmallRngStream,
 ) -> (f64, f64) {
     let n = r_next.len();
-    let boot_runs = params.bootstrap_runs.max(10);
+    let boot_runs = bootstrap.replicates;
     let mut boot_tes = Vec::with_capacity(boot_runs);
     let mut boot_next_receiver = vec![0.0f64; n];
     let mut boot_emitter = vec![0.0f64; n];
     let mut boot_current_receiver = vec![0.0f64; n];
     for _ in 0..boot_runs {
-        for i in 0..n {
-            let idx = rng.random_range(0..n);
+        bootstrap.sample_rows(n, rng, |i, idx| {
             boot_next_receiver[i] = r_next[idx];
             boot_emitter[i] = e_curr[idx];
             boot_current_receiver[i] = r_curr[idx];
-        }
+        });
         let b_te = calc_te_mm(
             &boot_next_receiver,
             &boot_emitter,
             &boot_current_receiver,
-            params.bins,
+            bins,
         );
         boot_tes.push(b_te);
     }
@@ -1497,6 +1565,59 @@ fn calc_te_mm(r_next: &[f64], e_curr: &[f64], r_curr: &[f64], b: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_intervals_preserve_adjacent_rows_and_report_their_design() {
+        let design = BootstrapDesign::for_series(35, 28, SurrogateKind::CircularShift);
+        assert_eq!(design.block_length, 4);
+        let mut rows = [usize::MAX; 35];
+        design.sample_rows(35, &mut SmallRngStream::seed_from_u64(17), |out, src| {
+            rows[out] = src;
+        });
+        for block in rows.chunks(4) {
+            assert!(block.iter().all(|row| *row < 35));
+            assert!(block.windows(2).all(|pair| pair[1] == (pair[0] + 1) % 35));
+        }
+
+        // Persistent runs of binary joint outcomes. Row-wise resampling
+        // loses the sampling variability contributed by consecutive ticks.
+        let emitter: Vec<_> = (0..512).map(|i| f64::from((i / 64) % 2)).collect();
+        let receiver: Vec<_> = emitter
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| if matches!(i / 64, 2 | 5) { 1.0 - e } else { e })
+            .collect();
+        let params = MiParams {
+            bins: 2,
+            surrogate_runs: 20,
+            bootstrap_runs: 256,
+            seed: 17,
+        };
+        let temporal = compute_mi(&emitter, &receiver, &params).unwrap();
+        let iid = compute_mi_with_surrogate(
+            &emitter,
+            &receiver,
+            &params,
+            SurrogateKind::PairingPermutation,
+        )
+        .unwrap();
+        assert_eq!(temporal.bits_corrected, iid.bits_corrected);
+        assert_eq!(temporal.bootstrap.unwrap().block_length, 8);
+        assert_eq!(iid.bootstrap.unwrap().method, BootstrapMethod::PairedRows);
+        assert_eq!(iid.bootstrap.unwrap().block_length, 1);
+        assert!(temporal.ci_hi - temporal.ci_lo > 1.5 * (iid.ci_hi - iid.ci_lo));
+        let te = compute_te(&emitter, &receiver, &params).unwrap();
+        let te_bootstrap = te.bootstrap.unwrap();
+        assert_eq!(te_bootstrap.method, BootstrapMethod::CircularMovingBlocks);
+        assert_eq!(te_bootstrap.block_length, 8);
+        assert_eq!(te_bootstrap.replicates, 256);
+
+        let mut old = serde_json::to_value(&temporal).unwrap();
+        old.as_object_mut().unwrap().remove("bootstrap");
+        let restored: MiEstimate = serde_json::from_value(old.clone()).unwrap();
+        assert!(restored.bootstrap.is_none());
+        assert_eq!(serde_json::to_value(restored).unwrap(), old);
+    }
 
     #[test]
     fn finite_circular_null_cannot_manufacture_significance_by_repeating_shifts() {
