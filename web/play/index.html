@@ -408,8 +408,10 @@
               <button id="native-disconnect" type="button" disabled>Disconnect</button>
             </div>
             <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
+            <p id="native-owner-status" class="subtle" role="status" aria-live="polite"></p>
             <p id="lab-source" class="subtle" role="status"></p>
             <p id="lab-notice" class="subtle" role="status" aria-live="polite" tabindex="-1"></p>
+            <p id="lab-recovery-warning" class="subtle" role="status" aria-live="polite"></p>
             <div class="native-lab-grid">
               <section aria-labelledby="native-history-title">
                 <h5 id="native-history-title">Retained studies</h5>
@@ -426,7 +428,9 @@
               </section>
               <section aria-labelledby="native-checkpoint-title">
                 <h5 id="native-checkpoint-title">Saved scientific worlds</h5>
+                <p class="subtle">Capture a completed state from the connected host, or choose an earlier saved source for an independent study.</p>
                 <div class="inline-actions">
+                  <button id="lab-checkpoint-save" type="button" disabled>Save host checkpoint</button>
                   <button id="lab-checkpoint-refresh" type="button" disabled>Refresh checkpoints</button>
                   <button id="lab-checkpoint-first" type="button" disabled>First page</button>
                   <button id="lab-checkpoint-next" type="button" disabled>Next page</button>
@@ -435,8 +439,125 @@
                 <select id="lab-checkpoint-select" disabled><option value="">No checkpoints loaded</option></select>
                 <p id="lab-checkpoint-detail" class="subtle" role="status">No source selected.</p>
                 <button id="lab-checkpoint-download" type="button" disabled>Download selected checkpoint</button>
+                <p id="lab-save-recovery" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="lab-checkpoint-retry" type="button" disabled>Retry same save</button>
+                  <button id="lab-checkpoint-forget" type="button" disabled>Forget save retry reference</button>
+                </div>
               </section>
             </div>
+            <section class="native-results" aria-labelledby="native-create-title">
+              <h5 id="native-create-title">Run a future from a saved world</h5>
+              <p class="subtle">An unchanged future runs one trajectory. A treatment runs beside an unchanged control from the identical saved state. Both execute on the connected host independently of its live world.</p>
+              <form id="lab-branch-form" class="native-study-form">
+                <label for="lab-branch-name">Study name
+                  <input id="lab-branch-name" type="text" value="future" pattern="[A-Za-z0-9_\-]{1,64}" maxlength="64" required>
+                </label>
+                <label for="lab-branch-ticks">Future ticks
+                  <input id="lab-branch-ticks" type="number" min="1" max="10000" step="1" value="120" required>
+                </label>
+                <label for="lab-branch-kind">Treatment
+                  <select id="lab-branch-kind">
+                    <option value="unchanged">Unchanged future</option>
+                    <option value="drought">Drought versus control</option>
+                    <option value="resource_shock">Food shock versus control</option>
+                    <option value="temperature">Temperature stress versus control</option>
+                    <option value="cooperation">Cooperation versus control</option>
+                    <option value="closed_world">Population injection policy versus control</option>
+                    <option value="archive">Archived genomes versus control</option>
+                  </select>
+                </label>
+                <fieldset data-lab-kinds="drought resource_shock temperature cooperation closed_world archive" hidden disabled>
+                  <legend>Treatment timing</legend>
+                  <label for="lab-treatment-delay">Wait before treatment (ticks)
+                    <input id="lab-treatment-delay" type="number" min="0" max="9999" step="1" value="0" aria-describedby="lab-treatment-delay-help" required>
+                  </label>
+                  <p id="lab-treatment-delay-help" class="subtle">Zero applies the treatment at the saved tick. A delay lets both futures evolve first and must be shorter than the study horizon.</p>
+                </fieldset>
+                <fieldset data-lab-kinds="drought" hidden disabled>
+                  <legend>Whole-world drought</legend>
+                  <label for="lab-drought-ticks">Duration (ticks)
+                    <input id="lab-drought-ticks" type="number" min="1" max="4294967295" step="1" value="120" required>
+                  </label>
+                  <label for="lab-growth-scale">Food growth multiplier (0–1)
+                    <input id="lab-growth-scale" type="number" min="0" max="1" step="any" value="0.1" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="resource_shock" hidden disabled>
+                  <legend>Whole-world food shock</legend>
+                  <label for="lab-bloom">Food added per cell
+                    <input id="lab-bloom" type="number" min="0" step="any" value="0" required>
+                  </label>
+                  <label for="lab-scorch">Fraction of food removed (0–1)
+                    <input id="lab-scorch" type="number" min="0" max="1" step="any" value="0.5" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="temperature" hidden disabled>
+                  <legend>Temperature stress</legend>
+                  <label for="lab-discomfort">Discomfort health drain rate
+                    <input id="lab-discomfort" type="number" min="0" step="any" value="0.01" required>
+                  </label>
+                  <label for="lab-comfort-band">Comfort band around preferred temperature
+                    <input id="lab-comfort-band" type="number" min="0" step="any" value="0.1" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="cooperation" hidden disabled>
+                  <legend>Sharing and reproduction</legend>
+                  <label for="lab-sharing-rate">Legacy sharing fraction (recorded only, 0–1)
+                    <input id="lab-sharing-rate" type="number" min="0" max="1" step="any" value="0.9" aria-describedby="lab-sharing-rate-help" required>
+                  </label>
+                  <p id="lab-sharing-rate-help" class="subtle">This fraction is retained in the study. Current sharing behavior uses the transfer amount and distance below.</p>
+                  <label for="lab-transfer-rate">Energy transferred during sharing
+                    <input id="lab-transfer-rate" type="number" min="0" step="any" value="0.5" required>
+                  </label>
+                  <label for="lab-sharing-distance">Sharing distance (positive world units)
+                    <input id="lab-sharing-distance" type="number" min="1e-45" step="any" value="40" required>
+                  </label>
+                  <p class="subtle">Use a positive distance. Set the transfer amount to zero to disable sharing.</p>
+                  <label for="lab-partner-chance">Crossover partner chance (optional, 0–1)
+                    <input id="lab-partner-chance" type="number" min="0" max="1" step="any" placeholder="Keep saved value" aria-describedby="lab-partner-chance-help">
+                  </label>
+                  <p id="lab-partner-chance-help" class="subtle">Leave blank to keep the saved partner chance. Zero is an explicit override for the treatment.</p>
+                </fieldset>
+                <fieldset data-lab-kinds="closed_world" hidden disabled>
+                  <legend>Population injection policy</legend>
+                  <label for="lab-closed">Policy for treatment
+                    <select id="lab-closed">
+                      <option value="true">Closed — no automatic population injection</option>
+                      <option value="false">Open — permit configured population injection</option>
+                    </select>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="archive" hidden disabled>
+                  <legend>Restore archived genomes</legend>
+                  <p class="subtle">Requires a complete owner checkpoint with an active behavioral archive. The treatment restores genomes from the highest-quality occupied cells; the control retains the saved population.</p>
+                  <label for="lab-archive-count">Maximum archived cells (1–1000)
+                    <input id="lab-archive-count" type="number" min="1" max="1000" step="1" value="1" required>
+                  </label>
+                  <label for="lab-archive-seed">Placement seed
+                    <input id="lab-archive-seed" type="number" min="0" max="4294967295" step="1" value="42" required>
+                  </label>
+                  <p class="subtle">The host checks the saved archive and population limits before accepting the study.</p>
+                </fieldset>
+                <button id="lab-branch-launch" class="secondary-action" type="submit" disabled>Run study from selected checkpoint</button>
+                <p id="lab-form-error" class="subtle" role="status" aria-live="polite"></p>
+              </form>
+              <div class="inline-actions">
+                <button id="lab-branch-retry" type="button" disabled>Retry same study request</button>
+                <button id="lab-branch-forget" type="button" disabled>Forget study retry reference</button>
+                <button id="lab-branch-cancel" type="button" disabled>Cancel selected study</button>
+              </div>
+              <p id="lab-study-recovery" class="subtle" role="status" aria-live="polite"></p>
+            </section>
+            <details class="native-results">
+              <summary>Recover original requests</summary>
+              <p class="subtle">This tab retains unconfirmed saves and study requests across reloads. Reconnect to the same host and owner session, then explicitly retry the original request. Forgetting a reference does not cancel server work. After a host restart, inspect its retained catalogs for the outcome.</p>
+              <button id="lab-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+              <label for="lab-recovery-select">Retained retry reference</label>
+              <select id="lab-recovery-select" disabled><option value="">No reference selected</option></select>
+              <p id="lab-recovery-detail" class="subtle" role="status"></p>
+              <button id="lab-recovery-forget" type="button" disabled>Forget selected retry reference</button>
+            </details>
             <section class="native-results" aria-labelledby="native-results-title">
               <h5 id="native-results-title">Study observations</h5>
               <p class="subtle">Select a completed study to inspect its saved report. Load its recorded trajectories to compare each observed tick. These describe one saved starting state.</p>

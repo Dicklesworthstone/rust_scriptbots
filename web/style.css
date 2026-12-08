@@ -443,6 +443,11 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .native-lab .trajectory-chart { width: 100%; min-width: 280px; height: auto; }
 .native-lab input[type="range"] { width: 100%; accent-color: var(--green); }
 .native-lab [data-state="error"] { color: var(--hot); }
+.native-study-form { display: grid; gap: 8px; max-width: 42rem; }
+.native-study-form fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 4px 0; padding: 10px 12px; min-width: 0; }
+.native-study-form legend, .native-results > summary { font-size: .85rem; font-weight: 600; }
+.native-results > summary { cursor: pointer; }
+#lab-form-error, #lab-recovery-warning { color: var(--warm); }
 #timeline-source { margin-bottom: 7px; }
 #timeline li { justify-content: start; }
 #timeline time { font: .72rem var(--mono); color: var(--cold); }

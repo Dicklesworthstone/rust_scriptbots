@@ -1,10 +1,12 @@
-import { RemoteStreamClient } from "./remote.js";
-import { CheckpointLabController, renderCheckpointLab } from "./checkpoint-lab.js";
+import { RemoteStreamClient, describeRemoteOwnerFault } from "./remote.js";
+import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
+  validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 
 const CONNECTION_DEADLINE_MS = 20000;
 const POLL_MS = 1000;
 const errorText = (error) => String(error?.message || error || "Unknown host failure").slice(0, 1024);
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 async function loadDecoder() {
   // A protocol decoder is enough: connecting never constructs a simulation owner.
@@ -39,6 +41,9 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   const disconnectButton = byId("native-disconnect");
   const connectionStatus = byId("native-connection-status");
   const downloadStatus = byId("native-download-status");
+  const ownerStatus = byId("native-owner-status");
+  const form = byId("lab-branch-form");
+  const formError = byId("lab-form-error");
   let visible = false;
   let generation = 0;
   let client = null;
@@ -52,9 +57,14 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   let renderedReport;
 
   const controller = new CheckpointLabController({
+    tabStorage: () => window.sessionStorage,
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
     listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
+    save: (request, signal) => sourceClient(request).saveCheckpoint(request, { signal }),
+    launch: (request, signal) => sourceClient(request).launchCheckpointBranch(request, { signal }),
     status: (request, signal) => sourceClient(request).checkpointBranchStatus(request.branchId,
+      { sessionId: request.sessionId, signal }),
+    cancel: (request, signal) => sourceClient(request).cancelCheckpointBranch(request.branchId,
       { sessionId: request.sessionId, signal }),
     artifacts: (request, signal) => sourceClient(request).checkpointBranchArtifacts(request.branchId,
       { ...request, signal }),
@@ -67,7 +77,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   function sourceClient(request) {
     if (!frameReady || !client || client.state !== "connected"
         || client.tracker.sessionId !== request.sessionId) {
-      throw new Error("Reconnect to the observed native owner before reading its saved studies.");
+      throw new Error("Reconnect to the observed native owner before using its saved studies.");
     }
     return client;
   }
@@ -82,8 +92,25 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     }
     renderStudyTrajectories(byId("lab-study-trajectories"), controller.trajectoryModel);
     if (!controller.source) byId("lab-source").textContent = "Connect to a native host to browse its retained checkpoints and studies.";
-    if (!controller.branch) byId("lab-branch-detail").textContent = "Select a retained study to read its status, observed results and saved artifacts.";
+    if (!controller.branch) byId("lab-branch-detail").textContent = "Choose a saved source for an independent study, or select a retained study to read its results.";
     if (!controller.notice) byId("lab-notice").textContent = "Choose a saved checkpoint or a retained study from this host.";
+    const observed = client?.ownerStatus;
+    const current = frameReady && client?.ownerStatusEnabled && client.ownerStatusAvailable
+      && observed?.identity.sessionId === client.tracker.sessionId;
+    ownerStatus.dataset.state = current ? observed.health : "unavailable";
+    let ownerText = "Waiting for current owner health. Saving a new checkpoint is disabled.";
+    if (observed) {
+      ownerText = (current ? "Observed " : "Last observed ") + (observed.fault
+        ? describeRemoteOwnerFault(observed)
+        : "owner " + observed.lifecycle + ", " + observed.health
+          + (observed.blocker ? " (" + observed.blocker + ")" : "") + "; "
+          + (observed.playback.paused ? "paused" : "running") + " at tick " + observed.identity.tick + ".");
+      ownerText += current && client.ownerAllowsMutation
+        ? " Owner health permits checkpoint capture."
+        : " Saving a new checkpoint is disabled. Retained sources and independent studies remain available while connected.";
+    }
+    if (client?.ownerStatusError) ownerText += " Status read failed: " + client.ownerStatusError;
+    ownerStatus.textContent = ownerText;
     const connecting = pendingConnection !== null || ["connecting", "subscribing"].includes(client?.state);
     connectButton.disabled = !isVisible() || connecting;
     disconnectButton.disabled = pendingConnection === null && client === null;
@@ -107,6 +134,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   function poll() {
     pollTimer = null;
     if (!controller.enabled) return;
+    void client?.pollOwnerStatus();
     controller.poll();
     pollTimer = setTimeout(poll, POLL_MS);
   }
@@ -117,6 +145,8 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
       return;
     }
     const enabled = isVisible() && frameReady && client?.state === "connected";
+    client?.setOwnerStatusEnabled(enabled);
+    controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
     if (enabled && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
     if (!enabled) {
@@ -138,10 +168,12 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     client = null;
     frameReady = false;
     previous?.disconnect();
+    controller.setOwnerWritable(false);
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
     revokeDownload();
     pendingDownload = null;
     downloadStatus.textContent = "";
+    formError.textContent = "";
     connectionStatus.textContent = message;
     render();
   }
@@ -157,6 +189,11 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
         channels: ["telemetry"],
         maxFps: 1,
         decodeFrame: decoder.value.decode_remote_frame_binary,
+        onOwnerStatus: (observed) => {
+          if (client !== next || request.generation !== generation) return;
+          controller.setOwnerWritable(Boolean(frameReady && observed.ownerAllowsMutation));
+          render();
+        },
         onState: (state) => {
           if (client !== next || request.generation !== generation) return;
           if (state.state !== "connected") frameReady = false;
@@ -274,14 +311,91 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     });
   }
 
+  function number(id, label, optional = false) {
+    const raw = byId(id).value.trim();
+    if (optional && raw === "") return null;
+    if (!raw || !DECIMAL.test(raw)) throw new Error(label + " requires a decimal number.");
+    const value = Number(raw);
+    if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
+      throw new Error(label + " must be finite and within the simulation's numeric range.");
+    }
+    return value;
+  }
+
+  function treatment() {
+    let value;
+    switch (byId("lab-branch-kind").value) {
+      case "unchanged": return null;
+      case "drought": value = { type: "Drought", params: {
+        region: null, duration_ticks: number("lab-drought-ticks", "Drought duration"),
+        growth_scale: number("lab-growth-scale", "Food growth multiplier"),
+      } }; break;
+      case "resource_shock": value = { type: "ResourceShock", params: {
+        region: null, bloom_amount: number("lab-bloom", "Food added per cell"),
+        scorch: number("lab-scorch", "Fraction of food removed"),
+      } }; break;
+      case "temperature": value = { type: "TemperatureShift", params: {
+        discomfort_rate: number("lab-discomfort", "Discomfort rate"),
+        comfort_band: number("lab-comfort-band", "Temperature comfort band"),
+      } }; break;
+      case "cooperation": value = { type: "Cooperation", params: {
+        food_sharing_rate: number("lab-sharing-rate", "Legacy sharing fraction"),
+        food_transfer_rate: number("lab-transfer-rate", "Sharing transfer amount"),
+        food_sharing_distance: number("lab-sharing-distance", "Sharing distance"),
+        reproduction_partner_chance: number("lab-partner-chance", "Crossover partner chance", true),
+      } }; break;
+      case "closed_world": {
+        const policy = byId("lab-closed").value;
+        if (!["true", "false"].includes(policy)) throw new Error("Choose an open or closed population injection policy.");
+        value = { type: "ClosedWorld", params: { closed: policy === "true" } };
+        break;
+      }
+      case "archive": return archiveStudyTreatment(number("lab-archive-count", "Archived cell count"),
+        number("lab-archive-seed", "Archive placement seed"));
+      default: throw new Error("Choose a supported study treatment.");
+    }
+    return validateLabIntervention(value);
+  }
+
+  function updateTreatmentFields() {
+    const kind = byId("lab-branch-kind").value;
+    for (const fields of form.querySelectorAll("[data-lab-kinds]")) {
+      const active = fields.dataset.labKinds.split(" ").includes(kind);
+      fields.hidden = !active;
+      fields.disabled = !active;
+    }
+    formError.textContent = "";
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!controller.canLaunch || byId("lab-branch-launch").disabled || !form.reportValidity()) return;
+    const source = client, revision = controller.generation;
+    try {
+      formError.textContent = "";
+      const intervention = treatment();
+      await controller.launch({ branchName: byId("lab-branch-name").value,
+        ticks: number("lab-branch-ticks", "Future tick horizon"), intervention,
+        interventionDelayTicks: intervention === null ? 0 : number("lab-treatment-delay", "Treatment delay") });
+    } catch (error) {
+      if (client === source && controller.generation === revision && controller.enabled) formError.textContent = errorText(error);
+    }
+  });
+  byId("lab-branch-kind").addEventListener("change", updateTreatmentFields);
+
   for (const [id, operation] of [
+    ["lab-checkpoint-save", () => controller.save()],
+    ["lab-checkpoint-retry", () => controller.retrySave()],
     ["lab-checkpoint-refresh", () => controller.refresh(true)],
     ["lab-checkpoint-first", () => controller.firstPage()],
     ["lab-checkpoint-next", () => controller.nextPage()],
     ["lab-history-refresh", () => controller.refreshHistory(true)],
     ["lab-history-first", () => controller.firstHistoryPage()],
     ["lab-history-next", () => controller.nextHistoryPage()],
+    ["lab-branch-retry", () => controller.retryLaunch()],
     ["lab-branch-refresh", () => controller.refreshBranch(true)],
+    ["lab-branch-cancel", () => controller.cancelBranch()],
+    ["lab-recovery-refresh", () => controller.refreshRecovery()],
     ["lab-report-preview", () => controller.previewReport()],
     ["lab-trajectories-preview", () => controller.previewTrajectories()],
     ["lab-artifact-refresh", () => controller.refreshArtifacts(true)],
@@ -292,6 +406,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     ["lab-checkpoint-select", (value) => controller.select(value)],
     ["lab-history-select", (value) => controller.selectStudy(value)],
     ["lab-artifact-select", (value) => controller.selectArtifact(value)],
+    ["lab-recovery-select", (value) => controller.selectRecoveryReference(value)],
   ]) {
     const input = byId(id);
     input.addEventListener("change", async () => {
@@ -304,6 +419,18 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
           controller.emit();
         }
       }
+    });
+  }
+  for (const [id, forget, description] of [
+    ["lab-checkpoint-forget", () => controller.forgetSave(), "the original checkpoint save"],
+    ["lab-branch-forget", () => controller.forgetLaunch(), "the original study"],
+    ["lab-recovery-forget", () => controller.forgetRecoveryReference(), "the selected original request"],
+  ]) {
+    const button = byId(id);
+    button.addEventListener("click", () => {
+      if (button.disabled || !controller.canOperate) return;
+      if (window.confirm("Forget the retry reference for " + description
+          + "? It may already have run or may still finish. This does not cancel server work. Inspect retained checkpoints and studies before submitting another request.")) forget();
     });
   }
   download("lab-checkpoint-download", () => controller.downloadCheckpoint());
@@ -320,6 +447,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   panel.addEventListener("toggle", updateEnabled);
   document.addEventListener("visibilitychange", updateEnabled);
   window.addEventListener("pagehide", () => disconnect());
+  updateTreatmentFields();
   render();
 
   return {

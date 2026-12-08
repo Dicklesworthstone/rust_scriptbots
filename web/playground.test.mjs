@@ -1069,7 +1069,9 @@ test("field frames transfer creature signals and paint and restore them after fa
   assert.equal(messages.some(({ type }) => type === "error"), false);
 });
 
-const NATIVE_SESSION = "340282366920938463463374607431768211455";
+// HostSessionId and the native REST session header are u64, independently of
+// the wider identity slot accepted by the generic presentation frame tracker.
+const NATIVE_SESSION = "18446744073709551615";
 const NATIVE_ENDPOINT = "wss://native.example/lab/api/ws/stream";
 const nativeHash = (value) => createHash("sha256").update(value).digest("hex");
 
@@ -1147,7 +1149,18 @@ function nativeStudyFixture() {
 const nativeText = (element) => [element.textContent,
   ...element.children.map((child) => nativeText(child))].join(" ");
 
-async function createNativeLabHarness({ wasmReady } = {}) {
+function nativeTabStorage() {
+  const values = new Map();
+  return {
+    get length() { return values.size; },
+    key(index) { return [...values.keys()][index] ?? null; },
+    getItem(key) { return values.get(key) ?? null; },
+    setItem(key, value) { values.set(key, String(value)); },
+    removeItem(key) { values.delete(key); },
+  };
+}
+
+async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage() } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
   const fixture = nativeStudyFixture();
@@ -1175,9 +1188,13 @@ async function createNativeLabHarness({ wasmReady } = {}) {
     },
     createElementNS(_namespace, tag) { return document.createElement(tag); },
   };
-  for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
-    const node = document.createElement("div");
-    node.id = match[1];
+  for (const match of html.matchAll(/<([a-z][a-z0-9-]*)\b([^>]*\bid="([^"]+)"[^>]*)>/gi)) {
+    const node = document.createElement(match[1]);
+    node.id = match[3];
+    for (const name of ["value", "min", "max", "type", "pattern"]) {
+      const value = match[2].match(new RegExp("\\b" + name + '=\"([^\"]*)\"'));
+      if (value) node[name] = value[1];
+    }
     elements.set(node.id, node);
   }
   const element = (id) => {
@@ -1188,6 +1205,23 @@ async function createNativeLabHarness({ wasmReady } = {}) {
   panel.querySelector = document.querySelector;
   panel.open = false;
   element("native-host-url").value = NATIVE_ENDPOINT;
+  const form = elements.get("lab-branch-form");
+  if (form) {
+    const fields = [...html.matchAll(/<fieldset\b[^>]*data-lab-kinds="([^"]+)"[^>]*>/g)].map((match) => {
+      const field = document.createElement("fieldset");
+      field.dataset.labKinds = match[1];
+      return field;
+    });
+    form.querySelectorAll = (selector) => {
+      assert.equal(selector, "[data-lab-kinds]");
+      return fields;
+    };
+    // Browser constraint validation is a DOM fixture. Production JavaScript
+    // still has to reject invalid scientific input even if the DOM approves it.
+    form.reportValidity = () => true;
+    element("lab-branch-kind").value = "unchanged";
+    element("lab-closed").value = "true";
+  }
   class SocketFixture {
     constructor(url) {
       this.url = url;
@@ -1216,9 +1250,14 @@ async function createNativeLabHarness({ wasmReady } = {}) {
   const page = (items) => ({ items, total: items.length, limit: 12, offset: 0, has_more: false });
   const checkpointPage = () => ({ ...page([fixture.checkpoint]), retention: {
     max_count: 128, max_bytes: 64 * 1024 * 1024, file_count: 1, file_bytes: fixture.checkpoint.byte_size } });
-  function defaultResponse({ url }) {
+  function defaultResponse({ url, options }) {
     assert.equal(url.origin, "https://native.example");
     const path = url.pathname;
+    if (path === "/lab/api/v1/owner/status") return json({ schema: "scriptbots.remote-owner-status.v1",
+      identity: { sessionId: options.headers["X-ScriptBots-Session"], publicationRevision: "12",
+        scientificRevision: "12", controlRevision: "0", configRevision: "0", tick: "12" },
+      lifecycle: "running", health: "healthy", blocker: null, fault: null,
+      playback: { paused: true, speedMultiplier: 1 } });
     if (path === "/lab/api/v1/checkpoints") return json(checkpointPage());
     if (path === "/lab/api/v1/checkpoints/branches") return json(page([fixture.status]));
     if (path === "/lab/api/v1/checkpoints/branches/" + fixture.status.branch_id) return json(fixture.status);
@@ -1236,7 +1275,8 @@ async function createNativeLabHarness({ wasmReady } = {}) {
   }
   let route = null, wasmLoads = 0;
   Object.assign(context, {
-    document, window: { addEventListener: document.addEventListener },
+    document, window: { addEventListener: document.addEventListener, sessionStorage: tabStorage, confirm: () => true },
+    sessionStorage: tabStorage,
     location: new URL("https://scriptbots.org/play/"), URLSearchParams,
     URL: class extends URL {
       static createObjectURL(blob) {
@@ -1274,7 +1314,7 @@ async function createNativeLabHarness({ wasmReady } = {}) {
     socket.message({ protocol_version: 1, type: "subscribed", request_id: subscription.request_id,
       stream_protocol_version: 2, session_id: sessionId, channels: subscription.channels, max_fps: subscription.max_fps });
   };
-  return { api, context, document, element, panel, sockets, requests, downloads, fixture, simulation,
+  return { api, context, document, element, panel, sockets, requests, downloads, fixture, simulation, tabStorage,
     json, page, checkpointPage, defaultResponse, observe, acknowledge,
     wasmLoads: () => wasmLoads,
     route(handler) { route = handler; },
@@ -1548,6 +1588,284 @@ test("native Lab refuses checksum-valid report and trajectory substitutions", as
   replace(summaryId, correctCsv);
   h.element("lab-trajectories-preview").emit("click");
   await waitFor(() => !h.element("lab-study-trajectories").hidden, "The bound original curve must recover after refusal");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+const nativePosts = (h, suffix) => h.requests.filter(({ url, options }) => options.method === "POST"
+  && (!suffix || url.pathname.endsWith(suffix)));
+
+function nativeBranchReceipt(h, request, changes = {}) {
+  const body = JSON.parse(request.options.body);
+  return { branch_id: "branch-authored", checkpoint_id: body.checkpoint_id,
+    branch_name: body.branch_name, status: "running", source_tick: h.fixture.checkpoint.tick,
+    target_tick: h.fixture.checkpoint.tick + body.ticks, world_digest_v1: h.fixture.checkpoint.world_digest_v1,
+    ...changes };
+}
+
+function nativeDraft(h, kind, fields = {}) {
+  h.select("lab-branch-kind", kind);
+  for (const [id, value] of Object.entries(fields)) h.element(id).value = String(value);
+}
+
+test("native checkpoint capture waits for owner health and recovers the exact uncertain save after reconnect", async () => {
+  const h = await createNativeLabHarness();
+  let healthRead, finishHealth, saves = 0;
+  const saved = { ...h.fixture.checkpoint, checkpoint_id: "checkpoint-captured", tick: 12 };
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status") && !healthRead) {
+      healthRead = request;
+      return new Promise((resolve) => { finishHealth = resolve; });
+    }
+    if (request.options.method === "POST" && request.url.pathname.endsWith("/checkpoints")) {
+      return ++saves === 1 ? h.json({ message: "Save reply lost after admission" }, 503) : h.json(saved);
+    }
+  });
+  await h.connect();
+  assert.ok(healthRead, "A live checkpoint needs a separate actual owner-health observation");
+  assert.equal(h.element("lab-checkpoint-save").disabled, true);
+  h.element("lab-checkpoint-save").emit("click");
+  assert.equal(nativePosts(h).length, 0);
+  finishHealth(h.defaultResponse(healthRead));
+  await waitFor(() => !h.element("lab-checkpoint-save").disabled,
+    "Healthy status for the negotiated full-width u64 owner must enable capture");
+  assert.equal(h.element("native-owner-status").dataset.state, "healthy");
+  h.element("lab-checkpoint-save").emit("click");
+  await waitFor(() => !h.element("lab-checkpoint-retry").disabled, "An uncertain save must retain an explicit retry");
+  const original = nativePosts(h, "/checkpoints")[0];
+  const payload = JSON.parse(original.options.body);
+  assert.equal(payload.description, "Saved from the browser Evolution Lab");
+  assert.ok(payload.idempotency_key.length > 0);
+  assert.match(h.element("lab-save-recovery").textContent, new RegExp(payload.idempotency_key));
+  assert.ok(h.tabStorage.length > 0, "The exact original request must survive a page reload");
+  h.api.disconnect();
+  await h.connect();
+  await waitFor(() => !h.element("lab-checkpoint-retry").disabled,
+    "Same-owner reconnect must recover the original save without resubmitting it");
+  assert.equal(nativePosts(h).length, 1);
+  h.element("lab-checkpoint-retry").emit("click");
+  await waitFor(() => /Saved checkpoint at tick 12/.test(h.element("lab-notice").textContent),
+    "The verified receipt must determine the saved tick");
+  assert.equal(nativePosts(h).length, 2);
+  assert.equal(nativePosts(h)[1].options.body, original.options.body);
+  assert.equal(nativePosts(h)[1].options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+  assert.equal(h.element("lab-checkpoint-select").value, saved.checkpoint_id);
+  assert.equal(h.tabStorage.length, 0, "A verified save receipt must release its uncertain-admission reference");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native study reload recovery preserves source treatment timing and identity before observed cancellation", async () => {
+  const storage = nativeTabStorage();
+  const first = await createNativeLabHarness({ tabStorage: storage });
+  first.route((request) => request.options.method === "POST" && request.url.pathname.endsWith("/branches")
+    ? first.json({ message: "Study admission response unavailable" }, 503) : undefined);
+  await first.connect();
+  first.select("lab-checkpoint-select", first.fixture.checkpoint.checkpoint_id);
+  nativeDraft(first, "drought", { "lab-branch-name": "original_future", "lab-branch-ticks": 6,
+    "lab-treatment-delay": 2, "lab-drought-ticks": 3, "lab-growth-scale": 0.25 });
+  first.element("lab-branch-form").emit("submit");
+  await waitFor(() => !first.element("lab-branch-retry").disabled,
+    "A lost study admission must retain an immutable retryable request");
+  const original = nativePosts(first, "/branches")[0];
+  assert.deepEqual(JSON.parse(original.options.body).intervention,
+    { type: "Drought", params: { region: null, duration_ticks: 3, growth_scale: 0.25 } });
+  assert.equal(JSON.parse(original.options.body).intervention_delay_ticks, 2);
+  first.api.disconnect();
+  const reloaded = await createNativeLabHarness({ tabStorage: storage });
+  let observed, cancellation, finishCancellation;
+  reloaded.route((request) => {
+    if (request.options.method === "POST" && request.url.pathname.endsWith("/branches")) {
+      observed = nativeBranchReceipt(reloaded, request);
+      return reloaded.json(observed);
+    }
+    if (request.url.pathname.endsWith("/branch-authored/cancel")) {
+      cancellation = request;
+      return new Promise((resolve) => { finishCancellation = resolve; });
+    }
+    if (request.url.pathname.endsWith("/branch-authored")) return reloaded.json(observed);
+  });
+  await reloaded.connect();
+  await waitFor(() => !reloaded.element("lab-branch-retry").disabled,
+    "Same-endpoint same-session reload must reopen the original request reference");
+  assert.equal(nativePosts(reloaded).length, 0, "Restoring a reference must never automatically admit work");
+  nativeDraft(reloaded, "temperature", { "lab-branch-name": "edited", "lab-branch-ticks": "",
+    "lab-treatment-delay": "", "lab-discomfort": "", "lab-comfort-band": "" });
+  reloaded.element("lab-branch-retry").emit("click");
+  await waitFor(() => !reloaded.element("lab-branch-cancel").disabled, "The original admission must obtain a current running status");
+  assert.equal(nativePosts(reloaded, "/branches")[0].options.body, original.options.body,
+    "An invalid edited draft cannot replace the original source, treatment, delay or idempotency key");
+  assert.equal(storage.length, 0);
+  reloaded.element("lab-branch-cancel").emit("click");
+  await waitFor(() => !!cancellation, "Cancellation must be sent to the observed branch identity");
+  assert.match(reloaded.element("lab-branch-detail").textContent, /: running/);
+  assert.doesNotMatch(reloaded.element("lab-branch-detail").textContent, /: cancelled/);
+  observed = { ...observed, status: "cancelling" };
+  finishCancellation(reloaded.json(observed));
+  await waitFor(() => /: cancelling/.test(reloaded.element("lab-branch-detail").textContent),
+    "The first cancellation receipt must remain a pending cancellation outcome");
+  observed = { ...observed, status: "cancelled" };
+  reloaded.element("lab-branch-refresh").emit("click");
+  await waitFor(() => /: cancelled/.test(reloaded.element("lab-branch-detail").textContent),
+    "Only the host's later status may establish that the study stopped");
+  assert.equal(reloaded.element("lab-branch-cancel").disabled, true);
+  assert.equal(nativePosts(reloaded, "/branches").length, 1);
+  assert.equal(nativePosts(reloaded, "/cancel").length, 1);
+  first.assertLocalUnchanged();
+  reloaded.assertLocalUnchanged();
+  reloaded.api.disconnect();
+});
+
+test("native study recovery never rebinds an old request to a replacement owner", async () => {
+  const storage = nativeTabStorage();
+  const original = await createNativeLabHarness({ tabStorage: storage });
+  original.route((request) => request.options.method === "POST" ? original.json({ message: "Reply lost" }, 503) : undefined);
+  await original.connect();
+  original.select("lab-checkpoint-select", original.fixture.checkpoint.checkpoint_id);
+  original.element("lab-branch-form").emit("submit");
+  await waitFor(() => !original.element("lab-branch-retry").disabled, "The original owner must retain its uncertain request");
+  const originalBody = nativePosts(original)[0].options.body;
+  original.api.disconnect();
+  const replacement = await createNativeLabHarness({ tabStorage: storage });
+  await replacement.connect("19");
+  assert.equal(nativePosts(replacement).length, 0);
+  assert.equal(replacement.element("lab-branch-retry").disabled, true);
+  replacement.element("lab-branch-retry").emit("click");
+  assert.equal(nativePosts(replacement).length, 0);
+  const saved = replacement.element("lab-recovery-select").children.find((row) => row.textContent.includes(NATIVE_SESSION));
+  assert.ok(saved, "The earlier owner's reference must remain inspectable instead of disappearing");
+  replacement.select("lab-recovery-select", saved.value);
+  assert.match(replacement.element("lab-recovery-detail").textContent, new RegExp(NATIVE_SESSION));
+  assert.ok(replacement.element("lab-recovery-detail").textContent.includes(JSON.parse(originalBody).idempotency_key));
+  assert.equal(storage.length, 1, "Inspecting an older original request cannot remove it or submit it to the new owner");
+  replacement.assertLocalUnchanged();
+  replacement.api.disconnect();
+});
+
+test("native live-owner faults block checkpoint capture while saved-source studies remain usable", async () => {
+  const h = await createNativeLabHarness();
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status")) return h.json({ schema: "scriptbots.remote-owner-status.v1",
+      identity: { sessionId: NATIVE_SESSION, publicationRevision: "12", scientificRevision: "12",
+        controlRevision: "0", configRevision: "0", tick: "12" }, lifecycle: "running", health: "faulted",
+      blocker: null, fault: { kind: "scientific", code: "step_failed", message: "Observed scientific fault",
+        diagnostic_truncated: false, tick: "13" }, playback: { paused: true, speedMultiplier: 1 } });
+    if (request.options.method === "POST" && request.url.pathname.endsWith("/branches")) {
+      return h.json(nativeBranchReceipt(h, request));
+    }
+  });
+  await h.connect();
+  await waitFor(() => h.element("native-owner-status").dataset.state === "faulted", "The fault must come from actual owner status");
+  assert.match(h.element("native-owner-status").textContent, /owner boundary tick 13/);
+  assert.match(h.element("native-owner-status").textContent, /Published world tick 12/);
+  assert.equal(h.element("lab-checkpoint-save").disabled, true);
+  h.element("lab-checkpoint-save").emit("click");
+  assert.equal(nativePosts(h).length, 0);
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  assert.equal(h.element("lab-branch-launch").disabled, false);
+  nativeDraft(h, "unchanged", { "lab-branch-name": "independent", "lab-branch-ticks": 8 });
+  h.element("lab-branch-form").emit("submit");
+  await waitFor(() => /: running/.test(h.element("lab-branch-detail").textContent),
+    "An independent saved-source study must still receive its own admission");
+  assert.equal(nativePosts(h).length, 1);
+  assert.equal(JSON.parse(nativePosts(h)[0].options.body).checkpoint_id, h.fixture.checkpoint.checkpoint_id);
+  assert.equal(JSON.parse(nativePosts(h)[0].options.body).intervention, null);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("invalid native owner-health session identities cannot authorize checkpoint capture", async () => {
+  const h = await createNativeLabHarness();
+  h.route((request) => request.url.pathname.endsWith("/owner/status") ? h.json({
+    schema: "scriptbots.remote-owner-status.v1",
+    identity: { sessionId: "18446744073709551616", publicationRevision: "12", scientificRevision: "12",
+      controlRevision: "0", configRevision: "0", tick: "12" },
+    lifecycle: "running", health: "healthy", blocker: null, fault: null,
+    playback: { paused: true, speedMultiplier: 1 },
+  }) : undefined);
+  await h.connect();
+  await waitFor(() => /Status read failed/.test(h.element("native-owner-status").textContent),
+    "An out-of-range untrusted owner response must be shown as unavailable");
+  assert.equal(h.element("native-owner-status").dataset.state, "unavailable");
+  assert.equal(h.element("lab-checkpoint-save").disabled, true);
+  h.element("lab-checkpoint-save").emit("click");
+  assert.equal(nativePosts(h).length, 0);
+  assert.equal(h.tabStorage.length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native study forms submit all canonical treatments including blank and zero cooperation overrides", async () => {
+  const h = await createNativeLabHarness();
+  h.fixture.checkpoint.schema = "scriptbots.host-checkpoint.v1";
+  h.route((request) => request.options.method === "POST" && request.url.pathname.endsWith("/branches")
+    ? h.json(nativeBranchReceipt(h, request, { status: "completed", artifact_id: "authored-report" })) : undefined);
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  const cases = [
+    ["unchanged", { "lab-treatment-delay": "" }, null],
+    ["drought", { "lab-drought-ticks": 3, "lab-growth-scale": 0.25 },
+      { type: "Drought", params: { region: null, duration_ticks: 3, growth_scale: 0.25 } }],
+    ["resource_shock", { "lab-bloom": 0.2, "lab-scorch": 0.5 },
+      { type: "ResourceShock", params: { region: null, bloom_amount: 0.2, scorch: 0.5 } }],
+    ["temperature", { "lab-discomfort": 0.01, "lab-comfort-band": 0.2 },
+      { type: "TemperatureShift", params: { discomfort_rate: 0.01, comfort_band: 0.2 } }],
+    ["cooperation", { "lab-sharing-rate": 0.9, "lab-transfer-rate": 0.5, "lab-sharing-distance": 40, "lab-partner-chance": "" },
+      { type: "Cooperation", params: { food_sharing_rate: 0.9, food_transfer_rate: 0.5,
+        food_sharing_distance: 40, reproduction_partner_chance: null } }],
+    ["cooperation", { "lab-partner-chance": "0" },
+      { type: "Cooperation", params: { food_sharing_rate: 0.9, food_transfer_rate: 0.5,
+        food_sharing_distance: 40, reproduction_partner_chance: 0 } }],
+    ["closed_world", { "lab-closed": "false" }, { type: "ClosedWorld", params: { closed: false } }],
+    ["archive", { "lab-archive-count": 2, "lab-archive-seed": 4294967295 },
+      { type: "Core", params: { kind: "spawn_from_archive", selector: { TopKByQuality: 2 },
+        placement: { placement: "seeded", region: { shape: "all" }, seed: 4294967295 },
+        headroom: 2, herbivore_tendency: null } }],
+  ];
+  for (const [index, [kind, fields, expected]] of cases.entries()) {
+    nativeDraft(h, kind, { "lab-branch-name": "treatment_" + index, "lab-branch-ticks": 8,
+      "lab-treatment-delay": 2, ...fields });
+    h.element("lab-branch-form").emit("submit");
+    await waitFor(() => nativePosts(h, "/branches").length === index + 1 && !h.element("lab-branch-launch").disabled,
+      "The canonical " + kind + " treatment must obtain a completed receipt");
+    const body = JSON.parse(nativePosts(h, "/branches")[index].options.body);
+    assert.equal(body.checkpoint_id, h.fixture.checkpoint.checkpoint_id);
+    assert.equal(body.branch_name, "treatment_" + index);
+    assert.equal(body.ticks, 8);
+    assert.deepEqual(body.intervention, expected);
+    assert.equal(body.intervention_delay_ticks, expected === null ? undefined : 2);
+    assert.equal(nativePosts(h, "/branches")[index].options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+  }
+  const keys = nativePosts(h, "/branches").map((request) => JSON.parse(request.options.body).idempotency_key);
+  assert.equal(new Set(keys).size, cases.length, "Separate explicit scientific studies require distinct admission identities");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native study validation refuses blank overflowing malformed and unsupported source inputs before admission", async () => {
+  const h = await createNativeLabHarness();
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  const cases = [
+    ["drought", { "lab-growth-scale": "" }],
+    ["resource_shock", { "lab-bloom": "1e100", "lab-scorch": "0" }],
+    ["cooperation", { "lab-sharing-distance": "1e-100" }],
+    ["closed_world", { "lab-closed": "neither" }],
+    ["archive", { "lab-archive-count": "1", "lab-archive-seed": "42" }],
+    ["drought", { "lab-growth-scale": "0.25", "lab-treatment-delay": "8" }],
+    ["drought", { "lab-growth-scale": "0x1" }],
+    ["unchanged", { "lab-branch-ticks": "" }],
+  ];
+  for (const [kind, fields] of cases) {
+    nativeDraft(h, kind, { "lab-branch-name": "invalid", "lab-branch-ticks": "8",
+      "lab-treatment-delay": "0", ...fields });
+    h.element("lab-branch-form").emit("submit");
+    await flush();
+    assert.equal(nativePosts(h).length, 0, kind + " must fail before native admission");
+    assert.ok(h.element("lab-form-error").textContent || /requires|Choose|delay/i.test(h.element("lab-notice").textContent),
+      "The refused scientific request must have a visible explanation");
+    assert.equal(h.tabStorage.length, 0, "Invalid drafts cannot allocate retained admission identities");
+  }
   h.assertLocalUnchanged();
   h.api.disconnect();
 });

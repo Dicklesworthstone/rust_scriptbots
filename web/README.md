@@ -131,6 +131,28 @@ Run, Pause, Step, speed and Reset are available in all three views.
   Disconnecting cancels pending reads and invalidates their source; reconnect
   explicitly to continue. The native panel remains reachable even when both
   local WebGPU startup and the comparison worker are unavailable.
+  **Save host checkpoint** captures a completed native state through the
+  existing owner service. It becomes available only after current owner
+  health permits capture. A selected saved source can launch an unchanged
+  future or a treatment beside an unchanged control: drought, food shock,
+  temperature stress, cooperation, population injection policy, or archived
+  genomes. Choose 1–10,000 future ticks and a treatment delay shorter than the
+  horizon. Archive resurrection requires a complete owner checkpoint with a
+  retained behavioral archive. Cooperation exposes the actual transfer amount
+  and positive sharing distance; its legacy fraction is explicitly labelled
+  as recorded-only. A blank partner chance preserves the saved value, while
+  zero explicitly overrides it.
+  The canonical native controller retains an original request before sending
+  a save or study. If its response is lost, **Retry same save** or **Retry same
+  study request** uses the unchanged source, payload and identity even after
+  form edits. References survive a reload in this tab when session storage is
+  available; restoring one never automatically sends a request. Only the same
+  endpoint and owner session can retry it. **Recover original requests** lets
+  you inspect and explicitly forget older references. Forgetting a reference
+  does not cancel server work. **Cancel selected study** requests cancellation
+  and displays the host's observed status. Independent studies from retained
+  checkpoints remain available when the live owner is faulted; capturing a
+  new live checkpoint remains disabled.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
@@ -193,7 +215,8 @@ browser cache.
 The site has no hosted API, account, or telemetry collection service. The
 optional native Lab connects only to the host URL entered by the user. Native
 recorded-run review remains available in the desktop edition; the public
-native panel currently exposes retained study and artifact inspection.
+native panel exposes saved-source studies, checkpoint capture, and retained
+study and artifact inspection.
 
 ### Connect a native study host
 
