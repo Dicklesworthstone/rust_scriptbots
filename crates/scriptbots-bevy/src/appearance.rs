@@ -23,6 +23,8 @@ const ROW_BYTES: usize = 32;
 const MAX_ROWS: usize = 1_048_576;
 const MIN_CAPACITY: usize = 32;
 const MAX_CLEAN_GAP: usize = 4;
+const ROWS_PER_PAGE: usize = 64;
+const PAGES_PER_GROUP: usize = 64;
 
 pub(crate) type AppearanceMaterial = ExtendedMaterial<StandardMaterial, AppearanceExtension>;
 
@@ -113,9 +115,57 @@ struct SlotRow {
     occupied: bool,
 }
 
+/// Each page and group records the newest change to any row within it.
+/// Independent extraction and upload cursors can skip cold regions even if
+/// either consumer missed several publications. No per-frame history is kept.
+#[derive(Default)]
+struct PageRevisions {
+    pages: Vec<u64>,
+    groups: Vec<u64>,
+}
+
+impl PageRevisions {
+    fn record(&mut self, page: usize, revision: u64) {
+        let group = page / PAGES_PER_GROUP;
+        if self.pages.len() <= page {
+            self.pages.resize(page + 1, 0);
+        }
+        if self.groups.len() <= group {
+            self.groups.resize(group + 1, 0);
+        }
+        self.pages[page] = revision;
+        // During extraction pages are visited in index order, which can
+        // differ from the order in which the producer last changed them.
+        self.groups[group] = self.groups[group].max(revision);
+    }
+
+    fn since(&self, revision: u64) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(move |&(_, &latest)| latest > revision)
+            .flat_map(move |(group, _)| {
+                let start = group * PAGES_PER_GROUP;
+                let end = (start + PAGES_PER_GROUP).min(self.pages.len());
+                self.pages[start..end]
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(offset, &latest)| {
+                        (latest > revision).then_some((start + offset, latest))
+                    })
+            })
+    }
+}
+
+fn page_rows(page: usize, row_count: usize) -> std::ops::Range<usize> {
+    let start = page * ROWS_PER_PAGE;
+    start..(start + ROWS_PER_PAGE).min(row_count)
+}
+
 #[derive(Resource)]
 pub(crate) struct AppearanceTable {
     rows: Vec<SlotRow>,
+    changed: PageRevisions,
     free: Vec<usize>,
     revision: u64,
     capacity: usize,
@@ -129,6 +179,7 @@ impl Default for AppearanceTable {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            changed: PageRevisions::default(),
             free: Vec::new(),
             revision: 0,
             capacity: 0,
@@ -164,11 +215,12 @@ impl AppearanceTable {
         self.error = None;
     }
 
-    fn next_revision(&mut self) -> Result<u64> {
+    fn mark_changed(&mut self, index: usize) -> Result<u64> {
         self.revision = self
             .revision
             .checked_add(1)
             .ok_or_else(|| anyhow!("creature appearance revision overflow"))?;
+        self.changed.record(index / ROWS_PER_PAGE, self.revision);
         Ok(self.revision)
     }
 
@@ -257,7 +309,7 @@ impl AppearanceTable {
             .generation
             .checked_add(1)
             .ok_or_else(|| anyhow!("creature appearance slot generation overflow"))?;
-        let revision = self.next_revision()?;
+        let revision = self.mark_changed(index)?;
         self.rows[index] = SlotRow {
             appearance: AppearanceRow::new(base, emissive),
             revision,
@@ -295,7 +347,7 @@ impl AppearanceTable {
         let index = self.validate_slot(slot)?;
         let appearance = AppearanceRow::new(base, emissive);
         if self.rows[index].appearance != appearance {
-            let revision = self.next_revision()?;
+            let revision = self.mark_changed(index)?;
             self.rows[index].appearance = appearance;
             self.rows[index].revision = revision;
         }
@@ -304,7 +356,7 @@ impl AppearanceTable {
 
     pub(crate) fn release(&mut self, slot: AppearanceSlot) -> Result<()> {
         let index = self.validate_slot(slot)?;
-        let revision = self.next_revision()?;
+        let revision = self.mark_changed(index)?;
         self.rows[index].appearance = AppearanceRow::default();
         self.rows[index].revision = revision;
         self.rows[index].occupied = false;
@@ -317,6 +369,7 @@ impl AppearanceTable {
 struct ExtractedAppearance {
     rows: Vec<AppearanceRow>,
     revisions: Vec<u64>,
+    changed: PageRevisions,
     revision: u64,
     buffer: Option<Handle<ShaderStorageBuffer>>,
     uploaded_buffer: Option<BufferId>,
@@ -334,13 +387,20 @@ impl ExtractedAppearance {
             self.buffer = table.buffer.clone();
             self.uploaded_buffer = None;
             self.uploaded_revision = 0;
+            self.changed.pages.clear();
+            self.changed.groups.clear();
         }
         self.rows.resize(table.rows.len(), AppearanceRow::default());
         self.revisions.resize(table.rows.len(), 0);
-        for (index, row) in table.rows.iter().enumerate() {
-            if replaced || row.revision > self.revision {
-                self.rows[index] = row.appearance;
-                self.revisions[index] = row.revision;
+        let previous = if replaced { 0 } else { self.revision };
+        for (page, latest) in table.changed.since(previous) {
+            self.changed.record(page, latest);
+            for index in page_rows(page, table.rows.len()) {
+                let row = &table.rows[index];
+                if row.revision > previous {
+                    self.rows[index] = row.appearance;
+                    self.revisions[index] = row.revision;
+                }
             }
         }
         self.revision = table.revision;
@@ -353,35 +413,38 @@ impl ExtractedAppearance {
         if !full && self.uploaded_revision == self.revision {
             return;
         }
-        let mut cursor = 0;
-        while cursor < self.rows.len() {
-            let Some(first) = (cursor..self.rows.len())
-                .find(|index| full || self.revisions[*index] > self.uploaded_revision)
-            else {
-                break;
-            };
-            let mut end = first + 1;
-            if full {
-                end = self.rows.len();
-            } else {
-                for next in first + 1..self.rows.len() {
-                    if self.revisions[next] > self.uploaded_revision {
-                        if next - end > MAX_CLEAN_GAP {
-                            break;
-                        }
-                        end = next + 1;
-                    } else if next - end > MAX_CLEAN_GAP {
-                        break;
+        let mut emit = |range: std::ops::Range<usize>| {
+            self.bytes.clear();
+            self.bytes.reserve(range.len() * ROW_BYTES);
+            let offset = (range.start * ROW_BYTES) as u64;
+            for row in &self.rows[range] {
+                row.append_bytes(&mut self.bytes);
+            }
+            write(offset, &self.bytes);
+        };
+        if full {
+            if !self.rows.is_empty() {
+                emit(0..self.rows.len());
+            }
+        } else {
+            let mut pending: Option<std::ops::Range<usize>> = None;
+            for (page, _) in self.changed.since(self.uploaded_revision) {
+                for index in page_rows(page, self.rows.len()) {
+                    if self.revisions[index] <= self.uploaded_revision {
+                        continue;
+                    }
+                    if let Some(range) = &mut pending
+                        && index - range.end <= MAX_CLEAN_GAP
+                    {
+                        range.end = index + 1;
+                    } else if let Some(previous) = pending.replace(index..index + 1) {
+                        emit(previous);
                     }
                 }
             }
-            self.bytes.clear();
-            self.bytes.reserve((end - first) * ROW_BYTES);
-            for row in &self.rows[first..end] {
-                row.append_bytes(&mut self.bytes);
+            if let Some(last) = pending {
+                emit(last);
             }
-            write((first * ROW_BYTES) as u64, &self.bytes);
-            cursor = end;
         }
         self.uploaded_revision = self.revision;
     }
@@ -696,6 +759,75 @@ mod tests {
         // Device-side recreation also requires a full replay, independent of
         // the unchanged source asset/revision (the runtime compares BufferId).
         assert_eq!(writes(&mut extracted, true), replacement);
+    }
+
+    #[test]
+    fn sparse_publications_find_only_changed_pages_and_preserve_gpu_bytes() {
+        let distant = 2 * PAGES_PER_GROUP * ROWS_PER_PAGE;
+        let mut table = AppearanceTable::default();
+        let mut materials = Assets::default();
+        let mut buffers = Assets::default();
+        table
+            .reserve(distant + 3, &mut materials, &mut buffers)
+            .unwrap();
+        let parts: Vec<_> = (0..distant + 3)
+            .map(|_| allocate(&mut table, &mut materials, 0.25))
+            .collect();
+        let mut extracted = ExtractedAppearance::default();
+        extracted.extract(&table);
+        let mut device = writes(&mut extracted, true).pop().unwrap().1;
+        let uploaded = extracted.uploaded_revision;
+
+        // A release in the final partial page and a change near a page
+        // boundary arrive while the GPU is still missing. The order of
+        // producer revisions deliberately differs from page index order.
+        table.release(parts[distant + 2].slot).unwrap();
+        table
+            .update(parts[ROWS_PER_PAGE + 1].slot, Color::WHITE, Color::BLACK)
+            .unwrap();
+        table
+            .update(parts[ROWS_PER_PAGE - 1].slot, Color::BLACK, Color::WHITE)
+            .unwrap();
+        extracted.extract(&table);
+        let first_cut = extracted.revision;
+        let replacement = allocate(&mut table, &mut materials, 0.8);
+        assert_eq!(replacement.slot.index, parts[distant + 2].slot.index);
+        table.release(parts[distant].slot).unwrap();
+        let pages = |changes: &PageRevisions, after| {
+            changes
+                .since(after)
+                .map(|(page, _)| page)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pages(&extracted.changed, first_cut - 1), [0]);
+        assert_eq!(pages(&table.changed, first_cut), [2 * PAGES_PER_GROUP]);
+        extracted.extract(&table);
+        assert_eq!(
+            pages(&extracted.changed, uploaded),
+            [0, 1, 2 * PAGES_PER_GROUP]
+        );
+        let delta = writes(&mut extracted, false);
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(offset, bytes)| (*offset, bytes.len()))
+                .collect::<Vec<_>>(),
+            [
+                (((ROWS_PER_PAGE - 1) * ROW_BYTES) as u64, 3 * ROW_BYTES),
+                ((distant * ROW_BYTES) as u64, 3 * ROW_BYTES),
+            ]
+        );
+        for (offset, bytes) in delta {
+            let start = usize::try_from(offset).unwrap();
+            device[start..start + bytes.len()].copy_from_slice(&bytes);
+        }
+        let mut expected = Vec::new();
+        for row in &table.rows {
+            row.appearance.append_bytes(&mut expected);
+        }
+        assert_eq!(device, expected);
+        assert!(writes(&mut extracted, false).is_empty());
+        assert_eq!(writes(&mut extracted, true)[0].1, expected);
     }
 
     fn scene(shared: bool, snapshot: WorldSnapshot) -> App {
