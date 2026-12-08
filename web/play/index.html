@@ -474,7 +474,7 @@
               </details>
               <details id="native-intervention-toolbox" class="native-results native-intervention-toolbox">
                 <summary>Live ecological interventions</summary>
-                <p class="subtle">Apply an action across the connected native world. Pause it and wait for an observed paused world frame before staging. The native owner queues the action at that boundary; its ecological effect occurs on the next scientific tick.</p>
+                <p class="subtle">Apply an action to the connected native world or a chosen region. Pause it and wait for an observed paused world frame before staging. The native owner queues the action at that boundary; its ecological effect occurs on the next scientific tick.</p>
                 <div id="native-intervention-world"></div>
                 <p id="native-intervention-frame" class="subtle" role="status" aria-live="polite"></p>
                 <p id="native-intervention-owner" class="subtle" role="status"></p>
@@ -484,7 +484,7 @@
                   <button id="native-intervention-resume" type="button" disabled>Run native world</button>
                 </div>
                 <form id="native-intervention-form" class="native-study-form">
-                  <label for="native-intervention-kind">Whole-world action</label>
+                  <label for="native-intervention-kind">Ecological action</label>
                   <select id="native-intervention-kind">
                     <option value="drought">Drought: reduce food regrowth</option>
                     <option value="embargo">Food intake embargo: prevent feeding</option>
@@ -492,6 +492,34 @@
                     <option value="meteor">Meteor: damage creatures and scorch food</option>
                     <option value="set_closed_world">Change automatic population injection policy</option>
                   </select>
+                  <fieldset id="native-intervention-region">
+                    <legend>Target region</legend>
+                    <label for="native-intervention-region-shape">Where to apply the action</label>
+                    <select id="native-intervention-region-shape">
+                      <option value="all">Whole world</option>
+                      <option value="disc">Circular region across wrapped edges</option>
+                      <option value="rect">Rectangular region across wrapped edges</option>
+                    </select>
+                    <div data-native-intervention-shapes="disc rect" hidden>
+                      <label for="native-intervention-region-x">X coordinate: circle center or rectangle origin</label>
+                      <input id="native-intervention-region-x" type="text" inputmode="decimal" value="0" maxlength="64" spellcheck="false" required disabled>
+                      <label for="native-intervention-region-y">Y coordinate: circle center or rectangle origin</label>
+                      <input id="native-intervention-region-y" type="text" inputmode="decimal" value="0" maxlength="64" spellcheck="false" required disabled>
+                      <button id="native-intervention-region-place" type="button" disabled>Place region on native world</button>
+                    </div>
+                    <div data-native-intervention-shapes="disc" hidden>
+                      <label for="native-intervention-region-radius">Radius in world units</label>
+                      <input id="native-intervention-region-radius" type="text" inputmode="decimal" value="10" maxlength="64" spellcheck="false" required disabled>
+                    </div>
+                    <div data-native-intervention-shapes="rect" hidden>
+                      <label for="native-intervention-region-w">Width in world units</label>
+                      <input id="native-intervention-region-w" type="text" inputmode="decimal" value="20" maxlength="64" spellcheck="false" required disabled>
+                      <label for="native-intervention-region-h">Height in world units</label>
+                      <input id="native-intervention-region-h" type="text" inputmode="decimal" value="20" maxlength="64" spellcheck="false" required disabled>
+                    </div>
+                    <p class="subtle">Coordinates wrap across world edges. A circle's radius can be at most half the smaller world dimension; a rectangle can span at most one world width and height. Enter coordinates or choose Place region, then click the paused world. The outline previews geometry; actual affected creatures and cells are reported by the native effect history.</p>
+                  </fieldset>
+                  <p id="native-intervention-region-summary" class="subtle" role="status" aria-live="polite">The draft targets the whole native world.</p>
                   <fieldset data-native-intervention-kinds="drought embargo">
                     <legend>Duration</legend>
                     <label for="native-intervention-ticks">Native scientific ticks (1–4,294,967,295)</label>

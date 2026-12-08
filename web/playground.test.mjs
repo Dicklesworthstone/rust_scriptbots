@@ -1609,7 +1609,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
         node.height = 150;
         node.draws = [];
         const drawing = Object.fromEntries(["fillRect", "strokeRect", "beginPath", "fill", "drawImage",
-          "putImageData", "moveTo", "lineTo", "stroke", "arc"].map((name) =>
+          "putImageData", "moveTo", "lineTo", "stroke", "arc", "ellipse"].map((name) =>
           [name, (...args) => node.draws.push({ name, args })]));
         node.getContext = (kind) => { assert.equal(kind, "2d"); return drawing; };
         node.getBoundingClientRect = () => ({ left: 10, top: 20, width: node.width / 2, height: node.height / 2 });
@@ -1661,9 +1661,28 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       element("native-intervention-form").append(field);
       return field;
     });
+    const region = element("native-intervention-region");
+    const regionFields = [...html.matchAll(/<div\b[^>]*data-native-intervention-shapes="([^"]+)"[^>]*>([\s\S]*?)<\/div>/g)].map((match) => {
+      const group = document.createElement("div");
+      group.dataset.nativeInterventionShapes = match[1];
+      for (const control of match[2].matchAll(/<(?:input|select|button)\b[^>]*\bid="([^"]+)"/g)) group.append(element(control[1]));
+      group.querySelectorAll = (selector) => {
+        assert.equal(selector, "input, select");
+        return group.children.filter((node) => ["INPUT", "SELECT"].includes(node.tagName));
+      };
+      region.append(group);
+      return group;
+    });
+    const shape = element("native-intervention-region-shape");
+    const defaultShape = html.match(/<select\b[^>]*\bid="native-intervention-region-shape"[^>]*>\s*<option\b[^>]*\bvalue="([^"]+)"/);
+    assert.ok(defaultShape, "The real region selector must provide its initial option");
+    shape.value = defaultShape[1];
+    region.append(shape);
+    element("native-intervention-form").append(region);
     nativeInterventions.querySelectorAll = (selector) => {
-      assert.equal(selector, "[data-native-intervention-kinds]");
-      return fields;
+      if (selector === "[data-native-intervention-kinds]") return fields;
+      assert.equal(selector, "[data-native-intervention-shapes]");
+      return regionFields;
     };
     element("native-intervention-form").reportValidity = () => true;
   }
@@ -4312,7 +4331,7 @@ function nativeInterventionSource(changes = {}) {
     controlRevision: "0", configRevision: "0", tick: "12", paused: true, ...changes };
 }
 
-function nativeInterventionCanvas(h, socket, source, uids = null) {
+function nativeInterventionCanvas(h, socket, source, uids = null, geometry = {}) {
   const { epoch, paused, ...identity } = source;
   const { snapshot, environment } = nativePreview(h.fixture.checkpoint).frame;
   const agents = (uids ?? snapshot.agents.map((agent) => agent.uid)).map((uid, index) => ({
@@ -4321,8 +4340,9 @@ function nativeInterventionCanvas(h, socket, source, uids = null) {
     brainKey: uids && uid === NATIVE_CREATURE_UID ? "1" : null }));
   const frame = { schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
     identity, playback: { paused, speedMultiplier: 1 },
-    environment: { ...environment, width: 4, cells: [...environment.cells, ...environment.cells.map((cell) => ({ ...cell }))] },
-    payload: { ...snapshot, tick: Number(source.tick), epoch, world: { ...snapshot.world, closed: true },
+    environment: { ...environment, width: 4, cells: [...environment.cells, ...environment.cells.map((cell) => ({ ...cell }))],
+      ...geometry.environment },
+    payload: { ...snapshot, tick: Number(source.tick), epoch, world: { ...snapshot.world, ...geometry.world, closed: true },
       summary: { ...snapshot.summary, agentCount: agents.length, totalEnergy: agents.length }, agents } };
   socket.frame(frame);
   return frame;
@@ -4363,6 +4383,15 @@ function nativeInterventionRecord(seq, tick, changes = {}) {
 function nativeInterventionDraft(h, kind, fields = {}) {
   h.select("native-intervention-kind", kind);
   for (const [name, value] of Object.entries(fields)) h.element("native-intervention-" + name).value = String(value);
+}
+
+function nativeInterventionRegionDraft(h, shape, fields = {}) {
+  h.select("native-intervention-region-shape", shape);
+  for (const [name, value] of Object.entries(fields)) {
+    const input = h.element("native-intervention-region-" + name);
+    input.value = String(value);
+    input.emit("input");
+  }
 }
 
 test("native interventions require a real paused canvas and owner health before submitting five canonical actions", async () => {
@@ -4463,6 +4492,205 @@ test("native interventions require a real paused canvas and owner health before 
   h.api.disconnect();
 });
 
+test("native ecological regions preserve wrapped coordinates and enforce native f32 world bounds before submission", async () => {
+  const h = await createNativeLabHarness();
+  let source = nativeInterventionSource();
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status")) return h.json(nativeInterventionOwnerStatus(source));
+    if (request.url.pathname === "/lab/api/interventions/browser") return h.json(nativeInterventionHistory(request, source));
+    if (request.url.pathname === "/lab/api/control/browser-intervention") {
+      const count = nativeInterventionPosts(h).length;
+      return h.json(nativeInterventionReceipt(JSON.parse(request.options.body), { source,
+        changes: { commandId: "9" + count.toString(16).padStart(31, "0"),
+          admissionSequence: (9007199254740994n + BigInt(count)).toString() } }));
+    }
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source);
+  h.openInterventions();
+  await waitFor(() => !h.element("native-intervention-stage").disabled,
+    "Numeric region entry requires the same verified paused native source as whole-world actions");
+  nativeInterventionDraft(h, "bloom", { amount: ".5" });
+  for (const [shape, fields] of [
+    ["disc", { x: "", y: "0", radius: "10" }],
+    ["disc", { x: "1e100", y: "0", radius: "10" }],
+    ["disc", { x: "0", y: "0", radius: "0" }],
+    ["disc", { x: "0", y: "0", radius: "1e-50" }],
+    ["disc", { x: "0", y: "0", radius: "100.00001" }],
+    ["rect", { x: "0", y: "0", w: "0", h: "20" }],
+    ["rect", { x: "0", y: "0", w: "400.0001", h: "20" }],
+    ["rect", { x: "0", y: "0", w: "20", h: "200.0001" }],
+    ["rect", { x: "0", y: "NaN", w: "20", h: "20" }],
+    ["unknown", {}],
+  ]) {
+    nativeInterventionRegionDraft(h, shape, fields);
+    h.element("native-intervention-form").emit("submit");
+    assert.equal(nativeInterventionPosts(h).length, 0, "Invalid spatial input cannot be submitted: " + JSON.stringify(fields));
+    assert.match(h.element("native-intervention-form-error").textContent, /Action was not submitted/);
+  }
+  const cases = [
+    { kind: "bloom", fields: { amount: ".5" }, shape: "all", regionFields: {},
+      action: { kind: "bloom", region: { shape: "all" }, amount: .5 } },
+    { kind: "drought", fields: { ticks: "5", "growth-scale": ".25" }, shape: "disc",
+      regionFields: { x: "-15", y: "205", radius: "100.0000001" },
+      action: { kind: "drought", region: { shape: "disc", x: -15, y: 205, radius: 100.0000001 }, ticks: 5, growth_scale: .25 } },
+    { kind: "meteor", fields: { lethality: "2", scorch: ".5" }, shape: "rect",
+      regionFields: { x: "-15", y: "205", w: "400.000001", h: "200.000001" },
+      action: { kind: "meteor", region: { shape: "rect", x: -15, y: 205, w: 400.000001, h: 200.000001 }, lethality: 2, scorch: .5 } },
+    { kind: "set_closed_world", fields: { closed: "false" }, shape: "disc",
+      regionFields: { x: "invalid", y: "invalid", radius: "0" }, action: { kind: "set_closed_world", closed: false } },
+  ];
+  for (const [index, entry] of cases.entries()) {
+    nativeInterventionDraft(h, entry.kind, entry.fields);
+    nativeInterventionRegionDraft(h, entry.shape, entry.regionFields);
+    if (entry.kind === "set_closed_world") {
+      assert.equal(h.element("native-intervention-region").hidden, true);
+      assert.equal(h.element("native-intervention-region-summary").dataset.state, "global");
+    } else if (entry.shape !== "all") {
+      assert.equal(h.element("native-intervention-frame").dataset.preview, "unavailable");
+      assert.equal(h.element("native-intervention-region-place").disabled, true,
+        "Numeric entry remains available without pretending a failed canvas was painted");
+      assert.match(h.element("native-intervention-region-summary").textContent, /Coordinates wrap/);
+    }
+    h.element("native-intervention-form").emit("submit");
+    await waitFor(() => nativeInterventionPosts(h).length === index + 1
+      && h.element("native-intervention-receipt").dataset.applicationState === "applied",
+    "The actual owner receipt must acknowledge the submitted " + entry.shape + " action");
+    const request = JSON.parse(nativeInterventionPosts(h).at(-1).options.body);
+    assert.deepEqual(request.intervention, entry.action,
+      "Preserve entered decimals and wrapped coordinates; only the native owner converts them to f32");
+    assert.equal(request.expectedControlRevision, source.controlRevision);
+    assert.equal(request.epoch, source.epoch);
+    source = { ...source, tick: String(Number(source.tick) + 1), publicationRevision: String(Number(source.publicationRevision) + 3),
+      scientificRevision: String(Number(source.scientificRevision) + 2), controlRevision: String(Number(source.controlRevision) + 1) };
+    nativeInterventionCanvas(h, socket, source);
+    await waitFor(() => !h.element("native-intervention-stage").disabled, "Observe the next scientific tick before staging another region");
+  }
+  assert.equal(nativeInterventionPosts(h).length, 4);
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native region placement uses the CSS-scaled painted boundary and cancels when that publication or draft changes", async () => {
+  assert.match(await readFile(new URL("web/build-site.sh", root), "utf8"), /for module in [^\n]*\bworld-view\b/,
+    "The release must ship the world projection imported directly by native region controls");
+  const h = await createNativeLabHarness({ withCanvas: true });
+  let source = nativeInterventionSource();
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status")) return h.json(nativeInterventionOwnerStatus(source));
+    if (request.url.pathname === "/lab/api/interventions/browser") return h.json(nativeInterventionHistory(request, source));
+  });
+  const socket = await h.connect();
+  nativeInterventionCanvas(h, socket, source);
+  h.openInterventions();
+  await waitFor(() => !h.element("native-intervention-stage").disabled, "Region placement requires current native authority");
+  nativeInterventionDraft(h, "bloom", { amount: ".5" });
+  nativeInterventionRegionDraft(h, "disc", { x: "-15", y: "205", radius: "30" });
+  assert.equal(h.element("native-intervention-frame").dataset.preview, "rendered");
+  const canvas = h.element("native-intervention-world").children[0];
+  const ellipses = canvas.draws.filter((draw) => draw.name === "ellipse");
+  assert.ok(ellipses.some(({ args }) => args[0] < 0)
+    && ellipses.some(({ args }) => args[0] > canvas.width * .9),
+  "A seam-crossing disc has illustrative copies at both horizontal edges, rather than a clamped center");
+  const summary = h.element("native-intervention-region-summary");
+  assert.match(summary.textContent, /illustrative/);
+  assert.match(summary.textContent, /Effect counts come only from native history/);
+  assert.doesNotMatch(summary.textContent, /\b\d+\s+(?:affected|agents|creatures|cells)\b/i,
+    "A draft overlay must not invent exact effect membership");
+  const click = (x, y) => {
+    const rect = canvas.getBoundingClientRect();
+    canvas.emit("click", { type: "click", target: canvas, currentTarget: canvas,
+      clientX: rect.left + rect.width * x, clientY: rect.top + rect.height * y });
+  };
+  h.element("native-intervention-region-place").emit("click");
+  assert.equal(summary.dataset.selection, "armed");
+  click(.75, .25);
+  assert.equal(h.element("native-intervention-region-x").value, "300");
+  assert.equal(h.element("native-intervention-region-y").value, "50");
+  assert.equal(summary.dataset.selection, "inactive");
+  assert.match(summary.textContent, /Nothing was submitted/);
+  nativeInterventionRegionDraft(h, "rect", { w: "20", h: "30" });
+  h.element("native-intervention-region-place").emit("click");
+  click(.1, .9);
+  assert.equal(h.element("native-intervention-region-x").value, "40");
+  assert.equal(h.element("native-intervention-region-y").value, "180");
+  h.element("native-intervention-region-place").emit("click");
+  assert.equal(summary.dataset.selection, "armed");
+  source = { ...source, publicationRevision: "13" };
+  nativeInterventionCanvas(h, socket, source);
+  assert.equal(summary.dataset.selection, "inactive", "Even an unchanged science tick requires a new painted-boundary choice");
+  click(.9, .1);
+  assert.equal(h.element("native-intervention-region-x").value, "40");
+  assert.equal(h.element("native-intervention-region-y").value, "180");
+  h.element("native-intervention-region-place").emit("click");
+  h.select("native-intervention-region-shape", "disc");
+  assert.equal(summary.dataset.selection, "inactive", "Changing region shape invalidates an armed placement");
+  h.element("native-intervention-region-place").emit("click");
+  click(1.1, .5);
+  assert.equal(summary.dataset.selection, "inactive");
+  assert.match(summary.textContent, /outside the displayed world/);
+  assert.equal(h.element("native-intervention-region-x").value, "40");
+  assert.equal(h.element("native-intervention-region-y").value, "180");
+  nativeInterventionDraft(h, "set_closed_world", { closed: "true" });
+  assert.equal(h.element("native-intervention-region-place").disabled, true);
+  assert.equal(summary.dataset.state, "global");
+  assert.equal(nativeInterventionPosts(h).length, 0, "Placing or editing a region never submits an ecological action");
+  assert.equal(nativeControlMutations(socket).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native region drafts survive hidden presentation but reset across evolution, geometry and owner connections", async () => {
+  for (const boundary of ["epoch", "world size", "connection", "session", "endpoint"]) {
+    const h = await createNativeLabHarness({ withCanvas: true });
+    let source = nativeInterventionSource();
+    h.route((request) => {
+      if (request.url.pathname.endsWith("/owner/status")) return h.json(nativeInterventionOwnerStatus(source));
+      if (request.url.pathname === "/lab/api/interventions/browser") return h.json(nativeInterventionHistory(request, source));
+    });
+    const socket = await h.connect();
+    nativeInterventionCanvas(h, socket, source);
+    h.openInterventions();
+    await waitFor(() => !h.element("native-intervention-stage").disabled, boundary + ": observe the native owner");
+    nativeInterventionDraft(h, "embargo", { ticks: "5" });
+    nativeInterventionRegionDraft(h, "disc", { x: "42", y: "15", radius: "10" });
+    h.element("native-intervention-region-place").emit("click");
+    assert.equal(h.element("native-intervention-region-summary").dataset.selection, "armed");
+    h.visibility(true);
+    assert.equal(h.element("native-intervention-region-summary").dataset.selection, "inactive");
+    assert.equal(h.element("native-intervention-region-shape").value, "disc");
+    assert.equal(h.element("native-intervention-region-x").value, "42");
+    h.visibility(false);
+    await waitFor(() => !h.element("native-intervention-region-place").disabled, boundary + ": reopen the same observed source");
+    assert.equal(h.element("native-intervention-region-summary").dataset.selection, "inactive",
+      "Reopening the tab cannot silently re-arm a canvas click");
+    h.element("native-intervention-region-place").emit("click");
+    if (boundary === "epoch") {
+      source = { ...source, epoch: "1", tick: "13", publicationRevision: "13", scientificRevision: "13" };
+      nativeInterventionCanvas(h, socket, source);
+    } else if (boundary === "world size") {
+      source = { ...source, publicationRevision: "13", scientificRevision: "13", controlRevision: "1", configRevision: "1" };
+      nativeInterventionCanvas(h, socket, source, null, { world: { width: 800, height: 400 }, environment: { cellSize: 200 } });
+    } else if (boundary === "endpoint") {
+      h.element("native-host-url").value = "wss://other-native.example/lab/api/ws/stream";
+      h.element("native-connect").emit("click");
+      await waitFor(() => h.sockets.length === 2, "Replacing an endpoint creates a distinct unobserved connection");
+    } else {
+      h.api.disconnect();
+      if (boundary === "session") source = { ...source, sessionId: "19" };
+      const next = await h.connect(source.sessionId);
+      nativeInterventionCanvas(h, next, source);
+    }
+    assert.equal(h.element("native-intervention-region-shape").value, "all", boundary + ": discard the prior spatial draft");
+    assert.equal(h.element("native-intervention-region-summary").dataset.selection, "inactive");
+    assert.equal(nativeInterventionPosts(h).length, 0, boundary + ": changing source never stages an action");
+    assert.equal(nativeControlMutations(socket).length, 0);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
+});
+
 test("native intervention recovery preserves the exact original canvas guard across form edits and reconnects", async () => {
   const h = await createNativeLabHarness();
   let source = nativeInterventionSource({ publicationRevision: "9007199254740996",
@@ -4489,6 +4717,7 @@ test("native intervention recovery preserves the exact original canvas guard acr
   const { epoch: _epoch, paused: _paused, ...identity } = source;
   h.observe(socket, NATIVE_SESSION, 12, { identity });
   nativeInterventionDraft(h, "drought", { ticks: "5", "growth-scale": ".25" });
+  nativeInterventionRegionDraft(h, "disc", { x: "-15", y: "205", radius: "25" });
   h.element("native-intervention-form").emit("submit");
   await waitFor(() => /Delivery outcome unconfirmed/.test(h.element("native-intervention-receipt").textContent),
     "A lost first response must retain the original rather than claim non-admission");
@@ -4496,9 +4725,11 @@ test("native intervention recovery preserves the exact original canvas guard acr
   const original = JSON.parse(originalBody);
   assert.equal(original.epoch, "9007199254740995");
   assert.equal(original.expectedControlRevision, "9007199254740993");
+  assert.deepEqual(original.intervention.region, { shape: "disc", x: -15, y: 205, radius: 25 });
   assert.deepEqual(JSON.parse(h.element("native-intervention-original").textContent), original);
   assert.equal(h.element("native-intervention-stage").disabled, true);
   nativeInterventionDraft(h, "meteor", { lethality: "99", scorch: "1" });
+  nativeInterventionRegionDraft(h, "rect", { x: "30", y: "40", w: "60", h: "70" });
   h.element("native-intervention-form").emit("submit");
   assert.equal(nativeInterventionPosts(h).length, 1);
   h.api.disconnect();
@@ -4512,6 +4743,9 @@ test("native intervention recovery preserves the exact original canvas guard acr
     "An older same-owner canvas cannot overwrite the retained exact epoch or revisions");
   assert.deepEqual(JSON.parse(h.element("native-intervention-original").textContent), original);
   nativeInterventionCanvas(h, reconnected, source);
+  assert.equal(h.element("native-intervention-region-shape").value, "all",
+    "Reconnecting clears the next draft without changing the retained regional original");
+  nativeInterventionRegionDraft(h, "rect", { x: "invalid", y: "0", w: "0", h: "20" });
   await waitFor(() => !h.element("native-intervention-retry").disabled,
     "A coherent canvas from the same observed owner must permit explicit retry of the original");
   h.element("native-intervention-retry").emit("click");
@@ -4520,6 +4754,7 @@ test("native intervention recovery preserves the exact original canvas guard acr
   assert.equal(nativeInterventionPosts(h).length, 2);
   assert.equal(nativeInterventionPosts(h)[1].options.body, originalBody,
     "Retry preserves the entire original action, identity, epoch and control guard despite edited fields");
+  assert.match(h.element("native-intervention-region-summary").textContent, /Retained original request: disc centered at \(-15, 205\), radius 25/);
   assert.equal(h.element("native-intervention-request").dataset.requestId, original.requestId);
   assert.match(h.element("native-intervention-receipt").textContent, /Queued at completed tick 12/);
   assert.match(h.element("native-intervention-receipt").textContent, /committed volatile/);

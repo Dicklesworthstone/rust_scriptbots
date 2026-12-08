@@ -468,6 +468,9 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .native-intervention-toolbox > summary { font-size: .9rem; }
 .native-intervention-toolbox [hidden] { display: none; }
 #native-intervention-world canvas { display: block; max-width: 100%; height: auto; margin-top: 12px; }
+#native-intervention-world[data-placing="true"] canvas { cursor: crosshair; outline: 2px solid var(--green); outline-offset: 3px; }
+#native-intervention-region [hidden] { display: none; }
+#native-intervention-region-summary { white-space: pre-line; }
 #native-intervention-history { max-height: 18rem; overflow: auto; padding-left: 1.4rem; font-size: .85rem; line-height: 1.5; }
 #native-intervention-history li + li { margin-top: 8px; }
 #native-intervention-original { overflow: auto; max-height: 14rem; font-size: .75rem; }

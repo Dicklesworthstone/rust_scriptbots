@@ -205,11 +205,26 @@ Run, Pause, Step, speed and Reset are available in all three views.
   require the original owner session. Saved-reference conflicts remain visible
   and block continuation until explicitly reviewed. Copy the ID before choosing
   **Forget batch reference**; forgetting does not cancel or undo server work.
-  **Live ecological interventions** stages whole-world droughts, food intake
+  **Live ecological interventions** stages whole-world or regional droughts, food intake
   embargoes, food blooms, meteor effects, and open/closed population injection
   policy changes on the native owner. Drought scales food regrowth; embargo
   prevents creatures from eating for its duration. Bloom adds food per cell;
   meteor removes creature health and destroys a chosen fraction of food.
+  Choose **Whole world**, a circular region, or a rectangular region. Coordinates
+  wrap across the native world's edges; they are not clamped. The circle uses
+  the shortest wrapped distance and includes its radius boundary. A rectangle
+  extends forward from its origin on both wrapped axes, including its starting
+  edges and excluding its ending edges. Its width and height cannot exceed the
+  world dimensions; a circle's radius cannot exceed half the smaller dimension.
+  Region values are checked against the native owner's finite `f32` values and
+  world bounds before submission. Population injection policy is always global.
+  The canvas placement button arms one click on the displayed paused canvas
+  to set the circle center or rectangle origin. Numeric entry remains available.
+  Changing the painted publication, source, shape or mutation authority cancels
+  pending placement. A different connection, owner, evolution epoch or world
+  size resets the region draft to Whole world. The wrapped outline is a geometry
+  preview; it does not predict exact affected-cell or creature counts from the
+  sampled canvas. Those observations still come from native effect history.
   The compact live canvas and boundary description come from an actual native
   canvas publication. Telemetry summaries alone cannot authorize an intervention:
   they do not carry the evolution epoch. Staging requires both an observed paused
@@ -226,7 +241,8 @@ Run, Pause, Step, speed and Reset are available in all three views.
   An uncertain intervention keeps its original action, request identity,
   session, epoch and control-revision guard in this page. **Retry unchanged
   original request** sends that exact guarded request, including after form
-  edits and same-owner reconnection. A replacement owner cannot inherit it.
+  edits and same-owner reconnection. Editing the region draft never moves or
+  resizes the retained original intervention. A replacement owner cannot inherit it.
   **Inspect the retained original request** exposes the exact payload for review;
   **Refresh command outcome** reads a known receipt without staging another action.
   Keep the tab open: these intervention references are held in memory and do not

@@ -10055,6 +10055,12 @@ alone cannot supply that source. Queue application, journal outcomes and later
 global ecological effects remain separate observations. Uncertain originals
 stay in memory across same-owner reconnects and are never rebound to a new
 owner; reload persistence is not claimed for this intervention workflow.
+Regional staging also exposes the existing native toroidal disc and rectangle
+contracts, with world-bound scalar validation, numeric or canvas placement,
+wrapped illustrative previews, and exact original-region recovery. Drafts stay
+separate from queued originals; changing an owner or evolution context cannot
+silently carry a spatial target into another source. Observed effect history,
+rather than sampled preview geometry, remains the authority for affected counts.
 
 **[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-08]**
 The public native Lab exposes the existing selected-creature inspection services:

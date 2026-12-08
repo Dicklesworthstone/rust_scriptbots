@@ -3,6 +3,7 @@ import { remoteCommandHistoryView, describeRemoteCommandReceipt,
 import { RemoteCommandRecoveryStore } from "./continuation-store.js";
 import { InterventionController, renderInterventions, validateInterventionAction } from "./interventions.js";
 import { CanvasRenderer } from "./renderers/canvas.js";
+import { worldProjection, visitWorldCopies } from "./world-view.js";
 
 const errorText = (error) => String(error?.message || error || "Unknown native command failure").slice(0, 1024);
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -28,7 +29,14 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   let interventionNeedsAttach = true;
   let interventionConflict = null;
   let renderedInterventionFrame = null;
+  let renderedInterventionDraft = null;
+  let renderedInterventionBoundary = null;
+  let interventionCanvas = null;
+  let interventionRenderer = null;
   let interventionCanvasError = null;
+  let regionSource = null;
+  let regionPick = null;
+  let regionNotice = "";
 
   recovery.read();
   const batch = new RemoteStepBatchController({
@@ -72,29 +80,207 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
     return client;
   }
 
+  function regionSourceKey(frame, endpoint = interventionEndpoint) {
+    return frame ? JSON.stringify([interventionGeneration, endpoint, frame.identity.sessionId,
+      frame.snapshot.epoch, frame.snapshot.world.width, frame.snapshot.world.height]) : null;
+  }
+
+  function interventionBoundary(frame) {
+    return frame ? JSON.stringify([regionSourceKey(frame), frame.identity.tick,
+      frame.identity.publicationRevision, frame.identity.scientificRevision,
+      frame.identity.controlRevision, frame.identity.configRevision, frame.playback?.paused]) : null;
+  }
+
+  function cancelRegionPick(message = "") {
+    if (regionPick) regionNotice = message;
+    regionPick = null;
+  }
+
+  function resetRegionDraft(source = null, message = "") {
+    regionSource = source;
+    regionPick = null;
+    regionNotice = message;
+    for (const [name, value] of [["shape", "all"], ["x", "0"], ["y", "0"],
+      ["radius", "10"], ["w", "20"], ["h", "20"]]) interventionField("region-" + name).value = value;
+    interventionField("form-error").textContent = "";
+  }
+
+  function canEditRegion() {
+    return canStageInterventions() && regionSource !== null
+      && regionSource === regionSourceKey(interventions.frame);
+  }
+
+  function interventionRegion() {
+    const frame = interventions.frame;
+    if (!frame || regionSource !== regionSourceKey(frame)) {
+      throw new Error("Wait for the current owner's verified world before choosing a region.");
+    }
+    const shape = interventionField("region-shape").value;
+    if (shape === "all") return { shape };
+    if (!["disc", "rect"].includes(shape)) throw new Error("Choose the whole world, a disc or a rectangle.");
+    const region = { shape, x: interventionNumber("region-x"), y: interventionNumber("region-y") };
+    const width = Math.fround(frame.snapshot.world.width), height = Math.fround(frame.snapshot.world.height);
+    if (shape === "disc") {
+      region.radius = interventionNumber("region-radius");
+      const radius = Math.fround(region.radius), limit = Math.fround(Math.min(width, height) * 0.5);
+      if (radius <= 0 || radius > limit) {
+        throw new Error("Disc radius must be positive and at most " + limit + " native world units after f32 conversion.");
+      }
+    } else {
+      region.w = interventionNumber("region-w");
+      region.h = interventionNumber("region-h");
+      if (Math.fround(region.w) <= 0 || Math.fround(region.h) <= 0
+          || Math.fround(region.w) > width || Math.fround(region.h) > height) {
+        throw new Error("Rectangle width and height must be positive and at most " + width + " × " + height
+          + " native world units after f32 conversion.");
+      }
+    }
+    // Keep the entered payload intact. The native owner converts its fields to f32;
+    // world bounds compare those same converted scalars without clamping a draft.
+    return region;
+  }
+
+  function regionDraft() {
+    const kind = interventionField("kind").value;
+    const signature = JSON.stringify([regionSource, kind, ...["shape", "x", "y", "radius", "w", "h"]
+      .map((name) => interventionField("region-" + name).value)]);
+    if (kind === "set_closed_world") return { region: null, error: null, signature, global: true };
+    try { return { region: interventionRegion(), error: null, signature, global: false }; }
+    catch (error) { return { region: null, error: errorText(error), signature, global: false }; }
+  }
+
+  function describeRegion(region) {
+    if (!region) return "global population injection policy (no region)";
+    if (region.shape === "all") return "the whole world";
+    if (region.shape === "disc") return "disc centered at (" + region.x + ", " + region.y + "), radius " + region.radius;
+    return "rectangle from (" + region.x + ", " + region.y + "), width " + region.w + ", height " + region.h;
+  }
+
+  function clearInterventionCanvas() {
+    interventionRenderer?.destroy();
+    interventionRenderer = null;
+    interventionCanvas = null;
+    renderedInterventionFrame = null;
+    renderedInterventionDraft = null;
+    renderedInterventionBoundary = null;
+    interventionField("world").replaceChildren();
+  }
+
+  function paintRegion(region, frame) {
+    const canvas = interventionCanvas, context = interventionRenderer.ctx;
+    const projection = worldProjection(frame.snapshot.world, canvas.width, canvas.height);
+    context.fillStyle = "rgba(251, 191, 36, 0.16)";
+    context.strokeStyle = "rgb(251, 191, 36)";
+    context.lineWidth = 1.5;
+    if (region.shape === "all") {
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.strokeRect(0.75, 0.75, canvas.width - 1.5, canvas.height - 1.5);
+      return;
+    }
+    // These bounded copies illustrate the draft only. No canvas sample predicts
+    // native cell membership, affected creatures or queued ecological effects.
+    const wrap = (value, extent) => {
+      const remainder = Math.fround(value) % extent;
+      const wrapped = remainder < 0 ? remainder + extent : remainder;
+      return wrapped === extent ? 0 : wrapped;
+    };
+    const position = [wrap(region.x, projection.worldWidth), wrap(region.y, projection.worldHeight)];
+    const width = Math.fround(region.shape === "disc" ? region.radius : region.w)
+      * projection.periodX / projection.worldWidth;
+    const height = Math.fround(region.shape === "disc" ? region.radius : region.h)
+      * projection.periodY / projection.worldHeight;
+    visitWorldCopies(position, projection, Math.max(width, height), (x, y) => {
+      if (region.shape === "disc") {
+        context.beginPath();
+        context.ellipse(x, y, width, height, 0, 0, Math.PI * 2);
+        context.fill();
+        context.stroke();
+      } else {
+        context.fillRect(x, y, width, height);
+        context.strokeRect(x, y, width, height);
+      }
+    });
+  }
+
+  function renderRegionDraft(draft) {
+    const editable = canEditRegion(), shape = interventionField("region-shape").value;
+    const fieldset = interventionField("region");
+    fieldset.hidden = draft.global;
+    fieldset.disabled = !editable || draft.global;
+    interventionField("region-shape").disabled = fieldset.disabled;
+    for (const fields of interventionPanel.querySelectorAll("[data-native-intervention-shapes]")) {
+      fields.hidden = draft.global || !fields.dataset.nativeInterventionShapes.split(" ").includes(shape);
+      for (const input of fields.querySelectorAll("input, select")) input.disabled = !editable || fields.hidden;
+    }
+    const canPlace = editable && !draft.global && ["disc", "rect"].includes(shape)
+      && interventionCanvas && renderedInterventionBoundary === interventionBoundary(interventions.frame);
+    if (regionPick && (!canPlace || regionPick.boundary !== renderedInterventionBoundary
+        || regionPick.signature !== draft.signature)) {
+      cancelRegionPick("Canvas placement cancelled because the draft, displayed publication or native authority changed. Choose placement again to use the current world.");
+    }
+    const place = interventionField("region-place");
+    place.disabled = !canPlace;
+    place.textContent = regionPick ? "Cancel canvas placement"
+      : shape === "rect" ? "Place rectangle origin on canvas" : "Place disc center on canvas";
+    place.setAttribute("aria-pressed", String(Boolean(regionPick)));
+    interventionField("world").dataset.placing = String(Boolean(regionPick));
+    if (!draft.global && !editable) interventionField("stage").disabled = true;
+    const summary = interventionField("region-summary");
+    summary.dataset.state = draft.global ? "global" : !editable ? "inactive" : draft.error ? "invalid" : regionPick ? "selecting" : "draft";
+    summary.dataset.shape = draft.global ? "global" : shape;
+    summary.dataset.selection = regionPick ? "armed" : "inactive";
+    let message = draft.global ? "Population injection policy applies to the whole native world and has no region."
+      : draft.error ? "Region draft is not ready: " + draft.error
+        : "Draft for the next new request: " + describeRegion(draft.region)
+          + ". Coordinates wrap across world edges. The shaded outline is illustrative; native f32 values determine actual membership. Effect counts come only from native history.";
+    if (!draft.global && !editable) message += " Region editing requires the current, healthy native owner and its verified paused world.";
+    if (regionPick) message += " Click this paused canvas to place the " + (shape === "disc" ? "center" : "origin")
+      + ". Numeric fields provide the same placement without a pointer.";
+    else if (regionNotice) message += " " + regionNotice;
+    if (interventions.retained) message += " Retained original request: "
+      + describeRegion(interventions.retained.request.intervention.region)
+      + " at epoch " + interventions.retained.request.epoch
+      + ". Retry sends that exact original request, regardless of this draft.";
+    summary.textContent = message;
+  }
+
   function renderInterventionView() {
     renderInterventions(interventionPanel, interventions, "native-intervention-");
     const frame = interventions.frame, frameStatus = interventionField("frame");
     const world = interventionField("world");
+    const draft = regionDraft();
     if (!isInterventionVisible() || !frame) {
-      if (renderedInterventionFrame !== null) world.replaceChildren();
-      renderedInterventionFrame = null;
+      if (interventionCanvas) clearInterventionCanvas();
       interventionCanvasError = null;
-    } else if (renderedInterventionFrame !== frame) {
-      renderedInterventionFrame = frame;
+    } else if (renderedInterventionFrame !== frame || renderedInterventionDraft !== draft.signature) {
       interventionCanvasError = null;
-      world.replaceChildren();
       try {
-        const canvas = document.createElement("canvas");
+        if (!interventionCanvas) {
+          interventionCanvas = document.createElement("canvas");
+          interventionCanvas.setAttribute("role", "img");
+          interventionRenderer = new CanvasRenderer(interventionCanvas);
+          world.append(interventionCanvas);
+        }
+        const canvas = interventionCanvas;
         const { width, height } = frame.snapshot.world;
         const scale = Math.min(480 / width, 320 / height);
         canvas.width = Math.max(1, Math.round(width * scale));
         canvas.height = Math.max(1, Math.round(height * scale));
-        canvas.setAttribute("aria-label", "Observed native world at tick " + frame.identity.tick);
-        new CanvasRenderer(canvas).render(frame.snapshot, { environment: frame.environment, identity: frame.identity });
-        world.append(canvas);
-      } catch (error) { interventionCanvasError = errorText(error); }
+        canvas.setAttribute("aria-label", "Observed native world at tick " + frame.identity.tick
+          + (draft.region ? ". Illustrative draft region: " + describeRegion(draft.region) : "")
+          + ". Region coordinates can also be entered numerically.");
+        if (!interventionRenderer.render(frame.snapshot, { environment: frame.environment,
+          identity: frame.identity, generation: interventionGeneration })) throw new Error("The native world canvas could not be drawn.");
+        if (draft.region) paintRegion(draft.region, frame);
+        renderedInterventionFrame = frame;
+        renderedInterventionDraft = draft.signature;
+        renderedInterventionBoundary = interventionBoundary(frame);
+      } catch (error) {
+        interventionCanvasError = errorText(error);
+        clearInterventionCanvas();
+      }
     }
+    renderRegionDraft(draft);
     frameStatus.dataset.state = frame ? canReadInterventions() ? "current" : "last-observed" : "unavailable";
     frameStatus.dataset.preview = interventionCanvasError ? "unavailable" : world.children.length ? "rendered" : "inactive";
     frameStatus.textContent = frame
@@ -105,7 +291,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
         + (canReadInterventions() ? "" : " This observation does not currently authorize intervention requests.")
       : "Waiting for a verified native canvas frame. Telemetry alone cannot authorize an ecological intervention.";
     if (interventionCanvasError) frameStatus.textContent += " Canvas preview unavailable: " + interventionCanvasError
-      + ". The displayed source boundary remains verified for whole-world actions.";
+      + ". The verified source still supports numeric region entry; canvas placement is disabled.";
     // Pausing a running owner must remain available while ecological staging is
     // waiting for a paused frame. These buttons use the same native command history.
     const playback = canReadInterventions() && canMutate();
@@ -141,6 +327,9 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
     const client = getClient();
     if (!client || client.state !== "connected" || client.tracker.sessionId !== frame.identity.sessionId) return;
     interventionFrame = frame;
+    const source = regionSourceKey(frame, client.url);
+    if (regionSource !== source) resetRegionDraft(source, regionSource === null ? ""
+      : "Region draft reset to the whole world because its owner, evolution epoch or world size changed.");
     const original = interventions.retained?.request;
     if (original && (interventionEndpoint !== client.url || original.sessionId !== frame.identity.sessionId)) {
       interventions.setEnabled(false);
@@ -171,6 +360,8 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
       for (const input of fields.querySelectorAll("input, select")) input.disabled = fields.hidden;
     }
     interventionField("form-error").textContent = "";
+    cancelRegionPick("Canvas placement cancelled because the intervention kind changed.");
+    renderInterventionView();
   }
 
   function interventionNumber(name) {
@@ -194,7 +385,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
       if (!["true", "false"].includes(policy)) throw new Error("Choose an open or closed population injection policy.");
       action = { kind, closed: policy === "true" };
     } else {
-      action = { kind, region: { shape: "all" } };
+      action = { kind, region: interventionRegion() };
       if (["drought", "embargo"].includes(kind)) action.ticks = interventionNumber("ticks");
       if (kind === "drought") action.growth_scale = interventionNumber("growth-scale");
       if (kind === "bloom") action.amount = interventionNumber("amount");
@@ -502,12 +693,62 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   batchElement("id").addEventListener("input", renderBatch);
   batchPanel.addEventListener("toggle", renderBatch);
   interventionField("kind").addEventListener("change", updateInterventionFields);
+  for (const name of ["shape", "x", "y", "radius", "w", "h"]) {
+    interventionField("region-" + name).addEventListener(name === "shape" ? "change" : "input", () => {
+      regionNotice = "";
+      cancelRegionPick("Canvas placement cancelled because the region draft changed.");
+      interventionField("form-error").textContent = "";
+      renderInterventionView();
+    });
+  }
+  interventionField("region-place").addEventListener("click", () => {
+    if (interventionField("region-place").disabled || !canEditRegion()) return;
+    if (regionPick) cancelRegionPick("Canvas placement cancelled. The numeric region draft is unchanged.");
+    else {
+      regionNotice = "";
+      regionPick = { boundary: renderedInterventionBoundary, signature: regionDraft().signature };
+    }
+    renderInterventionView();
+  });
+  interventionField("world").addEventListener("click", (event) => {
+    if (!regionPick || event.target !== interventionCanvas) return;
+    const pick = regionPick, canvas = interventionCanvas, frame = renderedInterventionFrame;
+    if (!canEditRegion() || !frame || pick.boundary !== renderedInterventionBoundary
+        || pick.boundary !== interventionBoundary(interventions.frame) || pick.signature !== regionDraft().signature) {
+      cancelRegionPick("Canvas placement cancelled because its paused publication or region draft changed.");
+      renderInterventionView();
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left, y = event.clientY - rect.top;
+    if (![x, y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0
+        || x < 0 || y < 0 || x > rect.width || y > rect.height) {
+      cancelRegionPick("Canvas placement cancelled because the pointer was outside the displayed world.");
+      renderInterventionView();
+      return;
+    }
+    // The fit canvas has no pan or zoom. Map CSS pixels through the actual
+    // painted dimensions; page styling cannot change the selected world point.
+    const canvasX = x * canvas.width / rect.width, canvasY = y * canvas.height / rect.height;
+    const worldX = canvasX * frame.snapshot.world.width / canvas.width;
+    const worldY = canvasY * frame.snapshot.world.height / canvas.height;
+    interventionField("region-x").value = String(worldX);
+    interventionField("region-y").value = String(worldY);
+    regionPick = null;
+    regionNotice = "Draft " + (interventionField("region-shape").value === "disc" ? "center" : "origin")
+      + " placed at (" + worldX + ", " + worldY + ") from displayed tick " + frame.identity.tick
+      + ". Nothing was submitted.";
+    interventionField("form-error").textContent = "";
+    renderInterventionView();
+  });
   interventionField("form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (interventionField("stage").disabled || !canStageInterventions()) return;
+    cancelRegionPick("Canvas placement ended because the draft was submitted.");
     interventionField("form-error").textContent = "";
     try { await interventions.stage(interventionAction()); }
     catch (error) { interventionField("form-error").textContent = "Action was not submitted: " + errorText(error); }
+    finally { renderInterventionView(); }
   });
   for (const [name, operation] of [
     ["retry", () => interventions.retry()],
@@ -532,6 +773,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   interventionField("forget").addEventListener("click", () => {
     if (interventionField("forget").disabled || !isInterventionVisible()) return;
     if (!window.confirm("Forget this native intervention's original request? It may already be queued or applied. Forgetting does not cancel or undo native work, and its outcome may become unavailable in this page.")) return;
+    resetRegionDraft();
     interventions.setEnabled(false);
     interventions.reset();
     interventionEndpoint = null;
@@ -549,6 +791,8 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   return {
     assertEndpoint,
     pause() {
+      resetRegionDraft(null, "Region draft cleared because the native connection changed.");
+      clearInterventionCanvas();
       batch.pause("Native connection changed. Reconnect to the original owner and inspect the retained batch outcome before resuming.");
       interventions.setEnabled(false);
       interventions.setMutationAllowed(false);
@@ -564,6 +808,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
       recovery.save(next);
       notice = null;
       interventionGeneration += 1;
+      resetRegionDraft(null, "Region draft cleared for the new native connection.");
       interventionNeedsAttach = true;
     },
     observe(frame) {
