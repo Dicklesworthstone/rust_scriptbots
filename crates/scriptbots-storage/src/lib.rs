@@ -2807,6 +2807,8 @@ const AGENT_COLUMNS: &[&str] = &[
 
 /// Working-set budget for one multi-row scientific INSERT, not the engine's maximum.
 const MAX_SCIENCE_INSERT_BINDINGS: usize = 1_024;
+/// Maximum island-local organism identities per persisted ancestry lookup.
+const ANCESTRY_LOOKUP_PAGE: usize = 128;
 const DOMAIN_EVENT_INSERT_WIDTH: usize = 10;
 const BIRTH_INSERT_WIDTH: usize = 16;
 const DEATH_INSERT_WIDTH: usize = 19;
@@ -21252,35 +21254,17 @@ impl Storage {
             ));
         }
 
-        for (island_id, agent_uid) in referenced_uids {
-            let std::collections::btree_map::Entry::Vacant(entry) =
-                known_birth_ticks.entry((island_id, agent_uid))
-            else {
-                continue;
-            };
-            let existing = reader.read_rows(
-                "SELECT agent_uid, tick
-                 FROM births
-                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3
-                 LIMIT 1",
-                &[
-                    sqlite_run_id(self.run_id),
-                    island_id.into(),
-                    encode_u64("births.agent_uid", agent_uid)?.into(),
-                ],
-            )?;
-            if let Some(row) = existing.first() {
-                let persisted_uid =
-                    checked_u64("births.agent_uid", decode(row, 0, "births.agent_uid")?)?;
-                if persisted_uid != agent_uid {
-                    return Err(StorageError::InvalidData {
-                        context: "births.agent_uid",
-                        reason: format!(
-                            "arrival lookup for uid {agent_uid} returned uid {persisted_uid}"
-                        ),
-                    });
-                }
-                entry.insert(checked_u64("births.tick", decode(row, 1, "births.tick")?)?);
+        let unresolved: Vec<_> = referenced_uids
+            .into_iter()
+            .filter(|key| !known_birth_ticks.contains_key(key))
+            .collect();
+        // Use the pinned engine's composite equality-prefix/range path. Allow
+        // one intervening UID per pair, keeping each range smaller than twice
+        // the requested count even for sparse historical populations.
+        let nearby = unresolved.chunk_by(|left, right| left.0 == right.0 && right.1 - left.1 <= 2);
+        for group in nearby {
+            for page in group.chunks(ANCESTRY_LOOKUP_PAGE) {
+                self.load_ancestry_birth_ticks(reader, page, &mut known_birth_ticks)?;
             }
         }
 
@@ -21340,6 +21324,77 @@ impl Storage {
             }
         }
 
+        Ok(())
+    }
+
+    /// Look up one sorted page from a single island. Missing UIDs stay absent so
+    /// the caller can report the offending parent slot or death in batch order.
+    fn load_ancestry_birth_ticks(
+        &self,
+        reader: &impl RowReader,
+        keys: &[(i64, u64)],
+        known_birth_ticks: &mut BTreeMap<(i64, u64), u64>,
+    ) -> Result<(), StorageError> {
+        let (island_id, first_uid) = keys[0];
+        let last_uid = keys[keys.len() - 1].1;
+        let run = sqlite_run_id(self.run_id);
+        let first = encode_u64("births.agent_uid", first_uid)?;
+        let rows = if keys.len() == 1 {
+            reader.read_rows(
+                "SELECT agent_uid, tick, island_id FROM births
+                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3 LIMIT 1",
+                &[run, island_id.into(), first.into()],
+            )?
+        } else {
+            let limit = 2 * keys.len();
+            let rows = reader.read_rows(
+                "SELECT agent_uid, tick, island_id FROM births
+                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid BETWEEN ?3 AND ?4
+                 LIMIT ?5",
+                &[
+                    run,
+                    island_id.into(),
+                    first.into(),
+                    encode_u64("births.agent_uid", last_uid)?.into(),
+                    checked_i64("births.lookup_limit", limit)?.into(),
+                ],
+            )?;
+            // A valid range contains at most 2 * keys.len() - 1 distinct UIDs.
+            // If damaged, unrelated duplicates could fill the result before a
+            // requested UID. Use the original exact probes in that case.
+            if rows.len() == limit {
+                for key in keys {
+                    self.load_ancestry_birth_ticks(
+                        reader,
+                        std::slice::from_ref(key),
+                        known_birth_ticks,
+                    )?;
+                }
+                return Ok(());
+            }
+            rows
+        };
+        for row in rows {
+            let uid = checked_u64("births.agent_uid", decode(&row, 0, "births.agent_uid")?)?;
+            let stored_island: i64 = decode(&row, 2, "births.island_id")?;
+            if stored_island != island_id || !(first_uid..=last_uid).contains(&uid) {
+                return Err(StorageError::InvalidData {
+                    context: "births.agent_uid",
+                    reason: format!("unexpected arrival uid {uid} on island {stored_island}"),
+                });
+            }
+            let key = (island_id, uid);
+            if keys.binary_search(&key).is_err() {
+                continue;
+            }
+            let tick = checked_u64("births.tick", decode(&row, 1, "births.tick")?)?;
+            if known_birth_ticks.insert(key, tick).is_some() {
+                return Err(StorageError::InvalidData {
+                    context: "births.agent_uid",
+                    reason: format!("duplicate arrival uid {uid} on island {island_id}"),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -49656,25 +49711,66 @@ mod tests {
         Ok(())
     }
 
+    struct CountReads<'a> {
+        connection: &'a Connection,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl RowReader for CountReads<'_> {
+        fn read_rows(
+            &self,
+            sql: &str,
+            params: &[SqliteValue],
+        ) -> Result<Vec<Row>, FrankenError> {
+            self.calls.set(self.calls.get() + 1);
+            self.connection.query_with_params(sql, params)
+        }
+    }
+
+    #[test]
+    fn ancestry_reads_neighboring_persisted_uids_in_bounded_island_ranges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory()?;
+        let count = u64::try_from(ANCESTRY_LOOKUP_PAGE + 1)?;
+        let max_uid = u64::try_from(i64::MAX)?;
+        let mut founders = sample_batch(0, 1.0);
+        founders.births = (1..=2 * count)
+            .chain([max_uid - 2, max_uid])
+            .map(|uid| sample_birth(0, uid, BirthOrigin::Seeded))
+            .collect();
+        synchronize_lifecycle_counts(&mut founders);
+        storage.persist(&founders)?;
+        storage.flush()?;
+
+        let mut deaths = sample_batch(2, 1.0);
+        deaths.deaths = (1..=2 * count)
+            .step_by(2)
+            .chain([max_uid - 2, max_uid])
+            .map(|uid| sample_death(2, uid, DeathCause::Unknown))
+            .collect();
+        synchronize_lifecycle_counts(&mut deaths);
+        let counter = CountReads {
+            connection: storage.connection()?,
+            calls: std::cell::Cell::new(0),
+        };
+        let prepared = Storage::prepare_batch(&deaths)?;
+        storage.validate_new_ancestry_relationships(&counter, &prepared)?;
+        assert_eq!(counter.calls.get(), 3);
+
+        // The same UIDs exist on island zero but cannot justify deaths elsewhere.
+        let foreign = Storage::prepare_batch_for_island(&deaths, IslandId(1))?;
+        assert_invalid_data_context(
+            storage.validate_new_ancestry_relationships(&counter, &foreign),
+            "deaths.agent_uid",
+        );
+        assert_eq!(counter.calls.get(), 6);
+        storage.close()?;
+        Ok(())
+    }
+
     #[test]
     fn founding_cohort_checks_persisted_births_once_and_preserves_collisions()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct CountReads<'a> {
-            connection: &'a Connection,
-            calls: std::cell::Cell<usize>,
-        }
-
-        impl RowReader for CountReads<'_> {
-            fn read_rows(
-                &self,
-                sql: &str,
-                params: &[SqliteValue],
-            ) -> Result<Vec<Row>, FrankenError> {
-                self.calls.set(self.calls.get() + 1);
-                self.connection.query_with_params(sql, params)
-            }
-        }
-
         let mut storage = Storage::unattributed_memory()?;
         let mut cohort = sample_batch(0, 5.0);
         cohort.births = (1..=5_000)
