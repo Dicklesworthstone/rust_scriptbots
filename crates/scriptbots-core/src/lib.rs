@@ -26933,6 +26933,16 @@ impl WorldState {
         &mut self,
         intervention: Intervention,
     ) -> Result<(), WorldStateError> {
+        self.validate_intervention_admission(&intervention)?;
+        self.pending_interventions.push(intervention);
+        Ok(())
+    }
+
+    /// Evaluate live admission without mutating the replay of a recorded refusal.
+    fn validate_intervention_admission(
+        &self,
+        intervention: &Intervention,
+    ) -> Result<(), WorldStateError> {
         self.ensure_scientific_mutation_allowed("interventions")?;
         if let Err(error) =
             intervention.validate_for_world(self.config.world_width, self.config.world_height)
@@ -26952,8 +26962,8 @@ impl WorldState {
         } = intervention
         {
             self.validate_external_arrival_boundary()?;
-            if self.brain_registry.family(key).is_none() {
-                let error = InterventionError::UnknownBrainKey { key };
+            if self.brain_registry.family(*key).is_none() {
+                let error = InterventionError::UnknownBrainKey { key: *key };
                 diag_error!(
                     target: "scriptbots::intervention",
                     tick = self.tick.0,
@@ -26964,9 +26974,7 @@ impl WorldState {
                 return Err(error.into());
             }
         }
-        self.validate_archive_spawn(&intervention)?;
-        self.pending_interventions.push(intervention);
-        Ok(())
+        self.validate_archive_spawn(intervention)
     }
 
     fn validate_archive_spawn(&self, intervention: &Intervention) -> Result<(), WorldStateError> {

@@ -1342,8 +1342,7 @@ pub fn replay_journal_against_world(
                     last_applied_seq = Some(row.seq);
                     last_applied_kind = Some(row.kind.clone());
                 } else {
-                    let validation = intervention.validate();
-                    if validation.is_ok() {
+                    if world.validate_intervention_admission(&intervention).is_ok() {
                         let actual_digest = world
                             .characterization_digest_v0()
                             .map_or_else(|e| format!("err:{e}"), |d| d.overall);
@@ -1382,7 +1381,14 @@ pub fn replay_journal_against_world(
 
     let final_digest = world
         .characterization_digest_v0()
-        .map_or_else(|e| format!("digest_err:{e}"), |d| d.overall);
+        .map_err(|error| InterventionJournalError::Divergence {
+            tick: world.tick().0,
+            expected_digest: "final characterization digest".to_owned(),
+            actual_digest: error.to_string(),
+            last_applied_seq,
+            last_applied_kind: last_applied_kind.clone(),
+        })?
+        .overall;
 
     diag_info!(
         target: "scriptbots::intervention::journal",
@@ -1902,6 +1908,46 @@ mod tests {
             InterventionJournal::from_json_lines(&bad_params),
             Err(InterventionJournalError::InvalidParams { .. })
         ));
+    }
+
+    #[test]
+    fn replay_checks_world_dependent_refusals_without_enqueuing_them() {
+        let config = ScriptBotsConfig {
+            rng_seed: Some(42),
+            ..Default::default()
+        };
+        let mut world = WorldState::new(config.clone()).unwrap();
+        let missing_family = inject_cohort(
+            1,
+            CohortSource::RegisteredBrain { key: 250 },
+            Placement::Seeded { region: Region::All, seed: 7 },
+            0.5,
+        )
+        .unwrap();
+        let refusal = world.enqueue_intervention(missing_family.clone()).unwrap_err();
+        let mut journal = InterventionJournal::new(42, "test");
+        journal.push(InterventionJournalRow::record(
+            1, 0, InterventionSurface::Script, "test", &missing_family,
+            false, Some(refusal.to_string()), 0, 0, None,
+        ));
+        let summary = replay_journal_against_world(&mut world, &journal, 1, "test").unwrap();
+        assert_eq!((summary.commands_rejected, summary.commands_applied), (1, 0));
+        let mut control = WorldState::new(config.clone()).unwrap();
+        control.step().unwrap();
+        assert_eq!(summary.final_digest, control.characterization_digest_v0().unwrap().overall);
+
+        let valid = set_closed_world(true).unwrap();
+        journal.rows[0] = InterventionJournalRow::record(
+            1, 0, InterventionSurface::Script, "test", &valid,
+            false, Some("incorrect recorded refusal".into()), 0, 0, None,
+        );
+        let mut untouched = WorldState::new(config).unwrap();
+        let before = untouched.world_digest_v1().unwrap();
+        assert!(matches!(
+            replay_journal_against_world(&mut untouched, &journal, 1, "test"),
+            Err(InterventionJournalError::Divergence { tick: 0, .. })
+        ));
+        assert_eq!(untouched.world_digest_v1().unwrap(), before);
     }
 
     #[test]
