@@ -1083,6 +1083,8 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
     let cases = [
         ("full-baseline", &baseline, None, None, true),
         ("prefix-baseline", &baseline, None, Some(PREFIX), true),
+        ("beyond-source", &baseline, None, Some(HORIZON + 1), false),
+        ("maximum-endpoint", &baseline, None, Some(u64::MAX), false),
         ("prefix-active", &baseline, Some(&active), Some(PREFIX), false),
         ("prefix-active-selected", &baseline, Some(&active), Some(PREFIX), false),
         ("prefix-after-close", &baseline, Some(&active), Some(PREFIX), true),
@@ -1131,6 +1133,15 @@ fn bounded_replay_scopes_real_streams_without_hiding_in_window_divergence() {
                     && text.contains("as a finished run")
                     && !text.contains("Event streams are identical"),
                 "the comparison must refuse the writer-owned candidate after verifying the baseline: {text}"
+            );
+        }
+        if matches!(name, "beyond-source" | "maximum-endpoint") {
+            assert!(
+                text.contains(&format!(
+                    "requested replay tick {} exceeds the last recorded tick {HORIZON}",
+                    limit.unwrap()
+                )) && !text.contains("Replay matched"),
+                "out-of-range endpoint must be refused before simulation: {text}"
             );
         }
         if name == "missing-digest" {

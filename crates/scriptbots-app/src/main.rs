@@ -6365,9 +6365,8 @@ fn run_replay_cli(
         .context("recorded replay stream contains an invalid or duplicate identity")?;
     let recorded_batch_ticks = storage.summary_ticks()?;
     let events_max_tick = persisted_events.iter().map(|e| e.tick).max().unwrap_or(0);
-    let tick_limit = cli
-        .tick_limit
-        .unwrap_or(recorded_max_tick.max(events_max_tick));
+    let recorded_end = recorded_max_tick.max(events_max_tick);
+    let tick_limit = cli.tick_limit.unwrap_or(recorded_end);
     // Validate the complete source above, then compare only the requested
     // prefix. A valid future suffix is not evidence about this replay window.
     persisted_events.retain(|event| event.tick <= tick_limit);
@@ -6376,7 +6375,7 @@ fn run_replay_cli(
     // payload. Retain the latest-cut fallback so an unreachable target still gets
     // the existing precise refusal below. Tick-zero replay needs no checkpoint.
     let latest_checkpoint = if cli.checkpoint_start {
-        match storage.load_latest_checkpoint_before(tick_limit)? {
+        match storage.load_latest_checkpoint_before(tick_limit.min(recorded_end))? {
             Some(checkpoint) => Some(checkpoint),
             None => storage.load_latest_checkpoint()?,
         }
@@ -6409,6 +6408,11 @@ fn run_replay_cli(
     } else {
         None
     };
+    if tick_limit > recorded_end {
+        bail!(
+            "requested replay tick {tick_limit} exceeds the last recorded tick {recorded_end} for run {baseline_run}"
+        );
+    }
     let checkpoint_cut = replay_checkpoint.as_ref().and_then(|source| {
         source
             .journal_cut()
@@ -6655,18 +6659,15 @@ struct ReplayCollector {
 }
 
 impl ReplayCollector {
-    fn with_capacity(capacity: usize) -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
-        let ticks = Arc::new(Mutex::new(Vec::with_capacity(capacity)));
+    fn new() -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
+        // One record per admitted batch; a long run can have very few flushes.
+        let ticks = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 ticks: Arc::clone(&ticks),
             },
             ticks,
         )
-    }
-
-    fn new() -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
-        Self::with_capacity(0)
     }
 }
 
@@ -6739,7 +6740,7 @@ fn run_headless_simulation(
     interventions: &[ScenarioInterventionV1],
     mirror: &ReplayMirror,
 ) -> Result<ReplayRun> {
-    let (collector, handle) = ReplayCollector::with_capacity(tick_limit as usize);
+    let (collector, handle) = ReplayCollector::new();
     let mut run_config = config.clone();
     if run_config.persistence_interval == 0 {
         run_config.persistence_interval = 1;
@@ -6839,7 +6840,7 @@ fn run_headless_simulation_from_checkpoint(
         );
     }
     let remaining_ticks = tick_limit - start_tick;
-    let (collector, handle) = ReplayCollector::with_capacity(remaining_ticks as usize);
+    let (collector, handle) = ReplayCollector::new();
     let mut world = source.restore_world()?;
     // The full owner supplies the exact pending suffix; the journal supplies
     // which patches actually applied and their order relative to operator inputs.
