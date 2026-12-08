@@ -9,11 +9,12 @@ use scriptbots_app::host_thread::{
     HostBootstrap, HostThread, HostThreadFaultError, HostThreadReceipt,
 };
 #[cfg(test)]
-use scriptbots_app::persisted_replay::ReplayOperatorCommand;
+use scriptbots_app::persisted_replay::{ReplayOperatorCommand, recorded_input_history};
 use scriptbots_app::persisted_replay::{
     ReplayCheckpointSource, ReplayIdentityError, ReplayMirror, apply_recorded_operator_commands,
     canonicalize_replay_event_order, digest_due, format_replay_event, mirror_recorded_flush,
-    recorded_digest_ticks, recorded_flush_ticks, recorded_input_history, replay_event_identity,
+    recorded_digest_ticks, recorded_flush_ticks, recorded_input_history_through,
+    replay_event_identity,
 };
 #[cfg(feature = "neuro")]
 use scriptbots_app::validated_neuroflow_config;
@@ -6413,7 +6414,7 @@ fn run_replay_cli(
             .journal_cut()
             .map(|cut| (source.world_checkpoint().tick().0, cut))
     });
-    let history = recorded_input_history(&storage, checkpoint_cut)
+    let history = recorded_input_history_through(&storage, checkpoint_cut, cli.tick_limit)
         .with_context(|| format!("failed to read the input journal of {db_display}"))?;
     storage.close()?;
     let recording_config = replay_checkpoint
@@ -11797,6 +11798,78 @@ activation = "Sigmoid"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn bounded_replay_keeps_the_verified_prefix_before_an_unsupported_migration() -> Result<()> {
+        use scriptbots_runtime::{CommandId, HostCommand};
+
+        let directory = tempdir()?;
+        let database = directory.path().join("prefix-before-migration.sqlite");
+        let path = database.to_str().expect("temporary UTF-8 path");
+        let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
+        let (mut config, _) = replay_culling_fixture();
+        config.persistence_interval = 1;
+        config.replay_event_tick_cap = 128;
+        let (mut world, persistence) =
+            WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
+        let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
+        seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
+        let handle = world.agents().iter_handles().next().expect("founder");
+        let agent_uid = world.agent_uid(handle).expect("founder UID");
+        let session = HostSessionId::new(71);
+        let journal = pipeline.journal_port(session, Default::default())?;
+        let host = HostThread::spawn_with_bootstrap(
+            session,
+            world,
+            persistence,
+            Box::new(journal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions::default(),
+            HostBootstrap::default(),
+        )?;
+        let mut port = host.port();
+        for id in 1..=3 {
+            port.request_replay_world_digest()?;
+            submit_durable_replay_command(&mut port, CommandId::new(id), HostCommand::Step)?;
+            if id == 1 {
+                pipeline.checkpoint_writer().record_host(
+                    "before-migration",
+                    &port.capture_host_checkpoint_v1()?,
+                    &serde_json::json!({}),
+                )?;
+            }
+        }
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(4),
+            HostCommand::Emigrate { agent_uid },
+        )?;
+        submit_durable_replay_command(&mut port, CommandId::new(5), HostCommand::Shutdown)?;
+        drop(port);
+        host.join()?.final_digest?;
+        pipeline.shutdown()?;
+
+        let mut cli = AppCli::try_parse_from(["scriptbots-app", "--replay-db", path])?;
+        for checkpoint_start in [false, true] {
+            cli.checkpoint_start = checkpoint_start;
+            cli.tick_limit = Some(2);
+            cli.brain = BrainPreset::Mlp;
+            run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])?;
+            for limit in [Some(3), None] {
+                cli.tick_limit = limit;
+                let error = run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])
+                    .expect_err("the applied migration at tick 3 is in scope");
+                assert!(format!("{error:#}").contains("migrated agents between islands at tick 3"));
+            }
+        }
+        Ok(())
     }
 
     #[test]

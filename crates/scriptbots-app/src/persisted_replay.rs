@@ -378,13 +378,24 @@ pub struct RecordedInputHistory {
 /// refused. Genesis and checkpoint replay both join applied scheduled patches by
 /// their journal identity. Distinct sessions may only cover disjoint tick ranges:
 /// session identifiers do not define a scientific order at an overlapping boundary.
+pub fn recorded_input_history(
+    storage: &StorageReader,
+    checkpoint: Option<(u64, scriptbots_runtime::HostJournalCutV1)>,
+) -> Result<RecordedInputHistory> {
+    recorded_input_history_through(storage, checkpoint, None)
+}
+
+/// Collect applied inputs at or before the requested completed tick. A missing limit
+/// verifies the entire input history, including unsupported commands after the last science row.
+/// Storage still validates the finished run; session overlap is evaluated in the replay window.
 #[allow(
     clippy::too_many_lines,
     reason = "one journal read preserves the exact checkpoint cut, command outcomes, scheduled input order and durable boundary refusals"
 )]
-pub fn recorded_input_history(
+pub fn recorded_input_history_through(
     storage: &StorageReader,
     checkpoint: Option<(u64, scriptbots_runtime::HostJournalCutV1)>,
+    through_tick: Option<u64>,
 ) -> Result<RecordedInputHistory> {
     use scriptbots_core::ControlCommand;
     use scriptbots_runtime::{ApplicationState, HostCommand};
@@ -392,7 +403,10 @@ pub fn recorded_input_history(
     let sessions = storage.host_journal_sessions()?;
     let has_host_journal = !sessions.is_empty();
     if let Some((tick, cut)) = checkpoint {
-        if !matches!(sessions.as_slice(), [session] if *session == cut.session_id) {
+        if !sessions.contains(&cut.session_id)
+            || (through_tick.is_none() && sessions.len() != 1)
+            || through_tick.is_some_and(|limit| limit < tick)
+        {
             bail!("checkpoint replay requires its exact recorded host session");
         }
         let after = cut
@@ -425,6 +439,8 @@ pub fn recorded_input_history(
     let mut commands: BTreeMap<u64, Vec<ReplayOperatorCommand>> = BTreeMap::new();
     let mut session_ranges: Vec<(scriptbots_runtime::HostSessionId, u64, u64)> = Vec::new();
     for session in sessions {
+        let session_cut = checkpoint.filter(|(_, cut)| cut.session_id == session);
+        let foreign_session = checkpoint.is_some() && session_cut.is_none();
         let mut session_commands: BTreeMap<u64, Vec<(u64, ReplayOperatorCommand)>> =
             BTreeMap::new();
         let mut after = None;
@@ -443,7 +459,7 @@ pub fn recorded_input_history(
                     )
                 })?;
             for record in page.commands {
-                if let Some((tick, cut)) = checkpoint {
+                if let Some((tick, cut)) = session_cut {
                     if record.batch_id.sequence() <= cut.last_journal_sequence {
                         if record.terminal_boundary.tick.0 > tick {
                             bail!("checkpoint journal prefix contains a later command boundary");
@@ -453,6 +469,12 @@ pub fn recorded_input_history(
                     if record.terminal_boundary.tick.0 < tick {
                         bail!("checkpoint journal suffix contains an earlier command boundary");
                     }
+                }
+                if through_tick.is_some_and(|limit| record.terminal_boundary.tick.0 > limit) {
+                    continue;
+                }
+                if foreign_session {
+                    bail!("checkpoint replay requires its exact recorded host session");
                 }
                 let applied = record.lifecycle.terminal().is_some_and(|transition| {
                     matches!(transition.application(), ApplicationState::Applied(_))
@@ -523,13 +545,13 @@ pub fn recorded_input_history(
         }
         // Scheduled patches are separate journal records, not operator commands.
         // Their actual position relative to same-tick commands is authoritative.
-        let mut after = checkpoint.and_then(|(_, cut)| {
+        let mut after = session_cut.and_then(|(_, cut)| {
             (cut.last_journal_sequence != 0).then_some(scriptbots_runtime::JournalBatchId::new(
                 cut.session_id,
                 cut.last_journal_sequence,
             ))
         });
-        let minimum_tick = checkpoint.map_or(0, |(tick, _)| tick);
+        let minimum_tick = session_cut.map_or(0, |(tick, _)| tick);
         let mut session_range: Option<(u64, u64)> = None;
         loop {
             let page = storage.host_journal_session_conformance_page(
@@ -554,6 +576,9 @@ pub fn recorded_input_history(
                 if evidence.scheduled.due_tick != record.applied.tick {
                     bail!("checkpoint replay schedule differs from its durable journal boundary");
                 }
+                if through_tick.is_some_and(|limit| tick > limit) {
+                    continue;
+                }
                 if matches!(
                     evidence.outcome,
                     scriptbots_runtime::ScheduledPatchOutcome::Applied { .. }
@@ -569,7 +594,16 @@ pub fn recorded_input_history(
                 None => break,
             }
         }
+        // Use both ends of the full session before clipping. A gap in its rows
+        // on either side of the requested endpoint does not prove it has ended.
         if let Some((start, end)) = session_range {
+            if through_tick.is_some_and(|limit| start > limit) {
+                continue;
+            }
+            if foreign_session {
+                bail!("checkpoint replay requires its exact recorded host session");
+            }
+            let end = through_tick.map_or(end, |limit| end.min(limit));
             if let Some((other, _, _)) = session_ranges
                 .iter()
                 .find(|(_, other_start, other_end)| start <= *other_end && *other_start <= end)
@@ -581,6 +615,9 @@ pub fn recorded_input_history(
                 );
             }
             session_ranges.push((session, start, end));
+        } else if foreign_session {
+            // Without any journal boundary a foreign session has no proven start tick.
+            bail!("checkpoint replay requires its exact recorded host session");
         }
         for (tick, mut actions) in session_commands {
             actions.sort_by_key(|(sequence, _)| *sequence);
