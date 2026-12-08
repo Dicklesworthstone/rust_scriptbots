@@ -27,9 +27,9 @@ pub use leaderboard::{
 };
 pub use rating::{
     AxisRatingOutcome, AxisRatings, BtPrior, FamilyRating, InferenceStatus, OrderEffectReport,
-    PairwiseComparison, PairwiseResult, PairwiseVerdict, RatingAxis, RatingError, RatingOptions,
-    RatingTable, analyze_order_effect, elo_to_theta, fit_bradley_terry, rate_reports,
-    rate_tournament, reduce_pairwise, theta_to_elo,
+    PairwiseComparison, PairwiseResult, PairwiseVerdict, PositionContrast, RatingAxis, RatingError,
+    RatingOptions, RatingTable, analyze_order_effect, elo_to_theta, fit_bradley_terry,
+    rate_reports, rate_tournament, reduce_pairwise, theta_to_elo,
 };
 
 /// Largest match count one spec may emit (orders × seeds).
@@ -2501,14 +2501,45 @@ pub mod rating {
         Undetermined { reason: String },
     }
 
+    /// Difference between two starting positions, with a simultaneous interval for this axis.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct PositionContrast {
+        pub first: u32,
+        pub second: u32,
+        /// Mean performance at the first position minus mean performance at the second.
+        pub difference: f64,
+        pub simultaneous_ci95: (f64, f64),
+    }
+
     /// Spawn-order effect diagnostic report.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct OrderEffectReport {
         pub position_means: BTreeMap<u32, f64>,
         pub position_ci95: BTreeMap<u32, (f64, f64)>,
+        /// All position pairs, resampling the same seed clusters for every position.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub contrasts: Vec<PositionContrast>,
         /// `None` means the diagnostic could not be evaluated, rather than no effect.
         pub detected: Option<bool>,
         pub inference: InferenceStatus,
+    }
+
+    impl OrderEffectReport {
+        pub(super) fn write_contrasts(&self, out: &mut String) {
+            if self.contrasts.is_empty() {
+                return;
+            }
+            out.push_str("\nPaired position differences (first minus second), with simultaneous 95% bootstrap intervals across this axis:\n\n");
+            for contrast in &self.contrasts {
+                out.push_str(&format!(
+                    "- Positions {} and {}: {:+.3} {}\n",
+                    contrast.first,
+                    contrast.second,
+                    contrast.difference,
+                    format_interval(Some(contrast.simultaneous_ci95), 3),
+                ));
+            }
+        }
     }
 
     /// Multi-axis tournament rating table.
@@ -2649,6 +2680,7 @@ pub mod rating {
                                     ));
                                 }
                             }
+                            order_effect.write_contrasts(&mut out);
                             out.push('\n');
                         }
                     }
@@ -3078,106 +3110,135 @@ pub mod rating {
         bootstrap_replicates: usize,
         min_seeds: usize,
     ) -> OrderEffectReport {
-        let mut values_by_pos: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-        let mut seed_by_pos_val: BTreeMap<u32, Vec<(u64, f64)>> = BTreeMap::new();
+        // Keep observations in canonical match order even when a caller changes
+        // the input order. The seed, rather than a rotation, is the sampling unit.
+        let mut matches: Vec<_> = outcomes.iter().collect();
+        matches.sort_by_key(|m| (m.seed, m.match_id.0));
+        let mut by_seed: BTreeMap<u64, Vec<(f64, usize)>> = BTreeMap::new();
+        let mut exposure: BTreeMap<u64, Vec<BTreeMap<&str, usize>>> = BTreeMap::new();
+        let mut totals: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+        let families: BTreeSet<_> = matches
+            .first()
+            .into_iter()
+            .flat_map(|m| m.spawn_order.iter().map(|family| family.as_str()))
+            .collect();
         let mut complete_inputs = true;
-
-        for m in outcomes {
+        let mut balanced = true;
+        for m in matches {
+            let order: BTreeSet<_> = m.spawn_order.iter().map(|family| family.as_str()).collect();
+            balanced &= order == families
+                && order.len() == m.spawn_order.len()
+                && m.per_family.len() == order.len();
+            let values = by_seed.entry(m.seed).or_default();
+            let positions = exposure.entry(m.seed).or_default();
             for (pos, family) in m.spawn_order.iter().enumerate() {
-                let pos_u32 = pos as u32;
+                if pos == values.len() {
+                    values.push((0.0, 0));
+                    positions.push(BTreeMap::new());
+                }
+                *positions[pos].entry(family.as_str()).or_default() += 1;
                 if let Some(outcome) = m.per_family.get(family.as_str())
                     && let Ok(Some(val)) =
                         extract_axis_value(outcome, axis, m.ticks_run, family.as_str())
                 {
-                    values_by_pos.entry(pos_u32).or_default().push(val);
-                    seed_by_pos_val
-                        .entry(pos_u32)
-                        .or_default()
-                        .push((m.seed, val));
+                    values[pos].0 += val;
+                    values[pos].1 += 1;
+                    let total = totals.entry(pos as u32).or_default();
+                    total.0 += val;
+                    total.1 += 1;
                 } else {
                     complete_inputs = false;
                 }
             }
         }
 
-        let mut position_means = BTreeMap::new();
-        for (pos, vals) in &values_by_pos {
-            let mean = if vals.is_empty() {
-                0.0
-            } else {
-                vals.iter().sum::<f64>() / vals.len() as f64
-            };
-            position_means.insert(*pos, mean);
-        }
+        let position_means: BTreeMap<_, _> = totals
+            .into_iter()
+            .map(|(pos, (sum, n))| (pos, sum / n as f64))
+            .collect();
 
         let mut inference = inference_requirements(seeds.len(), min_seeds, bootstrap_replicates);
-        if inference.is_computed()
-            && (!complete_inputs
-                || seed_by_pos_val.len() < 2
-                || seed_by_pos_val.values().any(|values| {
-                    values
-                        .iter()
-                        .map(|(seed, _)| *seed)
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                        != seeds.len()
-                }))
-        {
-            inference = InferenceStatus::Unavailable {
-                reason: "complete position observations from every seed are required for order-effect inference"
-                    .to_owned(),
-            };
+        if inference.is_computed() {
+            if !complete_inputs || position_means.len() < 2 {
+                inference = InferenceStatus::Unavailable {
+                    reason: "complete position observations from every seed are required for order-effect inference".to_owned(),
+                };
+            } else if !balanced
+                || exposure
+                    .values()
+                    .any(|positions| positions.windows(2).any(|pair| pair[0] != pair[1]))
+            {
+                inference = InferenceStatus::Unavailable {
+                    reason: "every seed must rotate the same brain families equally across positions for order-effect inference".to_owned(),
+                };
+            }
         }
 
         let mut position_ci95 = BTreeMap::new();
+        let mut contrasts = Vec::new();
         if inference.is_computed() {
             let mut rng = SmallRng::seed_from_u64(ci_seed ^ 0x08D3_85E7);
-            let s_count = seeds.len();
-
-            for (pos, pairs) in &seed_by_pos_val {
-                let mut seed_map: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
-                for (s, v) in pairs {
-                    seed_map.entry(*s).or_default().push(*v);
-                }
-
-                let mut boot_means = Vec::with_capacity(bootstrap_replicates);
-                for _ in 0..bootstrap_replicates {
-                    let mut sample_vals = Vec::new();
-                    for _ in 0..s_count {
-                        let idx = rng.random_range(0..s_count);
-                        let s = seeds[idx];
-                        if let Some(vs) = seed_map.get(&s) {
-                            sample_vals.extend(vs.iter().copied());
-                        }
+            let clusters: Vec<_> = by_seed.into_values().collect();
+            let n_positions = position_means.len();
+            let mut samples = vec![Vec::with_capacity(bootstrap_replicates); n_positions];
+            let mut max_errors = Vec::with_capacity(bootstrap_replicates);
+            for _ in 0..bootstrap_replicates {
+                let mut sums = vec![0.0; n_positions];
+                let mut n = 0;
+                for _ in 0..clusters.len() {
+                    let cluster = &clusters[rng.random_range(0..clusters.len())];
+                    n += cluster[0].1;
+                    for (sum, (value, _)) in sums.iter_mut().zip(cluster) {
+                        *sum += value;
                     }
-                    let m = if sample_vals.is_empty() {
-                        0.0
-                    } else {
-                        sample_vals.iter().sum::<f64>() / sample_vals.len() as f64
-                    };
-                    boot_means.push(m);
                 }
-
-                boot_means.sort_by(|a, b| a.total_cmp(b));
-                let low_idx = ((0.025 * bootstrap_replicates as f64).floor() as usize)
-                    .min(bootstrap_replicates - 1);
-                let high_idx = ((0.975 * bootstrap_replicates as f64).floor() as usize)
-                    .min(bootstrap_replicates - 1);
-                position_ci95.insert(*pos, (boot_means[low_idx], boot_means[high_idx]));
+                let mut lowest = f64::INFINITY;
+                let mut highest = f64::NEG_INFINITY;
+                for (pos, sum) in sums.into_iter().enumerate() {
+                    let mean = sum / n as f64;
+                    samples[pos].push(mean);
+                    let error = mean - position_means[&(pos as u32)];
+                    lowest = lowest.min(error);
+                    highest = highest.max(error);
+                }
+                // The range of position errors is the maximum absolute centered
+                // difference over all position pairs in this paired replicate.
+                max_errors.push(highest - lowest);
+            }
+            let quantile =
+                |p: f64| ((p * bootstrap_replicates as f64) as usize).min(bootstrap_replicates - 1);
+            for (pos, values) in samples.iter_mut().enumerate() {
+                values.sort_by(f64::total_cmp);
+                position_ci95.insert(
+                    pos as u32,
+                    (values[quantile(0.025)], values[quantile(0.975)]),
+                );
+            }
+            max_errors.sort_by(f64::total_cmp);
+            let width = max_errors[quantile(0.95)];
+            for (&first, &mean) in &position_means {
+                for (&second, &other) in position_means.range((first + 1)..) {
+                    let difference = mean - other;
+                    contrasts.push(PositionContrast {
+                        first,
+                        second,
+                        difference,
+                        simultaneous_ci95: (difference - width, difference + width),
+                    });
+                }
             }
         }
 
         let detected = inference.is_computed().then(|| {
-            position_ci95.get(&0).is_some_and(|ci_zero| {
-                position_ci95
-                    .iter()
-                    .any(|(pos, ci)| *pos != 0 && (ci_zero.0 > ci.1 || ci_zero.1 < ci.0))
-            })
+            contrasts
+                .iter()
+                .any(|pair| pair.simultaneous_ci95.0 > 0.0 || pair.simultaneous_ci95.1 < 0.0)
         });
 
         OrderEffectReport {
             position_means,
             position_ci95,
+            contrasts,
             detected,
             inference,
         }
@@ -4886,6 +4947,7 @@ pub mod leaderboard {
                                 out.push_str(&format!("- Position {}: mean = {:.3}\n", pos, mean));
                             }
                         }
+                        order_effect.write_contrasts(&mut out);
                         out.push('\n');
                     }
                 }
@@ -6826,10 +6888,20 @@ mod tests {
         let report_unif =
             analyze_order_effect(&uniform_matches, RatingAxis::SurvivalShare, 0x5678, 500);
         assert_eq!(
-            report_unif.detected,
-            Some(false),
-            "equal position outcomes must not detect order effect"
+            report_unif.detected, None,
+            "family and position are confounded"
         );
+        assert!(report_unif.contrasts.is_empty());
+        let mut balanced_matches = skewed_matches.clone();
+        for m in &mut balanced_matches {
+            for value in m.per_family.values_mut() {
+                value.survival_share = 0.5;
+            }
+        }
+        let balanced_null =
+            analyze_order_effect(&balanced_matches, RatingAxis::SurvivalShare, 0x5678, 500);
+        assert_eq!(balanced_null.detected, Some(false));
+        assert_eq!(balanced_null.contrasts[0].simultaneous_ci95, (0.0, 0.0));
 
         let one_seed =
             analyze_order_effect(&skewed_matches[..2], RatingAxis::SurvivalShare, 42, 500);
@@ -6849,6 +6921,39 @@ mod tests {
             assert_eq!(insufficient_resampling.detected, None);
             assert!(insufficient_resampling.position_ci95.is_empty());
         }
+    }
+
+    #[test]
+    fn position_contrasts_preserve_shared_seed_variation_and_reject_missing_rotations() {
+        // Half the worlds support much deeper lineages. Position 0 gains exactly
+        // one generation in *each* world, regardless of which family occupies it.
+        let seeds: Vec<_> = (1..=16).map(|seed| (seed, 0.5)).collect();
+        let mut matches = rating_fixture(&seeds);
+        for m in &mut matches {
+            for (position, family) in m.spawn_order.iter().enumerate() {
+                let baseline = if m.seed % 2 == 0 { 100.0 } else { 0.0 };
+                m.per_family
+                    .get_mut(family.as_str())
+                    .unwrap()
+                    .mean_lineage_depth = baseline + if position == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        let analyze = |matches: &[MatchOutcome]| {
+            analyze_order_effect(matches, RatingAxis::MeanLineageDepth, 7, 500)
+        };
+        let report = analyze(&matches);
+        assert!(report.position_ci95[&0].0 <= report.position_ci95[&1].1);
+        assert_eq!(report.detected, Some(true));
+        assert_eq!(report.contrasts[0].difference, 1.0);
+        assert_eq!(report.contrasts[0].simultaneous_ci95, (1.0, 1.0));
+        matches.reverse();
+        assert_eq!(analyze(&matches), report);
+        matches.pop();
+        let partial = analyze(&matches);
+        assert_eq!(partial.detected, None);
+        assert!(partial.position_ci95.is_empty());
+        assert!(partial.contrasts.is_empty());
+        assert_eq!(partial.position_means.len(), 2);
     }
 
     #[test]
