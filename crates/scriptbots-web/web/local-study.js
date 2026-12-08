@@ -336,58 +336,97 @@ function checkReceiptOrder(receipt, previous, source, delayTicks) {
   return checked;
 }
 
+function* runStudyArm({ bytes, source, ticks, schedule }, name, restore, review) {
+  const offsets = sampleOffsets(ticks, schedule);
+  const owner = restore(bytes);
+  try {
+    const start = observation(owner);
+    if (!sameCut(start, source)) throw new Error("Restored owner does not match the captured source");
+    if (review?.offset === 0) review.capture(owner);
+    const receipts = [];
+    const samples = [{ tick: start.identity.tick, ...metrics(start) }];
+    let end = start;
+    let nextIntervention = 0;
+    for (let index = 1; index < offsets.length; index += 1) {
+      const done = offsets[index - 1];
+      if (name === "treatment") {
+        while (schedule[nextIntervention]?.delayTicks === done) {
+          const entry = schedule[nextIntervention];
+          // A preceding command at this same tick changes control authority.
+          // Read it again before constructing the next request, without a tick.
+          const boundary = observation(owner);
+          if (boundary.identity.tick !== String(Number(source.tick) + done) || boundary.identity.sessionId !== source.sessionId
+              || boundary.snapshot.epoch !== epochAtTick(source, boundary.identity.tick)) {
+            throw new Error("The treatment owner left its requested scientific boundary");
+          }
+          const receipt = queueTreatment(owner, boundary, entry.action);
+          checkReceiptOrder(receipt, receipts.at(-1), source, entry.delayTicks);
+          if (receipts.some(previous => previous.commandId === receipt.commandId)) {
+            throw new Error("Treatment receipts reused a command identity");
+          }
+          receipts.push(receipt);
+          nextIntervention += 1;
+        }
+      }
+      let current = done;
+      while (current < offsets[index]) {
+        const next = review ? Math.min(offsets[index], current + 8,
+          review.offset > current ? review.offset : Infinity) : offsets[index];
+        owner.tick(next - current);
+        if (review?.offset === next) review.capture(owner);
+        current = next;
+        if (current < offsets[index]) yield { arm: name, done: current, total: ticks };
+      }
+      end = observation(owner);
+      if (end.identity.sessionId !== source.sessionId || end.snapshot.epoch !== epochAtTick(source, end.identity.tick)
+          || end.snapshot.tick !== start.snapshot.tick + offsets[index]) {
+        throw new Error(`The ${name} arm did not reach its requested scientific tick`);
+      }
+      samples.push({ tick: end.identity.tick, ...metrics(end) });
+      yield { arm: name, done: offsets[index], total: ticks };
+    }
+    const digest = terminalDigest(owner, end.identity.tick);
+    return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples,
+      ...(digest ? { terminalDigest: digest } : {}) };
+  } finally {
+    owner.free();
+  }
+}
+
+/** Reconstruct a frame before inputs queued at its tick, then prove the full selected arm. */
+export function* replayLocalStudyArm(input, expected, arm, targetTick, restore, project) {
+  const job = validateLocalStudyJob(input);
+  const result = validateLocalStudyResult(expected, job);
+  if (!["control", "treatment"].includes(arm)) throw new Error("Choose a control or treatment arm.");
+  const recorded = result[arm], proof = recorded.terminalDigest;
+  if (proof?.status !== "observed" || !proof.evaluatorStateCovered || !proof.factoryStateCovered) {
+    throw new Error("Arm review requires an observed terminal digest covering all evaluators and factories.");
+  }
+  if (typeof targetTick !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(targetTick)) throw new Error("Enter an exact study tick.");
+  const offset = BigInt(targetTick) - BigInt(job.source.tick);
+  if (offset < 0n || offset > BigInt(job.ticks)) throw new Error("Tick is outside the study's recorded interval.");
+  let frame;
+  const replayed = yield* runStudyArm(job, arm, restore, { offset: Number(offset), capture(owner) {
+    frame = project(owner);
+    if (frame.identity.tick !== targetTick) throw new Error("The independent study owner returned a different tick.");
+  } });
+  if (canonical(replayed.samples) !== canonical(recorded.samples)) {
+    throw new Error("Replayed measurements differ from the recorded study arm.");
+  }
+  const digest = replayed.terminalDigest;
+  if (digest?.status !== "observed" || Object.keys(proof).some(key =>
+    digest[key] === undefined || canonical(digest[key]) !== canonical(proof[key]))) {
+    throw new Error("Replayed terminal scientific digest differs from the recorded study arm.");
+  }
+  return frame;
+}
+
 /** Each yield is a completed observation. Closing the iterator releases the current owner. */
 export function* localStudyProgress(input, restore) {
-  const { bytes, source, ticks, schedule } = validateLocalStudyJob(input);
-  const offsets = sampleOffsets(ticks, schedule);
-  function* runArm(name) {
-    const owner = restore(bytes);
-    try {
-      const start = observation(owner);
-      if (!sameCut(start, source)) throw new Error("Restored owner does not match the captured source");
-      const receipts = [];
-      const samples = [{ tick: start.identity.tick, ...metrics(start) }];
-      let end = start;
-      let nextIntervention = 0;
-      for (let index = 1; index < offsets.length; index += 1) {
-        const done = offsets[index - 1];
-        if (name === "treatment") {
-          while (schedule[nextIntervention]?.delayTicks === done) {
-            const entry = schedule[nextIntervention];
-            // A preceding command at this same tick changes control authority.
-            // Read it again before constructing the next request, without a tick.
-            const boundary = observation(owner);
-            if (boundary.identity.tick !== String(Number(source.tick) + done) || boundary.identity.sessionId !== source.sessionId
-                || boundary.snapshot.epoch !== epochAtTick(source, boundary.identity.tick)) {
-              throw new Error("The treatment owner left its requested scientific boundary");
-            }
-            const receipt = queueTreatment(owner, boundary, entry.action);
-            checkReceiptOrder(receipt, receipts.at(-1), source, entry.delayTicks);
-            if (receipts.some(previous => previous.commandId === receipt.commandId)) {
-              throw new Error("Treatment receipts reused a command identity");
-            }
-            receipts.push(receipt);
-            nextIntervention += 1;
-          }
-        }
-        owner.tick(offsets[index] - done);
-        end = observation(owner);
-        if (end.identity.sessionId !== source.sessionId || end.snapshot.epoch !== epochAtTick(source, end.identity.tick)
-            || end.snapshot.tick !== start.snapshot.tick + offsets[index]) {
-          throw new Error(`The ${name} arm did not reach its requested scientific tick`);
-        }
-        samples.push({ tick: end.identity.tick, ...metrics(end) });
-        yield { arm: name, done: offsets[index], total: ticks };
-      }
-      const digest = terminalDigest(owner, end.identity.tick);
-      return { start: metrics(start), end: metrics(end), finalTick: end.identity.tick, receipts, samples,
-        ...(digest ? { terminalDigest: digest } : {}) };
-    } finally {
-      owner.free();
-    }
-  }
-  const control = yield* runArm("control");
-  const treatment = yield* runArm("treatment");
+  const job = validateLocalStudyJob(input);
+  const { source, ticks, schedule } = job;
+  const control = yield* runStudyArm(job, "control", restore);
+  const treatment = yield* runStudyArm(job, "treatment", restore);
   const keys = Object.keys(control.end);
   const queueTick = BigInt(source.tick) + BigInt(schedule[0].delayTicks);
   for (const [i, sample] of control.samples.entries()) {

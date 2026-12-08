@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { webcrypto } from "node:crypto";
-import { captureLocalStudy, runLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
+import { captureLocalStudy, runLocalStudy, replayLocalStudyArm, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
   compareTerminalDigest, validateLocalStudyJob, validateLocalStudyResult, validateLocalStudySchedule,
   MAX_LOCAL_STUDY_FILE_BYTES, MAX_STUDY_INTERVENTIONS } from "../local-study.js";
 import { attachLocalStudy } from "../local-study-view.js";
@@ -155,6 +155,48 @@ test("a checkpoint study can stage treatments before, at and after an epoch roll
   const stale = structuredClone(result);
   stale.treatment.receipts[1].source.epoch = "2";
   assert.throws(() => validateLocalStudyResult(stale, job), /requested scientific tick/);
+});
+
+test("exact study review reconstructs a selected arm and refuses frames from an unverified interval", () => {
+  const f = scheduleFixture();
+  const job = captureLocalStudy(f.live, multiSchedule(), 160, 1024);
+  const restore = () => {
+    const owner = f.owner();
+    owner.scientificDigest = () => {
+      const { tick, summary } = owner.frame().snapshot;
+      return { tick, schema: "scriptbots.world-digest.v1.6", algorithm: "fnv1a64-v0",
+        overall: Math.round(summary.averageEnergy * 1000).toString(16).padStart(16, "0"),
+        evaluator_state_covered: true, factory_state_covered: true };
+    };
+    return owner;
+  };
+  const result = runLocalStudy(job, restore);
+  const seek = (arm, tick, expected = result) => {
+    const pending = replayLocalStudyArm(job, expected, arm, tick, restore, owner => owner.frame());
+    let step;
+    do { step = pending.next(); } while (!step.done);
+    return step.value;
+  };
+  const control = seek("control", "75"), treatment = seek("treatment", "75");
+  assert.equal(control.snapshot.summary.averageEnergy, 5);
+  assert.notEqual(treatment.snapshot.summary.averageEnergy, control.snapshot.summary.averageEnergy);
+  assert.equal(seek("treatment", "73").snapshot.summary.averageEnergy, 3, "same-tick actions follow the observation");
+  assert.deepEqual(seek("treatment", "75"), treatment);
+  assert.equal(f.live.frame().identity.tick, "71");
+  assert.deepEqual(f.released, Array(6).fill(231), "even an early seek verifies the recorded terminal owner");
+  const altered = structuredClone(result);
+  altered.treatment.terminalDigest.overall = "ffffffffffffffff";
+  assert.throws(() => seek("treatment", "71", altered), /terminal scientific digest differs/);
+  const changedSample = structuredClone(result);
+  changedSample.treatment.samples.at(-2).averageEnergy += 0.5;
+  assert.throws(() => seek("treatment", "74", changedSample), /measurements differ/);
+  altered.treatment.terminalDigest.evaluatorStateCovered = false;
+  assert.throws(() => seek("treatment", "71", altered), /covering all/);
+  assert.throws(() => seek("treatment", "232"), /outside/);
+  const cancelled = replayLocalStudyArm(job, result, "treatment", "75", restore, owner => owner.frame());
+  assert.equal(cancelled.next().done, false);
+  cancelled.return();
+  assert.ok(f.released.at(-1) < 231);
 });
 
 test("a missing or excessive epoch increment invalidates an independently restored arm", () => {
