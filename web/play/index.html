@@ -583,6 +583,127 @@
               <button id="lab-artifact-download" type="button" disabled>Download selected artifact</button>
             </section>
             <p id="native-download-status" class="subtle" role="status" aria-live="polite"></p>
+            <details id="experiment-lab" class="native-results native-experiments">
+              <summary>Matched-seed experiments</summary>
+              <p class="subtle">Compare independent worlds across the same seed cohort. Author a plan here, then explicitly submit it to the connected native host.</p>
+              <p id="experiment-source" class="subtle" role="status"></p>
+              <p id="experiment-notice" class="subtle" role="status" aria-live="polite"></p>
+              <section class="native-results" aria-labelledby="native-experiment-catalog-title">
+                <h5 id="native-experiment-catalog-title">Retained experiments</h5>
+                <label for="experiment-select">Experiment</label>
+                <select id="experiment-select" disabled><option value="">No retained experiments observed</option></select>
+                <div class="inline-actions">
+                  <button id="experiment-catalog-refresh" type="button" disabled>Refresh experiments</button>
+                  <button id="experiment-catalog-first" type="button" disabled>First page</button>
+                  <button id="experiment-catalog-next" type="button" disabled>Next page</button>
+                </div>
+                <p id="experiment-catalog-detail" class="subtle"></p>
+                <p id="experiment-capacity" class="subtle"></p>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-create-title">
+                <h5 id="native-experiment-create-title">Create a matched-seed experiment</h5>
+                <p class="subtle">Each arm starts fresh worlds from the runner’s defaults plus its overrides, using the same seed set. These runs begin independently of the current world and saved checkpoints.</p>
+                <form id="native-experiment-form">
+                  <div id="experiment-plan-tools"></div>
+                  <label for="experiment-id">Experiment ID (optional)
+                    <input id="experiment-id" type="text" maxlength="128" pattern="[A-Za-z0-9_-]+" placeholder="Host assigns an ID when blank">
+                  </label>
+                  <label for="experiment-description">Description (optional)
+                    <input id="experiment-description" type="text" maxlength="1024" placeholder="Question this experiment should answer">
+                  </label>
+                  <label for="experiment-seeds">Exact decimal seeds, separated by commas or spaces
+                    <input id="experiment-seeds" type="text" value="11, 42, 137" maxlength="2048" spellcheck="false" required>
+                  </label>
+                  <p class="subtle">Use 1–32 distinct integers from 0 through 18446744073709551615. A single seed pair supports descriptive results only.</p>
+                  <label for="experiment-ticks">Ticks per run
+                    <input id="experiment-ticks" type="number" min="1" max="10000000" step="1" value="200" required>
+                  </label>
+                  <label for="experiment-concurrency">Maximum simultaneous runs
+                    <input id="experiment-concurrency" type="number" min="1" max="8" step="1" value="1" required>
+                  </label>
+                  <h5>Experiment arms</h5>
+                  <p class="subtle">Compare 2–8 brain families or treatments. Each arm receives every shared seed. Duplicate an arm to change one setting; its position in the plan is preserved.</p>
+                  <p id="experiment-arm-summary" class="subtle" role="status" aria-live="polite"></p>
+                  <div id="experiment-arms"></div>
+                  <button id="experiment-arm-add" type="button">Add arm</button>
+                  <p class="subtle">Keep initial overrides identical to compare brain families. Optional families require host support. The host validates all configuration keys and refuses seed or recording-policy overrides.</p>
+                  <p class="subtle">Schedule example: <code>[{"tick":100,"set":{"food_growth_rate":0.001}}]</code>. Use ordered ticks within the horizon and numeric live settings. Changes at the same tick retain their order.</p>
+                  <button id="experiment-launch" class="secondary-action" type="submit" disabled>Create matched-seed experiment</button>
+                </form>
+                <p id="experiment-form-error" class="subtle" role="alert"></p>
+                <p id="experiment-admission" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="experiment-retry" type="button" disabled>Retry exact request</button>
+                  <button id="experiment-forget" type="button" disabled>Forget unconfirmed request</button>
+                </div>
+                <details id="experiment-recovery">
+                  <summary>Recover unresolved experiment requests</summary>
+                  <p id="experiment-recovery-help" class="subtle">Reconnect to the same host and owner session to explicitly retry a retained request. After a host restart, inspect the catalog for its outcome. Forgetting a reference does not cancel, repeat or remove server work.</p>
+                  <button id="experiment-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+                  <label for="experiment-recovery-select">Retained original request</label>
+                  <select id="experiment-recovery-select" disabled><option value="">No unresolved references observed</option></select>
+                  <p id="experiment-recovery-detail" class="subtle" role="status" aria-live="polite"></p>
+                  <pre id="experiment-recovery-request" aria-label="Original experiment inputs" tabindex="0" hidden></pre>
+                  <button id="experiment-recovery-forget" type="button" aria-describedby="experiment-recovery-help" disabled>Forget selected reference</button>
+                </details>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-runs-title">
+                <h5 id="native-experiment-runs-title">Observed runs</h5>
+                <p id="experiment-status" class="subtle" role="status"></p>
+                <p id="experiment-batch-error" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-refresh" type="button" disabled>Refresh selected status</button>
+                  <button id="experiment-cancel" type="button" disabled>Cancel unfinished runs</button>
+                  <button id="experiment-resume" type="button" disabled>Resume unfinished runs</button>
+                  <button id="experiment-retry-failed" type="button" disabled>Retry failed runs from saved progress</button>
+                </div>
+                <p class="subtle">Retry preserves failure evidence and requires a verified continuation for every failed run. Completed runs remain unchanged. After an uncertain response, refresh status before retrying. Saved progress may lag the running world.</p>
+                <p id="experiment-run-page" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-run-previous" type="button" disabled>Previous run page</button>
+                  <button id="experiment-run-next" type="button" disabled>Next run page</button>
+                </div>
+                <ol id="experiment-runs" aria-label="Observed experiment runs"></ol>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-download-title">
+                <h5 id="native-experiment-download-title">Completed run downloads</h5>
+                <label for="experiment-artifact-run">Completed run</label>
+                <select id="experiment-artifact-run" disabled><option value="">No completed runs observed</option></select>
+                <button id="experiment-artifacts-load" type="button" disabled>Load verified run files</button>
+                <p id="experiment-artifact-summary" class="subtle" role="status"></p>
+                <label for="experiment-artifact-select">Run file</label>
+                <select id="experiment-artifact-select" disabled><option value="">Load a completed run’s files</option></select>
+                <p id="experiment-artifact-detail" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-artifact-download" type="button" disabled>Download selected file</button>
+                  <button id="experiment-bundle-download" type="button" disabled>Download complete run bundle (.zip)</button>
+                </div>
+                <p id="experiment-download-status" class="subtle" role="status" aria-live="polite"></p>
+                <p class="subtle">Downloads check each file’s size and SHA-256. The ZIP preserves the original manifest and paths for bundle verification or replay tools. Preparing a download does not replay the experiment.</p>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-comparison-title">
+                <h5 id="native-experiment-comparison-title">Paired endpoint comparison</h5>
+                <p class="subtle">Choose two fully completed arms and a terminal metric. Every distinct matched seed contributes one pair. Results report challenger minus baseline; larger values alone do not imply better fitness.</p>
+                <label for="experiment-compare-baseline">Baseline arm</label>
+                <select id="experiment-compare-baseline" disabled></select>
+                <label for="experiment-compare-challenger">Challenger arm</label>
+                <select id="experiment-compare-challenger" disabled></select>
+                <label for="experiment-metric">Endpoint metric</label>
+                <select id="experiment-metric" disabled></select>
+                <button id="experiment-compare" type="button" disabled>Compare completed arms</button>
+                <section id="experiment-comparison" aria-label="Observed paired comparison" hidden></section>
+                <h5>Whole-experiment report</h5>
+                <p class="subtle">After all runs finish, compare every other arm against one baseline. Choose the endpoints before requesting one jointly corrected report. Every arm retains the complete matched seed cohort.</p>
+                <label for="experiment-family-baseline">Report baseline arm</label>
+                <select id="experiment-family-baseline" disabled></select>
+                <fieldset id="experiment-family-metrics"><legend>Endpoints in this analysis</legend></fieldset>
+                <p id="experiment-family-scope" class="subtle" role="status" aria-live="polite"></p>
+                <button id="experiment-compare-family" type="button" disabled>Compare whole experiment</button>
+                <section id="experiment-comparison-family" aria-label="Last observed whole-experiment report" hidden></section>
+                <button id="experiment-export" type="button" disabled>Export browser observation JSON</button>
+                <p id="experiment-export-status" class="subtle" role="status">Exports retain the observed status and comparison reports. The matching admitted request is included when this tab retains it. This file is separate from the server’s run bundles.</p>
+              </section>
+            </details>
           </details>
           <section class="instrument event-history" aria-labelledby="timeline-title">
             <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>

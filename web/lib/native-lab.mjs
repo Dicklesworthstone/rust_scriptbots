@@ -2,6 +2,7 @@ import { RemoteStreamClient, describeRemoteOwnerFault } from "./remote.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
+import { nativeExperiments } from "./native-experiments.mjs";
 
 const CONNECTION_DEADLINE_MS = 20000;
 const POLL_MS = 1000;
@@ -73,11 +74,12 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     onChange: render,
   });
   controller.setOwnerWritable(false);
+  const experiments = nativeExperiments({ sourceClient });
 
   function sourceClient(request) {
     if (!frameReady || !client || client.state !== "connected"
         || client.tracker.sessionId !== request.sessionId) {
-      throw new Error("Reconnect to the observed native owner before using its saved studies.");
+      throw new Error("Reconnect to the observed native owner before using its Lab services.");
     }
     return client;
   }
@@ -136,6 +138,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     if (!controller.enabled) return;
     void client?.pollOwnerStatus();
     controller.poll();
+    experiments.poll();
     pollTimer = setTimeout(poll, POLL_MS);
   }
 
@@ -145,6 +148,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
       return;
     }
     const enabled = isVisible() && frameReady && client?.state === "connected";
+    experiments.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
     client?.setOwnerStatusEnabled(enabled);
     controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
@@ -170,6 +174,8 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     previous?.disconnect();
     controller.setOwnerWritable(false);
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
+    experiments.reset();
+    experiments.enable(isVisible(), false);
     revokeDownload();
     pendingDownload = null;
     downloadStatus.textContent = "";
@@ -206,6 +212,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
         onFrame: (frame) => {
           if (client !== next || request.generation !== generation) return false;
           controller.observe({ identity: frame.identity, snapshot: frame.payload }, next.url);
+          experiments.observe(frame, next.url);
           frameReady = true;
           clearConnectionTimer();
           connectionStatus.textContent = "Connected to " + next.url + " · owner " + frame.identity.sessionId

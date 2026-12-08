@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import test from "node:test";
-import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
+import { createContext, runInContext, SourceTextModule, SyntheticModule } from "node:vm";
 import { downloadAsset } from "./lib/download.mjs";
 
 const root = new URL("../", import.meta.url);
@@ -1175,6 +1175,43 @@ function nativeStudyFixture() {
 const nativeText = (element) => [element.textContent,
   ...element.children.map((child) => nativeText(child))].join(" ");
 
+// Exercise the shared arm, sweep and plan editors with their real generated
+// controls. This supplies DOM mechanics only, never controller decisions.
+class NativeElementFixture extends ElementFixture {
+  emit(type, event = { type, target: this, preventDefault() {} }) {
+    for (const callback of this.events.get(type) ?? []) callback(event);
+    this.parentNode?.emit(type, event);
+  }
+  append(...children) {
+    for (const child of children) {
+      child.remove();
+      child.parentNode = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this.append(...children);
+  }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+      this.parentNode = null;
+    }
+  }
+  focus() { this.ownerDocument.activeElement = this; }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  querySelectorAll(selector) {
+    const attribute = selector.match(/^\[data-([a-z-]+)(?:="([^"]*)")?\]$/);
+    const property = attribute?.[1].replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+    assert.ok(selector.startsWith("#") || attribute, "DOM fixture must implement the actual selector " + selector);
+    const matches = (node) => selector.startsWith("#") ? node.id === selector.slice(1)
+      : Object.hasOwn(node.dataset, property) && (attribute[2] === undefined || node.dataset[property] === attribute[2]);
+    return this.children.flatMap((child) => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+}
+
 function nativeTabStorage() {
   const values = new Map();
   return {
@@ -1189,20 +1226,45 @@ function nativeTabStorage() {
 async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage() } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
+  // Node's injected structuredClone creates outer-realm plain objects. Browser
+  // modules clone into their own realm, which the real protocol's strict plain-
+  // object guard correctly requires. Preserve clone semantics and byte objects;
+  // adopt only cloned DTO/array prototypes instead of weakening that guard.
+  const prototypes = runInContext("({ object: Object.prototype, array: Array.prototype })", context);
+  context.structuredClone = (value, options) => {
+    const result = structuredClone(value, options), seen = new Set();
+    const adopt = (node) => {
+      if (node === null || typeof node !== "object" || seen.has(node)) return;
+      seen.add(node);
+      if (Array.isArray(node)) Object.setPrototypeOf(node, prototypes.array);
+      else if (Object.getPrototypeOf(node) === Object.prototype) Object.setPrototypeOf(node, prototypes.object);
+      else return;
+      for (const child of Object.values(node)) adopt(child);
+    };
+    adopt(result);
+    return result;
+  };
+  assert.equal(runInContext("Object.getPrototypeOf(structuredClone({ nested: {} }).nested) === Object.prototype", context), true,
+    "Native module DTO clones must use the same realm as the actual protocol validators");
   const fixture = nativeStudyFixture();
+  fixture.experiment = nativeExperimentStatus();
   const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [];
   const html = await readFile(new URL("web/play/index.html", root), "utf8");
   const listeners = new Map();
+  const generatedElement = (id) => {
+    const descend = (node) => node.id === id ? node : node.children.map(descend).find(Boolean);
+    return [...elements.values()].map(descend).find(Boolean) ?? null;
+  };
   const document = {
-    hidden: false, body: new ElementFixture(),
-    getElementById: (id) => elements.get(id) ?? null,
-    querySelector: (selector) => selector.startsWith("#") ? elements.get(selector.slice(1)) ?? null : null,
+    hidden: false, body: new NativeElementFixture(),
+    getElementById: (id) => elements.get(id) ?? generatedElement(id),
+    querySelector: (selector) => selector.startsWith("#") ? document.getElementById(selector.slice(1)) : null,
     addEventListener(type, callback) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(callback);
     },
     createElement(tag) {
-      const node = new ElementFixture();
+      const node = new NativeElementFixture();
       node.tagName = tag.toUpperCase();
       node.ownerDocument = document;
       if (tag === "a") node.click = () => {
@@ -1224,8 +1286,9 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     elements.set(node.id, node);
   }
   const element = (id) => {
-    assert.ok(elements.has(id), "Public markup must actually include " + id);
-    return elements.get(id);
+    const node = document.getElementById(id);
+    assert.ok(node, "Public markup or its actual editor must include " + id);
+    return node;
   };
   const panel = element("native-lab");
   panel.querySelector = document.querySelector;
@@ -1247,6 +1310,16 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     form.reportValidity = () => true;
     element("lab-branch-kind").value = "unchanged";
     element("lab-closed").value = "true";
+  }
+  const experimentForm = elements.get("native-experiment-form");
+  if (experimentForm) {
+    const source = html.match(/<form id="native-experiment-form">([\s\S]*?)<\/form>/)?.[1];
+    assert.ok(source, "The native experiment form must exist in the public markup");
+    for (const match of source.matchAll(/\bid="([^"]+)"/g)) experimentForm.append(element(match[1]));
+    experimentForm.reportValidity = () => true;
+    const experiments = element("experiment-lab");
+    experiments.querySelector = document.querySelector;
+    experiments.open = false;
   }
   class SocketFixture {
     constructor(url) {
@@ -1290,6 +1363,8 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     if (path === "/lab/api/v1/checkpoints/branches/" + fixture.status.branch_id + "/artifacts") {
       return json(page([...fixture.artifacts.values()].filter((row) => row.relative_path.startsWith("branches/"))));
     }
+    if (path === "/lab/api/v1/experiments") return nativeExperimentJson(nativeExperimentCatalog([fixture.experiment]));
+    if (path === "/lab/api/v1/experiments/" + fixture.experiment.experiment_id) return nativeExperimentJson(fixture.experiment);
     const artifact = path.match(/^\/lab\/api\/v1\/artifacts\/([^/]+)(\/download)?$/);
     if (artifact && fixture.artifacts.has(artifact[1])) {
       const metadata = fixture.artifacts.get(artifact[1]);
@@ -1349,6 +1424,11 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       for (const callback of listeners.get("visibilitychange") ?? []) callback();
     },
     openPanel() { panel.open = true; panel.emit("toggle"); },
+    openExperiments() {
+      const experiments = element("experiment-lab");
+      experiments.open = true;
+      experiments.emit("toggle");
+    },
     async connect(sessionId = NATIVE_SESSION, waitForCatalog = true) {
       panel.open = true; panel.emit("toggle");
       const count = sockets.length;
@@ -1892,6 +1972,527 @@ test("native study validation refuses blank overflowing malformed and unsupporte
       "The refused scientific request must have a visible explanation");
     assert.equal(h.tabStorage.length, 0, "Invalid drafts cannot allocate retained admission identities");
   }
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+const NATIVE_SEEDS = ["9007199254740993", "18446744073709551615"];
+
+// Native responses use numeric JSON seed tokens. Ordinary JSON.stringify on
+// decimal strings would bypass the actual wire contract or force unsafe rounding.
+function nativeExperimentJson(value, status = 200) {
+  const encode = (item, field = "") => {
+    if (field === "seed" || field === "resampling_seed") {
+      assert.match(String(item), /^(0|[1-9][0-9]*)$/);
+      return String(item);
+    }
+    if (Array.isArray(item)) return "[" + item.map((entry) =>
+      encode(entry, field === "seeds" || field === "matched_seeds" ? "seed" : "")).join(",") + "]";
+    if (item !== null && typeof item === "object") return "{" + Object.entries(item)
+      .map(([key, entry]) => JSON.stringify(key) + ":" + encode(entry, key)).join(",") + "}";
+    return JSON.stringify(item);
+  };
+  return new Response(encode(value), { status, headers: { "Content-Type": "application/json" } });
+}
+
+// Explicit native service DTOs qualify wiring and validation, not scientific
+// outcomes. Each arm/seed cell has its own identity and independent evidence.
+function nativeExperimentStatus({ id = "native-cohort", state = "completed", generation = 1 } = {}) {
+  const complete = state === "completed";
+  const runs = ["baseline", "challenger"].flatMap((variant, arm) => NATIVE_SEEDS.map((seed, index) => {
+    const started = complete || (arm === 0 && index === 0);
+    return { run_id: `${id}-${variant}-seed${seed}`, variant_id: variant,
+      brain_family: arm === 0 ? "mlp.baseline" : "dwraon.baseline", seed,
+      state: complete ? "completed" : started ? "running" : "pending", total_ticks: complete ? 20 : 0, target_ticks: 20,
+      checkpoint_progress: complete
+        ? { state: "observed", tick: 20, checkpoint_digest: "b".repeat(64), source: "published" }
+        : { state: "unavailable", reason: started ? "awaiting_publication" : "not_started" },
+      final_digest: complete ? "b".repeat(16) : null,
+      bundle_path: complete ? `/retained/${id}/${variant}-${seed}` : null, error_reason: null };
+  }));
+  return { schema_version: 2, generation, plan_digest: "a".repeat(64), experiment_id: id, status: state,
+    total_runs: runs.length, completed_runs: complete ? runs.length : 0, failed_runs: 0,
+    runs, error_reason: null, created_at_utc: "1794456000", updated_at_utc: "1794456010" };
+}
+
+function nativeExperimentCatalog(statuses) {
+  return { items: statuses.map(({ experiment_id, status, total_runs, completed_runs, failed_runs,
+    created_at_utc, updated_at_utc }) => ({ experiment_id, status, total_runs, completed_runs,
+    failed_runs, created_at_utc, updated_at_utc })), total: statuses.length, limit: 12, offset: 0,
+    next_cursor: null, has_more: false, execution_capacity: { max_run_slots: 64, reserved_run_slots: 0,
+      max_grid_cells: 1048576, reserved_grid_cells: 0, reserved_batches: 0 } };
+}
+
+function nativeExperimentDraft(h) {
+  for (const [id, value] of Object.entries({ "experiment-id": "native-cohort",
+    "experiment-description": "Independent matched seed fixture", "experiment-seeds": NATIVE_SEEDS.join(", "),
+    "experiment-ticks": "20", "experiment-concurrency": "2" })) h.element(id).value = value;
+  h.element("experiment-challenger-schedule").value = JSON.stringify([
+    { tick: 8, set: { food_growth_rate: 0.001 } }, { tick: 8, set: { food_growth_rate: 0.003 } },
+  ]);
+  h.element("experiment-seeds").emit("input");
+}
+
+async function nativeRetainedExperiment(h) {
+  h.openExperiments();
+  await waitFor(() => !h.element("experiment-select").disabled,
+    "The nested public panel must load the canonical bounded experiment catalog");
+  h.select("experiment-select", h.fixture.experiment.experiment_id);
+  await waitFor(() => !h.element("experiment-refresh").disabled,
+    "Selecting the retained experiment must read its source-bound status");
+}
+
+function nativeComparison(status, changes = {}) {
+  return { experiment_id: status.experiment_id, plan_digest: status.plan_digest, status_generation: status.generation,
+    baseline_variant: "baseline", challenger_variant: "challenger", metric: "alive_agents", endpoint_tick: 20,
+    matched_seeds: [...NATIVE_SEEDS], mean_difference: -2, ci_95: [-5, 1], standardized_effect: -0.5,
+    p_value: 0.5, adjusted_p_value: 0.5, significant: false, descriptive_only: false,
+    underpowered_reason: "Very small cohort", undefined_effect_reason: null, ...changes };
+}
+
+function nativeFamilyComparison(status, spec) {
+  return { schema_version: 1, experiment_id: status.experiment_id, baseline_variant: spec.baseline_variant,
+    challenger_variants: [...spec.challenger_variants], metrics: [...spec.metrics], endpoint_tick: 20,
+    matched_seeds: [...NATIVE_SEEDS], plan_digest: status.plan_digest, status_generation: status.generation,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided", bootstrap_iterations: 2000,
+      permutation_iterations: 4000, resampling_seed: "29779", recommended_pairs: 10 },
+    inference: { p_value_procedure: "paired_sign_flip_exact", sign_assignments_evaluated: 4,
+      confidence_interval_procedure: "percentile_bootstrap" },
+    comparisons: spec.challenger_variants.flatMap((challenger_variant, arm) => spec.metrics.map((metric, index) =>
+      nativeComparison(status, { baseline_variant: spec.baseline_variant, challenger_variant, metric,
+        mean_difference: -2 + arm + index }))) };
+}
+
+function nativeExperimentBundle(h, alterManifest = () => {}) {
+  const status = h.fixture.experiment, run = status.runs.find((row) => row.state === "completed");
+  assert.ok(run, "The transport fixture must have an observed completed run");
+  const artifacts = [], files = new Map();
+  const add = (path, content) => {
+    const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+    const artifact = { artifact_id: "experiment-" + String(artifacts.length + 1).padStart(64, "0"),
+      filename: path.split("/").at(-1), content_type: "application/octet-stream", byte_size: bytes.length,
+      checksum_blake3: "b".repeat(64), checksum_sha256: nativeHash(bytes), created_at_utc: "1794456010",
+      relative_path: `experiments/${status.experiment_id}/${run.run_id}/${path}` };
+    artifacts.push(artifact);
+    files.set(path, bytes);
+    h.fixture.artifacts.set(artifact.artifact_id, artifact);
+    h.fixture.contents.set(artifact.artifact_id, bytes);
+  };
+  add("exports/summary.csv", "123456789");
+  add("evidence/run.json", '{"seed":18446744073709551615,"fixture":true}\n');
+  add("checkpoints/final.checkpoint", Uint8Array.of(0, 255, 128, 7, 0));
+  const manifest = { bundle_version: "scriptbots.run-bundle.v1", digests: { max_tick: run.total_ticks },
+    artifacts: artifacts.map((artifact) => ({ relative_path: artifact.relative_path.split(run.run_id + "/")[1],
+      blake3_hex: artifact.checksum_blake3, bytes_len: artifact.byte_size, artifact_type: "fixture" })) };
+  alterManifest(manifest);
+  add("bundle_manifest.json", JSON.stringify(manifest));
+  return { files, inventory: { experiment_id: status.experiment_id, plan_digest: status.plan_digest,
+    status_generation: status.generation, run: structuredClone(run), artifacts,
+    total_bytes: artifacts.reduce((sum, artifact) => sum + artifact.byte_size, 0) } };
+}
+
+async function nativeZipEntries(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer()), view = new DataView(bytes.buffer), entries = new Map();
+  let offset = 0;
+  while (view.getUint32(offset, true) === 0x04034b50) {
+    assert.equal(view.getUint16(offset + 8, true), 0, "Bundle transfer must preserve original stored bytes");
+    const size = view.getUint32(offset + 18, true), names = view.getUint16(offset + 26, true);
+    const path = new TextDecoder().decode(bytes.slice(offset + 30, offset + 30 + names));
+    assert.equal(entries.has(path), false, "A portable bundle must not silently replace a duplicate path");
+    entries.set(path, bytes.slice(offset + 30 + names, offset + 30 + names + size));
+    if (path === "exports/summary.csv") assert.equal(view.getUint32(offset + 14, true), 0xcbf43926);
+    offset += 30 + names + size;
+  }
+  assert.equal(view.getUint32(offset, true), 0x02014b50, "Stored members must have a ZIP central directory");
+  assert.equal(view.getUint32(bytes.length - 22, true), 0x06054b50);
+  assert.equal(view.getUint16(bytes.length - 12, true), entries.size);
+  return entries;
+}
+
+test("public native experiments expose real offline arm sweep and portable plan editors without host commands", async () => {
+  const h = await createNativeLabHarness();
+  h.openPanel();
+  h.openExperiments();
+  const form = h.element("native-experiment-form");
+  assert.equal(form.querySelectorAll("[data-experiment-arm]").length, 2);
+  assert.equal(h.element("experiment-launch").disabled, true);
+  nativeExperimentDraft(h);
+  h.element("experiment-plan-save").emit("click");
+  await waitFor(() => h.downloads.length === 1, "The actual plan editor must export the authored draft offline");
+  const saved = h.downloads[0];
+  assert.equal(saved.name, "scriptbots-experiment-plan.json");
+  const content = await saved.file.text();
+  assert.match(content, /"schema":"scriptbots.browser-experiment-plan.v1"/);
+  assert.match(content, /"seeds":\[9007199254740993,18446744073709551615\]/);
+  assert.doesNotMatch(content, /idempotency_key|source_session_id|checkpoint_progress/);
+  h.element("experiment-sweep-values").value = "0.001, 0.003, 0.01";
+  h.element("experiment-sweep-preview").emit("click");
+  assert.match(h.element("experiment-sweep-status").textContent, /3 arms × 2 seeds = 6 planned runs/);
+  h.element("experiment-sweep-apply").emit("click");
+  const cards = form.querySelectorAll("[data-experiment-arm]");
+  assert.equal(cards.length, 3);
+  assert.deepEqual(cards.map((card) => JSON.parse(card.querySelector('[data-experiment-field="config"]').value).food_growth_rate),
+    [0.001, 0.003, 0.01], "The expanded sweep must have three distinct scientific inputs");
+  h.element("experiment-sweep-undo").emit("click");
+  assert.equal(form.querySelectorAll("[data-experiment-arm]").length, 2);
+  h.element("experiment-description").value = "Keep this draft until explicit replacement";
+  h.element("experiment-description").emit("input");
+  h.element("experiment-plan-file").files = [saved.file];
+  h.element("experiment-plan-file").emit("change");
+  await waitFor(() => !h.element("experiment-plan-review").hidden, "The actual bounded plan parser must review imported bytes");
+  assert.equal(h.element("experiment-description").value, "Keep this draft until explicit replacement");
+  assert.match(nativeText(h.element("experiment-plan-review")), /9007199254740993, 18446744073709551615/);
+  h.element("experiment-plan-apply").emit("click");
+  assert.equal(h.element("experiment-description").value, "Independent matched seed fixture");
+  const restored = form.querySelectorAll("[data-experiment-arm]")[1].querySelector('[data-experiment-field="schedule"]');
+  assert.deepEqual(JSON.parse(restored.value), [
+    { tick: 8, set: { food_growth_rate: 0.001 } }, { tick: 8, set: { food_growth_rate: 0.003 } },
+  ], "Portable plan application must preserve the order of tied scientific changes");
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.wasmLoads(), 0);
+  assert.equal(h.tabStorage.length, 0, "Authoring must not acquire an experiment admission identity");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public native experiment admissions preserve exact u64 seeds and the original request across reload recovery", async () => {
+  const storage = nativeTabStorage(), first = await createNativeLabHarness({ tabStorage: storage });
+  first.route((request) => request.options.method === "POST" && request.url.pathname.endsWith("/experiments")
+    ? first.json({ error: "Response lost after possible admission" }, 503) : undefined);
+  const socket = await first.connect();
+  assert.equal(first.requests.some(({ url }) => url.pathname.includes("/experiments")), false,
+    "The nested experiment panel must remain inactive until opened");
+  first.openExperiments();
+  await waitFor(() => !first.element("experiment-launch").disabled, "A consumed host frame must enable experiment submission");
+  nativeExperimentDraft(first);
+  first.element("native-experiment-form").emit("submit");
+  await waitFor(() => !first.element("experiment-retry").disabled, "Lost admission must retain one explicit exact retry");
+  assert.equal(nativePosts(first).length, 1, "Native admission must reach HTTP. Notice: "
+    + first.element("experiment-notice").textContent + "; form: " + first.element("experiment-form-error").textContent
+    + "; structuredClone preserves the VM object realm: "
+    + runInContext("Object.getPrototypeOf(structuredClone({})) === Object.prototype", first.context));
+  const original = nativePosts(first)[0];
+  assert.match(original.options.body, /"seeds":\[9007199254740993,18446744073709551615\]/);
+  const inputs = JSON.parse(original.options.body);
+  assert.deepEqual(inputs.variants.map((arm) => arm.variant_id), ["baseline", "challenger"]);
+  assert.deepEqual(inputs.variants[1].interventions, [
+    { tick: 8, set: { food_growth_rate: 0.001 } }, { tick: 8, set: { food_growth_rate: 0.003 } },
+  ]);
+  assert.equal(original.options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+  assert.equal(original.options.credentials, "omit");
+  assert.equal(storage.length, 1);
+  assert.equal(first.element("experiment-launch").disabled, true);
+  assert.ok(socket.sent.every((row) => ["subscribe", "stream_ack"].includes(row.command)));
+  first.assertLocalUnchanged();
+  first.api.disconnect();
+
+  const replacement = await createNativeLabHarness({ tabStorage: storage });
+  await replacement.connect("19");
+  replacement.openExperiments();
+  await waitFor(() => !replacement.element("experiment-recovery-select").disabled
+    && replacement.element("experiment-recovery-select").children.some((row) => row.textContent.includes(NATIVE_SESSION)),
+  "The replacement must enable inspection of the earlier owner's reference after its catalog read");
+  const reference = replacement.element("experiment-recovery-select").children.find((row) => row.textContent.includes(NATIVE_SESSION));
+  replacement.select("experiment-recovery-select", reference.value);
+  assert.match(replacement.element("experiment-recovery-detail").textContent, /replacement owner cannot receive this original request/);
+  assert.ok(replacement.element("experiment-recovery-request").textContent.includes(inputs.idempotency_key));
+  assert.match(replacement.element("experiment-recovery-request").textContent, /9007199254740993, 18446744073709551615/);
+  assert.equal(replacement.element("experiment-retry").disabled, true);
+  replacement.element("experiment-retry").emit("click");
+  assert.equal(nativePosts(replacement).length, 0, "Recovery inspection cannot rebind an original to a replacement owner");
+  assert.equal(storage.length, 1);
+  replacement.assertLocalUnchanged();
+  replacement.api.disconnect();
+
+  const second = await createNativeLabHarness({ tabStorage: storage });
+  second.route((request) => request.options.method === "POST" && request.url.pathname.endsWith("/experiments")
+    ? nativeExperimentJson(nativeExperimentStatus({ state: "running" })) : undefined);
+  await second.connect();
+  second.openExperiments();
+  await waitFor(() => !second.element("experiment-retry").disabled, "Reload must recover the original same-owner request");
+  assert.equal(nativePosts(second).length, 0, "Reload and reconnection must never automatically replay uncertain mutations");
+  second.element("experiment-seeds").value = "invalid edited draft";
+  second.element("experiment-challenger-schedule").value = "not JSON";
+  second.element("experiment-retry").emit("click");
+  await waitFor(() => /native-cohort · running/.test(second.element("experiment-status").textContent),
+    "Explicit retry must accept only the immutable request's matching matrix");
+  assert.equal(nativePosts(second).length, 1);
+  assert.equal(nativePosts(second)[0].options.body, original.options.body);
+  assert.equal(storage.length, 0, "Only observed matching admission retires the retained original");
+  assert.match(nativeText(second.element("experiment-runs")), /9007199254740993/);
+  assert.match(nativeText(second.element("experiment-runs")), /18446744073709551615/);
+  second.element("experiment-export").emit("click");
+  await waitFor(() => second.downloads.length === 1, "An admitted experiment must export its observed request and status");
+  const observation = JSON.parse(await second.downloads[0].file.text());
+  assert.equal(observation.schema, "scriptbots.browser-experiment-observation.v1");
+  assert.equal(observation.source_session_id, NATIVE_SESSION);
+  assert.equal(observation.request_json, original.options.body);
+  assert.deepEqual(observation.status.runs.map((run) => run.seed), [...NATIVE_SEEDS, ...NATIVE_SEEDS]);
+  second.assertLocalUnchanged();
+  second.api.disconnect();
+});
+
+test("public native experiment reports validate complete matched cohorts and export observed pair and family results", async () => {
+  const h = await createNativeLabHarness();
+  let invalidPair = false, invalidFamily = false;
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/compare")) return nativeExperimentJson(nativeComparison(h.fixture.experiment,
+      invalidPair ? { matched_seeds: [NATIVE_SEEDS[0]] } : {}));
+    if (request.url.pathname.endsWith("/compare-family")) {
+      const family = nativeFamilyComparison(h.fixture.experiment, JSON.parse(request.options.body));
+      if (invalidFamily) family.status_generation += 1;
+      return nativeExperimentJson(family);
+    }
+  });
+  await h.connect();
+  await nativeRetainedExperiment(h);
+  assert.match(h.element("experiment-status").textContent, /native-cohort · completed · 4\/4 complete/);
+  assert.match(h.element("experiment-capacity").textContent, /0\/64 run slots/);
+  assert.equal(h.element("experiment-runs").children.length, 4);
+  assert.equal(h.element("experiment-compare-baseline").value, "baseline");
+  assert.equal(h.element("experiment-compare-challenger").value, "challenger");
+  h.element("experiment-compare").emit("click");
+  await waitFor(() => !h.element("experiment-comparison").hidden, "The actual paired report validator must accept the observed cohort");
+  assert.deepEqual(JSON.parse(nativePosts(h, "/compare")[0].options.body),
+    { baseline_variant: "baseline", challenger_variant: "challenger", metric: "alive_agents" });
+  assert.match(nativeText(h.element("experiment-comparison")), /Mean paired difference: -2/);
+  assert.match(nativeText(h.element("experiment-comparison")), /2 matched seed pairs/);
+  assert.match(nativeText(h.element("experiment-comparison")), /Very small cohort/);
+  h.element("experiment-compare-family").emit("click");
+  await waitFor(() => !h.element("experiment-comparison-family").hidden,
+    "The actual whole-experiment validator must accept one complete correction family");
+  const familyRequest = JSON.parse(nativePosts(h, "/compare-family")[0].options.body);
+  assert.deepEqual(familyRequest, { baseline_variant: "baseline", challenger_variants: ["challenger"],
+    metrics: ["alive_agents", "total_food"] });
+  const familyPanel = h.element("experiment-comparison-family");
+  assert.match(nativeText(familyPanel), /Benjamini–Hochberg correction across all 2 comparisons/);
+  const familyTable = familyPanel.children.find((node) => node.className === "experiment-family-table").children[0];
+  assert.deepEqual(familyTable.children[1].children.map((row) => row.children.slice(0, 3).map((cell) => cell.textContent)),
+    [["challenger", "alive_agents", "-2"], ["challenger", "total_food", "-1"]],
+    "The report matrix must retain the distinct observed endpoint effects");
+  const observedFamily = nativeText(familyPanel);
+  invalidFamily = true;
+  h.element("experiment-compare-family").emit("click");
+  await waitFor(() => /family comparison unavailable/i.test(h.element("experiment-notice").textContent),
+    "A report from another status generation must be visibly refused");
+  assert.equal(nativeText(familyPanel), observedFamily, "A refused new report must preserve the previous verified observation");
+  h.element("experiment-export").emit("click");
+  await waitFor(() => h.downloads.length === 1, "The observation export must contain both validated reports");
+  const observation = JSON.parse(await h.downloads[0].file.text());
+  assert.equal(observation.source_session_id, NATIVE_SESSION);
+  assert.equal(observation.request_json, null, "A retained catalog record must not fabricate its original authored plan");
+  assert.equal(observation.comparison.mean_difference, -2);
+  assert.deepEqual(observation.comparison.matched_seeds, NATIVE_SEEDS);
+  assert.equal(observation.comparison_family.status_generation, h.fixture.experiment.generation);
+  assert.deepEqual(observation.comparison_family.comparisons.map((row) => row.mean_difference), [-2, -1]);
+  invalidPair = true;
+  h.element("experiment-compare").emit("click");
+  await waitFor(() => /Comparison unavailable/.test(h.element("experiment-notice").textContent),
+    "A single-seed substitute must not be accepted as the selected two-seed cohort");
+  assert.equal(h.element("experiment-comparison").hidden, true);
+  assert.equal(nativeText(familyPanel), observedFamily);
+  assert.ok(h.requests.every(({ options }) => options.headers["X-ScriptBots-Session"] === NATIVE_SESSION));
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public native experiments download original run files and ZIPs only after byte and manifest verification", async () => {
+  const h = await createNativeLabHarness();
+  let bundle = nativeExperimentBundle(h);
+  h.route((request) => request.url.pathname.includes("/runs/") && request.url.pathname.endsWith("/artifacts")
+    ? nativeExperimentJson(bundle.inventory) : undefined);
+  await h.connect();
+  await nativeRetainedExperiment(h);
+  h.element("experiment-artifacts-load").emit("click");
+  await waitFor(() => !h.element("experiment-bundle-download").disabled,
+    "A completed run must load its entire validated inventory before download");
+  assert.match(h.element("experiment-artifact-summary").textContent, /4 verified host files/);
+  h.element("experiment-artifact-download").emit("click");
+  await waitFor(() => h.downloads.length === 1, "The selected individual manifest must pass actual HTTP SHA-256 verification");
+  assert.equal(h.downloads[0].name, "bundle_manifest.json");
+  assert.deepEqual(new Uint8Array(await h.downloads[0].file.arrayBuffer()), bundle.files.get("bundle_manifest.json"));
+  h.element("experiment-bundle-download").emit("click");
+  await waitFor(() => h.downloads.length === 2, "A complete verified bundle must produce one portable ZIP");
+  assert.equal(h.downloads[1].name, bundle.inventory.run.run_id + ".zip");
+  assert.equal(h.downloads[1].file.type, "application/zip");
+  const entries = await nativeZipEntries(h.downloads[1].file);
+  assert.deepEqual([...entries.keys()], [...bundle.files.keys()]);
+  for (const [path, bytes] of bundle.files) assert.deepEqual(entries.get(path), bytes, path + " must preserve its exact host bytes");
+  assert.match(new TextDecoder().decode(entries.get("evidence/run.json")), /18446744073709551615/);
+
+  const firstArtifact = bundle.inventory.artifacts[0];
+  h.fixture.contents.set(firstArtifact.artifact_id, new TextEncoder().encode("987654321"));
+  h.element("experiment-bundle-download").emit("click");
+  await waitFor(() => /Run download unavailable/.test(h.element("experiment-download-status").textContent),
+    "An equal-length artifact substitution must fail the actual SHA-256 check");
+  assert.match(h.element("experiment-download-status").textContent, /SHA-256|checksum/i);
+  assert.equal(h.downloads.length, 2);
+
+  bundle = nativeExperimentBundle(h, (manifest) => { manifest.artifacts.pop(); });
+  h.element("experiment-artifacts-load").emit("click");
+  await waitFor(() => !h.element("experiment-bundle-download").disabled, "A new inventory read must bind the changed manifest checksum");
+  h.element("experiment-bundle-download").emit("click");
+  await waitFor(() => /manifest does not match/.test(h.element("experiment-download-status").textContent),
+    "Even checksum-valid bytes must be refused when the manifest omits a verified member");
+  assert.equal(h.downloads.length, 2, "No partial or semantically mismatched bundle may become a browser download");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native experiment disconnect aborts a pending bundle and rejects all late source bytes", async () => {
+  const h = await createNativeLabHarness();
+  const bundle = nativeExperimentBundle(h);
+  let release, waiting = null, delivered = false;
+  const paused = new Promise((resolve) => { release = resolve; });
+  h.route(async (request) => {
+    if (request.url.pathname.includes("/runs/") && request.url.pathname.endsWith("/artifacts")) {
+      return nativeExperimentJson(bundle.inventory);
+    }
+    if (request.url.pathname.includes("/artifacts/experiment-") && request.url.pathname.endsWith("/download")) {
+      waiting = request;
+      await paused;
+      delivered = true;
+      return h.defaultResponse(request);
+    }
+  });
+  await h.connect();
+  await nativeRetainedExperiment(h);
+  h.element("experiment-artifacts-load").emit("click");
+  await waitFor(() => !h.element("experiment-bundle-download").disabled, "The completed source inventory must be observed");
+  h.element("experiment-bundle-download").emit("click");
+  await waitFor(() => waiting !== null, "The actual remote client must be awaiting the first run file");
+  const runRequests = h.requests.filter(({ url }) => url.pathname.includes("/artifacts/experiment-")).length;
+  h.api.disconnect();
+  assert.equal(waiting.options.signal.aborted, true);
+  assert.equal(h.element("experiment-bundle-download").disabled, true);
+  release();
+  await waitFor(() => delivered, "The fixture must deliver the late body after cancellation");
+  await flush();
+  assert.equal(h.downloads.length, 0);
+  assert.equal(h.requests.filter(({ url }) => url.pathname.includes("/artifacts/experiment-")).length, runRequests,
+    "Cancellation must stop before fetching any further bundle members");
+  assert.equal(h.element("experiment-export").disabled, true, "Disconnected source observations must not survive as the current host");
+  assert.equal(h.element("experiment-comparison").hidden, true);
+  h.assertLocalUnchanged();
+});
+
+test("native experiment cancellation resume and failed-run retry require observed source-bound lifecycle generations", async () => {
+  const h = await createNativeLabHarness();
+  h.fixture.experiment = nativeExperimentStatus({ state: "running" });
+  let completeCancel, completeResume;
+  h.route((request) => {
+    if (request.options.method !== "POST") return;
+    if (request.url.pathname.endsWith("/cancel")) return new Promise((resolve) => {
+      completeCancel = () => resolve(nativeExperimentJson(nativeExperimentStatus({ state: "cancelling", generation: 2 })));
+    });
+    if (request.url.pathname.endsWith("/resume")) return new Promise((resolve) => {
+      completeResume = () => resolve(nativeExperimentJson(nativeExperimentStatus({ state: "running", generation: 4 })));
+    });
+    if (request.url.pathname.endsWith("/retry-failed")) return h.json({ error: "Retry receipt unavailable" }, 503);
+  });
+  await h.connect();
+  await nativeRetainedExperiment(h);
+  assert.equal(h.element("experiment-cancel").disabled, false);
+  h.element("experiment-cancel").emit("click");
+  await waitFor(() => completeCancel !== undefined, "Cancellation must reach the selected experiment's actual endpoint");
+  assert.match(h.element("experiment-status").textContent, /native-cohort · running/);
+  completeCancel();
+  await waitFor(() => /native-cohort · cancelling/.test(h.element("experiment-status").textContent),
+    "A cancellation request cannot claim that host workers have already stopped");
+  assert.equal(h.element("experiment-resume").disabled, true);
+  h.fixture.experiment = nativeExperimentStatus({ state: "cancelled", generation: 3 });
+  h.element("experiment-refresh").emit("click");
+  await waitFor(() => !h.element("experiment-resume").disabled, "Only an observed stopped lifecycle may enable resume");
+  h.element("experiment-resume").emit("click");
+  await waitFor(() => completeResume !== undefined, "Resume must reach the selected experiment's actual endpoint");
+  assert.match(h.element("experiment-status").textContent, /native-cohort · cancelled/);
+  completeResume();
+  await waitFor(() => /generation 4/.test(h.element("experiment-status").textContent), "Resume must observe the newer running generation");
+
+  const failed = nativeExperimentStatus({ generation: 9 });
+  failed.status = "failed";
+  failed.completed_runs = 3;
+  failed.failed_runs = 1;
+  Object.assign(failed.runs[0], { state: "failed", total_ticks: 0, final_digest: null, bundle_path: null,
+    error_reason: "checkpoint publication failed",
+    checkpoint_progress: { state: "observed", tick: 5, checkpoint_digest: "b".repeat(64), source: "published" } });
+  h.fixture.experiment = failed;
+  h.element("experiment-refresh").emit("click");
+  await waitFor(() => !h.element("experiment-retry-failed").disabled, "The reported failed run must have its own explicit retry action");
+  assert.match(nativeText(h.element("experiment-runs")), /checkpoint publication failed/);
+  assert.equal(h.element("experiment-resume").disabled, true);
+  h.element("experiment-retry-failed").emit("click");
+  await waitFor(() => /Failed-run retry outcome unconfirmed/.test(h.element("experiment-notice").textContent),
+    "A missing retry receipt cannot erase the observed failed attempt");
+  assert.deepEqual(JSON.parse(nativePosts(h, "/retry-failed")[0].options.body), { expected_generation: 9 });
+  assert.equal(h.element("experiment-retry-failed").disabled, true);
+  h.element("experiment-retry-failed").emit("click");
+  assert.equal(nativePosts(h, "/retry-failed").length, 1, "An uncertain failed-run retry must require another status observation");
+  assert.match(h.element("experiment-status").textContent, /3\/4 complete · 1 failed · generation 9/);
+
+  const resumed = structuredClone(failed);
+  resumed.status = "running";
+  resumed.generation = 10;
+  resumed.failed_runs = 0;
+  Object.assign(resumed.runs[0], { state: "running", error_reason: null });
+  h.fixture.experiment = resumed;
+  h.element("experiment-refresh").emit("click");
+  await waitFor(() => /3\/4 complete · 0 failed · generation 10/.test(h.element("experiment-status").textContent),
+    "A later verified observation may resolve the original retry without another POST");
+  assert.equal(nativePosts(h, "/retry-failed").length, 1);
+  h.element("experiment-export").emit("click");
+  await waitFor(() => h.downloads.length === 1, "The resumed observation must retain completed peer evidence");
+  const observation = JSON.parse(await h.downloads[0].file.text());
+  assert.deepEqual(observation.status.runs.slice(1), failed.runs.slice(1));
+  assert.ok(nativePosts(h).every(({ options, url }) => options.headers["X-ScriptBots-Session"] === NATIVE_SESSION
+    && url.pathname.startsWith("/lab/api/v1/experiments/native-cohort/")));
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("hiding a pending native connection cancels experiment plan reads and blocks stale offline export authority", async () => {
+  let releaseDecoder, releaseRead, reading = false, delivered = false;
+  const wasmReady = new Promise((resolve) => { releaseDecoder = resolve; });
+  const readReady = new Promise((resolve) => { releaseRead = resolve; });
+  const h = await createNativeLabHarness({ wasmReady });
+  h.openPanel();
+  h.openExperiments();
+  nativeExperimentDraft(h);
+  h.element("experiment-plan-save").emit("click");
+  await waitFor(() => h.downloads.length === 1, "Prepare an actual portable plan before the asynchronous read");
+  const plan = h.downloads[0].file;
+  h.element("experiment-description").value = "Unsubmitted edits must survive hiding";
+  h.element("experiment-description").emit("input");
+  h.element("native-connect").emit("click");
+  await waitFor(() => h.wasmLoads() === 1, "The explicit connection must still be waiting for decoder initialization");
+  class DelayedPlan extends Blob {
+    async arrayBuffer() {
+      reading = true;
+      await readReady;
+      try { return await super.arrayBuffer(); }
+      finally { delivered = true; }
+    }
+  }
+  h.element("experiment-plan-file").files = [new DelayedPlan([plan])];
+  h.element("experiment-plan-file").emit("change");
+  await waitFor(() => reading, "The canonical plan editor must be waiting for actual file bytes");
+  assert.equal(h.element("experiment-plan-cancel").disabled, false, "The plan read must remain pending until hiding cancels it");
+  h.api.enable(false);
+  assert.equal(h.element("experiment-plan-cancel").disabled, true);
+  assert.match(h.element("experiment-plan-status").textContent, /File read cancelled/);
+  h.element("experiment-plan-save").emit("click");
+  await waitFor(() => /Plan export unavailable/.test(h.element("experiment-plan-status").textContent),
+    "Hidden outer controls must remove even the nested editor's offline export authority");
+  releaseRead();
+  releaseDecoder();
+  await waitFor(() => delivered, "The obsolete file must actually return after its read was cancelled");
+  await flush();
+  assert.equal(h.element("experiment-plan-review").hidden, true);
+  assert.equal(h.element("experiment-description").value, "Unsubmitted edits must survive hiding");
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.requests.length, 0);
   h.assertLocalUnchanged();
   h.api.disconnect();
 });

@@ -153,6 +153,37 @@ Run, Pause, Step, speed and Reset are available in all three views.
   and displays the host's observed status. Independent studies from retained
   checkpoints remain available when the live owner is faulted; capturing a
   new live checkpoint remains disabled.
+  **Matched-seed experiments** uses that same explicit native connection to
+  run independent worlds across a shared seed cohort. Author 2–8 ordered arms,
+  each with a brain family, initial configuration overrides, and an ordered
+  schedule of live setting changes. Every arm receives the same 1–32 distinct
+  unsigned 64-bit seeds, retained exactly even beyond JavaScript's integer
+  precision. Fresh runs use the native runner's defaults and founder policy
+  plus the authored overrides; they do not start from the browser world or
+  the selected checkpoint. Choose a horizon of up to 10 million ticks and
+  up to eight simultaneous runs, subject to the host's resource reservations.
+  The shared editor can duplicate and reorder arms, generate bounded parameter
+  sweeps, and review imported plans before replacing the draft. Download or
+  open a portable plan independently of the connection; importing a plan
+  never submits work. Its settings describe inputs, not a saved population
+  or an observed result.
+  Browse retained batches and page through their runs. An uncertain creation
+  response retains the original request for explicit retry against the same
+  host and owner session, including after a reload in the same tab. Cancel
+  unfinished runs, resume an eligible batch, or retry failed runs from the
+  native service's verified saved progress. The controller requires the
+  observed generation for failure retry and preserves completed runs and
+  previous failure evidence. These controls display the service's observed
+  state, rather than treating an uncertain response as success.
+  For completed arms, request the native engine's paired endpoint comparison
+  or a whole-experiment report across selected endpoints with joint correction.
+  The shared report retains matched-seed coverage and the distinction between
+  descriptive single-pair results and supported inference. Downloads verify
+  original run files against the host's declared sizes and SHA-256 checksums;
+  a complete ZIP also validates its manifest, file paths and experiment/run
+  identity. Exported browser observation JSON keeps the admitted request when
+  this tab retains it, plus observed status and comparison reports. It is
+  separate from the native run bundle and makes no replay claim.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
@@ -216,7 +247,8 @@ The site has no hosted API, account, or telemetry collection service. The
 optional native Lab connects only to the host URL entered by the user. Native
 recorded-run review remains available in the desktop edition; the public
 native panel exposes saved-source studies, checkpoint capture, and retained
-study and artifact inspection.
+study inspection, as well as matched-seed experiment authoring, batch control,
+statistical reports and verified artifact downloads.
 
 ### Connect a native study host
 
@@ -252,10 +284,14 @@ The public page's content policy permits HTTPS/WSS and loopback HTTP/WS;
 browser mixed-content or local-network restrictions may still require a
 secure endpoint. A failed connection leaves the local Lab available.
 
-Retained studies may survive a server restart. Their catalog comes from the
-newly negotiated session; no earlier observation is rebound to a different
-owner. Reports and bundles describe saved scientific state and artifact
-integrity, without claiming that another build can reproduce their digests.
+Retained studies and experiments may survive a server restart. Their catalogs
+come from the newly negotiated session; no earlier observation or unresolved
+mutation is rebound to a different owner. Opening an experiment's nested
+panel enables its own bounded HTTP request slot. Hiding either panel or the
+browser tab cancels its pending reads and downloads; opening it again resumes
+observation, without resubmitting an unconfirmed mutation. Reports and bundles
+describe saved scientific state and artifact integrity, without claiming that
+another build can reproduce their digests.
 
 The site icon (`brand/icon.svg`, a ScriptBot with its spike raised) and its
 favicon, Apple touch, PWA and maskable rasters are published at the site root

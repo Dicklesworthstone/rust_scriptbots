@@ -10001,6 +10001,9 @@ canonical controller, including its retained request identities and explicit
 retry semantics. Local browser simulation and portable comparisons keep their
 own owners. Native execution, packaged-browser acceptance, and the original
 broader web-parity criteria remain open until their evidence is observed.
+The same connection also exposes the existing matched-seed experiment
+service: ordered arm authoring, portable plans, retained batch recovery,
+verified run bundles, and server-computed paired and whole-experiment reports.
 
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations
