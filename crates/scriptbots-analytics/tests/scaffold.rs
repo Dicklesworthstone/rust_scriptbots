@@ -1067,6 +1067,76 @@ fn narrative_reconstruct_matches_online_events_across_pages_and_output_limits() 
     );
 }
 
+#[test]
+fn narrative_reconstruct_selects_historical_event_ticks_after_full_replay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, _) = real_narrative_db(&dir);
+    let cx = ReaderCtx::open(&path).expect("finished reader");
+    let expected: Vec<_> = cx
+        .reader
+        .recent_run_events(4096)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.into_parts().1)
+        .collect();
+    let tick = expected
+        .iter()
+        .find(|event| event.kind == EventKind::Extinction)
+        .expect("meteor must produce a historical extinction")
+        .tick
+        .0;
+    assert_ne!(
+        tick % 16,
+        0,
+        "extinction is observed at a later detector pass"
+    );
+    let matching: Vec<_> = expected
+        .iter()
+        .filter(|event| event.tick.0 == tick)
+        .collect();
+    let registry = Registry::builtin();
+    let run = |from: u64, to: u64, limit: usize| {
+        let params = ReportParams::from_pairs([
+            format!("from_tick={from}"),
+            format!("to_tick={to}"),
+            format!("limit={limit}"),
+        ])
+        .unwrap();
+        registry.run("narrative-reconstruct", &cx, &params)
+    };
+    for limit in [0, 1, 4096] {
+        let report = run(tick, tick + 1, limit).unwrap();
+        let omitted = matching.len().saturating_sub(limit);
+        assert_eq!(report.machine["events"], json!(&matching[omitted..]));
+        assert_eq!(report.machine["events_matching_selection"], matching.len());
+        assert_eq!(report.machine["events_reconstructed"], expected.len());
+        assert_eq!(
+            report.machine["truncated_to"],
+            json!((omitted > 0).then_some(limit))
+        );
+        assert_eq!(
+            report.machine["selection"],
+            json!({
+                "from_tick": tick, "to_tick": tick + 1, "island_id": null
+            })
+        );
+        assert_eq!(report.machine["inputs_replayed"], 320);
+        assert_eq!(report.machine["input_pages"], 2);
+    }
+    let empty = run(321, 322, 0).unwrap();
+    assert_eq!(empty.machine["events_matching_selection"], 0);
+    assert_eq!(empty.machine["truncated_to"], serde_json::Value::Null);
+    assert!(
+        empty
+            .human_md
+            .contains("No reconstructed events fall in this tick range")
+    );
+    assert!(matches!(
+        run(tick, tick, 1),
+        Err(AnalyticsError::BadParam { .. })
+    ));
+}
+
 /// Exercise the actual owner, durable command authority and journal adapter.
 /// Retry an admission with its original identity; never turn a retry into a
 /// second step. A completed application alone is not a durable observation.

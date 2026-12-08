@@ -141,12 +141,15 @@ pub const REPLAY_TIMELINE_SCHEMA_VERSION: u32 = 2;
 /// recent trajectory observations, and labels persistence watermarks as whole-run state.
 pub const RUN_SUMMARY_SCHEMA_VERSION: u32 = 2;
 
-/// Narrative reconstruction with authenticated tick-boundary policy transitions.
+/// Narrative reconstruction with event-time selection over complete detector inputs.
+///
+/// V3 adds an inclusive lower/exclusive upper event tick, echoes the selection,
+/// and counts all matching events before applying the output limit.
 ///
 /// V2 adds the effective policy-change count and final policy. Reconstruction
 /// uses the current detector implementation; this is not a claim of historical
 /// equivalence across different source revisions.
-pub const NARRATIVE_RECONSTRUCT_SCHEMA_VERSION: u32 = 2;
+pub const NARRATIVE_RECONSTRUCT_SCHEMA_VERSION: u32 = 3;
 
 /// Maximum metric rows sampled by `metric-summary` in one bounded SQL page.
 ///
@@ -4756,6 +4759,8 @@ struct NarrativeReconstructionMachine {
     input_binding: NarrativeInputBindingV1,
     #[serde(skip_serializing_if = "Option::is_none")]
     island_input_binding: Option<IslandNarrativeInputBindingV1>,
+    selection: RunEventSelection,
+    events_matching_selection: u64,
     policy_changes: u64,
     final_policy: NarrativeInputPolicyV1,
     inputs_replayed: u64,
@@ -4779,21 +4784,19 @@ impl Report for NarrativeReconstruct {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        params.validate_keys(&["limit", "island_id"])?;
-        let island = params
-            .get_u64("island_id")?
-            .map(|id| {
-                u32::try_from(id)
-                    .map(IslandId)
-                    .map_err(|error| AnalyticsError::BadParam {
-                        name: "island_id".to_owned(),
-                        reason: error.to_string(),
-                    })
-            })
-            .transpose()?;
+        params.validate_keys(&["limit", "island_id", "from_tick", "to_tick"])?;
+        let selection = timeline_selection(params)?;
+        if let (Some(start), Some(end)) = (selection.from_tick, selection.to_tick)
+            && start >= end
+        {
+            return Err(AnalyticsError::BadParam {
+                name: "to_tick".to_owned(),
+                reason: "must be greater than from_tick".to_owned(),
+            });
+        }
         let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
         let read_started = Instant::now();
-        let machine = reconstruct_narrative(&cx.reader, limit, island)?;
+        let machine = reconstruct_narrative(&cx.reader, limit, selection)?;
         log_report_stage("reconstruct", &read_started, machine.events.len());
 
         let render_started = Instant::now();
@@ -4836,11 +4839,19 @@ impl Report for NarrativeReconstruct {
                 "complete run"
             },
         );
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From event tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before event tick {to} (exclusive).\n");
+        }
         if machine.events_reconstructed == 0 {
             let _ = writeln!(
                 md,
                 "_The complete recorded input stream produced no narrative events._"
             );
+        } else if machine.events_matching_selection == 0 {
+            let _ = writeln!(md, "_No reconstructed events fall in this tick range._");
         } else if machine.events.is_empty() {
             let _ = writeln!(
                 md,
@@ -4864,7 +4875,8 @@ impl Report for NarrativeReconstruct {
         if let Some(count) = machine.truncated_to {
             let _ = writeln!(
                 md,
-                "\n_Showing the newest {count} events in canonical tick/kind/metric order; the output limit does not limit detector input coverage._"
+                "\n_Showing the newest {count} of {} matching events in canonical tick/kind/metric order._",
+                machine.events_matching_selection
             );
         }
         let mut output = base_output(
@@ -4883,11 +4895,11 @@ impl Report for NarrativeReconstruct {
 fn reconstruct_narrative(
     reader: &StorageReader,
     limit: usize,
-    island: Option<IslandId>,
+    selection: RunEventSelection,
 ) -> Result<NarrativeReconstructionMachine, AnalyticsError> {
     // This finished-reader API validates the entire input stream before returning
     // its first page. A missing stream is a scientific refusal, not a quiet run.
-    let mut inputs = NarrativeInputPages::new(reader, island)?;
+    let mut inputs = NarrativeInputPages::new(reader, selection.island_id)?;
     let mut page = inputs.next()?;
     let binding = page.binding.clone();
     let first = page
@@ -4904,6 +4916,7 @@ fn reconstruct_narrative(
     let mut inputs_replayed = 0_u64;
     let mut input_pages = 0_u64;
     let mut events_reconstructed = 0_u64;
+    let mut events_matching_selection = 0_u64;
     let mut counts = BTreeMap::new();
     let mut events = BTreeMap::new();
     loop {
@@ -4921,6 +4934,14 @@ fn reconstruct_narrative(
             for event in replay.drain_pending_persistence() {
                 events_reconstructed = events_reconstructed.saturating_add(1);
                 *counts.entry(event.kind.as_str()).or_insert(0_u64) += 1;
+                // A detector pass can report an earlier transition in its history.
+                // Filter the emitted event, never the input tick that revealed it.
+                if selection.from_tick.is_some_and(|from| event.tick.0 < from)
+                    || selection.to_tick.is_some_and(|to| event.tick.0 >= to)
+                {
+                    continue;
+                }
+                events_matching_selection += 1;
                 events.insert(RunEventIdentity::from_record(&event), event);
                 if events.len() > limit {
                     events.pop_first();
@@ -4938,12 +4959,14 @@ fn reconstruct_narrative(
     Ok(NarrativeReconstructionMachine {
         input_binding: binding,
         island_input_binding: inputs.island_binding,
+        selection,
+        events_matching_selection,
         policy_changes,
         final_policy,
         inputs_replayed,
         input_pages,
         events_reconstructed,
-        event_counts_scope: if island.is_some() {
+        event_counts_scope: if selection.island_id.is_some() {
             "complete_island"
         } else {
             "complete_run"
@@ -4953,7 +4976,7 @@ fn reconstruct_narrative(
             .map(|(kind, count)| (kind.to_owned(), count))
             .collect(),
         events: events.into_values().collect(),
-        truncated_to: (events_reconstructed > u64::try_from(limit).unwrap_or(u64::MAX))
+        truncated_to: (events_matching_selection > u64::try_from(limit).unwrap_or(u64::MAX))
             .then_some(limit),
         history_inputs_evicted: replay.dropped_inputs(),
         detector_events_evicted: replay.dropped_events(),
@@ -5073,13 +5096,8 @@ struct TimelineContinuation {
     after: RunEventCursorV1,
 }
 
-fn saved_timeline_page(
-    reader: &StorageReader,
-    params: &ReportParams,
-) -> Result<NarrativeTimelineMachine, AnalyticsError> {
-    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
-    let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
-    let mut selection = RunEventSelection {
+fn timeline_selection(params: &ReportParams) -> Result<RunEventSelection, AnalyticsError> {
+    Ok(RunEventSelection {
         island_id: params
             .get("island_id")
             .map(|id| {
@@ -5093,7 +5111,16 @@ fn saved_timeline_page(
             .transpose()?,
         from_tick: params.get_u64("from_tick")?,
         to_tick: params.get_u64("to_tick")?,
-    };
+    })
+}
+
+fn saved_timeline_page(
+    reader: &StorageReader,
+    params: &ReportParams,
+) -> Result<NarrativeTimelineMachine, AnalyticsError> {
+    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
+    let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
+    let mut selection = timeline_selection(params)?;
     let (events, truncated_to, next_page, page_mode) = if let Some(page) = params.get("page") {
         let after = if page == "first" {
             None

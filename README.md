@@ -2049,8 +2049,12 @@ bounded pages, preserves the recorded cadence and history, and returns the newes
 events in canonical order. Its event counts cover the complete run, including
 events evicted from the live event ring. The default output limit is 1,024 and the
 maximum is 4,096; `limit=0` still validates and reconstructs the entire input stream.
-The version-2 JSON includes input provenance, coverage, output truncation, eviction
-counts, the number of effective policy changes and the final detector policy.
+Use `--params from_tick=90 --params to_tick=110` to view events at ticks 90
+through 109. Either bound can be used alone. The window applies to the tick
+attributed to each event, including transitions detected on a later pass.
+Version-3 JSON echoes the selection and reports `events_matching_selection`
+before the output limit. It retains input provenance, coverage, output truncation,
+eviction counts, policy-change count and final detector policy.
 Journal-authenticated changes to detector interval, history capacity and event
 capacity are applied at their completed tick boundaries. Shrinking a buffer keeps
 its newest entries; growing it preserves the available history. Disabling and
