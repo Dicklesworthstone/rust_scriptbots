@@ -202,7 +202,8 @@ function diagnosticsPanel(request, rendererStatus) {
   return { clear };
 }
 
-export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, onNativeLive, changeView, follow, visit, rendererStatus }) {
+export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, onNativeLive,
+  onNativePlaybackChange, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -228,7 +229,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   // Declared before the Lab reads it: a browser that restores the form can ask at once.
   let selected = null;
   const experiments = labExperiments(request, studyWorker, () => selected);
-  const native = nativeLab({ onReview: onNativeReview, onLive: onNativeLive });
+  const native = nativeLab({ onReview: onNativeReview, onLive: onNativeLive, onPlaybackChange: onNativePlaybackChange });
   const share = shareCard({ request, labAction, indicate });
   const diagnostics = diagnosticsPanel(request, rendererStatus);
   let active = "world";
@@ -655,6 +656,11 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     }
   }
 
+  function syncNativeControls() {
+    const watching = active === "world" && nativeInspection?.mode === "live" && !document.hidden;
+    native.enable(active === "lab" && !document.hidden, watching ? nativeInspection.sourceId : null);
+  }
+
   function show(view, focusTab = false) {
     if (!canShow(view) || view === active) return;
     active = view;
@@ -677,7 +683,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
       observeTimeline(latest);
     } else timeline.setEnabled(false);
     experiments.enable(view === "lab" && !document.hidden, enabled);
-    native.enable(view === "lab" && !document.hidden);
+    syncNativeControls();
     syncInspection();
     void refresh(true);
   }
@@ -716,7 +722,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     timeline.setEnabled(enabled && active === "lab" && !document.hidden);
     if (enabled && active === "lab" && latest && !document.hidden) observeTimeline(latest);
     experiments.enable(active === "lab" && !document.hidden, enabled);
-    native.enable(active === "lab" && !document.hidden);
+    syncNativeControls();
     syncInspection();
     void refresh(true);
   });
@@ -864,15 +870,19 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
       timeline.setEnabled(enabled && active === "lab" && !document.hidden);
       if (latest) observeTimeline(latest);
       experiments.enable(active === "lab" && !document.hidden, enabled);
-      native.enable(active === "lab" && !document.hidden);
+      syncNativeControls();
       updateLab();
       syncInspection();
     },
     show,
     inspectionSource(source) {
+      const changed = nativeInspection?.sourceId !== source?.sourceId;
       nativeInspection = source ?? null;
+      if (changed) syncNativeControls();
       syncInspection();
     },
+    livePlayback: () => native.livePlayback(),
+    controlLivePlayback: (action) => native.controlLivePlayback(action),
     returnNativeToLive: () => native.returnToLive(),
     closeNativeReview: () => native.closeReview(),
     stopNativeLive: (sourceId) => native.stopLive(sourceId),

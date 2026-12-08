@@ -367,17 +367,36 @@ let pauseRulesWorld;
 let pendingPauseRules = null;
 
 function syncPlaybackControls() {
-  const disabled = !ready || failed || Boolean(replay.native);
-  run.disabled = byId("step").disabled = byId("reset").disabled = disabled;
+  const native = replay.native;
+  const available = ready && !failed;
+  const disabled = !available || Boolean(native);
+  const liveNative = native?.mode === "live";
+  const nativeControls = available && liveNative ? desk.livePlayback() : null;
+  const stopped = liveNative ? native.frame.playback.paused || native.frame.playback.speedMultiplier === 0
+    : latest?.playback.paused ?? true;
+  const label = stopped || (replay.current && !liveNative) ? "Run" : "Pause";
+  if (run.textContent !== label) run.textContent = label;
+  run.title = liveNative ? label + " native world (Space)"
+    : native ? "Return to the local live field to use playback controls"
+    : replay.current ? "Return to the live field and run" : "Space";
+  run.disabled = disabled && !nativeControls?.enabled;
+  const step = byId("step");
+  step.disabled = disabled && !(nativeControls?.enabled && stopped);
+  step.title = liveNative ? "Advance the stopped native world by one tick" : "";
+  byId("reset").disabled = disabled;
   speed.disabled = disabled || fastForward;
   fastForwardButton.disabled = disabled || requestedFastForward !== null;
+  const notice = native ? nativeControls?.message : latest?.autoPauseReason;
+  const pauseReason = byId("pause-reason");
+  if (pauseReason.textContent !== (notice ?? "")) pauseReason.textContent = notice ?? "";
+  pauseReason.hidden = !notice;
   for (const id of ["pause-spike", "pause-age", "pause-population"]) {
     byId(id).disabled = disabled || !latest?.pauseRules;
   }
   byId("apply-pause-rules").disabled = disabled || !latest?.pauseRules || pendingPauseRules === latest?.world.id;
 }
 
-function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPauseReason }) {
+function reportChanges({ identity, snapshot, playback, world, pauseRules }) {
   const revision = world.id + ":" + identity.configRevision;
   if (pauseRules && revision !== pauseRulesRevision) {
     pauseRulesRevision = revision;
@@ -391,8 +410,6 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
   const liveNative = native?.mode === "live";
   const shown = native?.frame ?? { identity, snapshot };
   syncPlaybackControls();
-  byId("pause-reason").hidden = Boolean(native) || !autoPauseReason;
-  byId("pause-reason").textContent = autoPauseReason ?? "";
   field.dataset.tick = shown.identity.tick;
   field.dataset.publication = shown.identity.publicationRevision;
   const sourceKey = liveNative ? native.sourceId : native?.preview.checkpoint.checkpoint_id;
@@ -404,7 +421,6 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
   byId("population").textContent = tickFormat.format(shown.snapshot.agents.length);
   byId("births").textContent = tickFormat.format(shown.snapshot.summary.births);
   byId("deaths").textContent = tickFormat.format(shown.snapshot.summary.deaths);
-  updateRunLabel(playback.paused);
   const nativeStatus = liveNative ? (shown.playback.paused ? "Native owner paused" : "Native owner · " + shown.playback.speedMultiplier + "×")
     : "Native review · Read only";
   setStatus(native ? nativeStatus : playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
@@ -418,11 +434,6 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
     populationPulse.push({ tick: identity.tick, living: snapshot.agents.length });
     if (populationPulse.length > 32) populationPulse.shift();
   }
-}
-
-function updateRunLabel(paused) {
-  const label = paused || replay.current ? "Run" : "Pause";
-  if (run.textContent !== label) run.textContent = label;
 }
 
 function showCreature(agent) {
@@ -549,8 +560,6 @@ function replayChanged(changedSource = false) {
   const hideField = fastForward && !replay.checkpoint;
   field.dataset.fastForward = String(hideField);
   fastForwardMessage.hidden = !hideField;
-  run.title = replay.native ? "Return to the local live field to use playback controls"
-    : replay.current ? "Return to the live field and run" : "Space";
   if (latest) reportChanges(latest);
   if (changedSource) desk.enable(ready && !failed && !replay.native);
   syncPresentation();
@@ -599,7 +608,6 @@ async function accept(frame, now, initialLink) {
     creatures?.clearCues();
     if (replay.current && !replay.native) {
       field.removeAttribute("data-replaying");
-      run.title = "Space";
     }
     replay.clear({ keepNative: true });
     populationPulse.length = 0;
@@ -887,12 +895,18 @@ function bindControls() {
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
-    if (replay.native) return;
+    if (replay.native) {
+      if (replay.native.mode === "live") desk.controlLivePlayback("toggle");
+      return;
+    }
     const reviewed = replay.exit();
     command("speed", { value: reviewed || latest.playback.paused ? Number(speed.value) : 0 });
   });
   byId("step").addEventListener("click", () => {
-    if (replay.native) return;
+    if (replay.native) {
+      if (replay.native.mode === "live") desk.controlLivePlayback("step");
+      return;
+    }
     replay.exit();
     command("step");
   });
@@ -1227,6 +1241,7 @@ const desk = workbench({
   },
   studyWorker,
   reviewCheckpoint,
+  onNativePlaybackChange: syncPlaybackControls,
   onNativeReview(preview, context) {
     if (!preview) {
       replay.closeNativeReview();

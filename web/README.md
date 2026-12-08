@@ -138,6 +138,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   publications per second and retains the latest accepted state; drawing does
   not advance either simulation. Starting or stopping it preserves the existing
   native control connection, command outcomes and retained step batches.
+  In that live World, the dock's **Run**, **Pause**, and **Step** use the same
+  verified owner connection as Lab. **Step** is available when advancement is
+  stopped. A submitted command waits for the owner's result and a matching
+  publication before playback can be changed again. Unconfirmed outcomes are
+  available under **Operate the native world** in Lab.
   Opening World follows the batch panel's pause-on-hide behavior: it retains the
   original batch reference but pauses further continuation. Return to Lab and
   explicitly resume that same batch when you want it to continue.

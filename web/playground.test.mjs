@@ -2566,6 +2566,71 @@ test("Watch and Stop preserve original command lookups and an in-flight retained
   h.api.disconnect();
 });
 
+test("native World playback uses the matching owner and waits for an observed result", async () => {
+  let h, playbackSource, health, finishHealth;
+  h = await createNativeLabHarness({ onLive(frame, source) {
+    if (frame && source.activate) {
+      playbackSource = source.sourceId;
+      h.api.enable(false, playbackSource);
+    }
+  } });
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/owner/status")) {
+      health = request;
+      return new Promise((resolve) => { finishHealth = resolve; });
+    }
+  });
+  const owner = await h.connect();
+  const observer = await openNativeWatch(h);
+  observer.frame(nativeLivePublication({ paused: false, speed: 0 }));
+  assert.equal(h.api.livePlayback().stopped, true, "An unpaused owner at zero speed needs Run");
+  assert.equal(h.api.livePlayback().enabled, false);
+  h.api.controlLivePlayback("toggle");
+  assert.equal(nativeControlMutations(owner).length, 0, "A frame alone is not owner health");
+  finishHealth(h.defaultResponse(health));
+  await waitFor(() => h.api.livePlayback()?.enabled, "The matching healthy owner enables the dock");
+  h.api.controlLivePlayback("toggle");
+  h.api.controlLivePlayback("toggle");
+  assert.deepEqual(nativeControlMutations(owner).map((request) => request.command), ["resume"]);
+  assert.equal(h.api.livePlayback().stopped, true, "Clicking Run must not change observed playback");
+  assert.equal(h.api.livePlayback().enabled, false);
+  assert.equal(JSON.parse(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0].command, "resume");
+  nativeControlReceipt(owner, nativeControlMutations(owner)[0].request_id, { control_revision: 2 });
+  observer.frame(nativeLivePublication({ tick: 13, controlRevision: "1", speed: 1 }));
+  assert.equal(h.api.livePlayback().enabled, false, "An older frame cannot settle the applied command");
+  observer.frame(nativeLivePublication({ tick: 14, controlRevision: "2", speed: 1 }));
+  assert.equal(h.api.livePlayback().stopped, false);
+  assert.equal(h.api.livePlayback().enabled, true);
+  h.api.controlLivePlayback("step");
+  assert.equal(nativeControlMutations(owner).length, 1, "Step requires a stopped owner");
+  h.api.controlLivePlayback("toggle");
+  assert.equal(nativeControlMutations(owner)[1].command, "pause");
+  nativeControlReceipt(owner, nativeControlMutations(owner)[1].request_id, {
+    command_id: "2234567890abcdef1234567890abcdef", control_revision: 3,
+  });
+  observer.frame(nativeLivePublication({ tick: 15, controlRevision: "3", paused: true, speed: 1 }));
+  h.api.controlLivePlayback("step");
+  const step = nativeControlMutations(owner)[2];
+  assert.equal(step.command, "step");
+  owner.message({ protocol_version: 1, request_id: step.request_id, type: "error", status: 503, message: "Outcome unavailable" });
+  h.api.controlLivePlayback("step");
+  assert.equal(nativeControlMutations(owner).length, 3, "Only recovery may resolve the uncertain step");
+  assert.match(h.api.livePlayback().message, /Open Lab to recover/);
+  assert.ok(JSON.parse(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY)).commands.some((entry) => entry.requestId === step.request_id));
+  assert.equal(nativeControlMutations(observer).length, 0);
+  h.api.enable(false, "different-view");
+  assert.equal(h.api.livePlayback(), null);
+  h.api.controlLivePlayback("toggle");
+  assert.equal(nativeControlMutations(owner).length, 3);
+  h.api.enable(false, playbackSource);
+  h.visibility(true);
+  assert.equal(h.api.livePlayback(), null);
+  assert.equal(observer.closes.length, 1);
+  assert.equal(owner.closes.length, 0, "Hiding World does not disconnect its original control connection");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
 test("entering native World pauses a pending batch and returning to Lab resumes only its retained original", async () => {
   const view = await createReplayHarness();
   let h;

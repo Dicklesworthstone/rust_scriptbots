@@ -39,7 +39,7 @@ function endpoint(value) {
 }
 
 /** Native saved studies have their own source and never borrow the local world's owner. */
-export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
+export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlaybackChange } = {}) {
   const byId = (id) => document.getElementById(id);
   const panel = byId("native-lab");
   const address = byId("native-host-url");
@@ -66,6 +66,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
   let renderedPreview = null;
   let liveWatch = null;
   let liveSequence = 0;
+  let playbackSourceId = null;
   let liveNotice = "Not watching a native world. Connect to its owner, then choose Watch.";
 
   const controls = nativeControls({
@@ -116,6 +117,63 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     return Boolean(watch && liveWatch === watch && client === watch.owner && generation === watch.ownerGeneration
       && frameReady && client?.state === "connected" && client.tracker.sessionId === watch.sessionId
       && client.url === watch.endpoint && !document.hidden);
+  }
+
+  function playbackWatch() {
+    const watch = liveWatch;
+    return watch?.sourceId === playbackSourceId && liveSourceIsCurrent(watch)
+      && watch.frame !== null && watch.deliveryEnabled ? watch : null;
+  }
+
+  function livePlayback() {
+    const watch = playbackWatch();
+    if (!watch) return null;
+    const { paused, speedMultiplier } = watch.frame.playback;
+    const stopped = paused || speedMultiplier === 0;
+    const attempt = watch.playbackAttempt;
+    let message = attempt?.message ?? "";
+    let pending = false;
+    if (attempt?.requestId) {
+      const request = watch.owner.controlRequests().find(({ requestId }) => requestId === attempt.requestId);
+      const receipt = request?.receipt;
+      if (receipt?.application_state === "applied") {
+        const revision = receipt.control_revision;
+        // The receipt's JSON number must be exact before comparing it with the
+        // displayed publication's decimal-string revision.
+        pending = !Number.isSafeInteger(revision) || revision < 0
+          || BigInt(watch.frame.identity.controlRevision) < BigInt(revision);
+        message = pending ? "Waiting for the native frame that reflects the command."
+          : receipt.journal_state === "failed" ? "Native playback applied. See its journal error in Lab." : "";
+        if (!pending) watch.playbackAttempt = message ? { message } : null;
+      } else if (receipt && receipt.application_state !== "admitted") {
+        message = `Native command ${receipt.application_state}. See its outcome in Lab.`;
+        watch.playbackAttempt = { message };
+      } else {
+        pending = true;
+        message = request?.error || message || performance.now() - attempt.startedAt >= CONNECTION_DEADLINE_MS
+          ? "Native command unconfirmed. Open Lab to recover its outcome."
+          : "Waiting for the native playback command.";
+      }
+    }
+    const current = watch.owner.ownerAllowsMutation
+      && BigInt(watch.owner.ownerStatus.identity.controlRevision) <= BigInt(watch.frame.identity.controlRevision);
+    if (!message && !current) {
+      message = watch.owner.ownerStatusAvailable && !watch.owner.ownerAllowsMutation
+        ? "Native playback controls are unavailable. See owner status in Lab."
+        : "Waiting for current native playback state.";
+    }
+    return { stopped, enabled: current && !pending, message };
+  }
+
+  function controlLivePlayback(action) {
+    const watch = playbackWatch();
+    const state = livePlayback();
+    if (!watch || !state?.enabled || (action !== "toggle" && action !== "step")) return;
+    if (action === "step" && !state.stopped) return;
+    const command = action === "step" ? "step" : state.stopped ? "resume" : "pause";
+    const attempt = controls.sendToOwner(watch.owner, command);
+    if (liveWatch === watch && attempt) watch.playbackAttempt = { ...attempt, startedAt: performance.now() };
+    onPlaybackChange?.();
   }
 
   function inspectionSourceIsCurrent(watch, uid, { sourceId, sessionId, epoch }) {
@@ -227,8 +285,10 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     try {
       onLive(watch.frame, liveContext(watch, activate));
       if (liveWatch !== watch) return false;
+      const retryingDisplay = !watch.deliveryEnabled;
       watch.deliveryEnabled = true;
       watch.displayError = null;
+      if (retryingDisplay) updateEnabled();
       return true;
     } catch (error) {
       if (liveWatch !== watch) return false;
@@ -277,7 +337,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     const watch = { owner, ownerGeneration, sessionId, endpoint: owner.url,
       sourceId: "native-watch-" + (++liveSequence), observer: null, deadline: null,
       frame: null, renderer: null, canvas: null, renderedPublication: null,
-      inspections: new Map(),
+      inspections: new Map(), playbackAttempt: null,
       deliveryEnabled: typeof onLive === "function", displayError: null, inlineError: null };
     liveWatch = watch;
     liveNotice = "Connecting a read-only native World stream…";
@@ -300,7 +360,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
               stopLive("The World stream belongs to a different native owner session. Reconnect and choose Watch again.");
               return;
             }
-            liveNotice = watch.frame ? "Receiving native publications. Watching is read only."
+            liveNotice = watch.frame ? "Receiving native publications."
               : "Native World stream subscribed. Waiting for its first verified publication…";
           } else if (["error", "disconnected"].includes(state.state)) {
             stopLive("Native World stream ended: " + state.message + ". Choose Watch to try again.");
@@ -322,7 +382,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
           cancelLiveInspections(watch, frame);
           clearTimeout(watch.deadline);
           watch.deadline = null;
-          liveNotice = "Receiving native publications. Watching is read only.";
+          liveNotice = "Receiving native publications.";
           if (watch.deliveryEnabled) presentLive(watch, first);
           if (liveWatch === watch) renderLive();
           return true;
@@ -443,6 +503,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     returnLive.disabled = controller.canvasPreview === null && !controller.reviewPending && !liveWatch;
     returnLive.textContent = controller.reviewPending ? "Cancel review" : "Return to local live World";
     if (renderedPreview !== controller.canvasPreview) presentReview(controller.canvasPreview);
+    if (playbackSourceId !== null) onPlaybackChange?.();
   }
 
   function clearConnectionTimer() {
@@ -462,10 +523,12 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
 
   function poll() {
     pollTimer = null;
-    if (!controller.enabled) return;
+    if (!controller.enabled && !playbackWatch()) return;
     void client?.pollOwnerStatus();
-    controller.poll();
-    experiments.poll();
+    if (controller.enabled) {
+      controller.poll();
+      experiments.poll();
+    }
     pollTimer = setTimeout(poll, POLL_MS);
   }
 
@@ -487,12 +550,13 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     // Retained history is read only after an observed publication identifies the
     // native owner. Hiding the parent panel must also fence its nested queries.
     investigation.setSource(enabled ? client : null, enabled ? client.tracker.sessionId : null);
-    client?.setOwnerStatusEnabled(enabled);
+    const monitorOwner = enabled || Boolean(playbackWatch());
+    client?.setOwnerStatusEnabled(monitorOwner);
     controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
-    if (enabled && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
+    if (monitorOwner && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
+    if (!monitorOwner) clearPollTimer();
     if (!enabled) {
-      clearPollTimer();
       if (pendingDownload !== null) {
         pendingDownload = null;
         downloadStatus.textContent = "Download cancelled because the native source or panel is inactive. Choose the artifact again to retry.";
@@ -539,14 +603,17 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
         maxFps: 1,
         decodeFrame: decoder.value.decode_remote_frame_binary,
         onControlHistoryChange: (observed) => {
-          if (client === next && request.generation === generation) controls.changed(observed);
+          if (client === next && request.generation === generation) {
+            controls.changed(observed);
+            if (playbackSourceId !== null) onPlaybackChange?.();
+          }
         },
         onReceipt: (reply) => {
           if (client === next && request.generation === generation) controls.receipt(next, reply);
         },
         onOwnerStatus: (observed) => {
           if (client !== next || request.generation !== generation) return;
-          controller.setOwnerWritable(Boolean(frameReady && observed.ownerAllowsMutation));
+          controller.setOwnerWritable(Boolean(isVisible() && frameReady && observed.ownerAllowsMutation));
           render();
         },
         onState: (state) => {
@@ -892,7 +959,15 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
   render();
 
   return {
-    enable(value) { visible = Boolean(value); updateEnabled(); },
+    enable(value, sourceId = null) {
+      const leavingPlayback = playbackSourceId !== null && sourceId === null;
+      visible = Boolean(value);
+      playbackSourceId = sourceId;
+      updateEnabled();
+      if (leavingPlayback) onPlaybackChange?.();
+    },
+    livePlayback,
+    controlLivePlayback,
     returnToLive,
     closeReview() { controller.returnToLive(); },
     stopLive(sourceId) { return stopLive(undefined, sourceId); },

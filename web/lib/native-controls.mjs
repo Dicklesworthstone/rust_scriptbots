@@ -574,17 +574,25 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
   }
 
   function send(command, options = {}) {
-    if (!canMutate()) return;
+    if (canMutate()) sendToOwner(getClient(), command, options);
+  }
+
+  function sendToOwner(owner, command, options = {}) {
+    if (owner !== getClient() || !owner.ownerAllowsMutation) return null;
+    let attempt;
     try {
       notice = null;
-      selectedRequestId = getClient().sendControl(command, options);
+      selectedRequestId = owner.sendControl(command, options);
+      attempt = { requestId: selectedRequestId };
     } catch (error) {
       if (error.requestId) selectedRequestId = error.requestId;
       notice = { requestId: error.requestId ?? null, message: error.requestId
         ? "Command delivery is unconfirmed: " + errorText(error) + ". Reconnect and recover its outcome; the mutation will not be resent."
         : "Command was not sent: " + errorText(error) };
+      attempt = notice;
     }
     render();
+    return attempt;
   }
 
   for (const [name, command] of [["pause", "pause"], ["run", "resume"], ["step", "step"]]) {
@@ -790,6 +798,7 @@ export function nativeControls({ getClient, connectTo, disconnect }) {
 
   return {
     assertEndpoint,
+    sendToOwner,
     pause() {
       resetRegionDraft(null, "Region draft cleared because the native connection changed.");
       clearInterventionCanvas();
