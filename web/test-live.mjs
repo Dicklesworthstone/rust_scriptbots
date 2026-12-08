@@ -1016,8 +1016,8 @@ try {
   assert(mobileTick > expandedMobileTick, "The world did not advance past the last expanded specimen sample");
   assert.equal(await page.locator("#specimen-details").isVisible(), false);
   await page.waitForTimeout(280);
-  assert.equal(await page.locator("#specimen-sample").getAttribute("data-tick"), String(expandedMobileTick),
-    "The collapsed specimen sample refreshed during Run and Pause");
+  assert.equal(await page.locator("#specimen-sample").getAttribute("data-tick"), null,
+    "The collapsed specimen published an owner sample during Run and Pause");
   await page.locator("#specimen-expand").click();
   await waitRead((tick) => document.getElementById("specimen-sample").dataset.tick === tick, String(mobileTick));
   await page.locator("#specimen-expand").click();
