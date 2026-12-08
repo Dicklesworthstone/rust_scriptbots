@@ -113,9 +113,62 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
   }
 
   function liveSourceIsCurrent(watch) {
-    return liveWatch === watch && client === watch.owner && generation === watch.ownerGeneration
+    return Boolean(watch && liveWatch === watch && client === watch.owner && generation === watch.ownerGeneration
       && frameReady && client?.state === "connected" && client.tracker.sessionId === watch.sessionId
-      && !document.hidden;
+      && client.url === watch.endpoint && !document.hidden);
+  }
+
+  function inspectionSourceIsCurrent(watch, uid, { sourceId, sessionId, epoch }) {
+    return liveSourceIsCurrent(watch) && watch.sourceId === sourceId && watch.sessionId === sessionId
+      && watch.frame !== null && watch.frame.payload.epoch === epoch
+      && watch.frame.payload.agents.some((agent) => agent.uid === uid);
+  }
+
+  function cancelLiveInspections(watch, frame = null) {
+    for (const [action, read] of watch.inspections) {
+      if (frame && read.epoch === frame.payload.epoch && frame.payload.agents.some((agent) => agent.uid === read.uid)) continue;
+      watch.inspections.delete(action);
+      read.abort.abort();
+    }
+  }
+
+  /** Read only the selected live owner's bounded detail, independently of Lab visibility or mutation health. */
+  async function inspectLive(action, uid, { sourceId, sessionId, epoch, locusOffset = 0, deltaOffset = 0, signal } = {}) {
+    const method = action === "inspect" ? "inspectAgent" : action === "brain" ? "inspectBrain"
+      : action === "genome" ? "inspectGenome" : null;
+    if (!method) throw new Error("Native live inspection supports only creature, brain and genome reads.");
+    const watch = liveWatch;
+    const source = { sourceId, sessionId, epoch };
+    if (!inspectionSourceIsCurrent(watch, uid, source)) {
+      throw new Error("The selected creature is no longer in this observed native source.");
+    }
+    if (signal?.aborted) throw signal.reason ?? new Error("Native inspection cancelled.");
+    // Retain one current read per action. A new selection supersedes its older
+    // request without waiting for an HTTP transport that may ignore cancellation.
+    const previous = watch.inspections.get(action);
+    const read = { uid, epoch, abort: new AbortController() };
+    watch.inspections.set(action, read);
+    previous?.abort.abort();
+    const cancel = () => read.abort.abort(signal?.reason);
+    const requireCurrent = () => {
+      if (read.abort.signal.aborted) throw read.abort.signal.reason ?? new Error("Native inspection cancelled.");
+      if (watch.inspections.get(action) !== read || !inspectionSourceIsCurrent(watch, uid, source)) {
+        throw new Error("The native inspection source changed while its read was pending.");
+      }
+    };
+    try {
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
+      requireCurrent();
+      const options = { sessionId, epoch, signal: read.abort.signal };
+      if (action === "genome") Object.assign(options, { locusOffset, deltaOffset });
+      const detail = await watch.owner[method](uid, options);
+      requireCurrent();
+      return detail;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      if (watch.inspections.get(action) === read) watch.inspections.delete(action);
+    }
   }
 
   function renderLive() {
@@ -193,6 +246,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     if (!watch || (sourceId !== undefined && sourceId !== watch.sourceId)) return false;
     // Retire the source before disconnecting or notifying a reentrant consumer.
     liveWatch = null;
+    cancelLiveInspections(watch);
     clearTimeout(watch.deadline);
     watch.observer?.disconnect();
     watch.renderer?.destroy();
@@ -223,6 +277,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     const watch = { owner, ownerGeneration, sessionId, endpoint: owner.url,
       sourceId: "native-watch-" + (++liveSequence), observer: null, deadline: null,
       frame: null, renderer: null, canvas: null, renderedPublication: null,
+      inspections: new Map(),
       deliveryEnabled: typeof onLive === "function", displayError: null, inlineError: null };
     liveWatch = watch;
     liveNotice = "Connecting a read-only native World stream…";
@@ -264,6 +319,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
           // Publish acceptance before callbacks can hide Lab. The stream ACK
           // records synchronous consumption, not successful painting in World.
           watch.frame = frame;
+          cancelLiveInspections(watch, frame);
           clearTimeout(watch.deadline);
           watch.deadline = null;
           liveNotice = "Receiving native publications. Watching is read only.";
@@ -841,6 +897,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
     closeReview() { controller.returnToLive(); },
     stopLive(sourceId) { return stopLive(undefined, sourceId); },
     openLive,
+    inspectLive,
     disconnect,
   };
 }

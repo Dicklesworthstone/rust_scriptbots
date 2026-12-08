@@ -134,6 +134,7 @@ function fail(error) {
   if (failed) return;
   failed = true;
   replay.clear();
+  desk.inspectionSource(null);
   field.removeAttribute("data-replaying");
   field.removeAttribute("data-native-review");
   field.removeAttribute("data-native-live");
@@ -494,8 +495,9 @@ function fillMeter(id, value) {
 }
 
 function syncSpecimen() {
+  const inspectable = replay.native?.mode === "live" || (!fastForward && !replay.current);
   desk.setSpecimen(selection,
-    !fastForward && !replay.current && (!compactSpecimen || specimen.dataset.expanded === "true"));
+    inspectable && (!compactSpecimen || specimen.dataset.expanded === "true"));
 }
 
 function expandSpecimen(expanded) {
@@ -540,6 +542,7 @@ function stopFollowing() {
 }
 
 function replayChanged(changedSource = false) {
+  desk.inspectionSource(replay.native ?? null);
   field.toggleAttribute("data-replaying", Boolean(replay.current));
   field.toggleAttribute("data-native-review", Boolean(replay.native));
   field.toggleAttribute("data-native-live", replay.native?.mode === "live");
@@ -588,7 +591,7 @@ async function accept(frame, now, initialLink) {
       if (!replay.native) replay.exit();
       field.dataset.fastForward = String(!replay.checkpoint);
       fastForwardMessage.hidden = Boolean(replay.checkpoint);
-      desk.setSpecimen(selection, false);
+      syncSpecimen();
     }
     creaturesNeedRefresh = true;
   }

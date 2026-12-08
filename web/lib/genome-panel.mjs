@@ -1,13 +1,12 @@
 // The selected creature's brain genome: the numbers its brain is built from, read a page at a
-// time from the Wasm (inspectGenome) and checked by genome.js before anything is shown. A genome
+// time from the selected local or native owner and checked by genome.js before anything is shown. A genome
 // never changes after birth, so the panel reads only when it opens, the selection changes or the
 // visitor turns a page; it never polls.
-import { validateGenomeInspection } from "./genome.js";
+import { GenomeInspectionController } from "./genome.js";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
 const precise = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
-const message = (error) => error?.message || String(error);
 
 const FAMILIES = { "mlp-baseline": "MLP", "dwraon-baseline": "DWRAON", assembly: "Assembly" };
 const UNAVAILABLE = {
@@ -93,22 +92,20 @@ function summary({ changed_loci: changed, total_loci: total, by_kind: kinds, l1,
     + (parts.length ? ": " + parts.join(", ") : "") + "." + moved;
 }
 
-export function genomePanel({ request }) {
+export function genomePanel({ read, showSource }) {
   const details = byId("genome-details");
   const status = byId("genome-status");
+  const source = byId("genome-source");
+  const refresh = byId("genome-refresh");
   const content = byId("genome-content");
   const buttons = {
     locus: [byId("genome-locus-prev"), byId("genome-locus-next")],
     delta: [byId("genome-delta-prev"), byId("genome-delta-next")],
   };
-  let latest = null;
-  let uid = null;
-  let worldId = null;
-  let page = { locus: 0, delta: 0 };
-  let digest = null;
   let shown = null;
-  let reading = 0;
-  let pending = false;
+  let visible = false;
+  const controller = new GenomeInspectionController({ read, onChange: update,
+    onFrame: (state, frame) => showSource(source, state.detail, frame) });
 
   function clear(text) {
     shown = null;
@@ -119,11 +116,13 @@ export function genomePanel({ request }) {
   }
 
   function idle() {
+    const blocked = !controller.enabled || controller.state.status === "loading";
     for (const [kind, [previous, next]] of Object.entries(buttons)) {
       const paging = kind === "locus" ? shown?.paging : shown?.parentDiff.paging;
-      previous.disabled = pending || !paging || paging.offset === 0;
-      next.disabled = pending || !paging || !paging.hasMore;
+      previous.disabled = blocked || !paging || paging.offset === 0;
+      next.disabled = blocked || !paging || !paging.hasMore;
     }
+    refresh.disabled = blocked || !controller.selectedUid;
   }
 
   function render(detail) {
@@ -177,71 +176,52 @@ export function genomePanel({ request }) {
     content.hidden = false;
   }
 
-  async function read() {
-    if (!details.open || uid === null || !latest || latest.world.id !== worldId) return;
-    const mine = ++reading;
-    const frame = latest;
-    const subject = uid;
-    const source = { uid: subject, sessionId: frame.identity.sessionId, epoch: frame.snapshot.epoch,
-      identity: frame.identity, locusOffset: page.locus, deltaOffset: page.delta, genomeDigest: digest };
-    pending = true;
-    idle();
-    if (!shown) status.textContent = "Reading the genome of creature " + subject + "…";
-    try {
-      const { value: detail } = await request("genome", { uid: subject, locusOffset: page.locus, deltaOffset: page.delta },
-        [], frame.world.id);
-      if (mine !== reading) return;
-      const valid = validateGenomeInspection(detail, source);
-      if (valid.status === "ready") digest = valid.genomeDigest;
-      render(valid);
-    } catch (error) {
-      if (mine !== reading) return;
-      clear("The genome could not be read. " + message(error));
-    } finally {
-      if (mine === reading) {
-        pending = false;
-        idle();
-      }
+  function update(state, frame) {
+    showSource(source, state.detail, frame);
+    if (state.status === "ready") render(state.detail);
+    else {
+      const messages = {
+        empty: "Select a creature to read its brain genome.",
+        inactive: "Open the selected live creature’s details to read its brain genome.",
+        loading: "Reading the genome of creature " + state.uid + "…",
+        missing: "This creature is no longer present in the selected world.",
+        error: "The genome could not be read. " + state.message,
+      };
+      clear(messages[state.status] ?? "This genome cannot be read.");
     }
+    idle();
   }
 
-  function turn(kind, direction) {
-    const paging = kind === "locus" ? shown?.paging : shown?.parentDiff.paging;
-    if (pending || !paging) return;
-    const offset = paging.offset + direction * paging.limit;
-    if (offset < 0 || offset >= paging.total) return;
-    page = { ...page, [kind]: offset };
-    void read();
+  function updateEnabled() {
+    controller.setEnabled(visible && details.open && !document.hidden);
+    idle();
   }
 
   for (const [kind, [previous, next]] of Object.entries(buttons)) {
-    previous.addEventListener("click", () => turn(kind, -1));
-    next.addEventListener("click", () => turn(kind, 1));
+    previous.addEventListener("click", () => controller.navigate(kind, -1));
+    next.addEventListener("click", () => controller.navigate(kind, 1));
   }
-  details.addEventListener("toggle", () => {
-    if (details.open && !shown && !pending) void read();
+  refresh.addEventListener("click", () => {
+    if (!refresh.disabled) void controller.restart();
   });
-  idle();
+  details.addEventListener("toggle", updateEnabled);
+  document.addEventListener("visibilitychange", updateEnabled);
+  update(controller.state, null);
 
   return {
-    /** Remember the newest frame; a new world drops the selection's genome. */
-    frame(frame) {
-      latest = frame;
-      if (uid !== null && frame.world.id !== worldId) this.select(null);
+    /** Every page stays bound to the same displayed owner, epoch and immutable material. */
+    observe(frame, generation) {
+      controller.observe(frame, generation);
     },
-    /** Show the genome of a newly selected creature, or none. */
     select(next) {
-      const nextWorld = next === null ? null : latest?.world.id ?? null;
-      if (next === uid && nextWorld === worldId) return;
-      uid = next;
-      worldId = nextWorld;
-      page = { locus: 0, delta: 0 };
-      digest = null;
-      reading++;
-      pending = false;
-      clear(uid === null ? "Select a creature to read its brain genome." : "Open to read this creature’s brain genome.");
-      idle();
-      void read();
+      if (next !== controller.selectedUid) controller.select(next);
+    },
+    enable(value) {
+      visible = Boolean(value);
+      updateEnabled();
+    },
+    reset() {
+      controller.reset();
     },
   };
 }

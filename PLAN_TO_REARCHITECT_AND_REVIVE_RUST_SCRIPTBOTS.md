@@ -10003,6 +10003,17 @@ inspection is exposed separately in Lab through the control connection's source
 and its own selection. Native and packaged-browser acceptance remain open until
 their execution evidence exists.
 
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`; qualification open]**
+Selecting an organism in the live native World connects the public senses,
+actions, brain activity and genome panels to the canonical native inspection
+services. Read eligibility is independent of local mutation controls. Shared
+inspection controllers enforce bounded reads, source validation and genome-page
+continuity; source or selection changes cancel obsolete work. Each view labels
+the observed sample separately from the displayed frame, and native family
+identity comes from the owner rather than the local browser world. Historical
+reviews cannot read current-owner details as if they described the saved state.
+Native and packaged-browser execution remain separate qualification gates.
+
 **[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
 The public native Lab exposes the existing recorded-run investigation service:
 explicit run/island discovery, bounded population history, exact-tick navigation,

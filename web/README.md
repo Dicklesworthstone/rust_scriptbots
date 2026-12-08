@@ -149,6 +149,16 @@ Run, Pause, Step, speed and Reset are available in all three views.
   also stop watching. Hiding the browser tab ends the watch; restart it explicitly
   when you return. If World cannot open the source, an inline canvas displays the
   latest accepted state in Lab. **Open live World** retries that cached state.
+  Select a creature in the live native World to read its senses, action requests,
+  inherited traits, and brain activity from that native owner. On compact screens,
+  choose **Details**. Each section identifies its observed tick separately from
+  the displayed frame; a read may complete after that frame was published.
+  **Brain genome** pages through the actual inherited genes and retained parent
+  differences. The pages must keep the same source and genome digest; **Read
+  genome again** starts a fresh read after a refusal. Native details never borrow
+  the local world's brain-family table or inspection results. Selecting another
+  creature, changing sources, or hiding the panel cancels obsolete reads. Saved
+  reviews do not inspect the host's current organism as if it were historical.
   **Operate the native world** adds Pause, Run, one Step, and a speed multiplier
   from 0 to 32 for the connected native owner. These commands require both a
   verified publication from the current connection and current owner health

@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { createContext, runInContext, SourceTextModule, SyntheticModule } from "node:vm";
 import { downloadAsset } from "./lib/download.mjs";
+import { GENOME_LIMITS } from "../crates/scriptbots-web/web/genome.js";
 
 const root = new URL("../", import.meta.url);
 const shared = new URL("crates/scriptbots-web/web/", root);
@@ -2848,6 +2849,522 @@ test("native live updates preserve same-source selection identity and cannot rep
   assert.deepEqual(h.localCloses, [], "Watching and stopping native frames cannot release the current local review owner");
   h.api.exit();
   assert.deepEqual(h.localCloses, [7], "The local owner is released only when its own review is explicitly closed");
+});
+
+function inspectionFixture(frame, uid = "1", observedTick = frame.identity.tick) {
+  const tick = String(observedTick);
+  const revisions = { scientific: tick, control: frame.identity.controlRevision, config: frame.identity.configRevision };
+  const sensors = Array.from({ length: 4 }, (_, eye) =>
+    ["red", "green", "blue", "density"].map((name) => "eye" + eye + "_" + name)).flat()
+    .concat(["food", "energy", "health", "age", "temperature", "blood", "sound", "smell", "clock0"]);
+  const outputs = ["wheel_left_fwd", "wheel_left_back", "wheel_right_fwd", "wheel_right_back",
+    "spike_target", "boost", "sound_output", "give_intent", "reproduce"];
+  return { schema: "scriptbots.agent-inspection.v1", uid,
+    source: { sessionId: frame.identity.sessionId, epoch: (frame.snapshot ?? frame.payload).epoch,
+      tick, publicationRevision: String(BigInt(frame.identity.publicationRevision)
+        + BigInt(tick) - BigInt(frame.identity.tick)), published: revisions, inspected: { ...revisions } },
+    brain: "registry:native-controller", brainBound: true, health: 1, age: 9, generation: 3,
+    energy: 1.25, foodBalanceTotal: 2.5, foodDelta: .125, herbivoreTendency: .8,
+    temperaturePreference: .5, soundOutput: .2, giveIntent: .1, reproductionCounter: .4,
+    clockScales: [50, 60], hybrid: false, lineage: ["9007199254740993", null],
+    mutationRates: { primary: .003, secondary: .05 },
+    traitModifiers: { smell: .3, sound: .4, hearing: 1, eye: 1.5, blood: 1.5 },
+    eyeDirection: [0, .6, 1.5, 3.2], eyeFov: [.5, .3, .8, .6],
+    sensors: sensors.map((name, index) => ({ name, value: index / sensors.length })),
+    outputs: outputs.map((name, index) => ({ name, value: index / outputs.length })) };
+}
+
+function brainInspectionFixture(frame, uid = "1", observedTick = frame.identity.tick) {
+  const detail = inspectionFixture(frame, uid, observedTick);
+  const values = Array.from({ length: 34 }, (_, index) => (index - 17) / 17);
+  const connections = Array.from({ length: detail.outputs.length }, (_, index) => ({ from: 4, to: index + 25, weight: -.25 }));
+  return { schema: "scriptbots.brain-activity.v1", source: detail.source, uid,
+    limits: { max_layers: 64, max_name_bytes: 1024, max_values: 4096, max_edges: 1024,
+      max_payload_bytes: 65536, max_source_scalars: 65536 }, status: "ready", activitySource: "evaluator_state",
+    activations: { layers: [{ name: "state", width: values.length, height: 1, values }], connections,
+      output_slots: detail.outputs.map((_, index) => index + 25), truncated: false },
+    build: { source_scalars: values.length, source_layers: 1, source_name_bytes: 5, source_values: values.length,
+      source_edges: connections.length, retained_layers: 1, retained_name_bytes: 5, retained_values: values.length,
+      retained_edges: connections.length, retained_payload_bytes: 1024, truncated: false },
+    outputs: detail.outputs.map(({ name }, index) => ({ output_index: index, output_name: name,
+      raw_value: .5, effective: { clamped: { raw: .5, applied: .5 } }, method: "one_hop_weight_activation",
+      non_finite_skipped: 0, inputs: [{ input_index: 4, sensor_name: detail.sensors[4].name,
+        contribution: -.125, weight: -.25, activation: .5 }] })) };
+}
+
+function genomeInspectionFixture(frame, uid = "1", { locusOffset = 0, deltaOffset = 0,
+  digest = "1".repeat(64), observedTick = frame.identity.tick } = {}) {
+  const total = GENOME_LIMITS.locusPageSize * 2 + 2, changed = GENOME_LIMITS.deltaPageSize + 3;
+  const loci = Array.from({ length: Math.min(GENOME_LIMITS.locusPageSize, total - locusOffset) }, (_, at) => {
+    const index = locusOffset + at;
+    return { index, label: "cell " + index, locus: { Cell: index }, value: { Scalar: index / 2 } };
+  });
+  const deltas = Array.from({ length: Math.min(GENOME_LIMITS.deltaPageSize, changed - deltaOffset) }, (_, at) =>
+    ({ Scalar: { locus: { Cell: deltaOffset + at }, before: 0, after: .5 } }));
+  const parentUid = "9007199254740993", parentDigest = "2".repeat(64);
+  return { schema: "scriptbots.genome-inspection.v2", uid, source: inspectionFixture(frame, uid, observedTick).source,
+    limits: { ...GENOME_LIMITS }, status: "ready", familyId: "assembly", schemaVersion: 1,
+    genomeDigest: digest, generation: 3, provenance: { createdAt: "0", parentUids: [parentUid, null],
+      parentGenomeDigests: [parentDigest, null], derivation: "MutationOnly" },
+    paging: { offset: locusOffset, limit: GENOME_LIMITS.locusPageSize, total,
+      hasMore: locusOffset + loci.length < total }, loci,
+    parentDiff: { status: "ready", parentUid, parentGenomeDigest: parentDigest, primaryOnly: false,
+      summary: { changed_loci: changed, total_loci: total, l1: changed / 2, linf: .5, by_kind: { Scalar: changed } },
+      paging: { offset: deltaOffset, limit: GENOME_LIMITS.deltaPageSize, total: changed,
+        hasMore: deltaOffset + deltas.length < changed }, deltas } };
+}
+
+const nativeInspectionRequests = (h) => h.requests.filter(({ url }) => url.pathname.startsWith("/lab/api/agents/"));
+const liveInspectionSource = (h) => {
+  const { frame, source } = h.liveFrames.findLast((row) => row.frame);
+  return { sourceId: source.sourceId, sessionId: source.sessionId, epoch: frame.payload.epoch };
+};
+
+async function createInspectionWorkbenchHarness() {
+  let desk, project, nativeState = null;
+  const h = await createNativeLabHarness({ onLive(frame, source) {
+    nativeState = frame ? { mode: "live", frame: project(frame, source),
+      sourceId: source.sourceId, endpoint: source.endpoint } : null;
+    desk.inspectionSource(nativeState);
+    if (frame && source.activate) { desk.enable(false); desk.show("world", true); }
+  } });
+  const html = await readFile(new URL("web/play/index.html", root), "utf8");
+  const attributes = {
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    removeAttribute(name) { delete this.attributes[name]; },
+  };
+  function decorate(node) {
+    Object.assign(node, attributes);
+    node.style = { setProperty(name, value) { this[name] = value; } };
+    Object.defineProperty(node, "lastChild", { get() { return this.children.at(-1) ?? null; } });
+    return node;
+  }
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) decorate(h.element(match[1]));
+  h.document.createElement = (tag) => {
+    const node = decorate(new ReplayElementFixture());
+    node.ownerDocument = h.document;
+    node.tagName = tag.toUpperCase();
+    if (tag === "canvas") node.getContext = () => ({
+      fillRect() {}, clearRect() {}, beginPath() {}, closePath() {}, fill() {}, drawImage() {},
+      arc() {}, putImageData() {}, moveTo() {}, lineTo() {}, stroke() {},
+    });
+    return node;
+  };
+  const tabs = ["world", "observatory", "lab"].map((name) => {
+    const node = h.element(name + "-tab");
+    node.dataset.view = name;
+    node.setAttribute("aria-controls", name + "-panel");
+    return node;
+  });
+  h.document.querySelectorAll = (selector) => {
+    if (selector === "[role=tab][data-view]") return tabs;
+    if (selector === "button[data-window]") return [];
+    assert.fail("Workbench fixture must implement selector " + selector);
+  };
+  const back = h.document.createElement("button"), query = h.document.querySelector;
+  h.document.querySelector = (selector) => selector === "[data-back-to-world]" ? back : query(selector);
+  const grid = h.document.createElement("div");
+  grid.className = "lab-grid";
+  h.element("lab-panel").append(grid);
+  h.element("lab-panel").querySelector = (selector) => selector === ".lab-grid" ? grid : h.document.querySelector(selector);
+  h.element("founder-brains").value = "mixed";
+  h.element("scenario").value = "evolution_meadow_v1";
+  h.element("checkpoint-format").value = "science";
+  let clock = 1000, timerId = 100000;
+  const timers = new Map(), clear = h.context.clearTimeout;
+  h.context.performance.now = () => clock;
+  h.context.setTimeout = (callback, delay = 0) => {
+    const id = ++timerId;
+    timers.set(id, { callback, at: clock + Math.max(0, Number(delay)) });
+    return id;
+  };
+  h.context.clearTimeout = (id) => { timers.delete(id); clear(id); };
+  h.advance = async (ms) => {
+    const end = clock + ms;
+    for (let callbacks = 0; callbacks < 100; callbacks++) {
+      const due = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) { clock = end; await flush(); return; }
+      const [id, timer] = due;
+      timers.delete(id);
+      clock = timer.at;
+      timer.callback();
+      await flush();
+    }
+    assert.fail("A bounded inspection interval cannot create an immediate timer loop");
+  };
+  ({ nativeLiveFrame: project } = await loadModule("web/lib/replay.mjs", h.context));
+  const noop = () => {}, localReads = [];
+  let localFrame = new OwnerFixture().frame();
+  localFrame.world = { id: 1, label: "Local world", families: ["mlp"] };
+  localFrame.snapshot.agents = nativeLivePublication().payload.agents.map((agent) => ({ ...agent, brainKey: 0 }));
+  localFrame.fastForward = false;
+  const { workbench } = await loadModule("web/lib/workbench.mjs", h.context, {
+    // Preset assets are generated during the site build; these reads use the connected native owner.
+    [new URL("web/assets/presets/catalog.mjs", root).href]: {
+      presets: [], startupPreset: { id: "fixture-startup", name: "Fixture startup", seed: 42 },
+    },
+    [new URL("web/lib/observatory.mjs", root).href]: { observatory: () => ({ clear: noop, render: noop }) },
+    [new URL("web/lib/lab-experiments.mjs", root).href]: { labExperiments: () => ({ enable: noop, frame: noop, selection: noop }) },
+    [new URL("web/lib/share.mjs", root).href]: { shareCard: () => ({ update: noop, frame: noop, open: noop }) },
+    [new URL("web/lib/native-lab.mjs", root).href]: { nativeLab: () => h.api },
+  });
+  const request = async (action, params, transfer, worldId) => {
+    localReads.push({ action, params, transfer, worldId });
+    assert.ok(["inspect", "brain", "genome"].includes(action), "Inspection must not send a local mutation or unrelated worker action");
+    const value = action === "inspect" ? inspectionFixture(localFrame, params.uid)
+      : action === "brain" ? brainInspectionFixture(localFrame, params.uid)
+        : genomeInspectionFixture(localFrame, params.uid, params);
+    return { value, worldId: localFrame.world.id };
+  };
+  desk = workbench({ request, studyWorker: { addEventListener: noop }, reviewCheckpoint: noop,
+    changeView: noop, follow: noop, visit: noop, rendererStatus: noop });
+  desk.frame(localFrame);
+  desk.enable(false);
+  h.inspectionReply = ({ url }) => {
+    if (!url.pathname.startsWith("/lab/api/agents/")) return;
+    const frame = h.liveFrames.findLast((row) => row.frame).frame, uid = url.searchParams.get("uid");
+    const tick = String(BigInt(frame.identity.tick) + BigInt(h.observedAhead ?? 0));
+    return h.json(url.pathname.endsWith("/inspect") ? inspectionFixture(frame, uid, tick)
+      : url.pathname.endsWith("/brain") ? brainInspectionFixture(frame, uid, tick)
+        : genomeInspectionFixture(frame, uid, { observedTick: tick, digest: h.genomeDigest,
+          locusOffset: Number(url.searchParams.get("locus_offset")), deltaOffset: Number(url.searchParams.get("delta_offset")) }));
+  };
+  h.route(h.inspectionReply);
+  return Object.assign(h, {
+    desk, localReads,
+    nativeState: () => nativeState,
+    localFrame: () => localFrame,
+    localPublication(frame) { localFrame = frame; desk.frame(frame); },
+    async watch(frame = nativeLivePublication({ paused: true, speed: 1 })) {
+      desk.show("lab");
+      const control = await h.connect();
+      const observer = await openNativeWatch(h);
+      observer.frame(frame);
+      assert.equal(nativeState.mode, "live");
+      return { control, observer };
+    },
+    openGenome() { h.element("genome-details").open = true; h.element("genome-details").emit("toggle"); },
+  });
+}
+
+test("public live inspection reads the native creature brain and genome through canonical bounded endpoints while Lab is hidden", async () => {
+  const h = await createNativeLabHarness();
+  const control = await h.connect();
+  const observer = await openNativeWatch(h);
+  await assert.rejects(h.api.inspectLive("inspect", "1", {}), /observed native source/);
+  assert.equal(nativeInspectionRequests(h).length, 0);
+  const frame = nativeLivePublication({ paused: true, speed: 1 });
+  observer.frame(frame);
+  const source = liveInspectionSource(h);
+  h.route(({ url }) => {
+    if (url.pathname.endsWith("/agents/inspect")) return h.json(inspectionFixture(frame));
+    if (url.pathname.endsWith("/agents/brain")) return h.json(brainInspectionFixture(frame));
+    if (url.pathname.endsWith("/agents/genome")) return h.json(genomeInspectionFixture(frame, "1",
+      { locusOffset: Number(url.searchParams.get("locus_offset")), deltaOffset: Number(url.searchParams.get("delta_offset")) }));
+  });
+  h.api.enable(false);
+  const [detail, activity, genome] = await Promise.all([
+    h.api.inspectLive("inspect", "1", source),
+    h.api.inspectLive("brain", "1", source),
+    h.api.inspectLive("genome", "1", { ...source,
+      locusOffset: GENOME_LIMITS.locusPageSize, deltaOffset: GENOME_LIMITS.deltaPageSize }),
+  ]);
+  assert.equal(detail.energy, 1.25);
+  assert.equal(activity.activations.layers[0].values.length, 34);
+  assert.equal(genome.loci[0].index, GENOME_LIMITS.locusPageSize);
+  assert.equal(genome.parentDiff.deltas.length, 3);
+  const reads = nativeInspectionRequests(h);
+  assert.deepEqual(reads.map(({ url }) => url.pathname),
+    ["/lab/api/agents/inspect", "/lab/api/agents/brain", "/lab/api/agents/genome"]);
+  for (const { url, options } of reads) {
+    assert.equal(url.origin, "https://native.example");
+    assert.equal(url.searchParams.get("uid"), "1");
+    assert.equal(url.searchParams.get("session_id"), NATIVE_SESSION);
+    assert.equal(url.searchParams.get("epoch"), "0");
+    assert.equal(options.method ?? "GET", "GET");
+    assert.equal(options.body, undefined);
+    assert.equal(options.credentials, "omit");
+  }
+  assert.equal(reads[2].url.searchParams.get("locus_offset"), String(GENOME_LIMITS.locusPageSize));
+  assert.equal(reads[2].url.searchParams.get("delta_offset"), String(GENOME_LIMITS.deltaPageSize));
+  for (const [action, uid, options] of [
+    ["intervene", "1", source], ["inspect", "9", source], ["inspect", "1", { ...source, sourceId: "obsolete" }],
+    ["brain", "1", { ...source, sessionId: "19" }], ["genome", "1", { ...source, epoch: "1" }],
+    ["genome", "1", { ...source, locusOffset: 1 }],
+  ]) await assert.rejects(async () => h.api.inspectLive(action, uid, options));
+  assert.equal(nativeInspectionRequests(h).length, 3, "Invalid selections and mutation actions cannot reach HTTP");
+  h.route(({ url }) => url.pathname.endsWith("/agents/inspect")
+    ? h.json({ message: "creature is no longer present in this host" }, 404) : undefined);
+  assert.equal(await h.api.inspectLive("inspect", "1", source), null, "An observed death between frame and read remains unavailable");
+  h.route(({ url }) => url.pathname.endsWith("/agents/genome")
+    ? h.json({ bytes: "x".repeat(GENOME_LIMITS.maxJsonBytes + 1) }) : undefined);
+  await assert.rejects(h.api.inspectLive("genome", "1", source), /bound/);
+  assert.equal(nativeControlMutations(control).length, 0);
+  assert.ok(observer.sent.every(({ command }) => ["subscribe", "stream_ack"].includes(command)));
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public workbench renders native physiology and activity without borrowing local owners or family labels", async () => {
+  const h = await createInspectionWorkbenchHarness();
+  h.observedAhead = 1;
+  const { control, observer } = await h.watch();
+  assert.equal(nativeInspectionRequests(h).length, 0, "Opening native World cannot choose a specimen automatically");
+  h.desk.setSpecimen("1", true);
+  await waitFor(() => h.element("specimen-sample").dataset.tick === "13"
+    && h.element("brain-source").dataset.tick === "13", "Both independent native observations must render");
+  const sample = h.element("specimen-sample"), brain = h.element("brain-source");
+  for (const source of [sample, brain]) {
+    assert.equal(source.dataset.source, "native");
+    assert.equal(source.dataset.session, NATIVE_SESSION);
+    assert.equal(source.dataset.epoch, "0");
+    assert.equal(source.dataset.displayTick, "12");
+    assert.match(source.textContent, /Native owner sample.*Observed tick 13.*displayed tick 12/);
+    assert.ok(source.title.includes(NATIVE_ENDPOINT));
+  }
+  assert.equal(h.element("brain-model").textContent, "Heritable controller",
+    "A native registry key cannot be labelled from the local world's MLP family table");
+  assert.equal(h.element("known-parents").textContent, "1/2");
+  assert.equal(h.element("eye-grid").children.length, 4);
+  assert.equal(h.element("sensors").children.length, 9);
+  assert.equal(h.element("wheel-requests").children.length, 4);
+  assert.ok(nativeText(h.element("brain-activity")).includes("state"));
+  assert.equal(h.element("start-scenario").disabled, true);
+  assert.equal(h.element("save-checkpoint").disabled, true);
+  assert.equal(h.localReads.length, 0);
+  const sampledReads = nativeInspectionRequests(h).length;
+  const replacement = structuredClone(h.localFrame());
+  replacement.world.id = 2;
+  replacement.identity.sessionId = "19";
+  replacement.fastForward = true;
+  replacement.snapshot.agents[0].health = .1;
+  h.localPublication(replacement);
+  assert.equal(h.element("specimen-sample").dataset.source, "native");
+  assert.equal(h.element("specimen-sample").dataset.session, NATIVE_SESSION);
+  assert.equal(h.localReads.length, 0, "A delayed local replacement/fast-forward frame cannot route native selection into the worker");
+  assert.equal(nativeInspectionRequests(h).length, sampledReads);
+  observer.frame(nativeLivePublication({ tick: 13, paused: true, speed: 1 }));
+  assert.match(sample.textContent, /Observed tick 13.*matches displayed frame/);
+  assert.equal(nativeInspectionRequests(h).length, sampledReads,
+    "Painting a newer native frame updates provenance before the bounded next inspection");
+  h.desk.inspectionSource({ ...h.nativeState(), mode: "checkpoint" });
+  h.desk.setSpecimen("1", true);
+  await flush();
+  assert.equal(nativeInspectionRequests(h).length, sampledReads, "Historical sources cannot inspect the current live owner");
+  assert.equal(h.localReads.length, 0);
+  assert.equal(sample.dataset.source, undefined);
+  h.desk.inspectionSource(null);
+  h.desk.enable(true);
+  assert.equal(h.localReads.length, 0, "Returning to a different local owner cannot inherit a same-numbered selection");
+  h.desk.setSpecimen("1", true);
+  await waitFor(() => sample.dataset.source === "local", "Explicitly selecting the local creature must read only that worker owner");
+  assert.equal(sample.dataset.session, "19");
+  assert.equal(h.element("brain-model").textContent, "MLP brain");
+  assert.ok(h.localReads.every(({ worldId, action }) => worldId === 2 && ["inspect", "brain"].includes(action)));
+  assert.equal(nativeInspectionRequests(h).length, sampledReads);
+  assert.equal(nativeControlMutations(control).length, 0);
+  h.desk.setSpecimen(null, false);
+  h.api.disconnect();
+});
+
+test("paused native inspection schedules the newest publication once within its read budgets without polling unchanged frames", async () => {
+  const h = await createInspectionWorkbenchHarness();
+  const { observer } = await h.watch();
+  h.desk.setSpecimen("1", true);
+  h.openGenome();
+  await waitFor(() => h.element("specimen-sample").dataset.tick === "12"
+    && h.element("brain-source").dataset.tick === "12" && h.element("genome-source").dataset.tick === "12",
+  "Initial paused selection must expose all three owner observations");
+  const countReads = (action) => nativeInspectionRequests(h).filter(({ url }) => url.pathname.endsWith("/" + action)).length;
+  await h.advance(10);
+  observer.frame(nativeLivePublication({ tick: 13, paused: true, speed: 1 }));
+  assert.equal(countReads("inspect"), 1);
+  assert.equal(countReads("brain"), 1);
+  assert.equal(countReads("genome"), 1);
+  await h.advance(239);
+  assert.equal(countReads("inspect"), 1, "Creature reads must respect the 250 ms minimum budget");
+  await h.advance(1);
+  await waitFor(() => h.element("specimen-sample").dataset.tick === "13",
+    "A paused owner's last publication must get a trailing read even without another frame");
+  assert.equal(countReads("inspect"), 2);
+  assert.equal(countReads("brain"), 1);
+  await h.advance(470);
+  await waitFor(() => h.element("brain-source").dataset.tick === "13", "Brain activity has its own slower trailing-read budget");
+  assert.equal(countReads("brain"), 2);
+  assert.equal(countReads("genome"), 1, "Immutable genome material cannot be polled with activity");
+  await h.advance(1000);
+  assert.deepEqual(["inspect", "brain", "genome"].map(countReads), [2, 2, 1],
+    "An unchanged paused publication cannot generate a continuing polling loop");
+  h.desk.setSpecimen(null, false);
+  h.api.disconnect();
+});
+
+test("native genome inspection renders complete independent pages and requires explicit refresh after material changes", async () => {
+  const h = await createInspectionWorkbenchHarness();
+  const { control } = await h.watch();
+  h.desk.setSpecimen("1", true);
+  await waitFor(() => h.element("specimen-sample").dataset.tick === "12", "The native specimen must be selected first");
+  assert.equal(nativeInspectionRequests(h).filter(({ url }) => url.pathname.endsWith("/genome")).length, 0);
+  h.openGenome();
+  await waitFor(() => !h.element("genome-content").hidden, "Opening the actual genome details must read its first bounded page");
+  assert.equal(h.element("genome-loci").children.length, GENOME_LIMITS.locusPageSize);
+  assert.equal(h.element("genome-deltas").children.length, GENOME_LIMITS.deltaPageSize);
+  assert.match(h.element("genome-status").textContent, /Assembly/);
+  assert.equal(h.element("genome-source").dataset.source, "native");
+  assert.equal(h.element("genome-source").dataset.session, NATIVE_SESSION);
+  h.element("genome-locus-next").emit("click");
+  await waitFor(() => h.element("genome-loci").children[0]?.children[0]?.textContent === String(GENOME_LIMITS.locusPageSize),
+    "The next locus page must replace the displayed genes");
+  h.element("genome-delta-next").emit("click");
+  await waitFor(() => h.element("genome-deltas").children.length === 3,
+    "Difference paging must advance independently of the locus page");
+  const pages = () => nativeInspectionRequests(h).filter(({ url }) => url.pathname.endsWith("/genome"));
+  assert.deepEqual(pages().map(({ url }) => [url.searchParams.get("locus_offset"), url.searchParams.get("delta_offset")]),
+    [["0", "0"], [String(GENOME_LIMITS.locusPageSize), "0"],
+      [String(GENOME_LIMITS.locusPageSize), String(GENOME_LIMITS.deltaPageSize)]]);
+  h.genomeDigest = "3".repeat(64);
+  h.element("genome-locus-next").emit("click");
+  await waitFor(() => /material changed/.test(h.element("genome-status").textContent),
+    "A changed genome digest must refuse the later page instead of combining different materials");
+  assert.equal(h.element("genome-content").hidden, true);
+  assert.equal(h.element("genome-locus-next").disabled, true);
+  assert.equal(h.element("genome-refresh").disabled, false);
+  const failedCount = pages().length;
+  await h.advance(1000);
+  assert.equal(pages().length, failedCount, "A refused immutable page is recovered explicitly");
+  h.element("genome-refresh").emit("click");
+  await waitFor(() => !h.element("genome-content").hidden
+    && h.element("genome-status").title.includes(h.genomeDigest), "Explicit refresh restarts from the first material page");
+  assert.equal(pages().at(-1).url.searchParams.get("locus_offset"), "0");
+  assert.equal(pages().at(-1).url.searchParams.get("delta_offset"), "0");
+  assert.equal(h.element("genome-loci").children[0].children[0].textContent, "0");
+  assert.equal(h.localReads.length, 0);
+  assert.equal(nativeControlMutations(control).length, 0);
+  h.desk.setSpecimen(null, false);
+  h.api.disconnect();
+});
+
+test("native workbench rejects foreign samples and discards late reads after selection epoch and review transitions", async () => {
+  for (const change of ["selection", "epoch", "historical", "details hidden", "foreign response"]) {
+    const h = await createInspectionWorkbenchHarness();
+    const { observer } = await h.watch();
+    const oldFrame = h.liveFrames.at(-1).frame;
+    let pending, release;
+    h.route((request) => {
+      if (request.url.pathname !== "/lab/api/agents/inspect") return h.inspectionReply(request);
+      if (!pending) {
+        pending = request;
+        return new Promise((resolve) => { release = () => {
+          const detail = inspectionFixture(oldFrame);
+          detail.brain = "registry:obsolete-sample";
+          if (change === "foreign response") detail.source.sessionId = "19";
+          resolve(h.json(detail));
+        }; });
+      }
+      const frame = h.liveFrames.findLast((row) => row.frame).frame;
+      const detail = inspectionFixture(frame, request.url.searchParams.get("uid"));
+      detail.brain = "registry:current-subject-" + detail.uid;
+      return h.json(detail);
+    });
+    h.desk.setSpecimen("1", true);
+    await waitFor(() => pending, change + ": establish the actual native specimen read");
+    if (change === "selection") h.desk.setSpecimen("2", true);
+    else if (change === "epoch") observer.frame(nativeLivePublication({ tick: 10000, paused: true, speed: 1 }));
+    else if (change === "historical") h.desk.inspectionSource({ ...h.nativeState(), mode: "checkpoint" });
+    else if (change === "details hidden") h.desk.setSpecimen("1", false);
+    if (change !== "foreign response") assert.equal(pending.options.signal.aborted, true);
+    if (["selection", "epoch"].includes(change)) {
+      await waitFor(() => h.element("brain-model").title === "registry:current-subject-" + (change === "selection" ? "2" : "1"),
+        change + ": the replacement observation must become visible before the obsolete response arrives");
+    }
+    const current = h.element("specimen-sample").textContent;
+    release();
+    await flush();
+    await flush();
+    if (change === "foreign response") {
+      await waitFor(() => /another host session or epoch/.test(h.element("specimen-sample").textContent),
+        "A foreign JSON body must fail the shared source validator before rendering physiology");
+      assert.equal(h.element("specimen-sample").dataset.source, undefined);
+      assert.equal(h.element("inherited-traits").children.length, 0);
+    } else assert.equal(h.element("specimen-sample").textContent, current,
+      change + ": a late old response cannot repaint the current source");
+    assert.notEqual(h.element("brain-model").title, "registry:obsolete-sample");
+    if (change === "epoch") {
+      assert.equal(h.element("specimen-sample").dataset.epoch, "1");
+      assert.equal(h.element("specimen-sample").dataset.tick, "10000");
+      assert.equal(nativeInspectionRequests(h).filter(({ url }) => url.pathname.endsWith("/inspect")).at(-1).url.searchParams.get("epoch"), "1");
+    }
+    assert.equal(h.localReads.length, 0);
+    h.desk.setSpecimen(null, false);
+    h.api.disconnect();
+  }
+});
+
+test("closing native genome details aborts a pending page and reopening cannot accept its late material", async () => {
+  const h = await createInspectionWorkbenchHarness();
+  await h.watch();
+  let pending, release;
+  h.route((request) => {
+    if (!request.url.pathname.endsWith("/agents/genome") || pending) return h.inspectionReply(request);
+    pending = request;
+    const frame = h.liveFrames.at(-1).frame;
+    return new Promise((resolve) => { release = () => resolve(h.json(genomeInspectionFixture(frame))); });
+  });
+  h.desk.setSpecimen("1", true);
+  h.openGenome();
+  await waitFor(() => pending, "Opening genome details must create a real bounded page request");
+  h.element("genome-details").open = false;
+  h.element("genome-details").emit("toggle");
+  assert.equal(pending.options.signal.aborted, true);
+  release();
+  await flush();
+  await flush();
+  assert.equal(h.element("genome-content").hidden, true);
+  assert.equal(h.element("genome-source").dataset.source, undefined);
+  h.openGenome();
+  await waitFor(() => !h.element("genome-content").hidden, "Explicit reopening must read a fresh page under the current selection");
+  assert.equal(nativeInspectionRequests(h).filter(({ url }) => url.pathname.endsWith("/genome")).length, 2);
+  assert.equal(h.element("genome-source").dataset.session, NATIVE_SESSION);
+  h.desk.setSpecimen(null, false);
+  h.api.disconnect();
+});
+
+test("public native inspection cancels obsolete requests and rejects late responses without disturbing replacement reads", async () => {
+  for (const change of ["selection", "external abort", "stop", "disconnect", "owner replacement", "epoch", "death", "page hidden"]) {
+    const h = await createNativeLabHarness();
+    const control = await h.connect();
+    const observer = await openNativeWatch(h);
+    const frame = nativeLivePublication({ paused: true, speed: 1 });
+    observer.frame(frame);
+    const source = liveInspectionSource(h), cancellation = new AbortController();
+    let pending, release;
+    h.route((request) => {
+      if (request.url.pathname !== "/lab/api/agents/inspect") return;
+      if (pending) return h.json(inspectionFixture(frame, request.url.searchParams.get("uid")));
+      pending = request;
+      return new Promise((resolve) => { release = () => resolve(h.json(inspectionFixture(frame))); });
+    });
+    const old = h.api.inspectLive("inspect", "1", { ...source, signal: cancellation.signal })
+      .then((value) => ({ value }), (error) => ({ error }));
+    await waitFor(() => pending, change + ": establish an actual pending owner read");
+    let replacement;
+    if (change === "selection") replacement = h.api.inspectLive("inspect", "2", source);
+    else if (change === "external abort") cancellation.abort();
+    else if (change === "stop") h.api.stopLive(source.sourceId);
+    else if (change === "disconnect") h.api.disconnect();
+    else if (change === "owner replacement") { h.api.disconnect(); await h.connect("19"); }
+    else if (change === "epoch") observer.frame(nativeLivePublication({ tick: 10000, paused: true, speed: 1 }));
+    else if (change === "death") observer.frame(nativeLivePublication({ tick: 13, count: 0, paused: true, speed: 1 }));
+    else h.visibility(true);
+    assert.equal(pending.options.signal.aborted, true, change + ": cancel the obsolete HTTP read");
+    release();
+    assert.ok((await old).error, change + ": an ignored abort cannot deliver obsolete detail");
+    if (replacement) assert.equal((await replacement).uid, "2");
+    assert.equal(nativeInspectionRequests(h).length, replacement ? 2 : 1);
+    assert.equal(nativeControlMutations(control).length, 0);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
 });
 
 const HISTORY_RUN = "a".repeat(32);

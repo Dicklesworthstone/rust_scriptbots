@@ -121,6 +121,7 @@
         <h4 class="instrument-caption">Brain outputs <small id="brain-model"></small></h4>
         <div id="actuators" class="signals signal-grid" aria-label="Brain outputs"></div>
         <h4 class="instrument-caption">Brain activity</h4>
+        <p id="brain-source" class="instrument-caption"></p>
         <div id="brain-activity" class="brain-activity"></div>
         <div class="specimen-scales">
           <div><p id="diet-reading">Diet</p><div class="spectrum" id="diet-spectrum"></div></div>
@@ -133,6 +134,8 @@
         <details id="genome-details">
           <summary>Brain genome</summary>
           <p id="genome-status" class="genome-note">Open to read the selected creature’s brain genome.</p>
+          <p id="genome-source" class="genome-note"></p>
+          <button id="genome-refresh" type="button" disabled>Read genome again</button>
           <div id="genome-content" hidden>
             <p id="genome-provenance" class="genome-note"></p>
             <p id="genome-parent" class="genome-note"></p>

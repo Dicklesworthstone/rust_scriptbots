@@ -291,7 +291,8 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 #recent-replay[aria-expanded="true"] { background: #23384a; border-color: #587d9d; }
 .field:not([data-panel="world"]) #recent-replay,
 .field[data-fast-forward="true"] #recent-replay,
-.field[data-replaying] :is(.field-badge, .specimen-placeholder, #specimen-expand, #specimen-details) { display: none; }
+.field[data-replaying] :is(.field-badge, .specimen-placeholder),
+.field[data-replaying]:not([data-native-live]) :is(#specimen-expand, #specimen-details) { display: none; }
 .replay-strip {
   position: absolute; z-index: 4;
   inset: auto 0 calc(100% + var(--gutter)) auto;

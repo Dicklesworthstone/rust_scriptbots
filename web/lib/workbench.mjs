@@ -1,6 +1,6 @@
 import { observatory } from "./observatory.mjs";
 import { labExperiments } from "./lab-experiments.mjs";
-import { validateBrainInspection, validateInspection } from "./inspector.js";
+import { InspectionController, inspectionStatus, validateBrainInspection } from "./inspector.js";
 import { NarrativeController } from "./narrative.js";
 import { presets, startupPreset } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
@@ -230,7 +230,6 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   const experiments = labExperiments(request, studyWorker, () => selected);
   const native = nativeLab({ onReview: onNativeReview, onLive: onNativeLive });
   const share = shareCard({ request, labAction, indicate });
-  const genome = genomePanel({ request });
   const diagnostics = diagnosticsPanel(request, rendererStatus);
   let active = "world";
   let enabled = false;
@@ -238,15 +237,36 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   let reviewReady = false;
   let latest;
   let inspectionUid = null;
-  let inspectionRevision = 0;
+  let nativeInspection = null;
+  let inspectionOwner = null;
+  let inspectionOwnerKey = null;
+  let inspectionGeneration = 0;
+  let inspectionTimer;
+  let inspectionDue = Infinity;
   let windowSize = 120;
   let pending = false;
   let sampled = "";
   let nextRead = 0;
-  let nextBrainRead = 0;
   let sampleTimer;
   let timelineDisplay = "";
   let timelineTimer;
+
+  const inspector = new InspectionController({
+    enabled: false, autoRefresh: false,
+    read: (uid, source, signal) => readInspection("inspect", uid, source, signal),
+    onChange: renderInspection,
+    onFrame: (state, frame) => renderInspectionSource(byId("specimen-sample"), state.detail, frame),
+  });
+  const brainInspector = new InspectionController({
+    enabled: false, autoRefresh: false, validate: validateBrainInspection,
+    read: (uid, source, signal) => readInspection("brain", uid, source, signal),
+    onChange: renderBrain,
+    onFrame: (state, frame) => renderInspectionSource(byId("brain-source"), state.detail, frame),
+  });
+  const genome = genomePanel({
+    read: (uid, source, signal) => readInspection("genome", uid, source, signal),
+    showSource: renderInspectionSource,
+  });
 
   const timeline = new NarrativeController({
     read: async (after, session) => (await request("timeline", { after, session })).value,
@@ -289,13 +309,13 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     }, 260);
   }
 
-  function clearInspection() {
-    nextBrainRead = 0;
-    delete byId("specimen-sample").dataset.tick;
+  function clearSample() {
+    renderInspectionSource(byId("specimen-sample"), null, null);
     byId("specimen-sample").textContent = "Reading owner sample…";
     byId("brain-model").textContent = "";
+    byId("brain-model").title = "";
     for (const id of ["food-balance", "reproduction", "known-parents"]) byId(id).textContent = "—";
-    for (const id of ["actuators", "sensors", "inherited-traits", "brain-activity", "actions", "wheel-requests", "eye-grid"]) {
+    for (const id of ["actuators", "sensors", "inherited-traits", "actions", "wheel-requests", "eye-grid"]) {
       byId(id).replaceChildren();
     }
     byId("diet-reading").textContent = "Diet";
@@ -303,22 +323,61 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     for (const id of ["diet-spectrum", "temperature-spectrum"]) byId(id).removeAttribute("data-sampled");
   }
 
-  function inspectionRequest(frame, uid) {
-    return { uid, sessionId: frame.identity.sessionId, epoch: frame.snapshot.epoch, identity: frame.identity };
+  function renderInspectionSource(element, detail, frame) {
+    for (const field of ["source", "session", "epoch", "tick", "displayTick"]) delete element.dataset[field];
+    element.textContent = "";
+    element.title = "";
+    if (!detail?.source) return;
+    const native = inspectionOwner?.kind === "native";
+    const source = detail.source;
+    element.textContent = (native ? "Native" : "Local") + " owner sample · " + inspectionStatus(detail, frame);
+    element.title = (native ? "Host " + inspectionOwner.endpoint + ". " : "Browser world. ")
+      + "Owner " + source.sessionId + "; epoch " + source.epoch + "; publication " + source.publicationRevision
+      + "; inspected scientific/control/config revisions " + [source.inspected.scientific,
+        source.inspected.control, source.inspected.config].join("/") + ".";
+    Object.assign(element.dataset, { source: native ? "native" : "local", session: source.sessionId,
+      epoch: source.epoch, tick: source.tick, displayTick: frame?.identity.tick ?? "" });
   }
 
-  function showInspection(detail) {
+  function renderInspection(state, frame) {
+    if (state.status === "ready") showInspection(state.detail, frame);
+    else {
+      clearSample();
+      const messages = { empty: "Select a live creature to inspect its owner.",
+        inactive: "Inspection is available while viewing a live creature’s details.",
+        loading: "Reading creature " + state.uid + " from its owner…",
+        missing: "This creature is no longer present in the selected owner.",
+        error: "Read failed. " + state.message };
+      byId("specimen-sample").textContent = messages[state.status] ?? "Creature unavailable";
+    }
+    if (["ready", "error", "missing"].includes(state.status)) scheduleInspection(0);
+  }
+
+  function renderBrain(state, frame) {
+    renderInspectionSource(byId("brain-source"), state.detail, frame);
+    if (state.status === "ready") showBrain(state.detail);
+    else {
+      const root = byId("brain-activity");
+      root.replaceChildren();
+      if (state.status === "loading") root.textContent = "Reading recorded brain activity…";
+      else if (state.status === "error") root.textContent = "Brain activity could not be read. " + state.message;
+      else if (state.status === "missing") root.textContent = "This creature is no longer present in the selected owner.";
+    }
+    if (["ready", "error", "missing"].includes(state.status)) scheduleInspection(0);
+  }
+
+  function showInspection(detail, frame) {
     if (!detail) {
       byId("specimen-sample").textContent = "Creature unavailable";
       return;
     }
     const sample = byId("specimen-sample");
-    sample.textContent = "Owner sample · Tick " + count.format(BigInt(detail.source.tick));
-    sample.dataset.tick = detail.source.tick;
+    renderInspectionSource(sample, detail, frame);
     const model = byId("brain-model");
     // The frame's brainKey names the family; the inspection only says the brain is heritable.
-    const agent = latest?.snapshot.agents.find(({ uid }) => uid === detail.uid);
-    const family = { mlp: "MLP", dwraon: "DWRAON", assembly: "Assembly" }[latest?.world.families?.[agent?.brainKey]];
+    const agent = frame.snapshot.agents.find(({ uid }) => uid === detail.uid);
+    const family = inspectionOwner?.kind === "local"
+      ? { mlp: "MLP", dwraon: "DWRAON", assembly: "Assembly" }[frame.world?.families?.[agent?.brainKey]] : null;
     model.textContent = detail.brain.startsWith("registry:") ? (family ? family + " brain" : "Heritable controller") : detail.brain;
     model.title = detail.brain;
     signalRows(byId("actuators"), detail.outputs.filter(({ name }) => !name.startsWith("wheel_")));
@@ -397,12 +456,119 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     }
   }
 
+  function selectedInspectionOwner() {
+    if (nativeInspection) {
+      if (nativeInspection.mode !== "live") return null;
+      const { frame, endpoint, sourceId } = nativeInspection;
+      return { kind: "native", frame, endpoint, sourceId,
+        key: JSON.stringify(["native", endpoint, sourceId, frame.identity.sessionId]) };
+    }
+    if (!enabled || !latest) return null;
+    return { kind: "local", frame: latest, worldId: latest.world.id,
+      key: JSON.stringify(["local", latest.world.id, latest.identity.sessionId]) };
+  }
+
+  function inspectionContext(owner) {
+    return inspectionGeneration + "/" + owner.frame.identity.sessionId + "/" + owner.frame.snapshot.epoch;
+  }
+
+  function canInspect() {
+    return Boolean(inspectionOwner && active === "world" && inspectionUid !== null && !document.hidden);
+  }
+
+  async function readInspection(action, uid, source, signal) {
+    const owner = inspectionOwner;
+    if (!canInspect() || inspectionUid !== uid || !owner || source.context !== inspectionContext(owner)
+        || signal.aborted) throw new Error("The selected inspection source is no longer active.");
+    if (owner.kind === "native") {
+      return native.inspectLive(action, uid, { sourceId: owner.sourceId,
+        sessionId: source.sessionId, epoch: source.epoch,
+        locusOffset: source.locusOffset, deltaOffset: source.deltaOffset, signal });
+    }
+    const params = action === "genome"
+      ? { uid, locusOffset: source.locusOffset, deltaOffset: source.deltaOffset } : { uid };
+    const result = await request(action, params, [], owner.worldId);
+    if (signal.aborted || inspectionOwner?.key !== owner.key
+        || source.context !== inspectionContext(inspectionOwner) || result.worldId !== owner.worldId) {
+      throw new Error("The selected inspection source changed before its response arrived.");
+    }
+    return result.value;
+  }
+
+  function clearInspectionTimer() {
+    clearTimeout(inspectionTimer);
+    inspectionTimer = undefined;
+    inspectionDue = Infinity;
+  }
+
+  function scheduleInspection(delay) {
+    if (!canInspect()) return;
+    const due = performance.now() + Math.max(0, delay);
+    if (inspectionTimer && inspectionDue <= due) return;
+    clearInspectionTimer();
+    inspectionDue = due;
+    inspectionTimer = setTimeout(() => {
+      inspectionTimer = undefined;
+      inspectionDue = Infinity;
+      syncInspection();
+    }, Math.ceil(Math.max(0, delay)));
+  }
+
+  function refreshInspection() {
+    if (!canInspect()) return;
+    const frame = inspectionOwner.frame;
+    if (!frame.snapshot.agents.some(({ uid }) => uid === inspectionUid)) return;
+    const now = performance.now();
+    for (const [controller, interval] of [[inspector, 250], [brainInspector, 720]]) {
+      const key = controller.context + "/" + inspectionUid + "/" + frame.identity.publicationRevision;
+      if (!controller.enabled || controller.pending || controller.lastRequested === key) continue;
+      const remaining = interval - (now - controller.lastReadAt);
+      if (remaining <= 0) void controller.refresh();
+      else scheduleInspection(remaining);
+    }
+  }
+
+  function syncInspection() {
+    const owner = selectedInspectionOwner();
+    const key = owner?.key ?? null;
+    inspectionOwner = owner;
+    if (key !== inspectionOwnerKey) {
+      inspectionOwnerKey = key;
+      inspectionGeneration++;
+      // Source installation cannot reuse a same-numbered UID from the previous
+      // owner. The World explicitly selects its creature after this transition.
+      inspectionUid = null;
+      clearInspectionTimer();
+      inspector.reset();
+      brainInspector.reset();
+      genome.reset();
+    }
+    const visible = canInspect();
+    if (!visible) {
+      clearInspectionTimer();
+      inspector.setEnabled(false);
+      brainInspector.setEnabled(false);
+      genome.enable(false);
+    }
+    if (!owner) return;
+    for (const controller of [inspector, brainInspector]) {
+      if (controller.selectedUid !== null && controller.selectedUid !== inspectionUid) controller.clear();
+      controller.observe(owner.frame, inspectionGeneration);
+      // Epoch advances are normal evolution. The controller cancels the old
+      // epoch's read; preserve the World selection by requesting its new guard.
+      if (controller.selectedUid !== inspectionUid) controller.select(inspectionUid);
+    }
+    genome.observe(owner.frame, inspectionGeneration);
+    genome.select(inspectionUid);
+    inspector.setEnabled(visible);
+    brainInspector.setEnabled(visible);
+    genome.enable(visible);
+    refreshInspection();
+  }
+
   function observation() {
     if (!enabled || !latest || document.hidden) return null;
     if (active === "observatory") return { action: "observatory", params: { window: windowSize }, scope: active + "/" + latest.world.id + "/" + windowSize };
-    if (active === "world" && inspectionUid !== null) {
-      return { action: "inspect", params: { uid: inspectionUid }, scope: active + "/" + latest.world.id + "/" + inspectionRevision };
-    }
     return null;
   }
 
@@ -428,28 +594,11 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     try {
       const { value, worldId } = await request(read.action, read.params);
       if (worldId !== frame.world.id || observation()?.scope !== read.scope) return;
-      if (read.action === "observatory") {
-        const deepest = latest.snapshot.agents.reduce((best, agent) =>
-          agent.generation > (best?.generation ?? 0) ? agent : best, null);
-        dashboard.render(value, deepest);
-        byId("observatory-source").dataset.tick = String(value.tick);
-        byId("observatory-source").dataset.window = String(read.params.window);
-      } else {
-        const source = inspectionRequest(frame, read.params.uid);
-        const detail = validateInspection(value, source);
-        showInspection(detail);
-        if (detail && (frame.playback.paused || performance.now() >= nextBrainRead)) {
-          nextBrainRead = performance.now() + 720;
-          try {
-            const activity = await request("brain", read.params);
-            if (activity.worldId === frame.world.id && observation()?.scope === read.scope) {
-              showBrain(validateBrainInspection(activity.value, source));
-            }
-          } catch (error) {
-            if (observation()?.scope === read.scope) byId("brain-activity").textContent = message(error);
-          }
-        }
-      }
+      const deepest = latest.snapshot.agents.reduce((best, agent) =>
+        agent.generation > (best?.generation ?? 0) ? agent : best, null);
+      dashboard.render(value, deepest);
+      byId("observatory-source").dataset.tick = String(value.tick);
+      byId("observatory-source").dataset.window = String(read.params.window);
     } catch (error) {
       if (observation()?.scope !== read.scope) return;
       byId(read.action === "observatory" ? "observatory-source" : "specimen-sample").textContent = "Read failed. " + message(error);
@@ -529,6 +678,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     } else timeline.setEnabled(false);
     experiments.enable(view === "lab" && !document.hidden, enabled);
     native.enable(view === "lab" && !document.hidden);
+    syncInspection();
     void refresh(true);
   }
 
@@ -567,6 +717,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     if (enabled && active === "lab" && latest && !document.hidden) observeTimeline(latest);
     experiments.enable(active === "lab" && !document.hidden, enabled);
     native.enable(active === "lab" && !document.hidden);
+    syncInspection();
     void refresh(true);
   });
   const brains = byId("founder-brains");
@@ -715,8 +866,13 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
       experiments.enable(active === "lab" && !document.hidden, enabled);
       native.enable(active === "lab" && !document.hidden);
       updateLab();
+      syncInspection();
     },
     show,
+    inspectionSource(source) {
+      nativeInspection = source ?? null;
+      syncInspection();
+    },
     returnNativeToLive: () => native.returnToLive(),
     closeNativeReview: () => native.closeReview(),
     stopNativeLive: (sourceId) => native.stopLive(sourceId),
@@ -732,28 +888,16 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
       latest = frame;
       experiments.frame(frame);
       share.frame(frame, initialLink);
-      genome.frame(frame);
       if (active === "lab") observeTimeline(frame);
       updateLab();
+      syncInspection();
       void refresh();
     },
     setSpecimen(uid, detailsVisible) {
       selected = uid;
       experiments.selection();
-      const nextInspectionUid = detailsVisible ? uid : null;
-      genome.select(nextInspectionUid);
-      if (nextInspectionUid === inspectionUid) return;
-      inspectionUid = nextInspectionUid;
-      // Reopening the same selection needs a fresh read even at the same publication.
-      inspectionRevision++;
-      if (inspectionUid !== null) clearInspection();
-      if (active !== "world") return;
-      if (inspectionUid === null) {
-        clearTimeout(sampleTimer);
-        sampleTimer = undefined;
-        return;
-      }
-      void refresh(true);
+      inspectionUid = detailsVisible ? uid : null;
+      syncInspection();
     },
   };
 }
