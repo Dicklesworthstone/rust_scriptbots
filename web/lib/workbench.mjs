@@ -202,7 +202,7 @@ function diagnosticsPanel(request, rendererStatus) {
   return { clear };
 }
 
-export function workbench({ request, studyWorker, reviewCheckpoint, changeView, follow, visit, rendererStatus }) {
+export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -228,7 +228,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   // Declared before the Lab reads it: a browser that restores the form can ask at once.
   let selected = null;
   const experiments = labExperiments(request, studyWorker, () => selected);
-  const native = nativeLab();
+  const native = nativeLab({ onReview: onNativeReview });
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
   const diagnostics = diagnosticsPanel(request, rendererStatus);
@@ -280,11 +280,12 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   }
 
   function observeTimeline(frame) {
+    if (!enabled || active !== "lab" || document.hidden) return;
     timeline.observe(frame, frame.world.id);
     if (!frame.playback.paused || timelineTimer || timeline.lastReadRevision === frame.identity.publicationRevision) return;
     timelineTimer = setTimeout(() => {
       timelineTimer = undefined;
-      if (active === "lab" && !document.hidden) void timeline.refresh();
+      if (enabled && active === "lab" && !document.hidden) void timeline.refresh();
     }, 260);
   }
 
@@ -709,12 +710,14 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     },
     enable(value) {
       enabled = value;
-      if (!value) timeline.setEnabled(false);
+      timeline.setEnabled(enabled && active === "lab" && !document.hidden);
+      if (latest) observeTimeline(latest);
       experiments.enable(active === "lab" && !document.hidden, enabled);
       native.enable(active === "lab" && !document.hidden);
       updateLab();
     },
     show,
+    returnNativeToLive: () => native.returnToLive(),
     openLink: (link) => share.open(link),
     frame(frame, initialLink) {
       if (latest && latest.world.id !== frame.world.id) {

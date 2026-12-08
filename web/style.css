@@ -313,6 +313,13 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   background: rgba(5, 13, 8, .85); padding: 0 8px; font-variant-numeric: tabular-nums;
 }
 .checkpoint-range { margin: 0 2px; color: var(--muted); font-size: .72rem; }
+.field:not([data-panel="world"]) .native-review { display: none; }
+.native-review .checkpoint-heading { flex-wrap: wrap; }
+.native-review-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.native-review details { font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }
+.native-review summary { cursor: pointer; }
+.native-review details p { margin: 7px 2px; }
+.native-review details[open] { max-height: min(30vh, 12rem); overflow-y: auto; }
 .run { min-width: 72px; background: #22c55e; border-color: #22c55e; color: #03190b; font-weight: 700; }
 .run:enabled:hover { background: var(--green); border-color: var(--green); color: #03190b; }
 .site-back { color: var(--muted); padding: 4px 4px; font-size: .74rem; white-space: nowrap; }

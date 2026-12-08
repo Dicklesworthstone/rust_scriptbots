@@ -45,6 +45,8 @@ const replay = recentReplay(document.querySelector(".dock"), {
   onChange: replayChanged,
   seekCheckpoint: (sourceId, tick) => reviewRequest("seek-checkpoint", { sourceId, tick }),
   closeCheckpoint,
+  closeNativeReview: () => desk.returnNativeToLive(),
+  openNativeLab: () => desk.show("lab", true),
 });
 
 let worker;
@@ -132,6 +134,7 @@ function fail(error) {
   failed = true;
   replay.clear();
   field.removeAttribute("data-replaying");
+  field.removeAttribute("data-native-review");
   worker?.terminate();
   for (const { reject } of requests.values()) reject(error);
   requests.clear();
@@ -140,6 +143,7 @@ function fail(error) {
   desk.show("world");
   desk.enable(false);
   controls.forEach((control) => { control.disabled = true; });
+  syncPlaybackControls();
   byId("follow-oldest").disabled = true;
   setStatus("Field unavailable", "error");
   byId("scene-title").textContent = "Meadow couldn’t start";
@@ -156,11 +160,15 @@ function showNotice(text, retryDownload = false) {
 }
 
 function command(type, params) {
+  if (replay.native) return;
   worker.postMessage({ type, ...params, worldId: latest.world.id });
 }
 
 function request(action, params, transfer = [], worldId = latest?.world.id) {
   if (failed || !ready) return Promise.reject(new Error("The simulation is not available."));
+  if (replay.native && ["pauseRules", "intervene", "restore", "scenario", "fork", "openLink"].includes(action)) {
+    return Promise.reject(new Error("Return to the local live field before changing its simulation."));
+  }
   return new Promise((resolve, reject) => {
     const id = ++nextRequest;
     requests.set(id, { resolve, reject, worldId });
@@ -191,7 +199,7 @@ function closeCheckpoint(sourceId) {
 async function reviewCheckpoint(file, scientific, label, worldId) {
   const id = ++nextCheckpoint;
   const result = await reviewRequest("open-checkpoint", { sourceId: id, file, scientific });
-  if (failed || latest.world.id !== worldId || field.dataset.panel !== "lab") {
+  if (failed || id !== nextCheckpoint || latest.world.id !== worldId || field.dataset.panel !== "lab" || replay.native) {
     closeCheckpoint(id);
     return;
   }
@@ -355,6 +363,17 @@ let pauseRulesRevision;
 let pauseRulesWorld;
 let pendingPauseRules = null;
 
+function syncPlaybackControls() {
+  const disabled = !ready || failed || Boolean(replay.native);
+  run.disabled = byId("step").disabled = byId("reset").disabled = disabled;
+  speed.disabled = disabled || fastForward;
+  fastForwardButton.disabled = disabled || requestedFastForward !== null;
+  for (const id of ["pause-spike", "pause-age", "pause-population"]) {
+    byId(id).disabled = disabled || !latest?.pauseRules;
+  }
+  byId("apply-pause-rules").disabled = disabled || !latest?.pauseRules || pendingPauseRules === latest?.world.id;
+}
+
 function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPauseReason }) {
   const revision = world.id + ":" + identity.configRevision;
   if (pauseRules && revision !== pauseRulesRevision) {
@@ -365,21 +384,23 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
     if (pauseRulesWorld !== world.id) byId("pause-rules-result").textContent = "";
     pauseRulesWorld = world.id;
   }
-  byId("apply-pause-rules").disabled = !pauseRules || pendingPauseRules === world.id;
-  byId("pause-reason").hidden = !autoPauseReason;
+  const native = replay.native;
+  const shown = native?.frame ?? { identity, snapshot };
+  syncPlaybackControls();
+  byId("pause-reason").hidden = Boolean(native) || !autoPauseReason;
   byId("pause-reason").textContent = autoPauseReason ?? "";
-  field.dataset.tick = identity.tick;
-  field.dataset.world = world.id;
-  byId("field-title").textContent = world.label;
-  byId("seed-label").hidden = world.seed == null;
+  field.dataset.tick = shown.identity.tick;
+  field.dataset.world = native ? "native:" + native.preview.sourceSessionId + ":" + native.preview.checkpoint.checkpoint_id : world.id;
+  byId("field-title").textContent = native ? "Native checkpoint · Read only" : world.label;
+  byId("seed-label").hidden = Boolean(native) || world.seed == null;
   byId("seed").textContent = world.seed ?? "";
-  byId("tick").textContent = tickFormat.format(BigInt(identity.tick));
-  byId("population").textContent = tickFormat.format(snapshot.agents.length);
-  byId("births").textContent = tickFormat.format(snapshot.summary.births);
-  byId("deaths").textContent = tickFormat.format(snapshot.summary.deaths);
+  byId("tick").textContent = tickFormat.format(BigInt(shown.identity.tick));
+  byId("population").textContent = tickFormat.format(shown.snapshot.agents.length);
+  byId("births").textContent = tickFormat.format(shown.snapshot.summary.births);
+  byId("deaths").textContent = tickFormat.format(shown.snapshot.summary.deaths);
   updateRunLabel(playback.paused);
-  setStatus(playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
-    playback.paused ? "idle" : "live");
+  setStatus(native ? "Native review · Read only" : playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
+    native || playback.paused ? "idle" : "live");
   if (fastForward) {
     const generation = snapshot.agents.reduce((highest, agent) => Math.max(highest, agent.generation), 0);
     byId("fast-forward-generation").textContent = snapshot.agents.length
@@ -416,8 +437,9 @@ function showCreature(agent) {
   byId("velocity").textContent = Math.hypot(...agent.velocity).toFixed(2);
   byId("position").textContent = agent.position.map((coordinate) => tickFormat.format(Math.round(coordinate))).join(", ");
   const mark = byId("map-marker");
-  mark.style.left = (100 * agent.position[0] / latest.snapshot.world.width) + "%";
-  mark.style.top = (100 * agent.position[1] / latest.snapshot.world.height) + "%";
+  const world = (replay.current ?? latest).snapshot.world;
+  mark.style.left = (100 * agent.position[0] / world.width) + "%";
+  mark.style.top = (100 * agent.position[1] / world.height) + "%";
   mark.style.rotate = agent.heading + "rad";
 }
 
@@ -512,15 +534,19 @@ function stopFollowing() {
 
 function replayChanged(changedSource = false) {
   field.toggleAttribute("data-replaying", Boolean(replay.current));
+  field.toggleAttribute("data-native-review", Boolean(replay.native));
   const hideField = fastForward && !replay.checkpoint;
   field.dataset.fastForward = String(hideField);
   fastForwardMessage.hidden = !hideField;
-  run.title = replay.current ? "Return to the live field and run" : "Space";
-  updateRunLabel(latest.playback.paused);
+  run.title = replay.native ? "Return to the local live field to use playback controls"
+    : replay.current ? "Return to the live field and run" : "Space";
+  if (latest) reportChanges(latest);
+  desk.enable(ready && !failed && !replay.native);
   syncPresentation();
   if (changedSource) {
     creatures?.clearCues();
     select(null);
+    byId("follow-oldest").disabled = !ready || !(replay.current ?? latest)?.snapshot.agents.length;
   } else if (selection !== null) {
     const agent = findAgent(selection);
     if (agent) {
@@ -551,28 +577,28 @@ async function accept(frame, now, initialLink) {
     speed.disabled = fastForward;
     speed.title = fastForward ? "Playback speed after showing the field" : "";
     if (fastForward) {
-      replay.exit();
-      field.dataset.fastForward = "true";
-      fastForwardMessage.hidden = false;
+      if (!replay.native) replay.exit();
+      field.dataset.fastForward = String(!replay.checkpoint);
+      fastForwardMessage.hidden = Boolean(replay.checkpoint);
       desk.setSpecimen(selection, false);
     }
     creaturesNeedRefresh = true;
   }
   if (previous && !sameWorld) {
     creatures?.clearCues();
-    if (replay.current) {
+    if (replay.current && !replay.native) {
       field.removeAttribute("data-replaying");
       run.title = "Space";
     }
-    replay.clear();
+    replay.clear({ keepNative: true });
     populationPulse.length = 0;
-    select(null);
+    if (!replay.native) select(null);
     censusAt = -Infinity;
   }
   if (frame.terrain) {
     liveTerrain = { terrain: frame.terrain, bodyRadius: frame.bodyRadius, snapshot: { world: frame.snapshot.world } };
-    await showTerrain(frame);
-    if (!sameWorld && frame.world.seed === startupPreset.seed && frame.world.label === startupPreset.name) {
+    if (!replay.checkpoint) await showTerrain(frame);
+    if (!replay.checkpoint && !sameWorld && frame.world.seed === startupPreset.seed && frame.world.label === startupPreset.name) {
       cameraControls.preset("perspective", startupPreset.openingFocus);
     }
   }
@@ -580,7 +606,7 @@ async function accept(frame, now, initialLink) {
   if (fastForward !== wasFastForward || !sameWorld) syncPresentation();
   if (worldVisible && viewportVisible && !fastForward && !document.hidden) replay.capture(frame, now);
   reportChanges(frame);
-  const solidBodies = String(Array.isArray(frame.spikeTipLimits));
+  const solidBodies = String(Array.isArray((replay.current ?? frame).spikeTipLimits));
   if (field.dataset.solidBodies !== solidBodies) field.dataset.solidBodies = solidBodies;
   if (selection !== null && !fastForward && !replay.current) {
     const selected = findAgent(selection);
@@ -678,11 +704,13 @@ async function updateScene(now) {
     const camera = cameraControls.camera;
     const revision = viewRevision;
     const tick = sceneTick;
+    const displayed = replay.current ?? latest;
     const drawStarted = performance.now();
     await renderMeadow(camera);
     measureCompactDraw(performance.now() - drawStarted);
     submittedViewRevision = revision;
     presentedTick = tick;
+    if (viewRevision === revision && displayed === (replay.current ?? latest)) replay.presented(displayed);
   }
   if (field.dataset.fastForward === "true") {
     field.dataset.fastForward = "false";
@@ -813,6 +841,7 @@ async function start(frame, initialLink) {
   void desk.prewarmPresets().then((ready) => { field.dataset.presets = ready ? "ready" : "unavailable"; });
   message.hidden = true;
   controls.forEach((control) => { control.disabled = false; });
+  syncPlaybackControls();
   desk.enable(true);
   worker.postMessage({ type: "ack" });
   command("speed", { value: Number(speed.value) });
@@ -841,17 +870,19 @@ function bindControls() {
   // The page's own address updates use replaceState, which does not fire hashchange.
   addEventListener("hashchange", openAddressLink);
   run.addEventListener("click", () => {
+    if (replay.native) return;
     const reviewed = replay.exit();
     command("speed", { value: reviewed || latest.playback.paused ? Number(speed.value) : 0 });
   });
   byId("step").addEventListener("click", () => {
+    if (replay.native) return;
     replay.exit();
     command("step");
   });
   byId("pause-rules").addEventListener("submit", async (event) => {
     event.preventDefault();
     const worldId = latest?.world.id;
-    if (!ready || !latest?.pauseRules || pendingPauseRules === worldId) return;
+    if (!ready || replay.native || !latest?.pauseRules || pendingPauseRules === worldId) return;
     const threshold = (id) => byId(id).value === "" ? null : byId(id).valueAsNumber;
     pendingPauseRules = worldId;
     byId("apply-pause-rules").disabled = true;
@@ -867,14 +898,14 @@ function bindControls() {
       if (latest.world.id === worldId) result.textContent = error.message;
     } finally {
       if (pendingPauseRules === worldId) pendingPauseRules = null;
-      if (latest.world.id === worldId) byId("apply-pause-rules").disabled = false;
+      syncPlaybackControls();
     }
   });
   speed.addEventListener("change", () => {
     if (!fastForward && !latest.playback.paused) command("speed", { value: Number(speed.value), adjustOnly: true });
   });
   fastForwardButton.addEventListener("click", () => {
-    if (requestedFastForward !== null) return;
+    if (replay.native || requestedFastForward !== null) return;
     replay.exit();
     if (!fastForward) desk.show("world", true);
     requestedFastForward = !fastForward;
@@ -882,6 +913,7 @@ function bindControls() {
     command("fast-forward", { enabled: requestedFastForward, speed: Number(speed.value) });
   });
   byId("reset").addEventListener("click", () => {
+    if (replay.native) return;
     replay.exit();
     command("reset");
   });
@@ -902,7 +934,7 @@ function bindControls() {
   }
   cameraMenu.addEventListener("click", () => setCameraMenu(field.dataset.cameraOpen !== "true"));
   byId("follow-oldest").addEventListener("click", () => {
-    const oldest = latest.snapshot.agents.reduce((best, agent) =>
+    const oldest = (replay.current ?? latest).snapshot.agents.reduce((best, agent) =>
       !best || agent.age > best.age ? agent : best, null);
     if (!oldest) return;
     select(oldest.uid);
@@ -1178,16 +1210,29 @@ const desk = workbench({
   },
   studyWorker,
   reviewCheckpoint,
+  onNativeReview(preview, context) {
+    if (!preview) {
+      replay.closeNativeReview();
+      return;
+    }
+    if (!ready || failed) throw new Error("The 3D field must be available before displaying a native checkpoint.");
+    // An older local worker completion cannot supersede this native source later.
+    nextCheckpoint++;
+    replay.openNativeReview(preview, context);
+    desk.show("world", true);
+  },
   changeView(view) {
     worldVisible = view === "world";
-    if (!worldVisible) replay.exit();
+    if (view !== "lab") nextCheckpoint++;
+    if (!worldVisible && !replay.native) replay.exit();
     syncPresentation();
     field.dataset.panel = view;
     canvas.tabIndex = worldVisible ? 0 : -1;
-    if (worldVisible && ready && !failed && !fastForward) {
+    if (worldVisible && ready && !failed && (!fastForward || replay.checkpoint)) {
       resized();
-      if (viewportVisible) applyCreatures(performance.now(), false);
-      showDietMix(performance.now());
+      creaturesNeedRefresh = true;
+      if (viewportVisible && mountedTerrain === (replay.checkpoint ?? liveTerrain)?.terrain) applyCreatures(performance.now(), false);
+      if (!replay.current) showDietMix(performance.now());
     }
   },
   follow(uid) {

@@ -398,8 +398,8 @@
             </div>
           </section>
           <details id="native-lab" class="instrument event-history native-lab">
-            <summary>Native host studies and history</summary>
-            <p class="subtle">Connect to your running desktop server to operate its live world and explore recorded populations and events, saved worlds, studies and experiments. Your local world and portable comparisons stay independent.</p>
+            <summary>Native host studies, history and World review</summary>
+            <p class="subtle">Connect to your running desktop server to operate its live world, explore recorded populations and events, review saved worlds and verified historical ticks in 3D, and read study and experiment results. Your local world and portable comparisons stay independent.</p>
             <label for="native-host-url">Host stream URL</label>
             <input id="native-host-url" type="url" value="ws://127.0.0.1:8088/api/ws/stream" spellcheck="false" autocomplete="off" aria-describedby="native-host-help">
             <p id="native-host-help" class="subtle">Use a ws:// or wss:// URL ending in /api/ws/stream. The host must allow this page’s browser Origin. Remote hosts require a secure wss:// connection.</p>
@@ -567,13 +567,23 @@
             </div>
             <section class="native-results" aria-labelledby="native-replay-title">
               <h5 id="native-replay-title">Review recorded history</h5>
-              <p class="subtle">Select a saved checkpoint above. The host reconstructs your target tick using its retained inputs and checks the recorded interval. Your local world keeps running independently.</p>
-              <label for="lab-replay-tick">Historical tick</label>
-              <input id="lab-replay-tick" type="text" inputmode="numeric" maxlength="20" disabled>
+              <p class="subtle">Select a saved checkpoint above. Read its saved cut or ask this owner to reconstruct an exact later tick with its recorded inputs. The host checks the complete interval against its captured current digest and refuses missing or unsupported history.</p>
+              <button id="lab-checkpoint-review" type="button" disabled>Review saved tick in World</button>
+              <label for="lab-replay-tick">Target native tick</label>
+              <input id="lab-replay-tick" type="text" inputmode="numeric" maxlength="64" spellcheck="false" autocomplete="off" disabled aria-describedby="native-review-help">
+              <div class="inline-actions" aria-label="Adjust target tick">
+                <button id="lab-replay-back-ten" type="button" disabled aria-label="Target ten ticks earlier">−10</button>
+                <button id="lab-replay-back-one" type="button" disabled aria-label="Target one tick earlier">−1</button>
+                <button id="lab-replay-forward-one" type="button" disabled aria-label="Target one tick later">+1</button>
+                <button id="lab-replay-forward-ten" type="button" disabled aria-label="Target ten ticks later">+10</button>
+              </div>
               <div class="inline-actions">
-                <button id="lab-replay-seek" type="button" disabled>Review tick</button>
+                <button id="lab-replay-seek" type="button" disabled>Review exact tick in World</button>
+                <button id="native-review-live" type="button" disabled>Return to local live World</button>
+                <button id="lab-replay-world" type="button" disabled>Open accepted state in World</button>
                 <button id="lab-replay-close" type="button" disabled>Close review</button>
               </div>
+              <p id="native-review-help" class="subtle">This is read-only review of the connected owner’s saved source. Editing a target does not seek until you request it. Neither live world is paused or replaced. Return to Lab to see the same accepted state below or choose another tick. The inline view remains available if the 3D field cannot start; Open accepted state in World retries that display without another host request. Closing review or disconnecting returns World to its local live state.</p>
               <div id="lab-replay-field"></div>
               <p id="lab-replay-caption" class="subtle" role="status"></p>
             </section>

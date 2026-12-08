@@ -1,8 +1,41 @@
+import { validateCheckpointCanvas, validateCheckpointReplay } from "./checkpoint-lab.js";
+
 const SAMPLE_INTERVAL = 500;
 const MAX_FRAMES = 96;
 const MAX_AGENTS = 18_000;
 
-export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }) {
+/** Project an already reconstructed native cut for drawing, without owning a simulation. */
+export function nativeReviewFrame(preview) {
+  const source = { sessionId: preview?.sourceSessionId, checkpoint: preview?.checkpoint };
+  if (preview?.schema === "scriptbots.checkpoint-replay.v1") {
+    validateCheckpointReplay(preview, { ...source, targetTick: preview.targetTick });
+  } else validateCheckpointCanvas(preview, source);
+  const { frame } = preview;
+  const { environment, snapshot } = frame;
+  const positive = (value) => Number.isSafeInteger(value) && value > 0;
+  if (![environment.width, environment.height, environment.sourceWidth, environment.sourceHeight,
+    environment.cellSize, snapshot.world?.width, snapshot.world?.height].every(positive)
+      || environment.width > environment.sourceWidth || environment.height > environment.sourceHeight
+      || environment.sourceWidth * environment.cellSize !== snapshot.world.width
+      || environment.sourceHeight * environment.cellSize !== snapshot.world.height
+      || !Array.isArray(environment.cells) || environment.cells.length !== environment.width * environment.height
+      || environment.cells.some((cell) => !Number.isFinite(cell?.elevation))) {
+    throw new Error("The native review has incomplete or inconsistent terrain geometry.");
+  }
+  const elevations = Float32Array.from(environment.cells, (cell) => cell.elevation);
+  if (elevations.some((value) => !Number.isFinite(value))) {
+    throw new Error("The native review has terrain outside the drawing range.");
+  }
+  return { ...frame,
+    terrain: { width: environment.width, height: environment.height, elevations },
+    // The compact remote protocol omits the configured body radius and visual cues.
+    // This is a disclosed glyph scale, never a reconstructed scientific parameter.
+    bodyRadius: 10,
+  };
+}
+
+export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
+  closeNativeReview, openNativeLab }) {
   const trigger = document.createElement("button");
   trigger.type = "button";
   trigger.id = "recent-replay";
@@ -43,12 +76,53 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
   const reviewStatus = savedStrip.querySelector(".checkpoint-range");
   const savedSource = savedStrip.querySelector(".checkpoint-source");
   const savedCaption = savedStrip.querySelector("strong");
+  const nativeStrip = document.createElement("section");
+  nativeStrip.className = "replay-strip checkpoint-review native-review floating";
+  nativeStrip.hidden = true;
+  nativeStrip.tabIndex = -1;
+  nativeStrip.setAttribute("aria-label", "Native checkpoint review");
+  nativeStrip.innerHTML = '<div class="checkpoint-heading"><span>Native · read only</span><strong></strong></div>'
+    + '<p class="checkpoint-range" role="status"></p>'
+    + '<div class="native-review-actions"><button type="button">Seek in Lab</button>'
+    + '<button type="button" aria-label="Return to local live field">Live</button></div>'
+    + '<details><summary>Source and verification</summary><p class="native-review-source"></p>'
+    + '<p>The field draws a smoothed elevation overview. Creatures use diet-colored glyphs with a fixed display radius; '
+    + 'native body size, contact limits and detailed activity are not included in this snapshot.</p></details>';
+  dock.prepend(nativeStrip);
+  const nativeCaption = nativeStrip.querySelector("strong");
+  const nativeStatus = nativeStrip.querySelector(".checkpoint-range");
+  const nativeSource = nativeStrip.querySelector(".native-review-source");
+  const [nativeLabButton, closeNativeButton] = nativeStrip.querySelector(".native-review-actions").children;
+  nativeLabButton.addEventListener("click", () => openNativeLab?.());
+  closeNativeButton.addEventListener("click", () => exit());
   const ticks = new Intl.NumberFormat();
   const frames = [];
   let creatureRows = 0;
   let capturedAt = -Infinity;
   let index = -1;
   let saved;
+  let native;
+
+  function renderNative() {
+    const { preview, frame } = native;
+    const source = preview.checkpoint;
+    const verification = preview.verification ?? { kind: "saved_cut" };
+    nativeCaption.textContent = "Tick " + ticks.format(BigInt(frame.identity.tick));
+    nativeStatus.textContent = "Preparing the native view…";
+    nativeStrip.setAttribute("aria-busy", "true");
+    nativeStrip.dataset.session = preview.sourceSessionId;
+    nativeStrip.dataset.tick = frame.identity.tick;
+    nativeSource.textContent = (native.endpoint ? "Host " + native.endpoint + ". " : "")
+      + "Host session " + preview.sourceSessionId + ". Checkpoint " + source.checkpoint_id
+      + " at tick " + source.tick + "; source world digest " + source.world_digest_v1 + ". Target tick "
+      + frame.identity.tick + ". " + (verification.kind === "saved_cut"
+        ? "This is the saved cut itself."
+        : "Recorded inputs were replayed through captured tick " + verification.verifiedThroughTick
+          + " and verified against captured world digest " + verification.capturedCurrentDigest
+          + ". The host does not provide a separate digest for the target tick.")
+      + " Terrain overview " + frame.environment.width + " × " + frame.environment.height
+      + " from " + frame.environment.sourceWidth + " × " + frame.environment.sourceHeight + " source cells.";
+  }
 
   function renderSaved() {
     const tick = saved.frame.identity.tick;
@@ -107,13 +181,14 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
   }
 
   function exit() {
-    if (index === -1 && !saved) return false;
-    const wasSaved = Boolean(saved);
-    const restoreFocus = (wasSaved ? savedStrip : strip).contains(document.activeElement);
+    if (index === -1 && !saved && !native) return false;
+    const changedSource = Boolean(saved || native);
+    const restoreFocus = (native ? nativeStrip : saved ? savedStrip : strip).contains(document.activeElement);
     hide();
     clearSaved();
+    clearNative(true);
     if (restoreFocus) (trigger.disabled ? dock.querySelector("#world-tab") : trigger).focus({ preventScroll: true });
-    onChange(wasSaved);
+    onChange(changedSource);
     return true;
   }
 
@@ -126,6 +201,17 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
     savedStrip.setAttribute("aria-busy", "false");
     trigger.disabled = frames.length < 2;
     closeCheckpoint(review.id);
+  }
+
+  function clearNative(notify) {
+    if (!native) return false;
+    // Fence callbacks and pending paints before clearing the source in the Lab.
+    native = undefined;
+    nativeStrip.hidden = true;
+    nativeStrip.setAttribute("aria-busy", "false");
+    trigger.disabled = Boolean(saved) || frames.length < 2;
+    if (notify) closeNativeReview?.();
+    return true;
   }
 
   trigger.addEventListener("click", () => {
@@ -142,11 +228,13 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
   live.addEventListener("click", exit);
 
   return {
-    get current() { return saved?.frame ?? frames[index]; },
-    get checkpoint() { return saved?.frame; },
+    get current() { return native?.frame ?? saved?.frame ?? frames[index]; },
+    get checkpoint() { return native?.frame ?? saved?.frame; },
+    get native() { return native; },
     openCheckpoint(review, label) {
       hide();
       clearSaved();
+      clearNative(true);
       saved = review;
       trigger.disabled = true;
       savedSource.textContent = label;
@@ -155,17 +243,39 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
       onChange(true);
       savedStrip.focus({ preventScroll: true });
     },
-    exit,
-    clear() {
+    openNativeReview(preview, { endpoint = null } = {}) {
+      // Refuse malformed data before disturbing the last accepted display source.
+      const frame = nativeReviewFrame(preview);
       hide();
       clearSaved();
+      native = { preview, frame, endpoint };
+      trigger.disabled = true;
+      nativeStrip.hidden = false;
+      renderNative();
+      onChange(true);
+      nativeStrip.focus({ preventScroll: true });
+    },
+    closeNativeReview() {
+      if (clearNative(false)) onChange(true);
+    },
+    presented(frame) {
+      if (!native || native.frame !== frame) return;
+      nativeStrip.setAttribute("aria-busy", "false");
+      nativeStatus.textContent = "Viewing native tick " + native.frame.identity.tick
+        + ". Local playback controls are disabled; Live returns to the local field.";
+    },
+    exit,
+    clear({ keepNative = false } = {}) {
+      hide();
+      clearSaved();
+      if (!keepNative) clearNative(true);
       frames.length = 0;
       creatureRows = 0;
       capturedAt = -Infinity;
       trigger.disabled = true;
     },
     capture({ identity, snapshot, spikeTipLimits, creatureCues }, now) {
-      if (index !== -1 || saved || now - capturedAt < SAMPLE_INTERVAL || frames.at(-1)?.identity.tick === identity.tick) return;
+      if (index !== -1 || saved || native || now - capturedAt < SAMPLE_INTERVAL || frames.at(-1)?.identity.tick === identity.tick) return;
       const rows = snapshot.agents.length;
       if (rows > MAX_AGENTS) return;
       // Keep the existing immutable payloads without retaining terrain transfers or copying agents.

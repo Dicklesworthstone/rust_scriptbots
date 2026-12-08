@@ -115,11 +115,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   incomparable and partial brain coverage. A checksum verifies file integrity;
   it does not establish that another build will reproduce the observations.
   A refused reference blocks reproduction until it is replaced or explicitly
-  cleared. **Cancel** discards the pending result; if computation has already
-  started, the comparison slot remains occupied until the shared worker
-  finishes. Imported studies and their results remain independent when the
-  live world is replaced.
-  **Native host studies and history** connects explicitly to a running native server.
+  cleared. **Cancel** stops a running comparison between observed samples and
+  releases its independent owners; the comparison slot remains occupied until
+  the shared worker acknowledges cancellation. Imported studies and their results
+  remain independent when the live world is replaced.
+  **Native host studies, history and World review** connects explicitly to a running native server.
   Browse its paged checkpoint and study catalogs, reopen a retained study,
   inspect its current status, and read its verified report and recorded
   trajectories. The trajectory viewer compares actual stored timepoints and
@@ -223,6 +223,31 @@ Run, Pause, Step, speed and Reset are available in all three views.
   response cannot populate a reopened panel or a replacement host session.
   History pages describe currently retained evidence; they do not reconstruct
   world frames or establish full recorded-input replay.
+  **Review saved tick in World** opens the selected native checkpoint in the
+  public 3D field. **Review exact tick in World** asks the connected native owner
+  to reconstruct an explicit target with its recorded inputs. Adjust the target
+  by one or ten ticks, or enter an exact tick; editing alone sends no seek.
+  Both reads use the shared native checkpoint protocol and its source/session
+  validation. Reconstruction verifies the complete captured interval against the
+  host's captured current digest and refuses missing or unsupported history.
+  The World panel shows the host, session, checkpoint, target, source digest,
+  and captured verification endpoint. It does not invent a separate target digest.
+  The same accepted native state also appears in the Lab's inline canvas, with
+  its creatures and environment. Its caption distinguishes the displayed tick,
+  checkpoint digest and verified endpoint. **Seek in Lab** returns to those
+  controls and the inline canvas while keeping the accepted view.
+  If the 3D field is unavailable, the accepted state remains available in the
+  inline canvas. **Open accepted state in World** retries 3D presentation from
+  that same accepted state, without requesting another reconstruction.
+  Native review is read only: the local world's playback continues independently.
+  While World displays a native source, local mutation controls stay disabled;
+  **Live** restores the current local view.
+  Closing the connection or observing a replacement host session ends that review;
+  a cancelled or obsolete response cannot reopen it. The field uses the native
+  positions and a smoothed elevation overview, with simplified creature glyphs
+  and a fixed display radius because the compact protocol omits native body size,
+  contact limits and detailed activity. This connected reconstruction does not
+  provide a portable offline native-run replay file.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
@@ -287,20 +312,19 @@ and Food-funded Meadow downloads. Once those finish, comparisons and both
 packaged scenarios are available offline. Reloading offline depends on the
 browser cache.
 The site has no hosted API, account, or telemetry collection service. The
-optional native Lab connects only to the host URL entered by the user. To
-reconstruct a recorded tick, select a native checkpoint and enter the target
-under **Review recorded history**. Choose **Review tick** to draw its creatures
-and environment. For later ticks, the host replays its retained inputs and
-checks the interval through its captured endpoint. The caption identifies the
-displayed tick, checkpoint digest and verified endpoint separately.
+optional native Lab connects only to the host URL entered by the user. Select
+a native checkpoint and request an exact target tick to reconstruct recorded
+history. The host checks the interval through its captured endpoint; World and
+the Lab's inline canvas present the same accepted native state and distinguish
+the target tick, checkpoint digest and verified endpoint.
 The public native panel also supports live-owner playback commands and outcome
 recovery, recorded population and event investigation, saved-source studies,
-checkpoint capture, and retained study inspection, as well as matched-seed
+checkpoint capture, retained study inspection, matched-seed
 experiment authoring, batch control, statistical reports and verified artifact downloads.
 
 ### Connect a native study host
 
-In **Lab › Native host studies and history**, enter the native server's WebSocket stream
+In **Lab › Native host studies, history and World review**, enter the native server's WebSocket stream
 endpoint, such as `ws://127.0.0.1:8088/api/ws/stream` for a local server, or
 `wss://lab.example/api/ws/stream` for a secure remote endpoint. Choose
 **Connect**. The browser initializes the shared WASM binary decoder lazily,

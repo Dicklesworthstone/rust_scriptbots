@@ -37,7 +37,7 @@ function endpoint(value) {
 }
 
 /** Native saved studies have their own source and never borrow the local world's owner. */
-export function nativeLab({ loadWasm = loadDecoder } = {}) {
+export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   const byId = (id) => document.getElementById(id);
   const panel = byId("native-lab");
   const address = byId("native-host-url");
@@ -60,6 +60,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   let pendingDownload = null;
   let renderedReport;
   let renderedReplay;
+  let renderedPreview = null;
 
   const controls = nativeControls({
     getClient: () => client,
@@ -69,10 +70,12 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   const controller = new CheckpointLabController({
     tabStorage: () => window.sessionStorage,
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
-    replay: (request, signal) => sourceClient(request).checkpointReplay(request.checkpoint.checkpoint_id,
-      { sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal }),
     listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
     save: (request, signal) => sourceClient(request).saveCheckpoint(request, { signal }),
+    review: (request, signal) => sourceClient(request).checkpointCanvas(request.checkpoint.checkpoint_id,
+      { sessionId: request.sessionId, expected: request.checkpoint, signal }),
+    replay: (request, signal) => sourceClient(request).checkpointReplay(request.checkpoint.checkpoint_id,
+      { sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal }),
     launch: (request, signal) => sourceClient(request).launchCheckpointBranch(request, { signal }),
     status: (request, signal) => sourceClient(request).checkpointBranchStatus(request.branchId,
       { sessionId: request.sessionId, signal }),
@@ -100,18 +103,20 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
 
   function renderReplay() {
     const preview = controller.canvasPreview;
-    byId("lab-replay-close").disabled = !controller.enabled || (!preview && !controller.reviewPending);
+    byId("lab-replay-close").disabled = !preview && !controller.reviewPending;
+    byId("lab-replay-world").disabled = !preview || typeof onReview !== "function";
     if (preview === renderedReplay) return;
     renderedReplay = preview;
     const field = byId("lab-replay-field"), caption = byId("lab-replay-caption");
     field.replaceChildren();
     caption.textContent = "";
     if (!preview) return;
-    const { frame, checkpoint, verification } = preview;
-    const source = "Checkpoint " + checkpoint.checkpoint_id + " at tick " + checkpoint.tick
-      + ", digest " + checkpoint.world_digest_v1 + ". ";
+    const { frame, checkpoint, verification = { kind: "saved_cut" } } = preview;
+    const source = "Host session " + preview.sourceSessionId + ". Checkpoint " + checkpoint.checkpoint_id
+      + " at tick " + checkpoint.tick + ", digest " + checkpoint.world_digest_v1 + ". ";
     const proof = verification.kind === "captured_interval"
-      ? "Host verified through tick " + verification.verifiedThroughTick + ", endpoint digest " + verification.capturedCurrentDigest + "."
+      ? "Host verified through tick " + verification.verifiedThroughTick + ", endpoint digest "
+        + verification.capturedCurrentDigest + ". This is not a separate target-tick digest."
       : "Host verified the saved cut.";
     const count = frame.snapshot.agents.length;
     caption.textContent = "Viewing tick " + frame.identity.tick + " · " + count
@@ -127,6 +132,26 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
       field.append(canvas);
     } catch (error) {
       caption.textContent += " Canvas unavailable: " + errorText(error);
+    }
+  }
+
+  function presentReview(preview) {
+    // Installing a preview can switch panels and synchronously render again.
+    // Mark it delivered first; hiding Lab only cancels unaccepted reads.
+    renderedPreview = preview;
+    const context = { endpoint: controller.source?.token ?? null };
+    try { onReview?.(preview, context); }
+    catch (error) {
+      let detail = errorText(error);
+      // A valid inline reconstruction remains useful when the local 3D field
+      // cannot start. Retire an older World display without discarding its cut.
+      if (preview !== null) {
+        try { onReview?.(null, context); }
+        catch (closeError) { detail += " Could not close the previous World view: " + errorText(closeError); }
+      }
+      controller.notice = "Could not display native review: " + detail
+        + (preview ? " The accepted state remains available below. Open accepted state in World retries without reconstructing it again." : "");
+      render();
     }
   }
 
@@ -162,6 +187,10 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     connectButton.disabled = !isVisible() || connecting;
     disconnectButton.disabled = pendingConnection === null && client === null;
     controls.render();
+    const returnLive = byId("native-review-live");
+    returnLive.disabled = controller.canvasPreview === null && !controller.reviewPending;
+    returnLive.textContent = controller.reviewPending ? "Cancel review" : "Return to local live World";
+    if (renderedPreview !== controller.canvasPreview) presentReview(controller.canvasPreview);
   }
 
   function clearConnectionTimer() {
@@ -202,7 +231,6 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     client?.setOwnerStatusEnabled(enabled);
     controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
-    if (!enabled && controller.canvasPreview) controller.returnToLive();
     if (enabled && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
     if (!enabled) {
       clearPollTimer();
@@ -261,7 +289,11 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
         },
         onState: (state) => {
           if (client !== next || request.generation !== generation) return;
-          if (state.state !== "connected") frameReady = false;
+          if (state.state !== "connected") {
+            frameReady = false;
+            // An accepted read can outlive the Lab panel, but not its source.
+            if (controller.canvasPreview !== null || controller.reviewPending) controller.returnToLive();
+          }
           connectionStatus.textContent = state.state === "connected" && !frameReady
             ? "Native host subscribed. Waiting for its first verified publication…"
             : state.message;
@@ -456,6 +488,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     ["lab-checkpoint-refresh", () => controller.refresh(true)],
     ["lab-checkpoint-first", () => controller.firstPage()],
     ["lab-checkpoint-next", () => controller.nextPage()],
+    ["lab-checkpoint-review", () => controller.reviewSelected()],
     ["lab-replay-seek", () => controller.seekReplay()],
     ["lab-history-refresh", () => controller.refreshHistory(true)],
     ["lab-history-first", () => controller.firstHistoryPage()],
@@ -470,13 +503,26 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     ["lab-artifact-first", () => controller.firstArtifactPage()],
     ["lab-artifact-next", () => controller.nextArtifactPage()],
   ]) action(id, operation);
-  const replayTick = byId("lab-replay-tick");
-  replayTick.addEventListener("input", () => controller.editReplayTick(replayTick.value));
-  replayTick.addEventListener("keydown", (event) => {
+  for (const [id, delta] of [["lab-replay-back-ten", -10], ["lab-replay-back-one", -1],
+    ["lab-replay-forward-one", 1], ["lab-replay-forward-ten", 10]]) {
+    const button = byId(id);
+    button.addEventListener("click", () => {
+      if (!button.disabled) controller.stepReplayTick(delta);
+    });
+  }
+  byId("lab-replay-tick").addEventListener("input", (event) => controller.editReplayTick(event.target.value));
+  byId("lab-replay-tick").addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); void controller.seekReplay(); }
   });
+  byId("native-review-live").addEventListener("click", () => controller.returnToLive());
   byId("lab-replay-close").addEventListener("click", () => {
     if (!byId("lab-replay-close").disabled) controller.returnToLive();
+  });
+  byId("lab-replay-world").addEventListener("click", () => {
+    if (byId("lab-replay-world").disabled || !controller.canvasPreview) return;
+    controller.notice = "Opening the accepted native state in World. No reconstruction request was sent.";
+    presentReview(controller.canvasPreview);
+    render();
   });
   for (const [id, select] of [
     ["lab-checkpoint-select", (value) => controller.select(value)],
@@ -528,6 +574,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
 
   return {
     enable(value) { visible = Boolean(value); updateEnabled(); },
+    returnToLive() { controller.returnToLive(); },
     disconnect,
   };
 }

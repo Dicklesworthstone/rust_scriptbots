@@ -1559,7 +1559,7 @@ function nativeTabStorage() {
   };
 }
 
-async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage() } = {}) {
+async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
   // Node's injected structuredClone creates outer-realm plain objects. Browser
@@ -1584,7 +1584,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     "Native module DTO clones must use the same realm as the actual protocol validators");
   const fixture = nativeStudyFixture();
   fixture.experiment = nativeExperimentStatus();
-  const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [];
+  const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [], reviews = [];
   const html = await readFile(new URL("web/play/index.html", root), "utf8");
   const listeners = new Map();
   const generatedElement = (id) => {
@@ -1732,7 +1732,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   Object.assign(context, {
     document, window: { addEventListener: document.addEventListener, sessionStorage: tabStorage, confirm: () => true },
     sessionStorage: tabStorage,
-    location: new URL("https://scriptbots.org/play/"), URLSearchParams,
+    location: new URL("https://scriptbots.org/play/"), URLSearchParams, atob, btoa,
     URL: class extends URL {
       static createObjectURL(blob) {
         const url = "blob:native-fixture-" + objectUrls.size;
@@ -1751,7 +1751,10 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     },
   });
   const { nativeLab } = await loadModule("web/lib/native-lab.mjs", context);
-  const api = nativeLab({ loadWasm: async () => {
+  const api = nativeLab({ onReview(preview, source) {
+    reviews.push({ preview, source });
+    onReview?.(preview, source);
+  }, loadWasm: async () => {
     wasmLoads++;
     if (wasmReady) await wasmReady;
     return { decode_remote_frame_binary: (bytes) => JSON.parse(new TextDecoder().decode(bytes)) };
@@ -1769,7 +1772,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     socket.message({ protocol_version: 1, type: "subscribed", request_id: subscription.request_id,
       stream_protocol_version: 2, session_id: sessionId, channels: subscription.channels, max_fps: subscription.max_fps });
   };
-  return { api, context, document, element, panel, sockets, requests, downloads, fixture, simulation, tabStorage,
+  return { api, context, document, element, panel, sockets, requests, downloads, reviews, fixture, simulation, tabStorage,
     json, page, checkpointPage, defaultResponse, observe, acknowledge,
     wasmLoads: () => wasmLoads,
     route(handler) { route = handler; },
@@ -1812,6 +1815,450 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     },
   };
 }
+
+function nativePreview(checkpoint = nativeStudyFixture().checkpoint, { targetTick, sessionId = NATIVE_SESSION } = {}) {
+  const tick = targetTick ?? String(checkpoint.tick);
+  const replayed = tick !== String(checkpoint.tick);
+  const agents = Array.from({ length: checkpoint.agent_count - Number(replayed) }, (_, index) => ({
+    uid: String(index + 1), position: [20 + index * 30, 30], color: [.4, .6, .5], heading: 0, energy: 1, health: 1,
+  }));
+  const value = { schema: "scriptbots.checkpoint-canvas.v1", sourceSessionId: sessionId, checkpoint,
+    frame: { schema: "scriptbots.browser-frame.v1",
+      identity: { sessionId, tick, publicationRevision: "1", scientificRevision: "0", controlRevision: "0", configRevision: "0" },
+      snapshot: { tick: Number(tick), epoch: "0", world: { width: 400, height: 200 }, agents,
+        summary: { agentCount: agents.length, averageEnergy: 1, averageHealth: 1, births: 0, deaths: Number(replayed) } },
+      playback: { paused: true, speedMultiplier: 1 },
+      environment: { width: 2, height: 2, sourceWidth: 4, sourceHeight: 2, cellSize: 100,
+        terrainRevision: "1", foodRevision: "1", hydrologyRevision: "0", foodMax: 1, hydrologyEnabled: false,
+        cells: [0, .125, .25, .75].map((elevation) => ({ terrain: "Grass", elevation, food: 1, waterDepth: 0 })) } } };
+  if (targetTick !== undefined) Object.assign(value, { schema: "scriptbots.checkpoint-replay.v1", targetTick,
+    maxVerificationTicks: "1024", verification: replayed
+      ? { kind: "captured_interval", verifiedThroughTick: "50", capturedCurrentDigest: "e".repeat(16) }
+      : { kind: "saved_cut" } });
+  return value;
+}
+
+function nativePreviewResponse(h, preview) {
+  const { frame, ...envelope } = preview;
+  const encoded = { schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
+    identity: frame.identity, payload: frame.snapshot, playback: frame.playback, environment: frame.environment };
+  return h.json({ ...envelope, frameBase64: Buffer.from(JSON.stringify(encoded)).toString("base64") });
+}
+
+const nativeReviewRequests = (h) => h.requests.filter(({ url }) => /\/checkpoints\/[^/]+\/(canvas|replay)$/.test(url.pathname));
+function nativeReviewRoute(h, request) {
+  if (!/\/checkpoints\/[^/]+\/(canvas|replay)$/.test(request.url.pathname)) return;
+  return nativePreviewResponse(h, nativePreview(h.fixture.checkpoint, {
+    sessionId: request.options.headers["X-ScriptBots-Session"],
+    targetTick: request.url.searchParams.get("target_tick") ?? undefined,
+  }));
+}
+
+function editNativeTarget(h, tick) {
+  h.element("lab-replay-tick").value = tick;
+  h.element("lab-replay-tick").emit("input");
+}
+
+test("public native saved and historical review preserve exact proof and leave local playback running", async () => {
+  let h;
+  h = await createNativeLabHarness({ onReview(preview) {
+    if (preview) h.api.enable(false); // The real World switch synchronously hides Lab.
+  } });
+  h.route((request) => nativeReviewRoute(h, request));
+  h.simulation.send({ type: "speed", value: 4, worldId: 1 });
+  const local = structuredClone({ state: h.simulation.owners[0].state, calls: h.simulation.owners[0].calls });
+  assert.equal(local.state.speed, 4);
+  await h.connect();
+  assert.equal(h.reviews.length, 0, "Connection alone must not install or clear a display source");
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  h.element("lab-checkpoint-review").emit("click");
+  await waitFor(() => h.reviews.length === 1, "The real remote client must decode the saved canvas before installing it");
+  const accepted = h.reviews[0];
+  assert.equal(accepted.preview.frame.identity.tick, "10");
+  assert.equal(accepted.preview.sourceSessionId, NATIVE_SESSION);
+  assert.equal(accepted.source.endpoint, NATIVE_ENDPOINT);
+  assert.equal(h.element("native-review-live").disabled, false, "Hiding Lab must retain the accepted World source");
+  h.visibility(true);
+  h.visibility(false);
+  assert.equal(h.reviews.length, 1, "Visibility changes cannot redeliver an accepted source");
+  h.api.enable(true);
+  await waitFor(() => !h.element("lab-replay-forward-one").disabled,
+    "Reopening Lab must finish its normal catalog polling before accepting target edits");
+  h.element("lab-replay-forward-one").emit("click");
+  assert.equal(h.element("lab-replay-tick").value, "11");
+  h.element("lab-replay-forward-ten").emit("click");
+  assert.equal(h.element("lab-replay-tick").value, "21");
+  editNativeTarget(h, "42");
+  assert.equal(nativeReviewRequests(h).length, 1, "Editing and stepping prepare an explicit seek without fetching a world");
+  h.element("lab-replay-tick").emit("keydown", { key: "Enter", target: h.element("lab-replay-tick"), preventDefault() {} });
+  await waitFor(() => h.reviews.length === 2, "An explicit exact target must install one verified historical result");
+  const historical = h.reviews[1].preview;
+  assert.equal(historical.targetTick, "42");
+  assert.equal(historical.frame.snapshot.tick, 42);
+  assert.equal(historical.frame.snapshot.agents.length, 2, "A later population may differ from the saved cut's population");
+  assert.equal(historical.verification.verifiedThroughTick, "50");
+  assert.equal(historical.verification.capturedCurrentDigest, "e".repeat(16));
+  assert.equal(historical.checkpoint.world_digest_v1, "b".repeat(16));
+  const requests = nativeReviewRequests(h);
+  assert.deepEqual(requests.map(({ url }) => url.pathname), ["canvas", "replay"].map((kind) =>
+    "/lab/api/v1/checkpoints/" + h.fixture.checkpoint.checkpoint_id + "/" + kind));
+  for (const request of requests) {
+    assert.equal(request.url.searchParams.get("session_id"), NATIVE_SESSION);
+    assert.equal(request.options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+    assert.equal(request.options.method ?? "GET", "GET");
+    assert.equal(request.options.credentials, "omit");
+  }
+  assert.equal(requests[1].url.searchParams.get("target_tick"), "42");
+  h.api.returnToLive();
+  h.api.returnToLive();
+  assert.equal(h.reviews.length, 3);
+  assert.equal(h.reviews.at(-1).preview, null);
+  assert.equal(h.simulation.owners.length, 1);
+  assert.deepEqual({ state: h.simulation.owners[0].state, calls: h.simulation.owners[0].calls }, local);
+  assert.deepEqual(h.simulation.owners[0].actions, []);
+  assert.equal(h.requests.some(({ options }) => options.method === "POST"), false);
+  h.api.disconnect();
+});
+
+test("native review hiding cancellation edits and replacement discard late HTTP results", async () => {
+  for (const action of ["Lab hidden", "panel closed", "page hidden", "target edited", "Live", "new session"]) {
+    const h = await createNativeLabHarness();
+    h.route((request) => nativeReviewRoute(h, request));
+    await h.connect();
+    h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+    h.element("lab-checkpoint-review").emit("click");
+    await waitFor(() => h.reviews.length === 1, action + ": establish an accepted saved source");
+    const accepted = h.reviews[0].preview;
+    let pending, release;
+    h.route((request) => {
+      if (request.url.pathname.endsWith("/replay")) {
+        pending = request;
+        return new Promise((resolve) => { release = () => resolve(nativeReviewRoute(h, request)); });
+      }
+      return nativeReviewRoute(h, request);
+    });
+    editNativeTarget(h, "12");
+    h.element("lab-replay-seek").emit("click");
+    await waitFor(() => !!pending, action + ": the actual HTTP read must occupy the bounded request slot");
+    assert.equal(h.element("native-review-live").textContent, "Cancel review");
+    let replacement;
+    if (action === "Lab hidden") h.api.enable(false);
+    else if (action === "panel closed") { h.panel.open = false; h.panel.emit("toggle"); }
+    else if (action === "page hidden") h.visibility(true);
+    else if (action === "target edited") h.element("lab-replay-forward-one").emit("click");
+    else if (action === "Live") h.element("native-review-live").emit("click");
+    else { h.api.disconnect(); replacement = await h.connect("88", false); }
+    assert.equal(pending.options.signal.aborted, true, action + ": the source read must be aborted");
+    const clear = action === "Live" || action === "new session";
+    assert.equal(h.reviews.at(-1).preview, clear ? null : accepted,
+      action + ": only leaving review or replacing its host clears the accepted source");
+    const count = h.reviews.length;
+    h.api.enable(true);
+    h.openPanel();
+    h.visibility(false);
+    h.element("lab-replay-seek").emit("click");
+    assert.equal(nativeReviewRequests(h).length, 2, action + ": an aborted but unsettled read still occupies its slot");
+    release();
+    await flush();
+    await flush();
+    if (replacement) h.observe(replacement, "88", 13);
+    await waitFor(() => !h.element("lab-checkpoint-refresh").disabled, action + ": cancelled work must drain");
+    assert.equal(h.reviews.length, count, action + ": a delivered obsolete body must never install another World source");
+    h.route((request) => nativeReviewRoute(h, request));
+    if (replacement) {
+      h.element("lab-checkpoint-refresh").emit("click");
+      await waitFor(() => !h.element("lab-checkpoint-select").disabled
+        && h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id),
+        "The replacement host needs its own observed catalog");
+      h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+    }
+    editNativeTarget(h, "13");
+    h.element("lab-replay-seek").emit("click");
+    await waitFor(() => h.reviews.length === count + 1, action + ": one explicit new request must recover");
+    assert.equal(h.reviews.at(-1).preview.targetTick, "13");
+    assert.equal(h.reviews.at(-1).preview.sourceSessionId, replacement ? "88" : NATIVE_SESSION);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
+});
+
+test("public native review refuses inexact targets and substituted proof without replacing the accepted World", async () => {
+  const h = await createNativeLabHarness();
+  h.route((request) => nativeReviewRoute(h, request));
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  h.element("lab-checkpoint-review").emit("click");
+  await waitFor(() => h.reviews.length === 1, "A valid saved source must first become visible");
+  const accepted = h.reviews[0].preview;
+  for (const tick of ["-1", "0012", "12.5", "1e2", "9007199254740992", "9"]) {
+    editNativeTarget(h, tick);
+    assert.equal(h.element("lab-replay-seek").disabled, true, tick + " must not become an admissible target");
+    h.element("lab-replay-seek").emit("click");
+    h.element("lab-replay-tick").emit("keydown", { key: "Enter", preventDefault() {} });
+  }
+  assert.equal(nativeReviewRequests(h).length, 1, "Invalid controls must never reach the network");
+  for (const mutate of [
+    (preview) => { preview.checkpoint = { ...preview.checkpoint, checksum_sha256: "d".repeat(64) }; },
+    (preview) => { preview.verification.verifiedThroughTick = "11"; },
+    (preview) => { preview.frame.identity.sessionId = "17"; },
+  ]) {
+    h.route((request) => {
+      if (!request.url.pathname.endsWith("/replay")) return nativeReviewRoute(h, request);
+      const preview = nativePreview(h.fixture.checkpoint, { targetTick: "12" });
+      mutate(preview);
+      return nativePreviewResponse(h, preview);
+    });
+    editNativeTarget(h, "12");
+    h.element("lab-replay-seek").emit("click");
+    await waitFor(() => !h.element("lab-replay-seek").disabled && /Historical replay unavailable/.test(h.element("lab-notice").textContent),
+      "The canonical source and interval validators must refuse the substituted response");
+    assert.equal(h.reviews.length, 1);
+    assert.equal(h.reviews[0].preview, accepted);
+  }
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native World display refusal preserves the inline canvas and retries its accepted source without another read", async () => {
+  let worldAvailable = false;
+  const h = await createNativeLabHarness({ onReview(preview) {
+    if (preview && !worldAvailable) throw new Error("The World renderer is unavailable");
+  } });
+  const create = h.document.createElement;
+  const arcs = [];
+  h.document.createElement = (tag) => {
+    const node = create(tag);
+    if (tag === "canvas") node.getContext = () => ({
+      fillRect() {}, beginPath() {}, fill() {}, drawImage() {}, putImageData() {},
+      moveTo() {}, lineTo() {}, stroke() {}, arc(x, y) { arcs.push([x, y]); },
+    });
+    return node;
+  };
+  h.context.ImageData = class {
+    constructor(data, width, height) { Object.assign(this, { data, width, height }); }
+  };
+  h.route(({ url }) => {
+    if (!url.pathname.endsWith("/canvas")) return;
+    const preview = nativePreview(h.fixture.checkpoint);
+    // The shared raster uses exact cells below its sampling limit. Supply the
+    // complete native grid rather than the smaller projection-only fixture.
+    preview.frame.environment.width = 4;
+    preview.frame.environment.cells.push(...preview.frame.environment.cells.map((cell) => ({ ...cell })));
+    return nativePreviewResponse(h, preview);
+  });
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  h.element("lab-checkpoint-review").emit("click");
+  await waitFor(() => /Could not display native review: The World renderer is unavailable/.test(h.element("lab-notice").textContent),
+    "A failed World handoff must expose the actual failure without discarding an accepted inline review");
+  assert.equal(h.reviews.length, 2);
+  assert.equal(h.reviews[0].preview.frame.identity.tick, "10");
+  assert.equal(h.reviews[1].preview, null, "Any obsolete World presentation must be retired after the failed replacement");
+  assert.equal(h.element("native-review-live").disabled, false, "The accepted native review remains independently closeable");
+  const field = h.element("lab-replay-field"), caption = h.element("lab-replay-caption");
+  assert.equal(field.children.length, 1, "The accepted inline canvas must remain available: " + caption.textContent);
+  const acceptedCanvas = field.children[0];
+  assert.equal(arcs.length, 3, "The real inline CanvasRenderer must still draw the accepted saved population");
+  assert.match(caption.textContent, /Viewing tick 10 · 3 creatures.*Host verified the saved cut/);
+  assert.equal(h.element("lab-replay-world").disabled, false);
+  worldAvailable = true;
+  h.element("lab-replay-world").emit("click");
+  assert.equal(h.reviews.length, 3);
+  assert.equal(h.reviews[2].preview, h.reviews[0].preview, "Retry must reuse the exact already accepted scientific DTO");
+  assert.equal(h.reviews[2].source.endpoint, NATIVE_ENDPOINT);
+  assert.equal(nativeReviewRequests(h).length, 1, "Retrying the display cannot fetch or reconstruct the source again");
+  assert.equal(field.children[0], acceptedCanvas);
+  assert.match(h.element("lab-notice").textContent, /No reconstruction request was sent/);
+  h.element("native-review-live").emit("click");
+  assert.equal(h.reviews.length, 4);
+  assert.equal(h.reviews.at(-1).preview, null);
+  assert.equal(field.children.length, 0);
+  assert.equal(caption.textContent, "");
+  assert.equal(h.element("lab-replay-world").disabled, true);
+  assert.equal(h.requests.some(({ options }) => options.method === "POST"), false);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+// Parse the module's actual static markup. This fixture supplies DOM mechanics;
+// source ownership, validation, request ordering and presentation stay in replay.mjs.
+class ReplayElementFixture extends NativeElementFixture {
+  set innerHTML(markup) {
+    this.replaceChildren();
+    const stack = [this];
+    for (const token of markup.matchAll(/<\/?[^>]+>|[^<]+/g)) {
+      const value = token[0];
+      if (value.startsWith("</")) { stack.pop(); continue; }
+      if (!value.startsWith("<")) { stack.at(-1).textContent += value; continue; }
+      const [, tag, attributes] = value.match(/^<([a-z][a-z0-9-]*)([^>]*)>$/);
+      const node = this.ownerDocument.createElement(tag);
+      for (const attribute of attributes.matchAll(/([a-z][a-z0-9-]*)(?:="([^"]*)")?/g)) {
+        const [, name, text = ""] = attribute;
+        node.setAttribute(name, text);
+        if (name === "class") node.className = text;
+        else if (["id", "type", "value", "min", "max"].includes(name)) node[name] = text;
+      }
+      stack.at(-1).append(node);
+      if (!["input", "br", "hr", "img"].includes(tag)) stack.push(node);
+    }
+    assert.equal(stack.length, 1, "The actual replay markup must have balanced elements");
+  }
+  querySelectorAll(selector) {
+    const attribute = selector.match(/^\[([a-z-]+)="([^"]*)"\]$/);
+    const matches = (node) => selector.startsWith("#") ? node.id === selector.slice(1)
+      : selector.startsWith(".") ? (node.className ?? "").split(/\s+/).includes(selector.slice(1))
+      : attribute ? node.attributes[attribute[1]] === attribute[2] : node.tagName === selector.toUpperCase();
+    return this.children.flatMap((child) => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  prepend(...children) {
+    for (const child of [...children].reverse()) {
+      child.remove();
+      child.parentNode = this;
+      this.children.unshift(child);
+    }
+  }
+  before(child) {
+    assert.ok(this.parentNode, "Inserting a replay control needs an attached sibling");
+    child.remove();
+    child.parentNode = this.parentNode;
+    this.parentNode.children.splice(this.parentNode.children.indexOf(this), 0, child);
+  }
+  contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
+}
+
+async function createReplayHarness({ seekCheckpoint } = {}) {
+  const document = { activeElement: null, createElement(tag) {
+    const node = new ReplayElementFixture();
+    node.tagName = tag.toUpperCase();
+    node.ownerDocument = document;
+    return node;
+  } };
+  const dock = document.createElement("nav");
+  const world = document.createElement("button"), back = document.createElement("a");
+  world.id = "world-tab";
+  back.className = "site-back";
+  dock.append(world, back);
+  const { recentReplay, nativeReviewFrame } = await loadModule("web/lib/replay.mjs", environment({ document }));
+  const changes = [], localCloses = [], localSeeks = [];
+  let nativeCloses = 0, labOpens = 0;
+  const api = recentReplay(dock, {
+    onChange: (sourceChanged) => changes.push(sourceChanged),
+    seekCheckpoint: (...args) => { localSeeks.push(args); return seekCheckpoint?.(...args); },
+    closeCheckpoint: (id) => localCloses.push(id),
+    closeNativeReview: () => { nativeCloses++; api.closeNativeReview(); },
+    openNativeLab: () => { labOpens++; },
+  });
+  return { api, dock, document, nativeReviewFrame, changes, localCloses, localSeeks,
+    nativeCloses: () => nativeCloses, labOpens: () => labOpens,
+    nativeStrip: dock.querySelector(".native-review"),
+    savedStrip: dock.querySelector('[aria-label="Checkpoint review"]') };
+}
+
+test("native drawing projection preserves source identity and validates sampled terrain before allocation", async () => {
+  const { nativeReviewFrame } = await loadModule("web/lib/replay.mjs", environment());
+  for (const targetTick of [undefined, "10", "42"]) {
+    const preview = nativePreview(undefined, { targetTick });
+    const frame = nativeReviewFrame(preview);
+    assert.equal(frame.identity, preview.frame.identity);
+    assert.equal(frame.snapshot, preview.frame.snapshot);
+    assert.equal(frame.environment, preview.frame.environment);
+    assert.equal(frame.identity.sessionId, NATIVE_SESSION);
+    assert.equal(frame.identity.tick, targetTick ?? "10");
+    assert.equal(frame.terrain.width, 2);
+    assert.equal(frame.terrain.height, 2);
+    assert.ok(frame.terrain.elevations instanceof Float32Array);
+    assert.deepEqual([...frame.terrain.elevations], [0, .125, .25, .75]);
+    assert.equal(frame.bodyRadius, 10, "The disclosed fixed glyph radius must not masquerade as a recovered native parameter");
+    assert.equal(frame.desktopKey, undefined);
+    assert.equal(frame.creatureCues, undefined);
+  }
+  for (const mutate of [
+    (preview) => { preview.frame.environment.cells.pop(); },
+    (preview) => { preview.frame.environment.sourceWidth = 3; },
+    (preview) => { preview.frame.environment.width = 0; },
+    (preview) => { preview.frame.environment.height = 1.5; },
+    (preview) => { preview.frame.environment.cells[0].elevation = NaN; },
+    (preview) => { preview.frame.environment.cells[0].elevation = 1e100; },
+    (preview) => { preview.frame.identity.sessionId = "17"; },
+    (preview) => { preview.verification.verifiedThroughTick = "41"; },
+  ]) {
+    const preview = nativePreview(undefined, { targetTick: "42" });
+    mutate(preview);
+    assert.throws(() => nativeReviewFrame(preview), "An inconsistent source or geometry must be refused before display");
+  }
+});
+
+test("native replay strip acknowledges only its exact frame and preserves source and verification provenance", async () => {
+  const h = await createReplayHarness();
+  const preview = nativePreview(undefined, { targetTick: "42" });
+  h.api.openNativeReview(preview, { endpoint: NATIVE_ENDPOINT });
+  const frame = h.api.current;
+  assert.equal(h.api.native.preview, preview);
+  assert.equal(h.api.checkpoint, frame);
+  assert.equal(h.nativeStrip.hidden, false);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "true");
+  const provenance = nativeText(h.nativeStrip);
+  for (const text of [NATIVE_ENDPOINT, NATIVE_SESSION, "ckpt-browser-source", "at tick 10", "Target tick 42",
+    "b".repeat(16), "captured tick 50", "e".repeat(16), "does not provide a separate digest", "2 × 2 from 4 × 2", "fixed display radius"]) {
+    assert.ok(provenance.includes(text), "Review provenance must disclose " + text);
+  }
+  h.api.presented({ ...frame });
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "true", "A different frame with identical identity is not this source's paint acknowledgement");
+  h.api.presented(frame);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "false");
+  assert.match(nativeText(h.nativeStrip), /Viewing native tick 42/);
+  const invalid = nativePreview(undefined, { targetTick: "43" });
+  invalid.frame.environment.cells.pop();
+  assert.throws(() => h.api.openNativeReview(invalid));
+  assert.equal(h.api.current, frame, "A refused replacement must preserve the last valid displayed source");
+  h.api.clear({ keepNative: true });
+  assert.equal(h.api.current, frame, "Replacing a local world must not invalidate an independent native cut");
+  const [lab, live] = h.nativeStrip.querySelector(".native-review-actions").children;
+  lab.emit("click");
+  assert.equal(h.labOpens(), 1);
+  live.focus();
+  live.emit("click");
+  assert.equal(h.api.current, undefined);
+  assert.equal(h.nativeCloses(), 1, "A synchronous controller callback must not recursively close the same native review");
+  assert.equal(h.document.activeElement.id, "world-tab");
+  assert.deepEqual(h.localCloses, []);
+  assert.deepEqual(h.localSeeks, []);
+  assert.equal(h.nativeStrip.hidden, true);
+  h.api.presented(frame);
+  assert.equal(h.nativeStrip.hidden, true, "A paint completing after Live cannot restore an obsolete source");
+  h.api.openNativeReview(preview);
+  h.api.closeNativeReview();
+  assert.equal(h.nativeCloses(), 1, "Host invalidation is not another user return-to-live command");
+});
+
+test("native source replacement fences pending local checkpoint seeks and obsolete native paints", async () => {
+  let resolveSeek;
+  const h = await createReplayHarness({ seekCheckpoint: () => new Promise((resolve) => { resolveSeek = resolve; }) });
+  const localFrame = new OwnerFixture().frame();
+  h.api.openCheckpoint({ id: 7, start: "7", end: "263", frame: localFrame }, "Local saved owner");
+  const form = h.savedStrip.querySelector("form");
+  form.children[1].value = "23";
+  form.emit("submit");
+  assert.deepEqual(h.localSeeks, [[7, "23"]]);
+  h.api.openNativeReview(nativePreview());
+  const first = h.api.current;
+  assert.deepEqual(h.localCloses, [7], "Replacing an actual local saved review must release only its existing independent owner");
+  const notifications = h.changes.length;
+  resolveSeek({ frame: new OwnerFixture({ tick: 23 }).frame() });
+  await flush();
+  assert.equal(h.api.current, first);
+  assert.equal(h.changes.length, notifications, "The obsolete local completion must neither repaint nor replace the native source");
+  h.api.openNativeReview(nativePreview(undefined, { targetTick: "42" }));
+  const second = h.api.current;
+  h.api.presented(first);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "true");
+  h.api.presented(second);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "false");
+  h.api.exit();
+  assert.equal(h.nativeCloses(), 1);
+  assert.deepEqual(h.localCloses, [7]);
+  assert.deepEqual(h.localSeeks, [[7, "23"]]);
+});
 
 const HISTORY_RUN = "a".repeat(32);
 const HISTORY_TICK = "9007199254740993";

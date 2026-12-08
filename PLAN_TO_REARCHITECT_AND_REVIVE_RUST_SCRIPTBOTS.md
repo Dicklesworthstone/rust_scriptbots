@@ -9992,11 +9992,16 @@ packaged WASM/browser acceptance remain unverified; neither parent bead is close
 #### 5.3 browser live renderer
 
 **[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
-Expose the existing recorded-run investigation service in the public native Lab:
+The public native Lab exposes the existing recorded-run investigation service:
 explicit run/island discovery, bounded population history, exact-tick navigation,
-and narrative search/context. Reuse the shared controller and fence reads when
-the observed host or visible panel changes. Full recorded-input replay remains
-with `bd-2z0.12.3.3.4`.
+and narrative search/context. The shared controller fences reads when the
+observed host or visible panel changes. Saved native cuts and exact-target
+reconstruction also feed an independent read-only World view through the shared
+checkpoint clients and their captured-interval verification. Source provenance,
+target-versus-verification-endpoint semantics and compact rendering limitations
+remain visible; local owner state stays independent. Browser module integration
+evidence does not close packaged/native acceptance. Portable offline recorded-input
+replay remains with `bd-2z0.12.3.3.4`.
 
 **[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
 Connect the public Lab to the existing native checkpoint and study services.
