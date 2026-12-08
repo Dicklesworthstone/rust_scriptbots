@@ -26,7 +26,7 @@ use scriptbots_runtime::{
 };
 use smallvec::SmallVec;
 
-mod step_batches;
+
 pub use step_batches::{
     MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_BYTES, MAX_STEP_BATCH_PAGE_SIZE, StepBatchDto,
     StepBatchEntryDto, StepBatchPhase, StepBatchSubmissionState,
@@ -7657,7 +7657,7 @@ impl ControlHandle {
         &self,
         checkpoint_id: &str,
     ) -> Result<(CheckpointMetadataDto, Arc<RenderSnapshot>), ControlError> {
-        let (metadata, checkpoint, _) = self.read_bounded_canvas_checkpoint(checkpoint_id)?;
+        
         let snapshot = self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?;
         Ok((metadata, snapshot))
     }
@@ -7669,7 +7669,7 @@ impl ControlHandle {
     fn read_bounded_canvas_checkpoint(
         &self,
         checkpoint_id: &str,
-    ) -> Result<(CheckpointMetadataDto, CatalogCheckpoint, PathBuf), ControlError> {
+    ) -> Result<(CheckpointMetadataDto, CatalogCheckpoint, PathBuf, Vec<u8>), ControlError> {
         if checkpoint_id.len() > MAX_CHECKPOINT_BRANCH_ID_BYTES
             || !valid_checkpoint_catalog_id(checkpoint_id)
         {
@@ -7774,7 +7774,7 @@ impl ControlHandle {
             ));
         }
         validate_cached_identity()?;
-        Ok((metadata, checkpoint, directory))
+        Ok((metadata, checkpoint, directory, bytes))
     }
 
     fn validate_checkpoint_preview_config(
@@ -7915,8 +7915,15 @@ impl ControlHandle {
     }
 
     fn project_canvas_world(&self, world: WorldState) -> Result<Arc<RenderSnapshot>, ControlError> {
+        Self::project_canvas_for_session(self.host.session_id(), world)
+    }
+
+    fn project_canvas_for_session(
+        session_id: scriptbots_runtime::HostSessionId,
+        world: WorldState,
+    ) -> Result<Arc<RenderSnapshot>, ControlError> {
         let projection = scriptbots_runtime::HostCore::new(
-            self.host.session_id(),
+            session_id,
             world,
             scriptbots_runtime::HostCoreOptions {
                 initial_playback: scriptbots_runtime::PlaybackSnapshot {
@@ -8012,8 +8019,7 @@ impl ControlHandle {
                 "checkpoint replay belongs to a different owner session".into(),
             ));
         }
-        let (metadata, checkpoint, directory) =
-            self.read_bounded_canvas_checkpoint(checkpoint_id)?;
+        
         if target_tick < metadata.tick {
             return Err(ControlError::BadRequest(
                 "review target precedes the selected checkpoint".into(),
@@ -8053,6 +8059,14 @@ impl ControlHandle {
         if target_tick == metadata.tick {
             return Ok(None);
         }
+        self.acknowledged_replay_checkpoint(session_id, metadata).map(Some)
+    }
+
+    fn acknowledged_replay_checkpoint(
+        &self,
+        session_id: scriptbots_runtime::HostSessionId,
+        metadata: &CheckpointMetadataDto,
+    ) -> Result<RetainedCheckpoint, ControlError> {
         let retention = self
             .data_services
             .checkpoint_retention
@@ -8078,7 +8092,7 @@ impl ControlHandle {
             ));
         }
         retention.verify_completed_catalog(&retained.directory, metadata)?;
-        Ok(Some(retained.clone()))
+        Ok(retained.clone())
     }
 
     /// Select an acknowledged checkpoint from this owner without reading artifact bytes.
@@ -8155,33 +8169,7 @@ impl ControlHandle {
         limits: Option<CanvasReplayLimits>,
     ) -> Result<EventCanvasReview, ControlError> {
         let current = self.host.scientific_digest_cut()?;
-        Self::validate_event_review_boundary(retained, &current, target_tick)?;
-        let published = self.read_snapshot()?;
-        Self::validate_event_review_schedule(retained, &current, &published)?;
-        let (config_audit, scientific_commands) =
-            match Self::validate_event_review_span(retained, &current, target_tick) {
-                Ok(()) => (Vec::new(), Vec::new()),
-                Err(error) => {
-                    if retained.source_config_revision > current.config_revision
-                        || retained.source_config_revision.checked_next().is_none()
-                        || current.config_revision.checked_next().is_none()
-                    {
-                        return Err(error);
-                    }
-                    let audit = if retained.source_config_revision == current.config_revision {
-                        Vec::new()
-                    } else {
-                        Self::event_review_config_audit(retained, &current, &published)?
-                    };
-                    let commands = Self::event_review_scientific_commands(
-                        retained,
-                        &current,
-                        target_tick,
-                        &audit,
-                    )?;
-                    (audit, commands)
-                }
-            };
+        let (config_audit, scientific_commands) = self.capture_replay_inputs(retained, &current, target_tick)?;
         if let Some(limits) = limits {
             limits.validate_config(
                 checkpoint.science().config(),
@@ -8213,6 +8201,40 @@ impl ControlHandle {
         })
     }
 
+    fn capture_replay_inputs(
+        &self,
+        retained: &RetainedCheckpoint,
+        current: &scriptbots_runtime::WorldDigestCut,
+        target_tick: u64,
+    ) -> Result<(Vec<ConfigAuditEntry>, Vec<ReplayScientificInput>), ControlError> {
+        Self::validate_event_review_boundary(retained, current, target_tick)?;
+        let published = self.read_snapshot()?;
+        Self::validate_event_review_schedule(retained, current, &published)?;
+        Ok(match Self::validate_event_review_span(retained, current, target_tick) {
+                Ok(()) => (Vec::new(), Vec::new()),
+                Err(error) => {
+                    if retained.source_config_revision > current.config_revision
+                        || retained.source_config_revision.checked_next().is_none()
+                        || current.config_revision.checked_next().is_none()
+                    {
+                        return Err(error);
+                    }
+                    let audit = if retained.source_config_revision == current.config_revision {
+                        Vec::new()
+                    } else {
+                        Self::event_review_config_audit(retained, current, &published)?
+                    };
+                    let commands = Self::event_review_scientific_commands(
+                        retained,
+                        current,
+                        target_tick,
+                        &audit,
+                    )?;
+                    (audit, commands)
+                }
+        })
+    }
+
     #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
@@ -8222,7 +8244,7 @@ impl ControlHandle {
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         current: &scriptbots_core::WorldDigestV1,
         config_audit: &[ConfigAuditEntry],
-        scientific_commands: &[scriptbots_runtime::AppliedScientificCommand],
+        scientific_commands: &[ReplayScientificInput],
         target_tick: u64,
         source_persistence_interval: u32,
         source_config_revision: scriptbots_runtime::ConfigRevision,
@@ -8254,7 +8276,7 @@ impl ControlHandle {
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         current: &scriptbots_core::WorldDigestV1,
         config_audit: &[ConfigAuditEntry],
-        scientific_commands: &[scriptbots_runtime::AppliedScientificCommand],
+        scientific_commands: &[ReplayScientificInput],
         target_tick: u64,
         source_persistence_interval: u32,
         source_config_revision: scriptbots_runtime::ConfigRevision,
@@ -8383,9 +8405,7 @@ impl ControlHandle {
     fn apply_event_review_boundary_inputs(
         world: &mut WorldState,
         edits: &mut std::iter::Peekable<std::slice::Iter<'_, ConfigAuditEntry>>,
-        commands: &mut std::iter::Peekable<
-            std::slice::Iter<'_, scriptbots_runtime::AppliedScientificCommand>,
-        >,
+        commands: &mut std::iter::Peekable<std::slice::Iter<'_, ReplayScientificInput>>,
         source_persistence_interval: u32,
         source_config_revision: scriptbots_runtime::ConfigRevision,
         restored_config_revision: u64,
@@ -8565,17 +8585,37 @@ impl ControlHandle {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "interval, input authority and revision-order checks form one completeness proof"
-    )]
     fn event_review_scientific_commands(
         retained: &RetainedCheckpoint,
         current: &scriptbots_runtime::WorldDigestCut,
         target_tick: u64,
         config_audit: &[ConfigAuditEntry],
-    ) -> Result<Vec<scriptbots_runtime::AppliedScientificCommand>, ControlError> {
-        let span = Self::validate_event_review_boundary(retained, current, target_tick)?;
+    ) -> Result<Vec<ReplayScientificInput>, ControlError> {
+        Self::validate_event_review_boundary(retained, current, target_tick)?;
+        let commands: Vec<_> = current.scientific_commands.iter()
+            .filter(|entry| entry.boundary().revisions.scientific > retained.source_scientific_revision
+                && entry.boundary().revisions.scientific <= current.scientific_revision)
+            .map(ReplayScientificInput::from)
+            .collect();
+        Self::validate_replay_inputs(
+            &retained.metadata,
+            (retained.source_scientific_revision, retained.source_config_revision),
+            current.digest.tick,
+            (current.scientific_revision, current.config_revision),
+            config_audit, &commands,
+        )?;
+        Ok(commands)
+    }
+
+    /// Validate detached and live journals against the same revision arithmetic.
+    fn validate_replay_inputs(
+        metadata: &CheckpointMetadataDto,
+        (source_scientific_revision, source_config_revision): (ScientificRevision, scriptbots_runtime::ConfigRevision),
+        endpoint_tick: Tick,
+        (endpoint_scientific_revision, endpoint_config_revision): (ScientificRevision, scriptbots_runtime::ConfigRevision),
+        config_audit: &[ConfigAuditEntry],
+        commands: &[ReplayScientificInput],
+    ) -> Result<(), ControlError> {
         let missing = || {
             ControlError::BadRequest(
                 "event review needs complete recorded scientific inputs for intervening \
@@ -8584,38 +8624,29 @@ impl ControlHandle {
             )
         };
         let config_count = u64::try_from(config_audit.len()).map_err(|_| missing())?;
-        if retained.source_config_revision.checked_next().is_none()
-            || current.config_revision.checked_next().is_none()
-            || current
-                .config_revision
+        if source_config_revision.checked_next().is_none()
+            || endpoint_config_revision.checked_next().is_none()
+            || endpoint_config_revision
                 .get()
-                .checked_sub(retained.source_config_revision.get())
+                .checked_sub(source_config_revision.get())
                 != Some(config_count)
             || config_audit
                 .first()
-                .is_some_and(|entry| entry.tick < retained.metadata.tick)
+                .is_some_and(|entry| entry.tick < metadata.tick)
             || config_audit
                 .last()
-                .is_some_and(|entry| entry.tick > current.digest.tick.0)
+                .is_some_and(|entry| entry.tick > endpoint_tick.0)
             || config_audit
                 .windows(2)
                 .any(|entries| entries[0].tick > entries[1].tick)
         {
             return Err(missing());
         }
-        let source_revision = retained.source_scientific_revision.get();
-        let current_revision = current.scientific_revision.get();
-        let commands: Vec<_> = current
-            .scientific_commands
-            .iter()
-            .filter(|entry| {
-                entry.boundary().revisions.scientific > retained.source_scientific_revision
-                    && entry.boundary().revisions.scientific <= current.scientific_revision
-            })
-            .cloned()
-            .collect();
-        let mut previous_tick = retained.metadata.tick;
-        let mut previous_config_revision = retained.source_config_revision;
+        let span = endpoint_tick.0.checked_sub(metadata.tick).filter(|span| *span <= MAX_EVENT_REVIEW_TICKS).ok_or_else(missing)?;
+        let source_revision = source_scientific_revision.get();
+        let current_revision = endpoint_scientific_revision.get();
+        let mut previous_tick = metadata.tick;
+        let mut previous_config_revision = source_config_revision;
         // A tick advances science once; each recorded scientific command advances it once.
         // Check every boundary, so an omitted or different scientific input leaves a gap.
         for (index, entry) in commands.iter().enumerate() {
@@ -8624,7 +8655,7 @@ impl ControlHandle {
                     command.intervention,
                     scriptbots_core::Intervention::SpawnFromArchive { .. }
                 )
-                && retained.metadata.schema != scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
+                && metadata.schema != scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
             {
                 return Err(ControlError::BadRequest(
                     "event review requires a complete source checkpoint with its \
@@ -8633,7 +8664,7 @@ impl ControlHandle {
                 ));
             }
             let boundary = entry.boundary();
-            let elapsed = boundary.tick.0.checked_sub(retained.metadata.tick);
+            let elapsed = boundary.tick.0.checked_sub(metadata.tick);
             let ordinal = u64::try_from(index)
                 .ok()
                 .and_then(|index| index.checked_add(1));
@@ -8647,13 +8678,13 @@ impl ControlHandle {
                 .revisions
                 .config
                 .get()
-                .checked_sub(retained.source_config_revision.get())
+                .checked_sub(source_config_revision.get())
                 .and_then(|index| usize::try_from(index).ok())
                 .filter(|index| *index <= config_audit.len())
                 .ok_or_else(missing)?;
             if expected != Some(boundary.revisions.scientific.get())
                 || boundary.tick.0 < previous_tick
-                || boundary.tick > current.digest.tick
+                || boundary.tick > endpoint_tick
                 || boundary.revisions.config < previous_config_revision
                 || config_audit[..config_index]
                     .last()
@@ -8682,7 +8713,7 @@ impl ControlHandle {
         if expected_current != Some(current_revision) {
             return Err(missing());
         }
-        Ok(commands)
+        Ok(())
     }
 
     fn event_review_config_audit(
@@ -14142,6 +14173,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn portable_replay_reconstructs_mixed_command_and_configuration_boundaries_after_shutdown() {
+        let AgentCanvasJourney { handle, host, directory, checkpoint_id, oracles } = mixed_canvas_journey();
+        let session = handle.session_id();
+        let endpoint = host.port.scientific_digest_v1().unwrap();
+        let saved = handle.get_checkpoint(&checkpoint_id).unwrap();
+        let saved_snapshot = handle.checkpoint_canvas(&checkpoint_id).unwrap();
+        let bytes = handle.export_portable_replay(session, &checkpoint_id).unwrap();
+        let expected = oracles.iter().map(|(publication, _)| {
+            let tick = publication.world.tick;
+            let (_, review) = handle.replay_canvas_from_checkpoint_bounded(session, &checkpoint_id, tick).unwrap();
+            (tick, serde_json::to_value(&review.snapshot.world).unwrap())
+        }).collect::<Vec<_>>();
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), endpoint);
+        drop(handle);
+        drop(host);
+        fs::remove_dir_all(&directory).unwrap();
+
+        let base = seek_portable_replay(&bytes, saved.tick).unwrap();
+        assert_eq!(base.session_id, session);
+        assert_eq!(base.checkpoint, saved);
+        assert_eq!(serde_json::to_value(&base.snapshot.world).unwrap(), serde_json::to_value(&saved_snapshot.world).unwrap());
+        for (tick, observed) in expected {
+            let replay = seek_portable_replay(&bytes, tick).unwrap();
+            assert_eq!(replay.verified_through_tick, endpoint.tick.0);
+            assert_eq!(replay.captured_current_digest, endpoint.overall);
+            assert_eq!(serde_json::to_value(&replay.snapshot.world).unwrap(), observed);
+        }
+        assert!(seek_portable_replay(&bytes, endpoint.tick.0 + 1).is_err());
+
+        // Reseal forged files to prove a valid envelope checksum cannot bypass
+        // completeness, source bytes, or independent endpoint verification.
+        for fault in ["missing_command", "missing_config", "endpoint", "source_bytes"] {
+            let mut outer: Value = serde_json::from_slice(&bytes).unwrap();
+            let payload = &mut outer["payload"];
+            match fault {
+                "missing_command" => { payload["scientific_commands"].as_array_mut().unwrap().remove(0); }
+                "missing_config" => { payload["config_audit"].as_array_mut().unwrap().remove(0); }
+                "endpoint" => payload["endpoint"]["overall"] = Value::String("0000000000000000".into()),
+                "source_bytes" => payload["checkpoint_base64"] = Value::String("AAAA".into()),
+                _ => unreachable!(),
+            }
+            let hash = compute_blake3(&serde_json::to_vec(payload).unwrap());
+            outer["checksum_blake3"] = Value::String(hash);
+            let forged = serde_json::to_vec(&outer).unwrap();
+            assert!(seek_portable_replay(&forged, saved.tick).is_err(), "{fault}");
+        }
+    }
+
+    #[test]
     fn event_canvas_replays_actual_agent_commands_with_full_target_oracles() {
         let AgentCanvasJourney {
             handle,
@@ -14291,7 +14371,7 @@ pub(crate) mod tests {
                 &saved,
                 &changed_digest,
                 &[],
-                &current.scientific_commands,
+                &current.scientific_commands.iter().map(ReplayScientificInput::from).collect::<Vec<_>>(),
                 2,
                 0,
                 source.source_config_revision,
@@ -14305,7 +14385,7 @@ pub(crate) mod tests {
                     &saved,
                     &current.digest,
                     &[],
-                    &current.scientific_commands,
+                    &current.scientific_commands.iter().map(ReplayScientificInput::from).collect::<Vec<_>>(),
                     2,
                     0,
                     source.source_config_revision.checked_next().unwrap(),
