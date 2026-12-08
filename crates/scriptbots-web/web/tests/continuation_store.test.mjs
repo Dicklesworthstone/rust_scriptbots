@@ -1107,6 +1107,274 @@ test("capture must retain the same source and disabled recovery cannot acknowled
   assert.equal(controller.pending, false);
 });
 
+test("async recovery claims one admission before capture and keeps it through the actual commit", async () => {
+  const h = await recoveryHarness();
+  let captures = 0, completeCapture, reentrant;
+  const capture = ({ signal, previousSource }) => {
+    captures++;
+    assert.equal(h.controller.pending, true, "capture callbacks must observe the admission fence");
+    assert.equal(signal.aborted, false);
+    assert.ok(previousSource == null, "an unsaved owner has no previous committed cut");
+    reentrant = h.controller.pollCaptured(() => assert.fail("reentrant capture escaped the admission fence"));
+    return new Promise((resolve) => { completeCapture = resolve; });
+  };
+  assert.equal(await h.controller.pollCaptured(capture), false, "capture requires explicit opt-in");
+  assert.equal(captures, 0);
+  h.controller.setEnabled(true);
+  const pending = h.controller.pollCaptured(capture);
+  assert.equal(captures, 1);
+  assert.equal(await reentrant, false);
+  h.time(90_000);
+  for (let count = 0; count < 20; count++) assert.equal(await h.controller.pollCaptured(capture), false);
+  assert.equal(h.factory.transactions.length, 1, "waiting for worker bytes cannot begin a storage transaction");
+  completeCapture({ blob: new Blob(["captured"]), source: source() });
+  const transaction = await h.factory.nextTransaction();
+  transaction.succeed();
+  assert.equal(h.controller.pending, true);
+  assert.deepEqual(h.saved, []);
+  assert.equal(h.factory.recovery, undefined);
+  transaction.complete();
+  assert.equal(await pending, true);
+  assert.equal(h.controller.pending, false);
+  assert.equal(h.saved[0].source.sessionId, source().sessionId);
+  assert.equal(await h.factory.recovery.blob.text(), "captured");
+  assert.equal(h.factory.stored.tick, "7", "automatic recovery has its own slot");
+});
+
+test("async recovery uses a thirty-second cadence and immutable last committed source", async () => {
+  const h = await recoveryHarness(), observations = [];
+  let current = source(), unchanged = false;
+  const capture = async ({ previousSource }) => {
+    observations.push(previousSource);
+    if (previousSource) {
+      assert.ok(Object.isFrozen(previousSource));
+      assert.equal(Reflect.set(previousSource, "controlRevision", "0"), false);
+    }
+    return unchanged ? { unchanged: true, source: { ...current, publicationRevision: "999" } }
+      : { blob: new Blob(["cut"]), source: current };
+  };
+  h.controller.setEnabled(true);
+  const first = h.controller.pollCaptured(capture);
+  await h.finish();
+  assert.equal(await first, true);
+  const savedFirst = h.factory.recovery;
+  h.time(29_999);
+  assert.equal(await h.controller.pollCaptured(capture), false);
+  assert.equal(observations.length, 1);
+  h.time(30_000);
+  unchanged = true;
+  assert.equal(await h.controller.pollCaptured(capture), false);
+  assert.equal(observations.length, 2);
+  assert.deepEqual(observations[1], source());
+  assert.equal(h.factory.recovery, savedFirst, "publication-only changes need no checkpoint write");
+  assert.equal(h.factory.transactions.length, 2);
+  h.time(60_000);
+  unchanged = false;
+  current = source({ configRevision: "6", controlRevision: "22", scientificRevision: "9007199254740994" });
+  const second = h.controller.pollCaptured(capture);
+  const transaction = await h.factory.nextTransaction();
+  const secondCut = { ...current };
+  current.controlRevision = "999";
+  transaction.succeed();
+  transaction.complete();
+  assert.equal(await second, true);
+  assert.deepEqual(h.factory.recovery.source, secondCut, "the capture's source is copied before asynchronous storage");
+  assert.equal(h.factory.recovery.tick, savedFirst.tick, "same-tick config and control edits still require recovery");
+  h.time(90_000);
+  assert.equal(await h.controller.pollCaptured(({ previousSource }) => {
+    assert.deepEqual(previousSource, secondCut);
+    return { unchanged: true, source: secondCut };
+  }), false);
+  assert.equal(h.controller.error, null);
+});
+
+test("async recovery rejects unsupported unchanged claims and latches identity regressions", async () => {
+  const first = await recoveryHarness();
+  first.controller.setEnabled(true);
+  assert.equal(await first.controller.pollCaptured(() => ({ unchanged: true, source: source() })), false);
+  assert.ok(first.controller.error, "an unchanged first capture cannot claim that a recovery already exists");
+  assert.equal(first.factory.transactions.length, 1);
+  for (const changed of [source({ sessionId: "7" }),
+    ...["tick", "scientificRevision", "controlRevision", "configRevision"].map((field) => source({
+      [field]: String(BigInt(source()[field]) - 1n) }))]) {
+    const h = await recoveryHarness();
+    h.controller.setEnabled(true);
+    const initial = h.controller.pollCaptured(() => ({ blob: new Blob(["first"]), source: source() }));
+    await h.finish();
+    assert.equal(await initial, true);
+    const previous = h.factory.recovery;
+    h.time(30_000);
+    let captures = 0;
+    assert.equal(await h.controller.pollCaptured(() => {
+      captures++;
+      return { blob: new Blob(["bad"]), source: changed };
+    }), false);
+    assert.equal(h.controller.error.code, "source");
+    h.time(90_000);
+    assert.equal(await h.controller.pollCaptured(() => { captures++; }), false);
+    assert.equal(captures, 1, "source faults cannot cause repeated encoding on each timer callback");
+    assert.equal(h.factory.recovery, previous);
+  }
+  for (const invalid of [{ unchanged: true, source: source({ controlRevision: "22" }) },
+    { unchanged: true, source: source(), blob: new Blob(["ambiguous"]) }, null, {}]) {
+    const h = await recoveryHarness();
+    h.controller.setEnabled(true);
+    const initial = h.controller.pollCaptured(() => ({ blob: new Blob(["first"]), source: source() }));
+    await h.finish();
+    await initial;
+    h.time(30_000);
+    const previous = h.factory.recovery;
+    assert.equal(await h.controller.pollCaptured(() => invalid), false);
+    assert.ok(h.controller.error);
+    assert.equal(h.factory.recovery, previous);
+    assert.equal(h.factory.transactions.length, 2);
+  }
+});
+
+test("async recovery aborts obsolete captures across detach, disable and hide-show races", async () => {
+  for (const change of ["owner", "disabled", "hidden"]) {
+    const h = await recoveryHarness();
+    let release, signal, captures = 0;
+    h.controller.setEnabled(true);
+    const pending = h.controller.pollCaptured((options) => {
+      captures++;
+      signal = options.signal;
+      return new Promise((resolve) => { release = resolve; });
+    });
+    if (change === "owner") h.controller.attach({});
+    else if (change === "disabled") h.controller.setEnabled(false);
+    else { h.controller.setAvailable(false); h.controller.setAvailable(true); }
+    assert.equal(signal.aborted, true, "an obsolete in-flight worker read must receive cancellation");
+    assert.equal(h.controller.pending, true, "ignored cancellation cannot admit overlapping work");
+    h.time(90_000);
+    assert.equal(await h.controller.pollCaptured(() => { captures++; }), false);
+    release({ blob: new Blob(["late"]), source: source() });
+    assert.equal(await pending, false);
+    assert.equal(h.controller.pending, false);
+    assert.equal(h.controller.error, null);
+    assert.equal(h.factory.transactions.length, 1);
+    assert.equal(h.factory.recovery, undefined);
+    assert.deepEqual(h.saved, []);
+    assert.equal(captures, 1);
+    if (change !== "hidden") assert.equal(h.controller.enabled, false);
+    else assert.equal(h.controller.enabled, true, "visibility suspension preserves this owner's opt-in");
+  }
+});
+
+test("async recovery capture and quota failures remain latched until an explicit retry", async () => {
+  for (const failure of ["capture", "quota"]) {
+    const h = await recoveryHarness();
+    h.controller.setEnabled(true);
+    let captures = 0, rejectCapture = failure === "capture";
+    const capture = async ({ previousSource }) => {
+      captures++;
+      assert.ok(previousSource == null, "a failed write cannot become the last saved source");
+      if (rejectCapture) throw new Error("Worker recovery capture timed out");
+      return { blob: new Blob(["cut"]), source: source() };
+    };
+    const failed = h.controller.pollCaptured(capture);
+    if (failure === "quota") {
+      const transaction = await h.factory.nextTransaction();
+      transaction.succeed();
+      transaction.abort(new DOMException("Quota refused", "QuotaExceededError"));
+    }
+    assert.equal(await failed, false);
+    assert.ok(h.controller.error);
+    assert.equal(h.controller.pending, false);
+    h.time(120_000);
+    for (let count = 0; count < 10; count++) assert.equal(await h.controller.pollCaptured(capture), false);
+    assert.equal(captures, 1);
+    assert.equal(h.factory.recovery, undefined);
+    rejectCapture = false;
+    h.controller.retry();
+    const retried = h.controller.pollCaptured(capture);
+    await h.finish();
+    assert.equal(await retried, true);
+    assert.equal(captures, 2);
+    assert.equal(h.saved.length, 1);
+    assert.equal(h.controller.error, null);
+  }
+});
+
+test("availability loss after async recovery reaches storage keeps the original transaction semantics", async () => {
+  const h = await recoveryHarness();
+  h.controller.setEnabled(true);
+  const pending = h.controller.pollCaptured(() => ({ blob: new Blob(["cut"]), source: source() }));
+  const transaction = await h.factory.nextTransaction();
+  transaction.succeed();
+  h.controller.setAvailable(false);
+  assert.equal(transaction.finished, false, "an admitted storage write can finish after visibility changes");
+  transaction.complete();
+  assert.equal(await pending, true);
+  assert.equal(h.saved.length, 1);
+  h.time(90_000);
+  assert.equal(await h.controller.pollCaptured(() => assert.fail("hidden recovery captured another cut")), false);
+});
+
+test("explicit recovery replacement resets deduplication only after storage observation and retains the CAS guard", async () => {
+  for (const action of ["enable", "retry"]) {
+    const h = await recoveryHarness();
+    h.controller.setEnabled(true);
+    const first = h.controller.pollCaptured(() => ({ blob: new Blob(["local"]), source: source() }));
+    await h.finish();
+    assert.equal(await first, true);
+    const other = new BrowserContinuationStore(16, h.factory);
+    await finishRecoveryRead(other, h.factory);
+    await finishRecoverySave(other, h.factory, new Blob(["foreign"]), source({ sessionId: "7" }));
+    const foreign = h.factory.recovery;
+    h.controller.retry();
+    assert.equal(await h.controller.pollCaptured(({ previousSource }) => {
+      assert.deepEqual(previousSource, source(), "ordinary retry retains the last committed local cut");
+      return { unchanged: true, source: source() };
+    }), false);
+    assert.equal(h.factory.recovery, foreign);
+
+    h.controller.retry({ replaceObserved: true });
+    const unobserved = h.controller.pollCaptured(({ previousSource }) => {
+      assert.equal(previousSource, null);
+      return { blob: new Blob(["local"]), source: source() };
+    });
+    await h.finish();
+    assert.equal(await unobserved, false);
+    assert.equal(h.controller.error.code, "conflict");
+    assert.equal(h.factory.recovery, foreign, "dedup reset cannot silently adopt another tab's CAS token");
+
+    await finishRecoveryRead(h.store, h.factory);
+    if (action === "enable") {
+      h.controller.setEnabled(false);
+      h.controller.setEnabled(true, { replaceObserved: true });
+    } else h.controller.retry({ replaceObserved: true });
+    const authorized = h.controller.pollCaptured(({ previousSource }) => {
+      assert.equal(previousSource, null, "explicit replacement must encode the same local cut again");
+      return { blob: new Blob(["local"]), source: source() };
+    });
+    await h.finish();
+    assert.equal(await authorized, true);
+    assert.equal(await h.factory.recovery.blob.text(), "local");
+    assert.deepEqual(h.factory.recovery.source, source());
+    assert.notEqual(h.factory.recovery.writeToken, foreign.writeToken);
+    assert.equal(h.factory.stored.tick, "7");
+  }
+});
+
+test("a late committed async recovery is never acknowledged for a detached owner", async () => {
+  const h = await recoveryHarness();
+  h.controller.setEnabled(true);
+  const pending = h.controller.pollCaptured(() => ({ blob: new Blob(["old owner"]), source: source() }));
+  const transaction = await h.factory.nextTransaction();
+  transaction.succeed();
+  transaction.abort = () => { throw new DOMException("Commit boundary already passed", "InvalidStateError"); };
+  h.controller.attach({});
+  assert.equal(h.controller.enabled, false);
+  transaction.complete();
+  assert.equal(await pending, false);
+  assert.equal(h.controller.pending, false);
+  assert.equal(h.controller.error, null);
+  assert.deepEqual(h.saved, []);
+  assert.equal(await h.factory.recovery.blob.text(), "old owner", "actual storage completion is not undone by detaching its observer");
+  assert.equal(await h.controller.pollCaptured(() => assert.fail("replacement owner silently opted in")), false);
+});
+
 class StorageClock {
   time = 0;
   nextTimer = 0;

@@ -167,19 +167,47 @@ function command(type, params) {
   worker.postMessage({ type, ...params, worldId: latest.world.id });
 }
 
-function request(action, params, transfer = [], worldId = latest?.world.id) {
+function request(action, params, transfer = [], worldId = latest?.world.id, { signal, timeoutMs } = {}) {
   if (failed || !ready) return Promise.reject(new Error("The simulation is not available."));
+  if (signal?.aborted) return Promise.reject(new DOMException("The local owner request was cancelled.", "AbortError"));
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)) {
+    return Promise.reject(new Error("The local owner request deadline is invalid."));
+  }
+  const deadline = timeoutMs === undefined ? null : performance.now() + timeoutMs;
+  if (deadline !== null && !Number.isFinite(deadline)) return Promise.reject(new Error("The local owner request clock is unavailable."));
   if (replay.native && ["pauseRules", "intervene", "restore", "scenario", "fork", "openLink"].includes(action)) {
     return Promise.reject(new Error("Return to the local live field before changing its simulation."));
   }
   return new Promise((resolve, reject) => {
     const id = ++nextRequest;
-    requests.set(id, { resolve, reject, worldId });
-    try { worker.postMessage({ type: "request", id, action, worldId, ...params }, transfer); }
-    catch (error) {
+    let timer;
+    let settled = false;
+    const timeoutError = () => new DOMException("The local owner did not reply before the request deadline.", "TimeoutError");
+    const finish = (callback, value) => {
+      if (settled) return;
+      // Message events may run before an overdue timer after an event-loop
+      // stall. The deadline also bounds successful reply acknowledgement.
+      if (callback === resolve && deadline !== null && performance.now() >= deadline) {
+        callback = reject;
+        value = timeoutError();
+      }
+      settled = true;
       requests.delete(id);
-      reject(error);
-    }
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      callback(value);
+    };
+    const cancel = () => finish(reject, new DOMException("The local owner request was cancelled.", "AbortError"));
+    requests.set(id, { resolve: (value) => finish(resolve, value), reject: (error) => finish(reject, error), worldId });
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (timeoutMs !== undefined) timer = setTimeout(() => {
+      // This only retires the waiter. Encoding already running in the worker
+      // cannot be interrupted; its eventual reply has no live request entry.
+      finish(reject, timeoutError());
+    }, timeoutMs);
+    if (signal?.aborted) { cancel(); return; }
+    try { worker.postMessage({ type: "request", id, action, worldId, ...params }, transfer); }
+    catch (error) { finish(reject, error); }
   });
 }
 
@@ -1230,10 +1258,10 @@ studyWorker.addEventListener("error", (event) => {
   reviews.clear();
 });
 const desk = workbench({
-  request(action, params, transfer, worldId = latest?.world.id) {
-    if (action !== "scenario" || !ready || failed) return request(action, params, transfer, worldId);
+  request(action, params, transfer, worldId = latest?.world.id, options) {
+    if (action !== "scenario" || !ready || failed) return request(action, params, transfer, worldId, options);
     return visualAssets.loadScenario(params.scenario).then(
-      () => request(action, params, transfer, worldId),
+      () => request(action, params, transfer, worldId, options),
       (cause) => { throw new Error("The scenario’s 3D field could not load. Check your connection and try again.", { cause }); },
     );
   },
@@ -1249,6 +1277,7 @@ const desk = workbench({
   },
   studyWorker,
   reviewCheckpoint,
+  isReadOnly: () => Boolean(replay.current),
   onNativePlaybackChange: syncPlaybackControls,
   onNativeReview(preview, context) {
     if (!preview) {

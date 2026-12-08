@@ -9,6 +9,7 @@ const FAST_FORWARD_FRAME_INTERVAL = 250;
 const FAST_FORWARD_SPEED = 32;
 const DRIVE_INTERVAL = 24;
 const PAUSED_MAINTENANCE_INTERVAL = 50;
+const CONTINUATION_SOURCE_FIELDS = ["sessionId", "scientificRevision", "controlRevision", "configRevision", "tick"];
 let sim;
 let owner = serial;
 let threads = 1;
@@ -313,6 +314,20 @@ function handleRequest(data) {
       if (speed !== 0) throw new Error("Pause the world before capturing a comparison.");
       return captureLocalStudy(sim, data.schedule, data.ticks, owner.checkpoint_byte_limit());
     case "checkpointLimit": return data.scientific ? owner.world_checkpoint_byte_limit() : owner.checkpoint_byte_limit();
+    case "recoveryCapture": {
+      // Requests run between owner jobs. Capture the running owner without a
+      // playback command, and skip encoding an already committed observation.
+      const identity = { ...sim.ownerStatus().identity };
+      if (data.previousSource && CONTINUATION_SOURCE_FIELDS.every((field) => data.previousSource[field] === identity[field])) {
+        return { unchanged: true, identity };
+      }
+      const bytes = sim.checkpoint();
+      const after = sim.ownerStatus().identity;
+      if (!CONTINUATION_SOURCE_FIELDS.every((field) => identity[field] === after[field])) {
+        throw new Error("The local owner changed while capturing its recovery checkpoint.");
+      }
+      return { bytes, identity };
+    }
     case "save": {
       if (speed !== 0) throw new Error("Pause the world before saving a checkpoint.");
       const bytes = data.scientific ? sim.worldCheckpoint() : sim.checkpoint();

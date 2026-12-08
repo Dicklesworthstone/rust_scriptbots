@@ -302,6 +302,16 @@
               </div>
               <p id="browser-continuation-status" class="subtle" role="status" aria-live="polite">Read the browser slot to check for a saved continuation.</p>
               <p id="browser-continuation-detail" class="subtle">Browser storage is local to this device and site. Keep a downloaded checkpoint for a separate copy.</p>
+              <h5>Automatic recovery</h5>
+              <label><input id="browser-recovery-enabled" type="checkbox" disabled> Automatically save this world</label>
+              <p class="subtle">Enabling recovery lets this world replace the separate recovery slot after reading it. Changed owner state is saved at most once every 30 seconds while this tab shows the local live world. Recovery continues across World, Lab and Observatory; hidden tabs and historical review suspend capture. Choose again after opening another world. Manual saves use a different slot.</p>
+              <div class="inline-actions">
+                <button id="browser-recovery-refresh" type="button" disabled>Read recovery point</button>
+                <button id="browser-recovery-restore" type="button" disabled>Restore recovery point</button>
+                <button id="browser-recovery-retry" type="button" disabled>Retry recovery</button>
+              </div>
+              <p id="browser-recovery-status" class="subtle" role="status" aria-live="polite">Automatic recovery is off.</p>
+              <p id="browser-recovery-detail" class="subtle">Restoring replaces the local world, starts paused and turns automatic recovery off. Nothing is restored automatically on reload.</p>
             </section>
             <section class="instrument" aria-labelledby="preset-title">
               <div class="instrument-heading"><h4 id="preset-title">Presets</h4></div>

@@ -204,7 +204,7 @@ function diagnosticsPanel(request, rendererStatus) {
 }
 
 export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, onNativeLive,
-  onNativePlaybackChange, changeView, follow, visit, rendererStatus }) {
+  onNativePlaybackChange, changeView, follow, visit, rendererStatus, isReadOnly = () => false }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -254,9 +254,9 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   let sampleTimer;
   let timelineDisplay = "";
   let timelineTimer;
-  const continuation = browserContinuation({ request, runAction: labAction,
+  const continuation = browserContinuation({ request, runAction: labAction, onBusyChange: updateLab,
     getContext: () => ({ enabled, visible: active === "lab" && !document.hidden, busy,
-      native: nativeInspection !== null, frame: latest }) });
+      documentVisible: !document.hidden, readOnly: isReadOnly(), native: nativeInspection !== null, frame: latest }) });
 
   const inspector = new InspectionController({
     enabled: false, autoRefresh: false,
@@ -626,15 +626,16 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   }
 
   function updateLab() {
+    const actionBusy = busy || continuation.pending;
     for (const tab of tabs) tab.disabled = !canShow(tab.dataset.view);
-    start.disabled = load.disabled = busy || !enabled;
-    save.disabled = busy || !enabled || !latest?.playback.paused;
-    scenario.disabled = format.disabled = busy;
-    preset.disabled = openPreset.disabled = busy || !enabled;
-    review.disabled = reviewPreset.disabled = busy || !enabled || !reviewReady;
-    presetName.disabled = busy || !enabled || !latest?.playback.paused;
+    start.disabled = load.disabled = actionBusy || !enabled;
+    save.disabled = actionBusy || !enabled || !latest?.playback.paused;
+    scenario.disabled = format.disabled = actionBusy;
+    preset.disabled = openPreset.disabled = actionBusy || !enabled;
+    review.disabled = reviewPreset.disabled = actionBusy || !enabled || !reviewReady;
+    presetName.disabled = actionBusy || !enabled || !latest?.playback.paused;
     savePreset.disabled = presetName.disabled || !presetName.value.trim();
-    share.update(busy || !enabled);
+    share.update(actionBusy || !enabled);
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
     continuation.sync();
@@ -651,7 +652,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   });
 
   async function labAction(action) {
-    if (busy || !enabled) return;
+    if (busy || continuation.pending || !enabled) return;
     busy = true;
     updateLab();
     indicate("");

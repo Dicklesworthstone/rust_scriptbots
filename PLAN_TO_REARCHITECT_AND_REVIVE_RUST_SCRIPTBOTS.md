@@ -10087,6 +10087,22 @@ write identities or a test option; they are not secret authentication checks.
 This bounded IndexedDB checkpoint feature does not complete the separate durable
 SQLite/journal path; native and packaged-browser acceptance remain open.
 
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`, `bd-ywtv`; qualification open]**
+The public workbench now connects opt-in recovery to the canonical controller
+and its separate compare-and-swap slot. Atomic worker capture supports running
+owners without a playback command, keeps one pending operation across capture
+and commit, skips unchanged observations, and fences cancelled or overdue
+replies. A visible local owner remains protected across World, Lab and
+Observatory; historical review and hidden tabs suspend capture. Explicit
+ownership takeover can replace a foreign slot with the same unchanged local
+cut, while ordinary retries retain their original comparison. Restore uses
+the observed bytes, starts paused and turns recovery off. DSR passed 123 public
+tests, 622 shared tests, syntax checks and all 13 production-module bundles.
+UBS retains its partial XSS taint qualification for native array/iterator shapes;
+all nine critical comparisons remain public metadata, local write identities or
+a test option, with complete occurrence evidence retained. This does not close
+native, packaged-browser or durable SQLite/journal acceptance.
+
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations
 under `bd-2z0.12.3`. Bounded `sbb1` launch recipes retain the effective config,

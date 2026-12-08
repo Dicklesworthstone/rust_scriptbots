@@ -139,7 +139,7 @@ class OwnerFixture {
   identity() {
     const state = this.state;
     return { sessionId: state.sessionId, tick: String(state.tick),
-      scientificRevision: String(state.scientificRevision), configRevision: "0",
+      scientificRevision: String(state.scientificRevision), configRevision: String(state.configRevision ?? 0),
       controlRevision: String(state.controlRevision), publicationRevision: String(state.publicationRevision) };
   }
   frame() {
@@ -1425,15 +1425,188 @@ const continuationSource = (identity) => Object.fromEntries(
   ["sessionId", "scientificRevision", "controlRevision", "configRevision", "tick"]
     .map((field) => [field, identity[field]]));
 
+class ContinuationClock {
+  time = 1000;
+  next = 0;
+  timers = new Map();
+  setTimeout = (callback, delay = 0) => {
+    const id = ++this.next;
+    this.timers.set(id, { callback, at: this.time + Math.max(0, Number(delay)) });
+    return id;
+  };
+  clearTimeout = (id) => this.timers.delete(id);
+  async advance(milliseconds, dispatch = true) {
+    const end = this.time + milliseconds;
+    if (dispatch) {
+      for (let callbacks = 0; callbacks < 100; callbacks++) {
+        const next = [...this.timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        const [id, timer] = next;
+        this.timers.delete(id);
+        this.time = timer.at;
+        timer.callback();
+        await flush();
+        assert.ok(callbacks < 99, "a bounded continuation timer cannot form an immediate callback loop");
+      }
+    }
+    this.time = end;
+    await flush();
+  }
+}
+
+function trackedAbortController() {
+  const controller = new AbortController(), signal = controller.signal, listeners = new Set();
+  const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = (type, callback, options) => {
+    if (type === "abort") listeners.add(callback);
+    add(type, callback, options);
+  };
+  signal.removeEventListener = (type, callback, options) => {
+    if (type === "abort") listeners.delete(callback);
+    remove(type, callback, options);
+  };
+  return { controller, signal, listeners };
+}
+
+async function createOwnerRequestHarness() {
+  // Execute the production transport function without starting its unrelated
+  // WebGL application. No transport implementation is copied into this fixture.
+  const app = await readFile(new URL("web/app.mjs", root), "utf8");
+  const begin = app.indexOf("function request("), end = app.indexOf("function reviewRequest(", begin);
+  assert.ok(begin >= 0 && end > begin);
+  const clock = new ContinuationClock(), requests = new Map(), posted = [];
+  const worker = { postMessage(data, transfer) {
+    if (this.error) throw this.error;
+    posted.push({ data: structuredClone(data), transfer });
+  } };
+  const context = environment({ clock, requests, worker, nextRequest: 0,
+    failed: false, ready: true, latest: { world: { id: 7 } }, replay: { native: null },
+    performance: { now: () => clock.time }, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+  runInContext(app.slice(begin, end), context, { filename: "web/app.mjs:request" });
+  return { context, clock, requests, posted, worker, request: (...args) => context.request(...args) };
+}
+
+test("owner request deadlines and cancellation retire map entries, timers and abort listeners", async () => {
+  for (const reason of ["abort", "deadline", "late-success"]) {
+    const h = await createOwnerRequestHarness(), abort = trackedAbortController();
+    const pending = h.request("recoveryCapture", { previousSource: null }, [], 7,
+      { signal: abort.signal, timeoutMs: 15_000 });
+    const rejected = assert.rejects(pending, (error) => error.name === (reason === "abort" ? "AbortError" : "TimeoutError"));
+    assert.equal(h.posted.length, 1);
+    const id = h.posted[0].data.id, entry = h.requests.get(id);
+    assert.equal(h.requests.size, 1);
+    assert.equal(h.clock.timers.size, 1);
+    assert.equal(abort.listeners.size, 1);
+    if (reason === "abort") abort.controller.abort();
+    else if (reason === "deadline") {
+      await h.clock.advance(14_999);
+      assert.equal(h.requests.size, 1);
+      await h.clock.advance(1);
+    } else {
+      await h.clock.advance(15_000, false);
+      assert.equal(h.requests.size, 1, "the deadline timer has deliberately not been dispatched");
+      entry.resolve({ worldId: 7, value: { bytes: new Uint8Array([1]) } });
+    }
+    await rejected;
+    assert.equal(h.requests.size, 0);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(abort.listeners.size, 0);
+    entry.resolve({ worldId: 7, value: { late: true } });
+    entry.reject(new Error("late failure"));
+    assert.equal(h.requests.has(id), false, "the actual reply listener has no waiter for an obsolete result");
+    const next = h.request("diagnostics", {}, [], 7);
+    const nextId = h.posted.at(-1).data.id;
+    assert.ok(nextId > id);
+    h.requests.get(nextId).resolve({ worldId: 7, value: "current" });
+    assert.equal((await next).value, "current");
+  }
+});
+
+test("owner request completion and delivery errors share cleanup without changing transferred data", async () => {
+  for (const outcome of ["success", "worker-error", "post-error"]) {
+    const h = await createOwnerRequestHarness(), abort = trackedAbortController();
+    const bytes = new Uint8Array([1, 2]).buffer;
+    if (outcome === "post-error") h.worker.error = new Error("postMessage refused");
+    const pending = h.request("restore", { bytes, scientific: false }, [bytes], 7,
+      { signal: abort.signal, timeoutMs: 15_000 });
+    if (outcome === "post-error") await assert.rejects(pending, /postMessage refused/);
+    else {
+      const posted = h.posted[0], entry = h.requests.get(posted.data.id);
+      assert.equal(posted.transfer[0], bytes);
+      assert.equal(posted.data.worldId, 7);
+      assert.equal(posted.data.action, "restore");
+      if (outcome === "success") {
+        // Replacement replies can remain retained until their actual frame
+        // arrives; resolving that same entry must still release every resource.
+        entry.replacement = { worldId: 8, value: { tick: "37" } };
+        entry.resolve(entry.replacement);
+        assert.equal((await pending).worldId, 8);
+      } else {
+        entry.reject(new Error("worker refused"));
+        await assert.rejects(pending, /worker refused/);
+      }
+    }
+    assert.equal(h.requests.size, 0);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(abort.listeners.size, 0);
+    abort.controller.abort();
+    assert.equal(h.requests.size, 0);
+  }
+});
+
+test("owner request rejects cancelled and invalid bounded admissions before sending", async () => {
+  const h = await createOwnerRequestHarness(), abort = trackedAbortController();
+  abort.controller.abort();
+  await assert.rejects(h.request("recoveryCapture", {}, [], 7,
+    { signal: abort.signal, timeoutMs: 15_000 }), (error) => error.name === "AbortError");
+  for (const timeoutMs of [0, -1, 0.1, NaN, Infinity, 2_147_483_648]) {
+    await assert.rejects(h.request("recoveryCapture", {}, [], 7, { timeoutMs }), /deadline/);
+  }
+  h.context.performance.now = () => Infinity;
+  await assert.rejects(h.request("recoveryCapture", {}, [], 7, { timeoutMs: 15_000 }), /clock/);
+  assert.equal(h.posted.length, 0);
+  assert.equal(h.requests.size, 0);
+  assert.equal(h.clock.timers.size, 0);
+  assert.equal(abort.listeners.size, 0);
+});
+
+test("the public workbench transport forwards cancellation and deadlines through ordinary and scenario requests", async () => {
+  const app = await readFile(new URL("web/app.mjs", root), "utf8");
+  const begin = app.indexOf("const desk = workbench({") + "const desk = workbench({".length;
+  const end = app.indexOf("  rendererStatus()", begin);
+  assert.ok(begin >= "const desk = workbench({".length && end > begin);
+  for (const action of ["recoveryCapture", "scenario"]) {
+    const h = await createOwnerRequestHarness(), abort = trackedAbortController(), assets = [];
+    h.context.visualAssets = { async loadScenario(id) { assets.push(id); } };
+    runInContext("globalThis.workbenchTransport = ({" + app.slice(begin, end) + "});", h.context,
+      { filename: "web/app.mjs:workbench-request" });
+    const pending = h.context.workbenchTransport.request(action, { scenario: "meadow" }, [], 7,
+      { signal: abort.signal, timeoutMs: 15_000 });
+    const rejected = assert.rejects(pending, (error) => error.name === "AbortError");
+    await flush();
+    assert.equal(h.posted.length, 1);
+    assert.equal(h.posted[0].data.action, action);
+    assert.equal(h.clock.timers.size, 1);
+    assert.equal(abort.listeners.size, 1);
+    assert.deepEqual(assets, action === "scenario" ? ["meadow"] : []);
+    abort.controller.abort();
+    await rejected;
+    assert.equal(h.requests.size, 0);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(abort.listeners.size, 0);
+  }
+});
+
 // A controlled transactional backend for the real shared storage adapter. A
 // request can succeed before its transaction commits or aborts; these fixtures
 // do not qualify a browser's actual IndexedDB implementation or WASM codec.
 class ManualIndexedDbFixture {
-  constructor(stored) {
+  constructor(stored, recovery) {
     this.stored = stored;
+    this.recovery = recovery;
     this.opens = 0;
     this.closes = 0;
-    this.storeExists = stored !== undefined;
+    this.storeExists = stored !== undefined || recovery !== undefined;
     this.transactions = [];
     this.queued = [];
     this.ready = [];
@@ -1458,7 +1631,7 @@ class ManualIndexedDbFixture {
       transaction(name, mode) {
         assert.equal(name, "continuations");
         const transaction = {
-          mode, requests: [], candidates: new Map(), finished: false, error: null,
+          mode, requests: [], operations: [], candidates: new Map(), finished: false, error: null,
           objectStore() {
             function issue(operation) {
               const request = { operation, result: undefined, error: null };
@@ -1469,13 +1642,16 @@ class ManualIndexedDbFixture {
             }
             return {
               get(key) {
-                assert.equal(key, "latest", "manual recovery must not consume automatic or native recovery slots");
-                return issue(() => factory.stored);
+                assert.ok(["latest", "recovery"].includes(key), "browser continuations cannot access native command recovery");
+                transaction.operations.push({ type: "get", key });
+                return issue(() => transaction.candidates.has(key) ? transaction.candidates.get(key)
+                  : key === "latest" ? factory.stored : factory.recovery);
               },
               put(value, key) {
-                assert.equal(key, "latest");
+                assert.ok(["latest", "recovery"].includes(key));
                 assert.equal(mode, "readwrite");
                 if (factory.writeError) throw factory.writeError;
+                transaction.operations.push({ type: "put", key });
                 const copy = structuredClone(value);
                 return issue(() => { transaction.candidates.set(key, copy); return key; });
               },
@@ -1495,6 +1671,7 @@ class ManualIndexedDbFixture {
             assert.equal(transaction.finished, false);
             assert.equal(transaction.requests.length, 0);
             if (transaction.candidates.has("latest")) factory.stored = transaction.candidates.get("latest");
+            if (transaction.candidates.has("recovery")) factory.recovery = transaction.candidates.get("recovery");
             transaction.finished = true;
             transaction.oncomplete();
             factory.active = null;
@@ -1542,7 +1719,7 @@ class ManualIndexedDbFixture {
   async commitNext() {
     const transaction = await this.nextTransaction();
     transaction.succeed();
-    transaction.complete();
+    if (!transaction.finished) transaction.complete();
     await flush();
     return transaction;
   }
@@ -1555,21 +1732,33 @@ function manualContinuationRecord(state = {}, extra = {}) {
     blob: new Blob([owner.checkpoint()]), ...extra };
 }
 
-async function createBrowserContinuationHarness({ stored, settings = {}, intercept } = {}) {
+function browserRecoveryRecord(state = {}, extra = {}) {
+  return { ...manualContinuationRecord(state), schema: "scriptbots.browser-recovery.v1",
+    writeToken: "a".repeat(32), ...extra };
+}
+
+async function createBrowserContinuationHarness({ stored, recovery, settings = {}, intercept } = {}) {
   const simulation = await createSimulationHarness();
   const elements = new Map(["save", "refresh", "restore", "status", "detail"]
     .map((suffix) => ["browser-continuation-" + suffix, new ElementFixture()]));
+  for (const suffix of ["enabled", "refresh", "restore", "retry", "status", "detail"]) {
+    elements.set("browser-recovery-" + suffix, new ElementFixture());
+  }
   const element = (suffix) => elements.get("browser-continuation-" + suffix);
-  const factory = new ManualIndexedDbFixture(stored), requests = [], failures = [];
-  const state = { enabled: true, visible: true, busy: false, native: null,
+  const recoveryElement = (suffix) => elements.get("browser-recovery-" + suffix);
+  const factory = new ManualIndexedDbFixture(stored, recovery), requests = [], failures = [], busyChanges = [];
+  const clock = new ContinuationClock();
+  const state = { enabled: true, visible: true, documentVisible: true, readOnly: false, busy: false, native: null,
     frame: simulation.frame, ...settings };
-  simulation.context.document = { hidden: !state.visible, getElementById: (id) => elements.get(id) };
-  simulation.context.indexedDB = factory;
-  simulation.context.DOMException = DOMException;
-  const { browserContinuation } = await loadModule("web/lib/browser-continuation.mjs", simulation.context);
+  // The adapter's scheduling clock is independent of the owner's drive loop.
+  // Advancing recovery cadence must never simulate RAF or scientific ticks.
+  const context = environment({ indexedDB: factory,
+    document: { hidden: !state.documentVisible, getElementById: (id) => elements.get(id) },
+    performance: { now: () => clock.time }, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+  const { browserContinuation } = await loadModule("web/lib/browser-continuation.mjs", context);
   let api;
-  const request = async (action, data = {}, transfer = [], worldId) => {
-    const issued = { action, data: structuredClone(data), worldId, transferCount: transfer.length };
+  const request = async (action, data = {}, transfer = [], worldId, options) => {
+    const issued = { action, data: structuredClone(data), worldId, transferCount: transfer.length, options };
     if (action === "restore") assert.equal(transfer[0], data.bytes, "restore transfers the exact retained bytes");
     requests.push(issued);
     const proceed = async () => {
@@ -1591,13 +1780,15 @@ async function createBrowserContinuationHarness({ stored, settings = {}, interce
     catch (error) { failures.push(error); }
     finally { state.busy = false; api?.sync(); }
   };
-  api = browserContinuation({ request, runAction, getContext: () => state });
+  api = browserContinuation({ request, runAction, getContext: () => state,
+    onBusyChange: (busy) => busyChanges.push(busy) });
   api.sync();
-  return { simulation, factory, state, requests, failures, api, element,
+  return { simulation, factory, state, requests, failures, api, element, recoveryElement, context, clock, busyChanges,
     status: () => element("status").dataset.state,
+    recoveryStatus: () => recoveryElement("status").dataset.state,
     change(values) {
       Object.assign(state, values);
-      simulation.context.document.hidden = !state.visible;
+      context.document.hidden = !state.documentVisible;
       api.sync();
     },
     async settled(expected) {
@@ -1609,6 +1800,19 @@ async function createBrowserContinuationHarness({ stored, settings = {}, interce
       element("refresh").emit("click");
       await factory.commitNext();
       await this.settled(factory.stored ? "saved" : "empty");
+    },
+    async recoverySettled(expected) {
+      await waitFor(() => recoveryElement("status").dataset.state === expected && !state.busy && !api.pending,
+        "The browser recovery operation must settle as " + expected);
+      assert.deepEqual(failures, []);
+    },
+    async enableRecovery() {
+      recoveryElement("enabled").checked = true;
+      recoveryElement("enabled").emit("change");
+      await factory.commitNext();
+      await clock.advance(0);
+      await factory.commitNext();
+      await this.recoverySettled("enabled");
     },
   };
 }
@@ -1887,6 +2091,342 @@ test("public browser storage controls remain isolated from native, historical, h
   assert.equal(h.simulation.owners.at(-1).state.tick, 37);
 });
 
+test("public automatic recovery captures running owner state ahead of display on one thirty-second timer", async () => {
+  const manual = manualContinuationRecord({ tick: 91 });
+  const h = await createBrowserContinuationHarness({ stored: manual });
+  const owner = h.simulation.owners[0];
+  h.simulation.send({ type: "ack" });
+  h.simulation.send({ type: "speed", value: 4, worldId: 1 });
+  h.change({ frame: h.simulation.messages.findLast(({ type }) => type === "frame") });
+  owner.state.tick = 19;
+  owner.state.scientificRevision = 23;
+  const before = structuredClone(owner.state), calls = { ...owner.calls };
+  assert.equal(h.recoveryStatus(), "off");
+  assert.equal(h.factory.opens, 0);
+  assert.equal(h.clock.timers.size, 0, "recovery does not schedule until explicitly enabled");
+  assert.deepEqual(h.busyChanges, []);
+  await h.enableRecovery();
+  const captured = h.requests.find(({ action }) => action === "recoveryCapture");
+  assert.equal(captured.worldId, 1);
+  assert.equal(captured.options.timeoutMs, 15_000);
+  assert.ok(captured.options.signal instanceof AbortSignal);
+  assert.equal(captured.data.previousSource, null);
+  assert.equal(h.state.frame.identity.tick, "7", "the displayed observation intentionally trails the actual owner");
+  assert.equal(h.factory.recovery.tick, "19");
+  assert.deepEqual(h.factory.recovery.source, continuationSource(owner.identity()));
+  assert.deepEqual(JSON.parse(await h.factory.recovery.blob.text()), before);
+  assert.equal(h.factory.recovery.schema, "scriptbots.browser-recovery.v1");
+  assert.equal(h.factory.stored, manual);
+  assert.equal(h.recoveryElement("detail").dataset.tick, "19");
+  assert.equal(h.recoveryElement("enabled").checked, true);
+  assert.deepEqual(owner.state, before);
+  assert.equal(owner.calls.setSpeed, calls.setSpeed);
+  assert.equal(owner.calls.tick, calls.tick);
+  assert.equal(h.clock.timers.size, 1);
+  const saved = h.factory.recovery;
+  for (let publication = 0; publication < 10; publication++) {
+    h.change({ frame: { ...structuredClone(h.state.frame), identity: { ...h.state.frame.identity,
+      publicationRevision: String(publication + 100) } } });
+  }
+  assert.equal(h.recoveryElement("enabled").checked, true, "new frame objects retain the same owner's opt-in");
+  assert.equal(h.clock.timers.size, 1, "frame publication cannot accumulate automatic timers");
+  await h.clock.advance(29_999);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, 1);
+  await h.clock.advance(1);
+  await h.recoverySettled("enabled");
+  const unchanged = h.requests.filter(({ action }) => action === "recoveryCapture").at(-1);
+  assert.deepEqual(unchanged.data.previousSource, saved.source, "cadence compares with committed storage, not stale UI counters");
+  assert.equal(owner.calls.checkpoint, calls.checkpoint + 1);
+  assert.equal(h.factory.recovery, saved);
+  assert.equal(h.factory.transactions.length, 2);
+  owner.state.configRevision = "9007199254740993";
+  owner.state.controlRevision++;
+  await h.clock.advance(30_000);
+  await h.factory.commitNext();
+  await h.recoverySettled("enabled");
+  assert.equal(h.factory.recovery.tick, "19");
+  assert.equal(h.factory.recovery.source.configRevision, "9007199254740993");
+  assert.equal(owner.calls.checkpoint, calls.checkpoint + 2);
+  assert.equal(owner.calls.setSpeed, calls.setSpeed);
+  assert.equal(owner.calls.tick, calls.tick);
+  assert.equal(h.factory.stored, manual);
+  h.change({ enabled: false });
+  assert.equal(h.clock.timers.size, 0);
+});
+
+test("public recovery discovery is read-only and restores its exact observed owner paused without opting in", async () => {
+  const manual = manualContinuationRecord({ tick: 91 });
+  const { writeToken: _token, ...legacy } = browserRecoveryRecord({ tick: 37, speed: 4, controlRevision: 21 });
+  const h = await createBrowserContinuationHarness({ stored: manual, recovery: legacy });
+  h.recoveryElement("refresh").emit("click");
+  const read = await h.factory.nextTransaction();
+  assert.equal(read.mode, "readonly");
+  read.succeed();
+  read.complete();
+  await h.recoverySettled("off");
+  assert.deepEqual(read.operations, [{ type: "get", key: "recovery" }]);
+  assert.equal(h.factory.recovery, legacy);
+  assert.equal(Object.hasOwn(legacy, "writeToken"), false, "discovery cannot adopt another tab's replacement authority");
+  assert.equal(h.recoveryElement("detail").dataset.tick, "37");
+  assert.equal(h.recoveryElement("restore").disabled, false);
+  assert.equal(h.requests.some(({ action }) => action === "recoveryCapture"), false);
+  const foreign = browserRecoveryRecord({ tick: 91, sessionId: "91" }, { writeToken: "b".repeat(32) });
+  h.factory.recovery = foreign;
+  h.recoveryElement("restore").emit("click");
+  await waitFor(() => h.requests.some(({ action }) => action === "restore"), "Explicit recovery restore must reach the worker");
+  await h.recoverySettled("off");
+  const restored = h.simulation.owners.at(-1), request = h.requests.find(({ action }) => action === "restore");
+  assert.equal(request.worldId, 1);
+  assert.equal(request.data.label, "Browser recovery");
+  assert.deepEqual(request.data.storedRecord, { schema: legacy.schema, tick: "37", source: legacy.source });
+  assert.equal(restored.state.tick, 37);
+  assert.equal(restored.state.speed, 0);
+  assert.equal(restored.state.controlRevision, 22, "a running saved owner is paused after validating its original cut");
+  assert.equal(restored.calls.tick, 0);
+  assert.equal(h.recoveryElement("enabled").checked, false);
+  assert.equal(h.clock.timers.size, 0);
+  assert.equal(h.factory.recovery, foreign);
+  assert.equal(h.factory.stored, manual);
+  assert.match(h.recoveryElement("status").textContent, /Restored recovery.*paused/);
+});
+
+test("public automatic recovery suspends across hidden, historical and manual-busy views without frame-driven work", async () => {
+  const h = await createBrowserContinuationHarness();
+  await h.enableRecovery();
+  const owner = h.simulation.owners[0];
+  let tick = 7;
+  for (const suspension of [{ documentVisible: false }, { readOnly: true }, { busy: true }]) {
+    const captures = h.requests.filter(({ action }) => action === "recoveryCapture").length;
+    h.change(suspension);
+    assert.equal(h.recoveryStatus(), "suspended");
+    assert.equal(h.recoveryElement("enabled").checked, true);
+    owner.state.tick = ++tick;
+    owner.state.scientificRevision++;
+    await h.clock.advance(90_000);
+    assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, captures);
+    assert.equal(h.clock.timers.size, 0);
+    h.change({ documentVisible: true, readOnly: false, busy: false, visible: false });
+    assert.equal(h.recoveryStatus(), "enabled", "a visible local World keeps recovery active when Lab is closed");
+    assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, captures,
+      "sync schedules recovery but does not run it in the frame callback");
+    await h.clock.advance(0);
+    await h.factory.commitNext();
+    await h.recoverySettled("enabled");
+    assert.equal(h.factory.recovery.tick, String(tick));
+  }
+  h.change({ visible: true, native: { mode: "live", sourceId: "native-owner" } });
+  assert.equal(h.recoveryElement("enabled").checked, false);
+  assert.equal(h.recoveryStatus(), "off");
+  const captures = h.requests.filter(({ action }) => action === "recoveryCapture").length;
+  h.change({ native: null });
+  await h.clock.advance(90_000);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, captures);
+  assert.equal(h.recoveryElement("enabled").checked, false, "returning from native observation requires fresh opt-in");
+});
+
+test("public async recovery keeps one admission and cancels hidden late capture before IndexedDB", async () => {
+  let captured = false, release, captureSignal;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const manual = manualContinuationRecord({ tick: 91 });
+  const h = await createBrowserContinuationHarness({ stored: manual, intercept: async (issued, proceed) => {
+    const response = await proceed();
+    if (issued.action === "recoveryCapture") {
+      captured = true;
+      captureSignal = issued.options.signal;
+      await waiting;
+    }
+    return response;
+  } });
+  h.recoveryElement("enabled").checked = true;
+  h.recoveryElement("enabled").emit("change");
+  await h.factory.commitNext();
+  await h.clock.advance(0);
+  await waitFor(() => captured, "The recovery worker response must be pending");
+  assert.equal(h.api.pending, true);
+  assert.equal(h.recoveryStatus(), "saving");
+  for (const action of ["save", "refresh", "restore"]) {
+    assert.equal(h.element(action).disabled, true);
+    h.element(action).emit("click");
+  }
+  for (let index = 0; index < 20; index++) h.change({ frame: structuredClone(h.state.frame) });
+  await h.clock.advance(60_000);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, 1);
+  assert.equal(h.factory.transactions.length, 1, "no storage write exists until the asynchronous capture is admitted");
+  h.change({ documentVisible: false });
+  h.change({ documentVisible: true });
+  assert.equal(captureSignal.aborted, true);
+  release();
+  await h.recoverySettled("enabled");
+  assert.equal(h.factory.transactions.length, 1);
+  assert.equal(h.factory.recovery, undefined);
+  assert.equal(h.factory.stored, manual);
+  assert.equal(h.simulation.owners[0].calls.tick, 0);
+  assert.equal(h.simulation.owners[0].calls.setSpeed, 0);
+  assert.ok(h.busyChanges.includes(true) && h.busyChanges.at(-1) === false);
+  h.change({ enabled: false });
+});
+
+test("public recovery quota faults retain the prior source and retry without silently adopting another tab", async () => {
+  const h = await createBrowserContinuationHarness({ stored: manualContinuationRecord({ tick: 91 }) });
+  await h.enableRecovery();
+  const saved = h.factory.recovery, owner = h.simulation.owners[0];
+  owner.state.tick = 8;
+  owner.state.scientificRevision++;
+  await h.clock.advance(30_000);
+  const transaction = await h.factory.nextTransaction();
+  transaction.succeed();
+  transaction.abort(new DOMException("Quota refused", "QuotaExceededError"));
+  await h.recoverySettled("error");
+  assert.equal(h.factory.recovery, saved);
+  assert.match(h.recoveryElement("status").textContent, /quota/i);
+  assert.equal(h.recoveryElement("retry").textContent, "Retry recovery");
+  const captures = h.requests.filter(({ action }) => action === "recoveryCapture").length;
+  await h.clock.advance(120_000);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, captures);
+  const foreign = browserRecoveryRecord({ tick: 77, sessionId: "77" }, { writeToken: "b".repeat(32) });
+  h.factory.recovery = foreign;
+  const count = h.factory.transactions.length;
+  h.recoveryElement("retry").emit("click");
+  await flush();
+  assert.equal(h.factory.transactions.length, count, "quota retry keeps the original CAS observation");
+  await h.clock.advance(0);
+  const refused = await h.factory.commitNext();
+  assert.equal(refused.finished, true);
+  await h.recoverySettled("error");
+  assert.deepEqual(refused.operations, [{ type: "get", key: "recovery" }]);
+  assert.equal(h.factory.recovery, foreign);
+  assert.match(h.recoveryElement("retry").textContent, /Use this world/);
+  const lastCapture = h.requests.filter(({ action }) => action === "recoveryCapture").at(-1);
+  assert.deepEqual(lastCapture.data.previousSource, saved.source, "a refused capture never advances the last committed source");
+  h.recoveryElement("retry").emit("click");
+  const observe = await h.factory.commitNext();
+  assert.equal(observe.mode, "readwrite");
+  assert.deepEqual(observe.operations, [{ type: "get", key: "recovery" }]);
+  await h.clock.advance(0);
+  await h.factory.commitNext();
+  await h.recoverySettled("enabled");
+  assert.equal(h.factory.recovery.tick, "8");
+  assert.equal(h.factory.recovery.source.sessionId, owner.identity().sessionId);
+  assert.equal(h.factory.stored.tick, "91");
+  h.change({ enabled: false });
+});
+
+test("public recovery capture failures latch until retry and never enqueue a hidden restart", async () => {
+  let failCapture = true;
+  const h = await createBrowserContinuationHarness({ intercept: async (issued, proceed) => {
+    if (issued.action === "recoveryCapture" && failCapture) throw new DOMException("Owner request deadline", "TimeoutError");
+    return proceed();
+  } });
+  h.recoveryElement("enabled").checked = true;
+  h.recoveryElement("enabled").emit("change");
+  await h.factory.commitNext();
+  await h.clock.advance(0);
+  await h.recoverySettled("error");
+  const attempts = h.requests.filter(({ action }) => action === "recoveryCapture").length;
+  assert.equal(h.factory.transactions.length, 1);
+  h.change({ documentVisible: false });
+  await h.clock.advance(90_000);
+  h.change({ documentVisible: true });
+  await h.clock.advance(90_000);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, attempts);
+  assert.equal(h.factory.recovery, undefined);
+  failCapture = false;
+  h.recoveryElement("retry").emit("click");
+  await flush();
+  await h.clock.advance(0);
+  await h.factory.commitNext();
+  await h.recoverySettled("enabled");
+  assert.equal(h.factory.recovery.tick, "7");
+  h.change({ enabled: false });
+});
+
+test("turning recovery off aborts initial observation and an admitted write without claiming a save", async () => {
+  for (const stage of ["observe", "write"]) {
+    const previous = browserRecoveryRecord({ tick: 37 });
+    const h = await createBrowserContinuationHarness({ recovery: previous });
+    h.recoveryElement("enabled").checked = true;
+    h.recoveryElement("enabled").emit("change");
+    let transaction = await h.factory.nextTransaction();
+    if (stage === "write") {
+      transaction.succeed();
+      transaction.complete();
+      await flush();
+      await h.clock.advance(0);
+      transaction = await h.factory.nextTransaction();
+      transaction.succeed();
+    }
+    assert.equal(h.recoveryElement("enabled").disabled, false, "the user can stop their own pending automatic work");
+    h.recoveryElement("enabled").checked = false;
+    h.recoveryElement("enabled").emit("change");
+    await waitFor(() => !h.api.pending && !h.state.busy, "the disabled operation must finish cancellation");
+    assert.equal(h.factory.recovery, previous);
+    assert.equal(h.recoveryElement("enabled").checked, false);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(transaction.finished, true);
+    assert.equal(h.simulation.owners.length, 1);
+    assert.equal(h.simulation.owners[0].calls.tick, 0);
+    assert.equal(h.simulation.owners[0].calls.setSpeed, 0);
+  }
+});
+
+test("explicitly enabling recovery again can replace a foreign slot with the same unchanged local cut", async () => {
+  const manual = manualContinuationRecord({ tick: 91 });
+  const h = await createBrowserContinuationHarness({ stored: manual });
+  await h.enableRecovery();
+  const local = h.factory.recovery, owner = h.simulation.owners[0], captures = owner.calls.checkpoint;
+  h.recoveryElement("enabled").checked = false;
+  h.recoveryElement("enabled").emit("change");
+  await h.recoverySettled("off");
+  const foreign = browserRecoveryRecord({ tick: 77, sessionId: "77" }, { writeToken: "b".repeat(32) });
+  h.factory.recovery = foreign;
+  await h.enableRecovery();
+  const capture = h.requests.filter(({ action }) => action === "recoveryCapture").at(-1);
+  assert.equal(capture.data.previousSource, null, "explicitly authorized replacement invalidates only the capture deduplication baseline");
+  assert.equal(owner.calls.checkpoint, captures + 1);
+  assert.deepEqual(h.factory.recovery.source, local.source);
+  assert.deepEqual(JSON.parse(await h.factory.recovery.blob.text()), JSON.parse(await local.blob.text()));
+  assert.notEqual(h.factory.recovery.writeToken, foreign.writeToken);
+  assert.equal(h.factory.stored, manual);
+  assert.equal(owner.calls.tick, 0);
+  assert.equal(owner.calls.setSpeed, 0);
+  h.change({ enabled: false });
+});
+
+test("recovery restore turns off automatic saving before awaiting retained checkpoint bytes", async () => {
+  let reading = false, release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  class DelayedRecovery extends Blob {
+    async arrayBuffer() { reading = true; await waiting; return super.arrayBuffer(); }
+  }
+  const h = await createBrowserContinuationHarness();
+  await h.enableRecovery();
+  const retained = browserRecoveryRecord({ tick: 37, pauseReason: "Tick 37: population 2 at or below 3" },
+    { writeToken: "c".repeat(32) });
+  retained.blob = new DelayedRecovery([retained.blob]);
+  h.factory.recovery = retained;
+  h.recoveryElement("refresh").emit("click");
+  await h.factory.commitNext();
+  await h.recoverySettled("enabled");
+  assert.equal(reading, false);
+  h.recoveryElement("restore").emit("click");
+  await waitFor(() => reading, "Restore must wait for the retained immutable recovery bytes");
+  assert.equal(h.recoveryElement("enabled").checked, false);
+  assert.equal(h.clock.timers.size, 0);
+  const captures = h.requests.filter(({ action }) => action === "recoveryCapture").length;
+  await h.clock.advance(90_000);
+  assert.equal(h.requests.filter(({ action }) => action === "recoveryCapture").length, captures);
+  assert.equal(h.requests.some(({ action }) => action === "restore"), false);
+  release();
+  await waitFor(() => h.requests.some(({ action }) => action === "restore"), "Only returned bytes allow restore dispatch");
+  await h.recoverySettled("off");
+  const owner = h.simulation.owners.at(-1);
+  assert.equal(owner.state.tick, 37);
+  assert.equal(owner.state.pauseReason, "Tick 37: population 2 at or below 3");
+  assert.equal(owner.calls.setSpeed, 0);
+  assert.equal(owner.calls.tick, 0);
+  assert.equal(h.factory.recovery, retained);
+});
+
 test("the worker captures full continuation bytes and their exact identity in one owner request", async () => {
   const h = await createSimulationHarness(), original = h.owners[0];
   original.state.sessionId = "340282366920938463463374607431768211455";
@@ -1918,6 +2458,66 @@ test("the worker captures full continuation bytes and their exact identity in on
   assert.equal(frame.world.label, "Browser continuation");
   assert.equal(frame.playback.paused, true);
   assert.equal(frame.autoPauseReason, before.pauseReason);
+});
+
+test("worker recovery captures a running owner atomically and skips only the exact previous source", async () => {
+  const h = await createSimulationHarness(), owner = h.owners[0];
+  h.send({ type: "speed", value: 4, worldId: 1 });
+  owner.state.sessionId = "340282366920938463463374607431768211455";
+  owner.state.scientificRevision = "9007199254740993";
+  owner.state.controlRevision = "9007199254740995";
+  const before = structuredClone(owner.state), calls = { ...owner.calls };
+  await assert.rejects(h.request("save", { scientific: false }), /Pause/);
+  assert.equal(owner.calls.checkpoint, calls.checkpoint);
+  const captured = await h.request("recoveryCapture", { previousSource: null });
+  assert.equal(captured.worldId, 1);
+  assert.deepEqual(captured.value.identity, owner.identity());
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(captured.value.bytes)), before);
+  assert.equal(owner.calls.checkpoint, calls.checkpoint + 1);
+  const previousSource = continuationSource(captured.value.identity);
+  const skipped = await h.request("recoveryCapture", { previousSource: { ...previousSource,
+    publicationRevision: "0" } });
+  assert.equal(skipped.value.unchanged, true);
+  assert.equal(Object.hasOwn(skipped.value, "bytes"), false);
+  assert.deepEqual(skipped.value.identity, owner.identity());
+  assert.equal(owner.calls.checkpoint, calls.checkpoint + 1, "unchanged recovery does not encode another world");
+  for (const field of Object.keys(previousSource)) {
+    const changed = { ...previousSource, [field]: String(BigInt(previousSource[field]) === 0n
+      ? 1n : BigInt(previousSource[field]) - 1n) };
+    const result = await h.request("recoveryCapture", { previousSource: changed });
+    assert.ok(result.value.bytes instanceof Uint8Array, field + " is part of the recoverable source");
+    assert.equal(result.value.unchanged, undefined);
+    assert.deepEqual(result.value.identity, owner.identity());
+  }
+  const encoded = owner.calls.checkpoint;
+  await assert.rejects(h.request("recoveryCapture", { previousSource }, 2), /previous world/);
+  assert.equal(owner.calls.checkpoint, encoded);
+  assert.deepEqual(owner.state, before);
+  assert.equal(owner.calls.setSpeed, calls.setSpeed);
+  assert.equal(owner.calls.tick, calls.tick);
+  assert.equal(owner.state.speed, 4);
+});
+
+test("worker recovery follows the current cut ahead of painted frames and retains same-tick configuration edits", async () => {
+  const h = await createSimulationHarness(), owner = h.owners[0];
+  const displayed = structuredClone(h.frame.identity);
+  owner.state.tick = 19;
+  owner.state.scientificRevision = 23;
+  const ahead = await h.request("recoveryCapture", { previousSource: continuationSource(displayed) });
+  assert.equal(ahead.value.identity.tick, "19");
+  assert.equal(JSON.parse(new TextDecoder().decode(ahead.value.bytes)).tick, 19);
+  assert.equal(displayed.tick, "7", "a delayed display observation cannot relabel the captured bytes");
+  const previousSource = continuationSource(ahead.value.identity);
+  owner.state.configRevision = "9007199254740993";
+  owner.state.controlRevision = 1;
+  owner.state.pauseReason = "Tick 19: population 2 at or below 3";
+  const changed = await h.request("recoveryCapture", { previousSource });
+  assert.equal(changed.value.identity.tick, "19");
+  assert.equal(changed.value.identity.configRevision, "9007199254740993");
+  assert.equal(changed.value.identity.controlRevision, "1");
+  assert.equal(JSON.parse(new TextDecoder().decode(changed.value.bytes)).pauseReason, owner.state.pauseReason);
+  assert.equal(owner.calls.tick, 0);
+  assert.equal(owner.calls.setSpeed, 0, "recovery cannot acknowledge a latched automatic stop");
 });
 
 test("stored metadata and corrupt checkpoint bytes cannot replace or pause the current owner", async () => {

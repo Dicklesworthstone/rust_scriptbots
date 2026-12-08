@@ -97,6 +97,23 @@ Run, Pause, Step, speed and Reset are available in all three views.
   browser and site, may be cleared or refused by the browser, and does not make
   the owner's volatile journal a durable SQLite history. Keep a downloaded
   checkpoint as a separate copy.
+  **Automatically save this world** enables a separate full-owner recovery slot.
+  Opting in reads that slot before allowing this world to replace it. Recovery
+  captures a running or paused owner without issuing a playback command, at most
+  once every 30 seconds, and skips encoding when its saved source has not changed.
+  It continues while using World, Lab or Observatory in a visible tab; hiding the
+  tab or viewing local history suspends new capture. Opening another owner or
+  switching to a native source requires a fresh opt-in. **Read recovery point**
+  previews the last observed save without granting permission to overwrite it;
+  **Restore recovery point** opens those exact bytes paused and turns recovery off.
+  Storage or capture errors stop automatic attempts until an explicit retry.
+  Another tab's intervening save is preserved by the store's atomic comparison;
+  **Use this world for recovery** explicitly reads and takes over that slot after
+  a conflict or uncertain write. A normal retry retains its existing observation.
+  Worker requests have a deadline and ignore late replies; encoding already
+  running in the worker cannot be interrupted. A storage transaction that already
+  committed can remain saved after recovery is disabled. Manual continuations
+  remain in their own slot throughout these operations.
   Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Bloom, drought, feeding

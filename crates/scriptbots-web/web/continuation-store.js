@@ -596,13 +596,17 @@ export class BrowserRecoveryController {
     this.#onChange(this);
   }
 
-  setEnabled(enabled) {
+  setEnabled(enabled, { replaceObserved = false } = {}) {
     if (enabled && this.#owner === null) {
       throw new ContinuationStoreError("source", "Choose a local world before enabling recovery.");
     }
     this.#enabled = Boolean(enabled);
     this.#error = null;
     this.#lastAttempt = null;
+    // An explicit takeover may need to replace another tab's checkpoint with
+    // this very same cut. Forget only capture deduplication, never the store's
+    // compare-and-swap observation or the attached owner.
+    if (enabled && replaceObserved) this.#lastSource = null;
     if (!enabled) this.#pending?.abort.abort();
     this.#onChange(this);
   }
@@ -612,12 +616,17 @@ export class BrowserRecoveryController {
     available = Boolean(available);
     if (this.#available === available) return;
     this.#available = available;
+    // A worker capture can still be waiting when the tab or source disappears.
+    // Retire that attempt even if availability returns before its reply. An
+    // already admitted storage transaction retains its normal commit semantics.
+    if (!available && this.#pending?.capturing) this.#pending.abort.abort();
     this.#onChange(this);
   }
 
-  retry() {
+  retry({ replaceObserved = false } = {}) {
     this.#error = null;
     this.#lastAttempt = null;
+    if (replaceObserved) this.#lastSource = null;
     this.#onChange(this);
   }
 
@@ -654,6 +663,54 @@ export class BrowserRecoveryController {
         // retries must not repeatedly encode large worlds or flood IndexedDB.
         this.#error = storageError(error);
       }
+      return false;
+    } finally {
+      if (this.#pending === attempt) this.#pending = null;
+      this.#onChange(this);
+    }
+  }
+
+  /** Capture a single atomic owner observation across an asynchronous worker
+   * boundary. The worker may be ahead of the most recently displayed frame. */
+  async pollCaptured(capture) {
+    if (!this.#enabled || !this.#available || this.#owner === null || this.#pending || this.#error) return false;
+    const now = this.#now();
+    if (this.#lastAttempt !== null && now - this.#lastAttempt < this.#intervalMs) return false;
+    this.#lastAttempt = now;
+    const owner = this.#owner;
+    const attempt = { owner, abort: new AbortController(), capturing: true };
+    // Claim admission before callbacks or awaits can reenter this controller.
+    this.#pending = attempt;
+    const current = () => !attempt.abort.signal.aborted && owner === this.#owner && this.#enabled;
+    try {
+      this.#onChange(this);
+      if (!current() || !this.#available) return false;
+      const previousSource = this.#lastSource ? Object.freeze({ ...this.#lastSource }) : null;
+      const captured = await capture({ signal: attempt.abort.signal, previousSource });
+      if (!current() || !this.#available) return false;
+      const source = recoverySource(captured?.source);
+      if (this.#lastSource && (source.sessionId !== this.#lastSource.sessionId
+          || SOURCE_FIELDS.some((field) => field !== "sessionId" && BigInt(source[field]) < BigInt(this.#lastSource[field])))) {
+        throw new ContinuationStoreError("source", "The recovery owner or its observed revisions regressed.");
+      }
+      if (captured.unchanged === true) {
+        if (!this.#lastSource || !sameSource(source, this.#lastSource) || captured.blob !== undefined) {
+          throw new ContinuationStoreError("source", "An unchanged recovery must match the last committed owner observation without new bytes.");
+        }
+        return false;
+      }
+      if (captured.unchanged !== undefined || !(captured.blob instanceof Blob)) {
+        throw new ContinuationStoreError("payload", "Recovery capture must return checkpoint bytes with their exact owner observation.");
+      }
+      if (this.#lastSource && sameSource(source, this.#lastSource)) return false;
+      attempt.capturing = false;
+      const saved = await this.#store.saveRecovery(captured.blob, source, { signal: attempt.abort.signal });
+      if (!current()) return false;
+      this.#lastSource = source;
+      this.#onSaved(saved);
+      return true;
+    } catch (error) {
+      if (current()) this.#error = storageError(error);
       return false;
     } finally {
       if (this.#pending === attempt) this.#pending = null;
