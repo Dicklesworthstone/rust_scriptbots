@@ -1828,7 +1828,9 @@ impl MatchedSeedExperimentRunner {
     /// initial plan or a valid immediate successor of the committed generation.
     /// A torn JSON prefix can instead retain the validated committed generation
     /// when every started run has executable continuation or completed-bundle
-    /// evidence. The prefix is preserved in one exclusive incident directory.
+    /// evidence; that prefix is retained in one exclusive incident directory.
+    /// Before the first publication, a canonical prefix that already identifies
+    /// the complete plan can be finished in place if no run has started.
     /// Malformed, stale, or plan-incompatible state never permits a tick-zero restart.
     pub fn load_or_create_status(
         &self,
@@ -2053,7 +2055,78 @@ impl MatchedSeedExperimentRunner {
             temporary: temporary.to_path_buf(),
             committed: state_file.to_path_buf(),
         };
-        let bytes = read_experiment_file_bounded(temporary, MAX_STATUS_BYTES)?;
+        let mut bytes = read_experiment_file_bounded(temporary, MAX_STATUS_BYTES)?;
+        if !experiment_path_exists(state_file, "inspect first status publication")? {
+            let initial = self.initial_status(plan);
+            let expected = canonical_status_bytes(&initial)?;
+            if bytes != expected {
+                // Only finish a byte-exact prefix with the complete plan/build
+                // digest already on disk. Empty or generic JSON is ambiguous.
+                if !expected.starts_with(&bytes)
+                    || !bytes
+                        .windows(plan.digest.len())
+                        .any(|window| window == plan.digest.as_bytes())
+                    || u64::try_from(expected.len()).unwrap_or(u64::MAX) > MAX_STATUS_BYTES
+                    || experiment_path_exists(
+                        &failed_retry_history_directory(state_file)?,
+                        "inspect retry history before first status publication",
+                    )?
+                    || experiment_path_exists(
+                        &temporary.with_extension("interrupted"),
+                        "inspect prior status recovery before first publication",
+                    )?
+                {
+                    return Err(interrupted());
+                }
+                for run in &initial.runs {
+                    // Even a tick-zero owner acquires a persistent lease file.
+                    // Check also for detached scientific artifacts before work
+                    // can be declared pending again.
+                    let path = self.run_checkpoint_path(&run.run_id);
+                    if experiment_path_exists(
+                        &status_lock_path(&path)?,
+                        "inspect prior run ownership before first status publication",
+                    )? || self
+                        .verify_pending_recovery_source(state_file, temporary, run, plan)?
+                    {
+                        return Err(interrupted());
+                    }
+                }
+                // Append under the batch lease. Every intermediate write is
+                // another recoverable prefix; the plan-bound file never
+                // disappears. The normal validated promotion below fsyncs it.
+                let mut options = OpenOptions::new();
+                options.append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let mut file =
+                    options
+                        .open(temporary)
+                        .map_err(|source| ExperimentRunnerError::Io {
+                            operation: "open interrupted initial status for completion",
+                            path: temporary.to_path_buf(),
+                            source,
+                        })?;
+                if !same_status_file_identity(
+                    &file.metadata().map_err(|_| interrupted())?,
+                    &fs::symlink_metadata(temporary).map_err(|_| interrupted())?,
+                ) || read_experiment_file_bounded(temporary, MAX_STATUS_BYTES)? != bytes
+                {
+                    return Err(interrupted());
+                }
+                file.write_all(&expected[bytes.len()..]).map_err(|source| {
+                    ExperimentRunnerError::Io {
+                        operation: "complete interrupted initial status",
+                        path: temporary.to_path_buf(),
+                        source,
+                    }
+                })?;
+                bytes = expected;
+            }
+        }
         let candidate = match serde_json::from_slice::<ExperimentBatchStatus>(&bytes) {
             Ok(candidate) => candidate,
             Err(error) if error.is_eof() => {
@@ -8133,6 +8206,92 @@ mod tests {
                 );
             } else {
                 assert!(!runner.output_dir.exists(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn torn_first_status_recovers_its_bound_plan_before_first_admission() {
+        for missing in [1, 37] {
+            let directory = tempfile::tempdir().unwrap();
+            let runner = interrupted_status_runner(directory.path());
+            let state_file = directory.path().join("status.json");
+            let temporary = status_temporary_path(&state_file).unwrap();
+            let initial = runner.initial_status(&runner.validated_plan().unwrap());
+            let bytes = canonical_status_bytes(&initial).unwrap();
+            let prefix = &bytes[..bytes.len() - missing];
+            fs::write(&temporary, prefix).unwrap();
+
+            assert_eq!(runner.load_or_create_status(&state_file).unwrap(), initial);
+            assert_eq!(fs::read(&state_file).unwrap(), bytes);
+            assert!(!temporary.exists());
+            assert!(!runner.output_dir.exists());
+            assert_eq!(runner.execute_batch(&state_file).unwrap().completed_runs, 1);
+        }
+    }
+
+    #[test]
+    fn torn_first_status_refuses_ambiguous_foreign_or_started_work() {
+        for case in [
+            "ambiguous",
+            "changed-plan",
+            "run-started",
+            "prior-retry",
+            "prior-incident",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut runner = interrupted_status_runner(directory.path());
+            let state_file = directory.path().join("status.json");
+            let temporary = status_temporary_path(&state_file).unwrap();
+            let plan = runner.validated_plan().unwrap();
+            let initial = runner.initial_status(&plan);
+            let mut prefix = canonical_status_bytes(&initial).unwrap();
+            prefix.truncate(prefix.len() - 37);
+            match case {
+                "ambiguous" => prefix.truncate(20),
+                "changed-plan" => runner.max_ticks += 1,
+                "run-started" => {
+                    let record = &initial.runs[0];
+                    let (variant, family) = &plan.variants[&record.variant_id];
+                    runner
+                        .prepare_run_checkpoint(
+                            variant,
+                            *family,
+                            record.seed,
+                            &record.run_id,
+                            &plan.digest,
+                        )
+                        .unwrap();
+                }
+                "prior-retry" => {
+                    fs::create_dir(failed_retry_history_directory(&state_file).unwrap()).unwrap();
+                }
+                "prior-incident" => {
+                    let incident = temporary.with_extension("interrupted");
+                    fs::create_dir(&incident).unwrap();
+                    fs::write(incident.join("status.tmp"), b"previous torn successor").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&temporary, &prefix).unwrap();
+
+            assert!(
+                matches!(
+                    runner.load_or_create_status(&state_file),
+                    Err(ExperimentRunnerError::InterruptedStatusWrite { .. })
+                ),
+                "{case}"
+            );
+            assert_eq!(fs::read(&temporary).unwrap(), prefix, "{case}");
+            assert!(!state_file.exists(), "{case}");
+            let incident = temporary.with_extension("interrupted");
+            if case == "prior-incident" {
+                assert_eq!(
+                    fs::read(incident.join("status.tmp")).unwrap(),
+                    b"previous torn successor"
+                );
+            } else {
+                assert!(!incident.exists(), "{case}");
             }
         }
     }
