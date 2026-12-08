@@ -3,6 +3,7 @@ import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { nativeExperiments } from "./native-experiments.mjs";
+import { bindNarrativeInvestigation } from "./narrative.js";
 
 const CONNECTION_DEADLINE_MS = 20000;
 const POLL_MS = 1000;
@@ -75,6 +76,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   });
   controller.setOwnerWritable(false);
   const experiments = nativeExperiments({ sourceClient });
+  const investigation = bindNarrativeInvestigation(byId("narrative-investigation"));
 
   function sourceClient(request) {
     if (!frameReady || !client || client.state !== "connected"
@@ -149,6 +151,9 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     }
     const enabled = isVisible() && frameReady && client?.state === "connected";
     experiments.enable(isVisible(), Boolean(frameReady && client?.state === "connected"));
+    // Retained history is read only after an observed publication identifies the
+    // native owner. Hiding the parent panel must also fence its nested queries.
+    investigation.setSource(enabled ? client : null, enabled ? client.tracker.sessionId : null);
     client?.setOwnerStatusEnabled(enabled);
     controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
@@ -176,6 +181,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
     experiments.reset();
     experiments.enable(isVisible(), false);
+    investigation.setSource(null, null);
     revokeDownload();
     pendingDownload = null;
     downloadStatus.textContent = "";

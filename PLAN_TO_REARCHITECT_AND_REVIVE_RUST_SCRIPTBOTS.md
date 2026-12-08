@@ -9991,6 +9991,13 @@ packaged WASM/browser acceptance remain unverified; neither parent bead is close
 
 #### 5.3 browser live renderer
 
+**[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
+Expose the existing recorded-run investigation service in the public native Lab:
+explicit run/island discovery, bounded population history, exact-tick navigation,
+and narrative search/context. Reuse the shared controller and fence reads when
+the observed host or visible panel changes. Full recorded-input replay remains
+with `bd-2z0.12.3.3.4`.
+
 **[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
 Connect the public Lab to the existing native checkpoint and study services.
 The scoped workflow uses an explicitly selected host and its negotiated session

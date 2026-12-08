@@ -119,7 +119,7 @@ Run, Pause, Step, speed and Reset are available in all three views.
   started, the comparison slot remains occupied until the shared worker
   finishes. Imported studies and their results remain independent when the
   live world is replaced.
-  **Native host studies** connects explicitly to a running native server.
+  **Native host studies and history** connects explicitly to a running native server.
   Browse its paged checkpoint and study catalogs, reopen a retained study,
   inspect its current status, and read its verified report and recorded
   trajectories. The trajectory viewer compares actual stored timepoints and
@@ -186,6 +186,19 @@ Run, Pause, Step, speed and Reset are available in all three views.
   identity. Exported browser observation JSON keeps the admitted request when
   this tab retains it, plus observed status and comparison reports. It is
   separate from the native run bundle and makes no replay claim.
+  **Investigate recorded populations and events** uses that same observed
+  native source. Refresh the stored-run catalog, explicitly apply a run, then
+  discover and apply an island. Load 64, 128 or 256 recorded population
+  summaries, seek through an exact tick, or navigate Older, Back and Newest.
+  Counts and ticks preserve their full integer precision; cadence gaps remain
+  gaps. **Events at tick** opens the selected row's narrative context. Search
+  retained events with an optional tick range and use **Population at tick**
+  to inspect an event's recorded population. These reads leave both simulation
+  owners unchanged. Hiding the native panel, leaving Lab, hiding the page, or
+  disconnecting cancels and invalidates outstanding history reads. An old
+  response cannot populate a reopened panel or a replacement host session.
+  History pages describe currently retained evidence; they do not reconstruct
+  world frames or establish full recorded-input replay.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
@@ -248,13 +261,13 @@ browser cache.
 The site has no hosted API, account, or telemetry collection service. The
 optional native Lab connects only to the host URL entered by the user. Native
 recorded-run review remains available in the desktop edition; the public
-native panel exposes saved-source studies, checkpoint capture, and retained
-study inspection, as well as matched-seed experiment authoring, batch control,
-statistical reports and verified artifact downloads.
+native panel exposes recorded population and event investigation, saved-source
+studies, checkpoint capture, and retained study inspection, as well as matched-seed
+experiment authoring, batch control, statistical reports and verified artifact downloads.
 
 ### Connect a native study host
 
-In **Lab › Native host studies**, enter the native server's WebSocket stream
+In **Lab › Native host studies and history**, enter the native server's WebSocket stream
 endpoint, such as `ws://127.0.0.1:8088/api/ws/stream` for a local server, or
 `wss://lab.example/api/ws/stream` for a secure remote endpoint. Choose
 **Connect**. The browser initializes the shared WASM binary decoder lazily,

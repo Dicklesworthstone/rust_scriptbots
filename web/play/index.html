@@ -398,8 +398,8 @@
             </div>
           </section>
           <details id="native-lab" class="instrument event-history native-lab">
-            <summary>Native host studies</summary>
-            <p class="subtle">Connect to your running desktop server to explore its saved worlds and study results. Your local world and portable comparisons stay independent.</p>
+            <summary>Native host studies and history</summary>
+            <p class="subtle">Connect to your running desktop server to explore recorded populations and events, saved worlds, and study results. Your local world and portable comparisons stay independent.</p>
             <label for="native-host-url">Host stream URL</label>
             <input id="native-host-url" type="url" value="ws://127.0.0.1:8088/api/ws/stream" spellcheck="false" autocomplete="off" aria-describedby="native-host-help">
             <p id="native-host-help" class="subtle">Use a ws:// or wss:// URL ending in /api/ws/stream. The host must allow this page’s browser Origin. Remote hosts require a secure wss:// connection.</p>
@@ -409,6 +409,84 @@
             </div>
             <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
             <p id="native-owner-status" class="subtle" role="status" aria-live="polite"></p>
+            <details id="narrative-investigation" class="native-investigation" hidden>
+              <summary>Investigate recorded populations and events</summary>
+              <p class="subtle">Find the exact retained run and island, inspect their recorded population, and investigate events at a chosen tick.</p>
+              <fieldset id="narrative-query-controls" disabled>
+                <legend>Recorded source</legend>
+                <h5>Find a stored run</h5>
+                <div class="inline-actions">
+                  <button id="narrative-runs-refresh" type="button" disabled>Refresh stored runs</button>
+                  <button id="narrative-runs-first" type="button" disabled>First run page</button>
+                  <button id="narrative-runs-next" type="button" disabled>Next run page</button>
+                </div>
+                <p id="narrative-runs-status" class="subtle" role="status" aria-live="polite">Refresh stored runs to discover their exact IDs.</p>
+                <label>Run on this page
+                  <select id="narrative-runs-select" disabled><option value="">Choose a stored run</option></select>
+                </label>
+                <p id="narrative-runs-detail" class="subtle"></p>
+                <button id="narrative-runs-use" type="button" disabled>Use selected run</button>
+                <label>Stored run ID (optional)
+                  <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits" spellcheck="false">
+                </label>
+                <p id="narrative-run-scope" class="subtle">A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.</p>
+                <label>Island (optional)
+                  <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
+                </label>
+                <p id="narrative-island-scope" class="subtle">A blank island includes all available islands in the selected run.</p>
+                <h5>Recorded islands</h5>
+                <p class="subtle">Choose or enter a stored run, then discover its islands and retained evidence. Apply your selection to use it for subsequent queries.</p>
+                <div class="inline-actions">
+                  <button id="narrative-islands-refresh" type="button" disabled>Discover islands</button>
+                  <button id="narrative-islands-first" type="button" disabled>First island page</button>
+                  <button id="narrative-islands-next" type="button" disabled>Next island page</button>
+                </div>
+                <p id="narrative-islands-status" class="subtle" role="status" aria-live="polite">Choose a stored run to discover its islands.</p>
+                <label>Island on this page
+                  <select id="narrative-islands-select" disabled><option value="">Choose a recorded island</option></select>
+                </label>
+                <p id="narrative-islands-detail" class="subtle"></p>
+                <button id="narrative-islands-use" type="button" disabled>Use selected island</button>
+                <h5>Recorded population</h5>
+                <p class="subtle">Choose an exact run and island to inspect population, births, deaths, energy and health. Rows retain their actual recorded ticks. Births and deaths belong to each summary, not the interval between rows.</p>
+                <label>Summaries per window
+                  <select id="narrative-population-limit">
+                    <option value="64">64 summaries</option>
+                    <option value="128">128 summaries</option>
+                    <option value="256">256 summaries</option>
+                  </select>
+                </label>
+                <label>Through tick (inclusive, optional)
+                  <input id="narrative-population-through" type="text" inputmode="numeric" maxlength="20" placeholder="Newest recorded summaries">
+                </label>
+                <div class="inline-actions">
+                  <button id="narrative-population-load" type="button" disabled>Load population</button>
+                  <button id="narrative-population-older" type="button" disabled>Older summaries</button>
+                  <button id="narrative-population-back" type="button" disabled>Back</button>
+                  <button id="narrative-population-newest" type="button" disabled>Newest summaries</button>
+                  <button id="narrative-population-cancel" type="button" disabled>Cancel read</button>
+                </div>
+                <p id="narrative-population-status" class="subtle" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
+                <div id="narrative-population-results" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                <p class="subtle">History reflects the evidence currently retained by the host. Use Events at tick to investigate a population change, or Population at tick in an event result to inspect its recorded context.</p>
+                <h5>Narrative events</h5>
+                <form id="narrative-search-form" class="native-study-form">
+                  <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
+                  <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>
+                  <label>Before tick (exclusive) <input id="narrative-to" type="text" inputmode="numeric" maxlength="20"></label>
+                  <button type="submit" disabled>Search events</button>
+                </form>
+                <p id="narrative-search-status" class="subtle" role="status" aria-live="polite"></p>
+                <ul id="narrative-search-results" class="observations" aria-label="Search matches"></ul>
+                <form id="narrative-context-form" class="native-study-form">
+                  <label>Center tick <input id="narrative-center" type="text" inputmode="numeric" maxlength="20" required></label>
+                  <label>Ticks on either side <input id="narrative-window" type="text" inputmode="numeric" maxlength="5" value="100"></label>
+                  <button type="submit" disabled>Show events around tick</button>
+                </form>
+                <p id="narrative-context-status" class="subtle" role="status" aria-live="polite"></p>
+                <ol id="narrative-context-results" class="observations" aria-label="Events in chronological order"></ol>
+              </fieldset>
+            </details>
             <p id="lab-source" class="subtle" role="status"></p>
             <p id="lab-notice" class="subtle" role="status" aria-live="polite" tabindex="-1"></p>
             <p id="lab-recovery-warning" class="subtle" role="status" aria-live="polite"></p>

@@ -1422,6 +1422,9 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   for (const match of html.matchAll(/<([a-z][a-z0-9-]*)\b([^>]*\bid="([^"]+)"[^>]*)>/gi)) {
     const node = document.createElement(match[1]);
     node.id = match[3];
+    for (const name of ["hidden", "disabled", "open"]) {
+      node[name] = new RegExp("(?:^|\\s)" + name + "(?:\\s|$)").test(match[2]);
+    }
     for (const name of ["value", "min", "max", "type", "pattern"]) {
       const value = match[2].match(new RegExp("\\b" + name + '=\"([^\"]*)\"'));
       if (value) node[name] = value[1];
@@ -1437,6 +1440,21 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   panel.querySelector = document.querySelector;
   panel.open = false;
   element("native-host-url").value = NATIVE_ENDPOINT;
+  const investigation = element("narrative-investigation");
+  investigation.querySelector = document.querySelector;
+  for (const kind of ["search", "context"]) {
+    const id = "narrative-" + kind + "-form";
+    const source = html.match(new RegExp('<form id="' + id + '"[^>]*>([\\s\\S]*?)<\\/form>'))?.[1];
+    assert.ok(source && /<button\b[^>]*type="submit"/.test(source), "History form must provide a real submit button");
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.disabled = true;
+    element(id).append(submit);
+    element(id).querySelector = (selector) => {
+      assert.equal(selector, 'button[type="submit"]');
+      return submit;
+    };
+  }
   const form = elements.get("lab-branch-form");
   if (form) {
     const fields = [...html.matchAll(/<fieldset\b[^>]*data-lab-kinds="([^"]+)"[^>]*>/g)].map((match) => {
@@ -1567,6 +1585,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
       for (const callback of listeners.get("visibilitychange") ?? []) callback();
     },
     openPanel() { panel.open = true; panel.emit("toggle"); },
+    openInvestigation() { investigation.open = true; investigation.emit("toggle"); },
     openExperiments() {
       const experiments = element("experiment-lab");
       experiments.open = true;
@@ -1595,6 +1614,215 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     },
   };
 }
+
+const HISTORY_RUN = "a".repeat(32);
+const HISTORY_TICK = "9007199254740993";
+const historyRequests = (h, suffix = "") => h.requests.filter(({ url }) =>
+  url.pathname.startsWith("/lab/api/narrative/") && url.pathname.endsWith(suffix));
+
+function historyRunPage() {
+  return { schema: "scriptbots.narrative-run-catalog.v1", next_cursor: null, runs: [{
+    run_id: HISTORY_RUN, manifest_schema_version: 0, scenario_id: "<b>Retained meadow</b>", scenario_version: 1,
+    experiment_id: null, variant_id: null, started_at_unix_ms: "18446744073709551615", reproducible_declared: false,
+  }] };
+}
+
+function historyIslandPage() {
+  return { schema: "scriptbots.narrative-island-catalog.v1", run_id: HISTORY_RUN,
+    next_after_island_id: null, truncated: false, islands: [{ island_id: 7, label: "<b>North island</b>",
+      configured: true, tick_count: "9007199254740993", metric_count: "18446744073709551615",
+      narrative_count: "1", first_tick: "0", last_tick: "18446744073709551615" }] };
+}
+
+function historyPopulation(through = null) {
+  const first = BigInt(HISTORY_TICK);
+  const ticks = through === null ? Array.from({ length: 64 }, (_, i) => String(first + BigInt(i) * 10n))
+    : [String(BigInt(through) > 5n ? BigInt(through) - 5n : 0n), through];
+  return { schema: "scriptbots.narrative-population.v2", run_id: HISTORY_RUN, island_id: 7,
+    row_limit: 64, through_tick: through, next_through_tick: through === null ? String(first - 1n) : null,
+    truncated: through === null, ticks: ticks.map((tick) => ({ tick, epoch: "18446744073709551615",
+      closed: true, agent_count: "9007199254740993", births: "2", deaths: "3",
+      total_energy: 125.5, average_energy: 1.25, average_health: 0.75 })) };
+}
+
+function historyResponse(h, { url }) {
+  if (url.pathname === "/lab/api/narrative/runs") return h.json(historyRunPage());
+  if (url.pathname === "/lab/api/narrative/islands") return h.json(historyIslandPage());
+  if (url.pathname === "/lab/api/narrative/population") return h.json(historyPopulation(url.searchParams.get("through_tick")));
+  const around = url.pathname.match(/^\/lab\/api\/narrative\/around\/(\d+)$/);
+  if (around || url.pathname === "/lab/api/narrative/search") {
+    const tick = around?.[1] ?? HISTORY_TICK;
+    assert.match(tick, /^(0|[1-9][0-9]*)$/);
+    // The native event API emits a JSON u64 number token. Exercise the real
+    // lossless parser, including values beyond JavaScript's safe integer range.
+    return new Response('[{"tick":' + tick + ',"island_id":7,"kind":"population_shift",'
+      + '"metric":"population","severity":0.5,"human_text":"<b>Recorded population change</b>"}]',
+    { headers: { "Content-Type": "application/json" } });
+  }
+  return undefined;
+}
+
+function chooseHistoryScope(h) {
+  for (const [id, value] of [["narrative-run", HISTORY_RUN], ["narrative-island", "7"]]) {
+    h.element(id).value = value;
+    h.element(id).emit("input");
+  }
+}
+
+test("public native history discovers exact runs and islands and connects bounded population pages to recorded events", async () => {
+  const h = await createNativeLabHarness();
+  h.route((request) => historyResponse(h, request));
+  assert.equal(h.element("narrative-investigation").hidden, true);
+  await h.connect();
+  assert.equal(h.element("narrative-investigation").hidden, false);
+  assert.equal(historyRequests(h).length, 0, "Connecting must not select or query a retained source");
+  h.openInvestigation();
+  assert.equal(historyRequests(h).length, 0);
+  h.element("narrative-runs-refresh").emit("click");
+  await waitFor(() => h.element("narrative-runs-select").children.length === 2, "The retained run catalog must render");
+  h.select("narrative-runs-select", HISTORY_RUN);
+  assert.equal(h.element("narrative-run").value, "", "Browsing a candidate cannot change the investigation scope");
+  assert.match(h.element("narrative-runs-detail").textContent, /18446744073709551615/);
+  h.element("narrative-runs-use").emit("click");
+  assert.equal(h.element("narrative-run").value, HISTORY_RUN);
+  assert.equal(h.element("narrative-population-load").disabled, true, "An explicit island is required for population history");
+  h.element("narrative-islands-refresh").emit("click");
+  await waitFor(() => h.element("narrative-islands-select").children.length === 2, "The selected run's islands must render");
+  h.select("narrative-islands-select", "7");
+  assert.equal(h.element("narrative-island").value, "");
+  assert.match(h.element("narrative-islands-detail").textContent, /metric rows 18446744073709551615/);
+  h.element("narrative-islands-use").emit("click");
+  assert.equal(h.element("narrative-island").value, "7");
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => h.element("narrative-population-results").children.length === 1, "Recorded population must render");
+  const rows = () => h.element("narrative-population-results").children[0].children[2].children;
+  assert.equal(rows().length, 64);
+  assert.equal(rows()[0].children[0].textContent, HISTORY_TICK);
+  assert.equal(rows()[0].children[1].textContent, "9007199254740993");
+  assert.equal(rows()[0].children[7].textContent, "18446744073709551615");
+  assert.match(h.element("narrative-population-status").textContent, /Older summaries were omitted/);
+  h.element("narrative-population-older").emit("click");
+  await waitFor(() => rows().length === 2, "Older must replace the current bounded page");
+  assert.equal(historyRequests(h, "/population").at(-1).url.searchParams.get("through_tick"), "9007199254740992");
+  h.element("narrative-population-back").emit("click");
+  await waitFor(() => rows().length === 64, "Back must reread the previous page without a growing row cache");
+  assert.equal(historyRequests(h, "/population").at(-1).url.searchParams.has("through_tick"), false);
+  rows()[0].children[9].children[0].emit("click");
+  await waitFor(() => h.element("narrative-context-results").children.length === 1, "Events at tick must read the selected scope");
+  assert.match(nativeText(h.element("narrative-context-results")), /9007199254740993.*<b>Recorded population change<\/b>/);
+  const contextRead = historyRequests(h).at(-1);
+  assert.equal(contextRead.url.pathname, "/lab/api/narrative/around/" + HISTORY_TICK);
+  assert.equal(contextRead.url.searchParams.get("run_id"), HISTORY_RUN);
+  assert.equal(contextRead.url.searchParams.get("island_id"), "7");
+  assert.ok(historyRequests(h).every(({ options }) => options.method !== "POST"
+    && options.headers["X-ScriptBots-Session"] === NATIVE_SESSION));
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public history search preserves exact native ticks and opens population at the selected event", async () => {
+  const h = await createNativeLabHarness();
+  h.route((request) => historyResponse(h, request));
+  await h.connect();
+  h.openInvestigation();
+  chooseHistoryScope(h);
+  h.element("narrative-query").value = "population";
+  h.element("narrative-from").value = HISTORY_TICK;
+  h.element("narrative-to").value = "18446744073709551615";
+  h.element("narrative-search-form").emit("submit");
+  await waitFor(() => h.element("narrative-search-results").children.length === 1, "Search must display the real native event DTO");
+  const request = historyRequests(h, "/search")[0];
+  assert.equal(request.url.searchParams.get("from"), HISTORY_TICK);
+  assert.equal(request.url.searchParams.get("to"), "18446744073709551615");
+  const event = h.element("narrative-search-results").children[0];
+  assert.match(event.textContent, /9007199254740993.*<b>Recorded population change<\/b>/);
+  assert.equal(event.children.length, 2, "Detector prose is inert text; only the two navigation buttons become elements");
+  event.children.find((child) => child.textContent === "Population at tick").emit("click");
+  await waitFor(() => h.element("narrative-population-results").children.length === 1, "The event must open its exact population window");
+  assert.equal(historyRequests(h, "/population").at(-1).url.searchParams.get("through_tick"), HISTORY_TICK);
+  assert.equal(h.element("narrative-population-through").value, HISTORY_TICK);
+  assert.equal(h.element("narrative-run").value, HISTORY_RUN);
+  assert.equal(h.element("narrative-island").value, "7");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public history fences pending reads when its parent panel page or Lab becomes hidden", async () => {
+  for (const hidden of ["panel", "page", "lab"]) {
+    const h = await createNativeLabHarness();
+    let release, pending;
+    h.route((request) => {
+      if (request.url.pathname !== "/lab/api/narrative/population") return historyResponse(h, request);
+      if (pending) return historyResponse(h, request);
+      pending = request;
+      return new Promise((resolve) => { release = resolve; });
+    });
+    await h.connect();
+    h.openInvestigation();
+    chooseHistoryScope(h);
+    h.element("narrative-population-load").emit("click");
+    await waitFor(() => pending, "A population read must be outstanding before hiding " + hidden);
+    if (hidden === "panel") { h.panel.open = false; h.panel.emit("toggle"); }
+    else if (hidden === "page") h.visibility(true);
+    else h.api.enable(false);
+    assert.equal(h.element("narrative-investigation").hidden, true);
+    assert.equal(pending.options.signal.aborted, true);
+    if (hidden === "panel") h.openPanel();
+    else if (hidden === "page") h.visibility(false);
+    else h.api.enable(true);
+    assert.equal(h.element("narrative-investigation").hidden, false);
+    h.element("narrative-population-load").emit("click");
+    assert.equal(historyRequests(h, "/population").length, 1, "Reopening cannot release an unsettled read's slot");
+    release(h.json(historyPopulation()));
+    await waitFor(() => !h.element("narrative-population-load").disabled, "The cancelled read must settle before retry");
+    assert.equal(h.element("narrative-population-results").children.length, 0, "A hidden source's late rows must stay discarded");
+    h.element("narrative-population-load").emit("click");
+    await waitFor(() => h.element("narrative-population-results").children.length === 1, "Explicit retry must remain usable");
+    assert.equal(historyRequests(h, "/population").length, 2);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
+});
+
+test("public history refuses foreign rows retains valid observations and isolates replacement native sessions", async () => {
+  const h = await createNativeLabHarness();
+  let mode = "good", release, pending;
+  h.route((request) => {
+    if (request.url.pathname !== "/lab/api/narrative/population") return historyResponse(h, request);
+    if (mode === "foreign") return h.json({ ...historyPopulation(), run_id: "b".repeat(32) });
+    if (mode === "pending") {
+      pending = request;
+      return new Promise((resolve) => { release = resolve; });
+    }
+    return historyResponse(h, request);
+  });
+  await h.connect();
+  h.openInvestigation();
+  chooseHistoryScope(h);
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => h.element("narrative-population-results").children.length === 1, "A valid observation must be retained");
+  const table = h.element("narrative-population-results").children[0];
+  mode = "foreign";
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => /unavailable/.test(h.element("narrative-population-status").textContent), "Foreign scope must refuse");
+  assert.equal(h.element("narrative-population-results").children[0], table);
+  mode = "pending";
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => pending, "An old-owner read must still be pending before replacement");
+  h.api.disconnect();
+  assert.equal(pending.options.signal.aborted, true);
+  assert.equal(h.element("narrative-population-results").children.length, 0);
+  await h.connect("88");
+  release(h.json(historyPopulation()));
+  await waitFor(() => !h.element("narrative-population-load").disabled, "An old-owner read must release only its transport slot");
+  assert.equal(h.element("narrative-population-results").children.length, 0);
+  mode = "good";
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => h.element("narrative-population-results").children.length === 1, "The replacement owner must serve fresh observations");
+  assert.equal(historyRequests(h, "/population").at(-1).options.headers["X-ScriptBots-Session"], "88");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
 
 test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {
   const h = await createNativeLabHarness();
