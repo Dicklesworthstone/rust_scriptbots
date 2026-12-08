@@ -237,8 +237,17 @@ async function createSimulationHarness() {
       default: async () => {},
       default_config: () => ({}),
       checkpoint_byte_limit: () => 1024 * 1024,
+      import_world_checkpoint: (bytes) => {
+        const { scientific } = JSON.parse(new TextDecoder().decode(bytes));
+        assert.ok(scientific, "scientific cuts must use their own decoder");
+        const owner = new OwnerFixture(scientific);
+        owners.push(owner);
+        return owner;
+      },
       restore_checkpoint: (bytes) => {
-        const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
+        const state = JSON.parse(new TextDecoder().decode(bytes));
+        assert.equal(state.scientific, undefined, "continuations must use their own decoder");
+        const owner = new OwnerFixture(state);
         owners.push(owner);
         return owner;
       },
@@ -1059,6 +1068,43 @@ test("restoring a paused continuation preserves its stop reason until an explici
   assert.equal(owner.state.tick, 8);
   assert.equal(owner.calls.tick, 1);
   assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+});
+
+test("Reset reopens the imported cut with its original state and current playback mode", async () => {
+  for (const scientific of [false, true]) {
+    const harness = await createSimulationHarness();
+    const state = { tick: 983, energy: 0.42, pauseReason: "Tick 983: 2 spike hits" };
+    const bytes = new TextEncoder().encode(JSON.stringify(scientific ? { scientific: state } : state)).buffer;
+    const { worldId } = await harness.request("restore", { bytes, scientific, label: "Recorded Meadow" });
+    harness.send({ type: "step", worldId });
+    assert.equal(harness.owners.at(-1).state.tick, 984);
+    // A failed import must leave both the live owner and its Reset source intact.
+    await assert.rejects(harness.request("restore", { bytes: new ArrayBuffer(0), scientific }, worldId));
+    harness.send({ type: "reset", worldId });
+    harness.send({ type: "ack" });
+    const saved = harness.owners.at(-1);
+    const frame = harness.messages.findLast(({ type }) => type === "frame");
+    assert.equal(frame.world.label, "Recorded Meadow");
+    assert.equal(saved.state.tick, state.tick);
+    assert.equal(saved.state.energy, state.energy);
+    assert.equal(frame.autoPauseReason, state.pauseReason);
+    assert.equal(frame.playback.paused, true);
+    harness.send({ type: "fast-forward", enabled: true, worldId: frame.world.id });
+    harness.send({ type: "reset", worldId: frame.world.id });
+    harness.send({ type: "ack" });
+    const running = harness.owners.at(-1);
+    assert.equal(running.state.tick, state.tick);
+    assert.equal(running.state.speed, 32);
+    assert.equal(running.cuesEnabled, false);
+    assert.equal(saved.freed, true);
+    assert.equal(harness.messages.findLast(({ type }) => type === "frame").fastForward, true);
+
+    const current = harness.messages.findLast(({ type }) => type === "frame").world.id;
+    const scenario = await harness.request("scenario", { scenario: "meadow" }, current);
+    harness.send({ type: "reset", worldId: scenario.worldId });
+    assert.equal(harness.owners.at(-1).state.tick, 0, "a new scenario must release the old file");
+    assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+  }
 });
 
 test("restoring a running continuation pauses it before publishing without advancing science", async () => {

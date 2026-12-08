@@ -14,7 +14,9 @@ living creatures on the native 6,000 × 3,000 field. The median living
 generation is 2,104. The opening camera frames a western feeding area where
 hunters and grazers are already moving. **Reset** returns to the same evolved
 cut and keeps the current playback setting, including after reopening the
-preset in Lab. An explicit world link opens its own world. An unavailable or
+preset in Lab. After opening a checkpoint file or another preset, Reset returns
+to the tick saved in that file and keeps the current playback setting. An explicit
+world link opens its own world. An unavailable or
 incompatible startup cut falls back to Evolution Meadow. If the starting world's
 packaged terrain fails to load, the browser draws its terrain grid and keeps
 the simulation running.

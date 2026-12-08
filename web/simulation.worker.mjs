@@ -27,8 +27,6 @@ let dirty = true;
 let lastFrame = -Infinity;
 let presentationInterval = PRESENTATION_INTERVAL.normal;
 let fastForward = false;
-let scenarioId = defaultScenario;
-let founderBrains = "mixed";
 let worldId = 0;
 let world;
 // The share link a world was opened from, so Reset rebuilds the same world. It stays out of
@@ -37,7 +35,8 @@ let worldLink = null;
 // The link whose build notice the page may still show. The notice describes that link's world, so
 // it goes when another world opens; Reset rebuilds the same link and keeps it.
 let buildNoticeLink = null;
-let startupCheckpoint = null;
+// Reset reopens the exact continuation or scientific cut that launched this world.
+let checkpointSource = null;
 
 function driveDelay() {
   // Leave room for timer jitter before the next turn would exceed its step limit.
@@ -185,7 +184,7 @@ function replaceOwner(next, label, seed, playbackSpeed = 0, keepFastForward = fa
   sim = next;
   world = { id: ++worldId, label, seed, linked: false, families };
   worldLink = null;
-  startupCheckpoint = null;
+  checkpointSource = null;
   speed = playbackSpeed;
   fastForward = keepFastForward && fastForward;
   resetDriveClock();
@@ -203,7 +202,7 @@ function brainsLabel(label, brains) {
   return FOUNDER_BRAINS[brains] ? label + " (" + FOUNDER_BRAINS[brains] + " only)" : label;
 }
 
-function openScenario(id, playbackSpeed = 0, keepFastForward = false, brains = "mixed") {
+function openScenario(id, brains = "mixed") {
   if (!Object.hasOwn(FOUNDER_BRAINS, brains)) throw new Error("Choose a supported founder brain.");
   const next = scenarioOwner(id);
   if (brains !== "mixed") {
@@ -217,15 +216,18 @@ function openScenario(id, playbackSpeed = 0, keepFastForward = false, brains = "
     }
   }
   const { label, seed } = scenarios[id];
-  replaceOwner(next, brainsLabel(label, brains), seed, playbackSpeed, keepFastForward);
-  scenarioId = id;
-  founderBrains = brains;
+  replaceOwner(next, brainsLabel(label, brains), seed);
 }
 
-function openStartupCheckpoint(checkpoint, playbackSpeed = 0, keepFastForward = false) {
-  const next = owner.import_world_checkpoint(new Uint8Array(checkpoint));
-  replaceOwner(next, startupPreset.name, startupPreset.seed, playbackSpeed, keepFastForward);
-  startupCheckpoint = checkpoint;
+function startupSource(bytes) {
+  return { bytes, scientific: true, label: startupPreset.name, seed: startupPreset.seed };
+}
+
+function openCheckpoint(source, playbackSpeed = 0, keepFastForward = false) {
+  const decode = source.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
+  const next = decode(new Uint8Array(source.bytes));
+  replaceOwner(next, source.label, source.seed, playbackSpeed, keepFastForward);
+  checkpointSource = source;
 }
 
 // A browser launch link (sbb1.) rebuilds a world's founders and settings at tick zero. The Wasm
@@ -306,16 +308,15 @@ function handleRequest(data) {
     }
     case "restore": {
       if (data.scientific && data.presetId === startupPreset.id) {
-        openStartupCheckpoint(data.bytes);
+        openCheckpoint(startupSource(data.bytes));
       } else {
-        const resume = data.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
-        replaceOwner(resume(new Uint8Array(data.bytes)),
-          data.label ?? (data.scientific ? "Imported world" : "Restored world"), null);
+        openCheckpoint({ bytes: data.bytes, scientific: data.scientific, seed: null,
+          label: data.label ?? (data.scientific ? "Imported world" : "Restored world") });
       }
       return { tick: sim.ownerStatus().identity.tick };
     }
     case "scenario":
-      openScenario(data.scenario, 0, false, data.brains ?? "mixed");
+      openScenario(data.scenario, data.brains ?? "mixed");
       return null;
     case "share": {
       const info = sim.launchInfo();
@@ -387,10 +388,8 @@ function handleMessage({ data }) {
     if (data.type === "reset") {
       if (worldLink) {
         openLink(worldLink, speed, true);
-      } else if (startupCheckpoint) {
-        openStartupCheckpoint(startupCheckpoint, speed, true);
-      } else if (world.seed == null) {
-        openScenario(scenarioId, speed, true, founderBrains);
+      } else if (checkpointSource) {
+        openCheckpoint(checkpointSource, speed, true);
       } else {
         // The same seed and configuration can reuse the existing terrain.
         sim.reset(world.seed);
@@ -436,7 +435,7 @@ async function boot({ module, mode = "normal", threads: poolSize, link, checkpoi
     }
   } else if (checkpoint) {
     try {
-      openStartupCheckpoint(checkpoint);
+      openCheckpoint(startupSource(checkpoint));
     } catch {
       // An incompatible scientific cut leaves the founder scenario available.
     }
