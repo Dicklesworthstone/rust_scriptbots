@@ -35,9 +35,9 @@ use scriptbots_storage::{
     IslandNarrativeInputCursorV1, MetricEndpoint, NarrativeInputBindingV1, NarrativeInputCursorV1,
     NarrativeInputPageV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
     PersistedAgentObservation, PersistedAncestryLedger, PersistedInteraction,
-    PersistedInteractionCapture, PersistedMetric,
-    PersistedRunEvent, PersistenceBatchId, RunEventBindingV1, RunEventCursorV1, RunEventIdentity,
-    RunEventSelection, RunManifestRecord, StorageError, StorageReader,
+    PersistedInteractionCapture, PersistedMetric, PersistedReplayEvent, PersistedRunEvent,
+    PersistenceBatchId, ReplayTimelineCursor, RunEventBindingV1, RunEventCursorV1,
+    RunEventIdentity, RunEventSelection, RunManifestRecord, StorageError, StorageReader,
 };
 use serde::{Deserialize, Serialize};
 
@@ -133,7 +133,8 @@ pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 3;
 ///
 /// V2 adds the source island to every event. Tick, sequence and agent UID can
 /// overlap across islands, so v1's unscoped rows cannot identify these events.
-pub const REPLAY_TIMELINE_SCHEMA_VERSION: u32 = 2;
+/// V3 adds island and tick selection, scoped counts and forward navigation.
+pub const REPLAY_TIMELINE_SCHEMA_VERSION: u32 = 3;
 
 /// Island-scoped run summary with explicit recent-window provenance and migration counts.
 ///
@@ -5264,17 +5265,81 @@ struct ReplayTimeline;
 #[derive(Debug, Serialize)]
 struct TimelineMachine {
     run_id: String,
+    selection: RunEventSelection,
+    page_mode: &'static str,
+    next_page: Option<String>,
+    events_matching_selection: u64,
+    event_counts_scope: &'static str,
     event_counts: Vec<(String, u64)>,
-    events: Vec<TimelineRow>,
+    events: Vec<PersistedReplayEvent>,
     truncated_to: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-struct TimelineRow {
-    tick: u64,
-    island_id: u32,
-    seq: u64,
-    event: serde_json::Value,
+fn saved_replay_page(
+    reader: &StorageReader,
+    params: &ReportParams,
+) -> Result<TimelineMachine, AnalyticsError> {
+    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
+    let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
+    let mut selection = timeline_selection(params)?;
+    let read_started = Instant::now();
+    let (events, next_page, page_mode) = if let Some(page) = params.get("page") {
+        let cursor = if page == "first" {
+            None
+        } else {
+            if selection != RunEventSelection::default() {
+                return Err(AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: "a continuation already specifies its tick range and island".to_owned(),
+                });
+            }
+            let cursor: ReplayTimelineCursor =
+                serde_json::from_str(page).map_err(|error| AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            selection = cursor.selection;
+            Some(cursor)
+        };
+        let (events, next) = reader.replay_timeline_page(limit, selection, cursor.as_ref())?;
+        // Keep the continuation opaque through JSON readers with binary64 numbers.
+        (
+            events,
+            next.as_ref().map(serde_json::to_string).transpose()?,
+            "forward",
+        )
+    } else {
+        (
+            reader.recent_selected_replay_events(limit, selection)?,
+            None,
+            "newest",
+        )
+    };
+    let counts = reader.selected_replay_event_counts(selection)?;
+    let total = counts
+        .iter()
+        .fold(0_u64, |sum, count| sum.saturating_add(count.count));
+    log_report_stage("read", &read_started, events.len());
+
+    Ok(TimelineMachine {
+        run_id: reader.run_id().to_string(),
+        selection,
+        page_mode,
+        next_page,
+        events_matching_selection: total,
+        event_counts_scope: if selection == RunEventSelection::default() {
+            "complete_run"
+        } else {
+            "matching_selection"
+        },
+        event_counts: counts
+            .iter()
+            .map(|c| (c.event_type.clone(), c.count))
+            .collect(),
+        events,
+        truncated_to: (page_mode == "newest" && total > u64::try_from(limit).unwrap_or(u64::MAX))
+            .then_some(limit),
+    })
 }
 
 impl Report for ReplayTimeline {
@@ -5283,49 +5348,35 @@ impl Report for ReplayTimeline {
     }
 
     fn description(&self) -> &'static str {
-        "Chronological low-level replay events and whole-run replay-kind counts"
+        "Chronological low-level replay events and kind counts for a selected run, island and tick range"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        params.validate_keys(&["limit"])?;
-        let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
-        let read_started = Instant::now();
-        let counts = cx.reader.replay_event_counts()?;
-        let events = cx.reader.recent_replay_events(limit)?;
-        let total = counts
-            .iter()
-            .fold(0_u64, |sum, count| sum.saturating_add(count.count));
-        log_report_stage("read", &read_started, events.len());
-
+        let machine = saved_replay_page(&cx.reader, params)?;
         let render_started = Instant::now();
-        let machine = TimelineMachine {
-            run_id: cx.reader.run_id().to_string(),
-            event_counts: counts
-                .iter()
-                .map(|c| (c.event_type.clone(), c.count))
-                .collect(),
-            events: events
-                .iter()
-                .map(|e| {
-                    Ok(TimelineRow {
-                        tick: e.tick,
-                        island_id: e.island_id.0,
-                        seq: e.seq,
-                        event: serde_json::to_value(&e.event)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, AnalyticsError>>()?,
-            truncated_to: (total > u64::try_from(limit).unwrap_or(u64::MAX)).then_some(limit),
-        };
-
-        let mut md = String::new();
-        let _ = writeln!(
-            md,
-            "# Replay timeline (latest bounded replay-event page, v2)\n"
-        );
+        let mut md = String::from("# Replay timeline\n\n");
         let _ = writeln!(md, "Run: `{}`\n", machine.run_id);
+        if let Some(island) = machine.selection.island_id {
+            let _ = writeln!(md, "Selected island: {}.\n", island.0);
+        }
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before tick {to} (exclusive).\n");
+        }
         if machine.events.is_empty() {
-            let _ = writeln!(md, "_No replay events persisted in this run._");
+            if machine.events_matching_selection == 0 {
+                let _ = writeln!(md, "_No replay events match this selection._");
+            } else if machine.truncated_to == Some(0) {
+                let _ = writeln!(
+                    md,
+                    "_Matching replay events: {}. The requested output limit is zero._",
+                    machine.events_matching_selection
+                );
+            } else {
+                let _ = writeln!(md, "_End of the selected replay stream._");
+            }
         } else {
             let _ = writeln!(md, "| tick | island | seq | event |");
             let _ = writeln!(md, "|---|---|---|---|");
@@ -5333,12 +5384,26 @@ impl Report for ReplayTimeline {
                 let _ = writeln!(
                     md,
                     "| {} | {} | {} | `{}` |",
-                    row.tick, row.island_id, row.seq, row.event
+                    row.tick,
+                    row.island_id.0,
+                    row.seq,
+                    timeline_markdown_cell(&serde_json::to_string(&row.event)?)
                 );
             }
-            if let Some(t) = machine.truncated_to {
-                let _ = writeln!(md, "\n_…showing {t} of {total} events (bounded SQL page)._");
-            }
+        }
+        if machine.next_page.is_some() {
+            let _ = writeln!(
+                md,
+                "\n_More matching replay events follow. Continue with the JSON next_page token._"
+            );
+        } else if let Some(t) = machine.truncated_to
+            && t > 0
+        {
+            let _ = writeln!(
+                md,
+                "\n_Showing the newest {t} of {} matching events._",
+                machine.events_matching_selection
+            );
         }
 
         let mut output = base_output(

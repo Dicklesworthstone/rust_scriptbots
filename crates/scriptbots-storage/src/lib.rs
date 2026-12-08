@@ -8166,6 +8166,44 @@ pub struct PersistedReplayEvent {
     pub event: ReplayEvent,
 }
 
+/// Resume a replay timeline at a verified row in the finished run and selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayTimelineCursor {
+    /// Original tick window and island selection.
+    pub selection: RunEventSelection,
+    /// Tick of the last returned row.
+    pub tick: u64,
+    /// Island of the last returned row.
+    pub island_id: IslandId,
+    /// Per-tick, per-island sequence of the last returned row.
+    pub seq: u64,
+    /// BLAKE3 of the manifest digest, selection and complete decoded row.
+    pub evidence_digest: String,
+}
+
+impl ReplayTimelineCursor {
+    fn for_event(
+        selection: RunEventSelection,
+        manifest_digest: &str,
+        event: &PersistedReplayEvent,
+    ) -> Result<Self, StorageError> {
+        let bytes = serde_json::to_vec(&(manifest_digest, selection, event)).map_err(|error| {
+            StorageError::InvalidData {
+                context: "replay_timeline.cursor",
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(Self {
+            selection,
+            tick: event.tick,
+            island_id: event.island_id,
+            seq: event.seq,
+            evidence_digest: blake3::hash(&bytes).to_hex().to_string(),
+        })
+    }
+}
+
 /// One directed interaction edge: who did what to whom, and where.
 ///
 /// Assembled from the `interactions` row and the `replay_events` row it was derived from, which
@@ -13714,12 +13752,22 @@ impl StorageReader {
         &self,
         limit: usize,
     ) -> Result<Vec<PersistedReplayEvent>, StorageError> {
+        self.recent_selected_replay_events(limit, RunEventSelection::default())
+    }
+
+    /// Load the newest matching events, applying tick and island bounds before the limit.
+    pub fn recent_selected_replay_events(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+    ) -> Result<Vec<PersistedReplayEvent>, StorageError> {
+        let clause = selection.sql()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_replay_events.limit", limit)?;
         let rows = self.connection()?.query_with_params(
-            REPLAY_EVENT_SELECT_DESCENDING_BOUNDED,
+            &format!("{REPLAY_EVENT_SELECT_FOR_RUN} {clause} ORDER BY tick DESC, island_id DESC, seq DESC LIMIT ?2"),
             &[sqlite_run_id(self.run_id), bound.into()],
         )?;
         let mut events = rows
@@ -13730,7 +13778,74 @@ impl StorageReader {
         Ok(events)
     }
 
-    /// Select one configured island's complete narrative inputs without reopening the file.
+    /// Page forward from the oldest matching replay row. A continuation rechecks
+    /// the exact previous event, manifest and selection on the finished-reader lease.
+    pub fn replay_timeline_page(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+        after: Option<&ReplayTimelineCursor>,
+    ) -> Result<(Vec<PersistedReplayEvent>, Option<ReplayTimelineCursor>), StorageError> {
+        let bound = checked_query_limit("replay_timeline.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "replay_timeline.limit",
+                reason: "forward pages require at least one row".to_owned(),
+            });
+        }
+        let mut clause = selection.sql()?;
+        let connection = self.finished_connection()?;
+        let manifest_digest = self.run_manifest()?.manifest_digest()?;
+        let cursor_error = || StorageError::InvalidData {
+            context: "replay_timeline.cursor",
+            reason: "the continuation does not match a retained row in this run and selection"
+                .to_owned(),
+        };
+        if let Some(cursor) = after {
+            if cursor.selection != selection {
+                return Err(cursor_error());
+            }
+            let tick = encode_u64("replay_timeline.tick", cursor.tick)?;
+            let seq = encode_u64("replay_timeline.seq", cursor.seq)?;
+            let island = cursor.island_id.0;
+            use std::fmt::Write as _;
+            // Include the cursor itself so a changed or missing anchor is visible.
+            let _ = write!(
+                clause,
+                " AND (tick > {tick} OR (tick = {tick} AND island_id > {island}) OR (tick = {tick} AND island_id = {island} AND seq >= {seq}))"
+            );
+        }
+        let rows = connection.query_with_params(
+            &format!(
+                "{REPLAY_EVENT_SELECT_FOR_RUN} {clause} ORDER BY tick, island_id, seq LIMIT ?2"
+            ),
+            &[
+                sqlite_run_id(self.run_id),
+                (bound + 1 + i64::from(after.is_some())).into(),
+            ],
+        )?;
+        let mut decoded = rows.iter().map(persisted_replay_event_from_query_row);
+        if let Some(expected) = after {
+            let previous = decoded.next().transpose()?.ok_or_else(cursor_error)?;
+            if &ReplayTimelineCursor::for_event(selection, &manifest_digest, &previous)? != expected
+            {
+                return Err(cursor_error());
+            }
+        }
+        let mut events = decoded.collect::<Result<Vec<_>, _>>()?;
+        let next = if events.len() > limit {
+            events.truncate(limit);
+            events
+                .last()
+                .map(|row| ReplayTimelineCursor::for_event(selection, &manifest_digest, row))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok((events, next))
+    }
+
+/// Select one configured island's complete narrative inputs without reopening the file.
     ///
     /// The selection requires the finished-run lease and an exact retained construction
     /// record. Missing metadata, malformed configurations and hash disagreements refuse;
@@ -15397,12 +15512,23 @@ impl StorageReader {
 
     /// Return replay-event counts grouped by stable event type.
     pub fn replay_event_counts(&self) -> Result<Vec<ReplayEventCount>, StorageError> {
+        self.selected_replay_event_counts(RunEventSelection::default())
+    }
+
+    /// Count each stable event type across the complete selected island and tick range.
+    pub fn selected_replay_event_counts(
+        &self,
+        selection: RunEventSelection,
+    ) -> Result<Vec<ReplayEventCount>, StorageError> {
+        let clause = selection.sql()?;
         let rows = self.connection()?.query_with_params(
-            "SELECT event_type, COUNT(*) AS total
+            &format!(
+                "SELECT event_type, COUNT(*) AS total
              FROM replay_events
-             WHERE run_id = ?1
+             WHERE run_id = ?1 {clause}
              GROUP BY event_type
-             ORDER BY event_type",
+             ORDER BY event_type"
+            ),
             &[sqlite_run_id(self.run_id)],
         )?;
         let mut counts = Vec::with_capacity(rows.len());
@@ -31182,13 +31308,10 @@ const REPLAY_EVENT_RANGE_PAYLOADS: &str = concat!(
      LIMIT ?10"
 );
 
-const REPLAY_EVENT_SELECT_DESCENDING_BOUNDED: &str = concat!(
+const REPLAY_EVENT_SELECT_FOR_RUN: &str = concat!(
     "SELECT ",
     replay_event_columns!(),
-    " FROM replay_events
-     WHERE run_id = ?1
-     ORDER BY tick DESC, island_id DESC, seq DESC
-     LIMIT ?2"
+    " FROM replay_events WHERE run_id = ?1"
 );
 
 const CHECKPOINT_SELECT_ASCENDING: &str =

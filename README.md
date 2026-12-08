@@ -2031,11 +2031,21 @@ sb-analyze runs/islands.sqlite run narrative-timeline --params "page=$(jq -c '.m
 A null `next_page` ends forward traversal. Each continuation checks the saved
 run, configuration, manifest and complete cursor event before reading more rows.
 
-The former low-level replay payload remains available through `replay-timeline` at
-schema **1**, including whole-run replay-kind counts and individual replay records.
-This is the schema migration for the narrative timeline; unrelated reports retain
-their existing versions. Both reports use the create-free finished-reader lease.
-For a multi-run database, select its canonical ID with `--run-id`.
+Use `replay-timeline` to inspect the individual replay records behind an event.
+The version-3 report accepts an inclusive `from_tick`, an exclusive `to_tick` and
+an optional `island_id`. Kind counts cover every matching record, even when the
+display limit is zero. The default view shows the newest matching records in
+chronological order. Start at the oldest with `page=first`, then pass the
+opaque `next_page` string back verbatim until it is null.
+
+```bash
+sb-analyze runs/islands.sqlite run replay-timeline --params island_id=7 --params from_tick=90 --params to_tick=110 --params page=first --params limit=100 --json replay1.json
+sb-analyze runs/islands.sqlite run replay-timeline --params "page=$(jq -r '.machine.next_page' replay1.json)" --params limit=100 --json replay2.json
+```
+
+Each continuation verifies the run manifest, selection and complete previous
+event. Both timeline reports use a finished-reader lease. For a multi-run
+database, select its canonical ID with `--run-id`.
 
 To reconstruct the narrative independently from the complete recorded detector
 inputs, use:

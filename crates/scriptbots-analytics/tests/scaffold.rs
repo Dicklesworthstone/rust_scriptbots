@@ -546,13 +546,18 @@ fn replay_timeline_handles_empty_stream_and_limit_param() {
     assert_eq!(
         serde_json::to_value(&out).expect("serialize timeline envelope"),
         json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "report": "replay-timeline",
             "db_path": path,
             "latest_tick": 3,
             "row_count": 0,
             "machine": {
                 "run_id": cx.reader.run_id().to_string(),
+                "selection": {"from_tick": null, "to_tick": null, "island_id": null},
+                "event_counts_scope": "complete_run",
+                "events_matching_selection": 0,
+                "page_mode": "newest",
+                "next_page": null,
                 "event_counts": [],
                 "events": [],
                 "truncated_to": null
@@ -712,6 +717,85 @@ fn replay_timeline_preserves_colliding_island_identities_in_bounded_pages() {
     );
     assert!(report.human_md.contains("| tick | island | seq | event |"));
     assert!(report.human_md.contains("| 2 | 7 | 0 |"));
+    let read = |pairs: Vec<String>| {
+        registry.run("replay-timeline", &cx, &ReportParams::from_pairs(pairs)?)
+    };
+    let selected = read(vec![
+        "island_id=7".into(),
+        "to_tick=2".into(),
+        "limit=0".into(),
+    ])
+    .unwrap();
+    assert!(selected.human_md.contains("output limit is zero"));
+    assert_eq!(selected.machine["event_counts_scope"], "matching_selection");
+    assert_eq!(selected.machine["events_matching_selection"], 1);
+    assert_eq!(
+        selected.machine["event_counts"],
+        json!([["brain_outputs", 1]])
+    );
+    assert_eq!(selected.machine["truncated_to"], 0);
+    let selected = read(vec![
+        "from_tick=2".into(),
+        "island_id=0".into(),
+        "limit=1".into(),
+    ])
+    .unwrap();
+    assert_eq!(keys(&selected), [(2, 0, 0)]);
+    assert_eq!(selected.machine["truncated_to"], serde_json::Value::Null);
+
+    // Both islands emit at identical tick/sequence coordinates. Resume through
+    // the collision and verify each consecutive row against the full stream.
+    let mut page = read(vec![
+        "page=first".into(),
+        "limit=1".into(),
+        "from_tick=1".into(),
+    ])
+    .unwrap();
+    let first_cursor = page.machine["next_page"].as_str().unwrap().to_owned();
+    let mut visited = keys(&page);
+    while let Some(next) = page.machine["next_page"].as_str() {
+        assert!(visited.len() < 4, "cursor repeated");
+        page = read(vec![format!("page={next}"), "limit=1".into()]).unwrap();
+        assert_eq!(page.machine["selection"]["from_tick"], 1);
+        assert_eq!(page.machine["event_counts"], json!([["brain_outputs", 4]]));
+        visited.extend(keys(&page));
+    }
+    assert_eq!(visited, keys(&report));
+    let first = read(vec![
+        "page=first".into(),
+        "island_id=7".into(),
+        "limit=1".into(),
+    ])
+    .unwrap();
+    assert_eq!(keys(&first), [(1, 7, 0)]);
+    let next = first.machine["next_page"].as_str().unwrap();
+    let last = read(vec![format!("page={next}"), "limit=1".into()]).unwrap();
+    assert_eq!(keys(&last), [(2, 7, 0)]);
+    assert!(last.machine["next_page"].is_null());
+    assert_eq!(last.machine["event_counts"], json!([["brain_outputs", 2]]));
+    for (field, replacement) in [
+        ("island_id", json!(7)),
+        ("tick", json!(30)),
+        ("evidence_digest", json!("wrong")),
+        (
+            "selection",
+            json!({"from_tick": null, "to_tick": 2, "island_id": null}),
+        ),
+    ] {
+        let mut forged: serde_json::Value = serde_json::from_str(&first_cursor).unwrap();
+        forged[field] = replacement;
+        assert!(read(vec![format!("page={forged}")]).is_err(), "{field}");
+    }
+    assert!(read(vec![format!("page={first_cursor}"), "to_tick=2".into()]).is_err());
+    assert!(
+        read(vec![
+            "from_tick=2".into(),
+            "to_tick=2".into(),
+            "limit=0".into()
+        ])
+        .is_err()
+    );
+    assert!(read(vec!["page=first".into(), "limit=0".into()]).is_err());
     for limit in [0, 1, 3] {
         let limited = registry
             .run(
