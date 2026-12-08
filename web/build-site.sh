@@ -45,7 +45,7 @@ export { createWebGPURendererClass } from "./franken/tools/ingest/three_renderer
 ENGINE
 
 release="$output/releases/$site_revision"
-mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play" "$output/research/data"
+mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play" "$output/privacy" "$output/research/data"
 cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
 cp web/media/*.webp web/media/*.jpg "$release/media/"
 cp web/brand/* "$output/"
@@ -172,6 +172,7 @@ for page, links in {
     "play/index.html": {"../style.css": "style.css", "../app.mjs": "app.mjs"},
     "404.html": {"/style.css": "style.css"},
     "licenses/index.html": {"../style.css": "style.css"},
+    "privacy/index.html": {"../style.css": "style.css"},
 }.items():
     html = (pathlib.Path("web") / page).read_text()
     for old, new in links.items():

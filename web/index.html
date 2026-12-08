@@ -37,7 +37,7 @@
     "url": "https://scriptbots.org/",
     "description": "An artificial life simulation that runs in the browser. Creatures with heritable brains graze, hunt and breed; follow one, read the whole population, or change the conditions and compare.",
     "applicationCategory": "EducationalApplication",
-    "operatingSystem": "Web browser with WebGPU; macOS, Linux and Windows from source",
+    "operatingSystem": "Web browser with WebGPU, macOS on Apple silicon",
     "isAccessibleForFree": true,
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
     "license": "https://github.com/Dicklesworthstone/rust_scriptbots/blob/main/LICENSE",
@@ -61,6 +61,7 @@
         <a href="#desktop"><i class="joint" aria-hidden="true"></i><span class="num">07</span>Desktop</a>
         <a href="#origins"><i class="joint" aria-hidden="true"></i><span class="num">08</span>Origins</a>
         <a href="#faq"><i class="joint" aria-hidden="true"></i>FAQ</a>
+        <a href="#native-apps">Apps</a>
       </nav>
       <a class="btn go sm repo" href="https://github.com/Dicklesworthstone/rust_scriptbots">GitHub <span aria-hidden="true">↗</span></a>
     </div>
@@ -82,7 +83,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
             Open the full window
           </button>
-          <a class="btn" href="#creature">How it works <span aria-hidden="true">↓</span></a>
+          <a class="btn" href="#native-apps">Get the apps <span aria-hidden="true">↓</span></a>
         </div>
         <p class="note">Runs on your device in a WebGPU browser. No account, no telemetry.</p>
       </div>
@@ -90,6 +91,30 @@
     </section>
 
     <div class="wrap">
+      <section class="native-apps" id="native-apps" aria-labelledby="native-apps-title">
+        <header class="native-apps-head">
+          <img src="/scriptbots-app.png" alt="" width="88" height="88" decoding="async">
+          <div>
+            <p class="kicker">ScriptBots apps</p>
+            <h2 id="native-apps-title">The Meadow on your device.</h2>
+          </div>
+        </header>
+        <div class="native-apps-grid">
+          <article class="native-app">
+            <h3>Mac</h3>
+            <p>Explore the 3D world with the creature inspector and Observatory. For Apple silicon Macs.</p>
+            <a class="btn go sm" href="https://downloads.scriptbots.org/ScriptBots-0.1.0-arm64.dmg">Download for Mac <span aria-hidden="true">↓</span></a>
+            <p class="native-app-detail">Free · Apple-notarized disk image</p>
+          </article>
+          <article class="native-app">
+            <h3>iPhone &amp; iPad</h3>
+            <p>Explore the field with touch controls, follow a creature, and watch the whole population change.</p>
+            <p class="native-app-status">App Store release in preparation</p>
+            <a href="./play/">Play in your browser <span aria-hidden="true">↗</span></a>
+          </article>
+        </div>
+      </section>
+
       <dl class="stats" aria-label="The simulation in numbers">
         <div><dt>Living at launch</dt><dd><b>348</b><span>The opening world was saved at tick 31,750,000 on the original 6,000 × 3,000 field. Its median living generation was 2,104.</span></dd></div>
         <div><dt>Senses → actions</dt><dd><b>25 → 9</b><span>Every tick, each brain turns 25 sensor values into 9 actions.</span></dd></div>
@@ -1169,7 +1194,7 @@ seed 43
           <div>
             <p class="kicker"><i class="dot" aria-hidden="true"></i>Chapter 07 · Desktop edition</p>
             <h2 id="desktop-title">Take the lab <span class="life">further.</span></h2>
-            <p class="thesis">The desktop edition runs the same Rust simulation with native views, a run database, and control servers that scripts and AI agents can drive. It builds from source on macOS, Linux and Windows. Releases so far are source releases, without prebuilt binaries.</p>
+            <p class="thesis">The desktop edition runs the same Rust simulation with native views, a run database, and control servers that scripts and AI agents can drive. <a href="#native-apps">Download the Mac app</a> or build from source on macOS, Linux and Windows.</p>
           </div>
         </header>
 
@@ -1385,7 +1410,7 @@ cargo run -p scriptbots-app</code></pre>
           </details>
           <details>
             <summary>Can I download the desktop app?</summary>
-            <div><p>Not as a binary yet. Releases v0.1.1 through v0.5.0 are source releases, so build it with Cargo using the <a href="#build-title">commands above</a> on macOS, Linux or Windows.</p></div>
+            <div><p>Yes. <a href="#native-apps">Download the free notarized Mac app</a> for Apple silicon. The <a href="#build-title">source build instructions</a> cover macOS, Linux and Windows.</p></div>
           </details>
           <details>
             <summary>What is the license?</summary>
@@ -1437,6 +1462,7 @@ cargo run -p scriptbots-app</code></pre>
         <a href="https://github.com/Dicklesworthstone/rust_scriptbots">Source on GitHub <span aria-hidden="true">↗</span></a>
         <a href="./play/">Standalone workbench</a>
         <a href="./licenses/">Licenses and credits</a>
+        <a href="./privacy/">Privacy</a>
       </nav>
     </div>
   </footer>
