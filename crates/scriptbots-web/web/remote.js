@@ -25,6 +25,19 @@ const IDENTITY_FIELDS = ["sessionId", "publicationRevision", "scientificRevision
   "controlRevision", "configRevision", "tick"];
 const encoder = new TextEncoder();
 
+/** A replacement contains every native ControlSettings field, including disabled rules. */
+export function validateRemotePauseRules(value) {
+  const fields = ["auto_pause_on_spike_hit", "auto_pause_age_above", "auto_pause_population_below"];
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || Reflect.ownKeys(value).length !== fields.length || fields.some((field) => !Object.hasOwn(value, field))
+      || typeof value.auto_pause_on_spike_hit !== "boolean"
+      || fields.slice(1).some((field) => value[field] !== null
+        && (!Number.isInteger(value[field]) || value[field] < 0 || value[field] > 0xffff_ffff))) {
+    throw new Error("Pause rules require a spike-hit boolean and both unsigned 32-bit thresholds or null");
+  }
+  return Object.freeze(Object.fromEntries(fields.map((field) => [field, value[field]])));
+}
+
 /** Validate one canonical health observation, independently of socket connectivity. */
 export function validateRemoteOwnerStatus(value, sessionId, previous = null) {
   if (value?.schema !== "scriptbots.remote-owner-status.v1" || !value.identity
@@ -63,6 +76,16 @@ export function validateRemoteOwnerStatus(value, sessionId, previous = null) {
     identity: Object.fromEntries(IDENTITY_FIELDS.map((field) => [field, value.identity[field]])),
     lifecycle: value.lifecycle, health: value.health, blocker: value.blocker, fault,
     playback: { paused: value.playback.paused, speedMultiplier: value.playback.speedMultiplier } };
+  const hasRules = Object.hasOwn(value, "pauseRules"), hasReason = Object.hasOwn(value, "autoPauseReason");
+  if (hasRules !== hasReason) throw new Error("Incomplete remote automatic-pause publication");
+  if (hasRules) {
+    status.pauseRules = validateRemotePauseRules(value.pauseRules);
+    if (value.autoPauseReason !== null && (typeof value.autoPauseReason !== "string"
+        || !value.autoPauseReason || encoder.encode(value.autoPauseReason).length > 512 || !value.playback.paused)) {
+      throw new Error("Invalid bounded remote automatic-pause reason");
+    }
+    status.autoPauseReason = value.autoPauseReason;
+  }
   if (previous) {
     if (previous.identity.sessionId !== sessionId
         || IDENTITY_FIELDS.some((field) => field !== "sessionId" && decimal(status.identity[field]) < decimal(previous.identity[field]))) {
@@ -1143,19 +1166,29 @@ function uniqueRequestId(kind) {
 }
 
 function controlText(command, options) {
-  const { speed, commandId, idempotencyKey, sessionId } = options;
+  const { speed, commandId, idempotencyKey, sessionId, expectedConfigRevision, rules } = options;
   const requestId = options.requestId ?? uniqueRequestId("control");
   if (typeof requestId !== "string" || requestId.trim() !== requestId || !requestId
       || encoder.encode(requestId).length > 1024) throw new Error("Invalid remote request identity");
   const request = { protocol_version: VERSION, request_id: requestId, command };
-  if (command !== "status_by_key" && (idempotencyKey !== undefined || sessionId !== undefined)) {
+  if (command !== "status_by_key" && idempotencyKey !== undefined
+      || !["status_by_key", "pause_rules"].includes(command) && sessionId !== undefined) {
     throw new Error("Unrelated remote recovery fields");
+  }
+  if (command !== "pause_rules" && (expectedConfigRevision !== undefined || rules !== undefined)) {
+    throw new Error("Unrelated remote pause-rule fields");
   }
   if (["pause", "resume", "step"].includes(command)) {
     if (speed !== undefined || commandId !== undefined) throw new Error("Unrelated remote command fields");
   } else if (command === "speed") {
     if (!Number.isFinite(speed) || speed < 0 || commandId !== undefined) throw new Error("Invalid remote speed request");
     request.speed = speed;
+  } else if (command === "pause_rules") {
+    if (speed !== undefined || commandId !== undefined) throw new Error("Unrelated remote pause-rule fields");
+    decimal(sessionId); decimal(expectedConfigRevision);
+    request.session_id = sessionId;
+    request.expected_config_revision = expectedConfigRevision;
+    request.rules = validateRemotePauseRules(rules);
   } else if (command === "status") {
     if (speed !== undefined || typeof commandId !== "string"
         || !/^[0-9a-f]{32}$/.test(commandId)) throw new Error("Invalid remote status request");
@@ -1205,9 +1238,10 @@ export function parseRemoteControlRecovery(raw) {
   }
   const requestIds = new Set(), commandIds = new Set();
   const commands = record.commands.map((entry) => {
-    controlRecoveryFields(entry, ["requestId", "sessionId", "command", "speed", "commandId"]);
+    controlRecoveryFields(entry, ["requestId", "sessionId", "command", "speed", "commandId",
+      ...(entry?.command === "pause_rules" ? ["expectedConfigRevision", "rules"] : [])]);
     decimal(entry.sessionId);
-    if (!["pause", "resume", "step", "speed"].includes(entry.command)
+    if (!["pause", "resume", "step", "speed", "pause_rules"].includes(entry.command)
         || (entry.command !== "speed" && entry.speed !== null)) {
       throw new Error("Saved recovery must identify an original mutation");
     }
@@ -1215,7 +1249,7 @@ export function parseRemoteControlRecovery(raw) {
       throw new Error("Invalid saved request identity");
     }
     controlText(entry.command, { requestId: entry.requestId,
-      ...(entry.command === "speed" ? { speed: entry.speed } : {}) });
+      ...controlRecoveryOptions(entry) });
     if (entry.commandId !== null && (typeof entry.commandId !== "string" || !/^[0-9a-f]{32}$/.test(entry.commandId))) {
       throw new Error("Invalid saved canonical command identity");
     }
@@ -1226,9 +1260,25 @@ export function parseRemoteControlRecovery(raw) {
     requestIds.add(entry.requestId);
     if (entry.commandId !== null) commandIds.add(identity);
     return Object.freeze({ requestId: entry.requestId, sessionId: entry.sessionId, command: entry.command,
-      speed: entry.speed, commandId: entry.commandId });
+      speed: entry.speed, commandId: entry.commandId,
+      ...(entry.command === "pause_rules" ? { expectedConfigRevision: entry.expectedConfigRevision,
+        rules: validateRemotePauseRules(entry.rules) } : {}) });
   });
   return Object.freeze({ schema: record.schema, url: record.url, commands: Object.freeze(commands) });
+}
+
+function controlRecoveryOptions(entry) {
+  return entry.command === "speed" ? { speed: entry.speed }
+    : entry.command === "pause_rules" ? { sessionId: entry.sessionId,
+      expectedConfigRevision: entry.expectedConfigRevision, rules: entry.rules } : {};
+}
+
+function retainedControlFields(request) {
+  const original = JSON.parse(request.text);
+  return { requestId: request.requestId, sessionId: request.sessionId, command: request.command,
+    speed: request.command === "speed" ? original.speed : null, commandId: request.commandId,
+    ...(request.command === "pause_rules" ? { expectedConfigRevision: original.expected_config_revision,
+      rules: validateRemotePauseRules(original.rules) } : {}) };
 }
 
 function freezeControlEvidence(value) {
@@ -1420,19 +1470,14 @@ export class RemoteStreamClient {
   /** Immutable mutation history, independent of the single read-only lookup. */
   controlRequests() {
     return Object.freeze([...this.requests.values()].map((request) => Object.freeze({
-      requestId: request.requestId, command: request.command, sessionId: request.sessionId,
-      speed: request.command === "speed" ? JSON.parse(request.text).speed : null,
-      commandId: request.commandId, receipt: request.receipt, error: request.error, settled: request.settled,
+      ...retainedControlFields(request), receipt: request.receipt, error: request.error, settled: request.settled,
     })));
   }
 
   /** Save unresolved keys before sending; only a current owner receipt can settle one. */
   exportControlRecovery() {
     const url = controlRecoveryUrl(this.url);
-    const commands = [...this.requests.values()].filter((request) => !request.settled).map((request) => ({
-      requestId: request.requestId, sessionId: request.sessionId, command: request.command,
-      speed: request.command === "speed" ? JSON.parse(request.text).speed : null, commandId: request.commandId,
-    }));
+    const commands = [...this.requests.values()].filter((request) => !request.settled).map(retainedControlFields);
     const raw = JSON.stringify({ schema: CONTROL_RECOVERY_SCHEMA, url, commands });
     parseRemoteControlRecovery(raw);
     return raw;
@@ -1446,7 +1491,7 @@ export class RemoteStreamClient {
     if (record.url !== this.url) throw new Error("Saved command recovery belongs to another endpoint");
     const requests = new Map(record.commands.map((entry) => {
       const request = controlText(entry.command, { requestId: entry.requestId,
-        ...(entry.command === "speed" ? { speed: entry.speed } : {}) });
+        ...controlRecoveryOptions(entry) });
       return [entry.requestId, { ...request, sessionId: entry.sessionId, commandId: entry.commandId,
         received: false, receipt: null, error: null, settled: false }];
     }));
@@ -1996,6 +2041,9 @@ export class RemoteStreamClient {
     if (sessionId === null) throw new Error("Wait for the negotiated owner before sending controls");
     if (command === "status_by_key" && options.sessionId !== sessionId) {
       throw new Error("The recovery request belongs to another owner session");
+    }
+    if (command === "pause_rules" && options.sessionId !== sessionId) {
+      throw new Error("The pause-rule draft belongs to another owner session");
     }
     const lookup = this.statusRequest;
     const isLookup = command === "status" || command === "status_by_key";

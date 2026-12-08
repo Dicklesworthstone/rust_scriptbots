@@ -5,6 +5,7 @@ import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, RemoteOwnerHttpError, STEP_BATCH_LIMITS,
   REMOTE_CONTROL_RECOVERY_LIMITS, parseRemoteControlRecovery, consumeRemoteFrame, validateRemoteOwnerStatus,
+  validateRemotePauseRules,
   validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault,
   NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
   NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
@@ -373,6 +374,99 @@ function commandReceipt(requestId, commandId = COMMAND, fields = {}) {
 }
 
 function receiveControl(value, reply) { value.receive(JSON.stringify(reply)); }
+
+function pauseRulesFixture(overrides = {}) {
+  return { auto_pause_on_spike_hit: true, auto_pause_age_above: 0,
+    auto_pause_population_below: 0xffff_ffff, ...overrides };
+}
+
+test("native pause rules send a complete replacement guarded by exact owner and configuration identities", () => {
+  const { value, sent } = connectedControlClient();
+  const rules = pauseRulesFixture(), revision = "18446744073709551615";
+  const requestId = value.sendControl("pause_rules", { requestId: "native-rules", sessionId: CONTROL_SESSION,
+    expectedConfigRevision: revision, rules });
+  assert.deepEqual(sent, [{ protocol_version: 1, request_id: requestId, command: "pause_rules",
+    session_id: CONTROL_SESSION, expected_config_revision: revision, rules }]);
+  rules.auto_pause_age_above = 4;
+  assert.equal(value.controlRequests()[0].rules.auto_pause_age_above, 0);
+  assert.equal(value.controlRequests()[0].expectedConfigRevision, revision);
+  assert.ok(Object.isFrozen(value.controlRequests()[0].rules));
+  const options = { requestId: "invalid-rules", sessionId: CONTROL_SESSION,
+    expectedConfigRevision: "8", rules: pauseRulesFixture() };
+  for (const change of [
+    (input) => { input.sessionId = "72"; },
+    (input) => { input.sessionId = 71; },
+    (input) => { delete input.sessionId; },
+    (input) => { input.expectedConfigRevision = 8; },
+    (input) => { input.expectedConfigRevision = "18446744073709551616"; },
+    (input) => { delete input.expectedConfigRevision; },
+    (input) => { input.speed = 1; },
+    (input) => { input.idempotencyKey = "another"; },
+    (input) => { input.commandId = COMMAND; },
+    (input) => { delete input.rules.auto_pause_age_above; },
+    (input) => { input.rules.extra = false; },
+    (input) => { input.rules.auto_pause_on_spike_hit = 1; },
+    (input) => { input.rules.auto_pause_age_above = -1; },
+    (input) => { input.rules.auto_pause_age_above = 0x1_0000_0000; },
+    (input) => { input.rules.auto_pause_population_below = 1.5; },
+  ]) {
+    const invalid = structuredClone(options); change(invalid);
+    assert.throws(() => value.sendControl("pause_rules", invalid));
+  }
+  assert.equal(sent.length, 1, "refused drafts never enter the socket or retained mutation history");
+  assert.equal(value.controlRequests().length, 1);
+  assert.throws(() => value.sendControl("step", { rules: pauseRulesFixture() }), /Unrelated/);
+  assert.throws(() => value.sendControl("pause", { expectedConfigRevision: "8" }), /Unrelated/);
+  const disabled = pauseRulesFixture({ auto_pause_on_spike_hit: false, auto_pause_age_above: null,
+    auto_pause_population_below: null });
+  assert.deepEqual(validateRemotePauseRules(disabled), disabled);
+});
+
+test("pause-rule recovery retains the exact guarded payload and never repeats a mutation after reload", () => {
+  const saved = [];
+  const { value: original, sent } = connectedControlClient({
+    onControlHistoryChange: (owner) => saved.push(owner.exportControlRecovery()),
+  });
+  const options = { requestId: "guarded-rules", sessionId: CONTROL_SESSION,
+    expectedConfigRevision: "9007199254740993", rules: pauseRulesFixture() };
+  original.sendControl("pause_rules", options);
+  const record = parseRemoteControlRecovery(saved[0]), entry = record.commands[0];
+  assert.deepEqual(entry, { requestId: options.requestId, sessionId: CONTROL_SESSION, command: "pause_rules",
+    speed: null, commandId: null, expectedConfigRevision: options.expectedConfigRevision, rules: options.rules });
+  assert.ok(Object.isFrozen(entry.rules));
+  assert.equal(sent.length, 1);
+  const restored = client(), reads = [];
+  assert.equal(restored.restoreControlRecovery(saved[0]), 1);
+  assert.equal(restored.requests.get(options.requestId).text, original.requests.get(options.requestId).text);
+  assert.equal(restored.socket, null);
+  restored.state = "connected";
+  restored.generation = 1;
+  restored.tracker.acknowledge(CONTROL_SESSION);
+  restored.socket = { readyState: 1, bufferedAmount: 0, send: (text) => reads.push(JSON.parse(text)), close() {} };
+  const lookup = restored.sendControl("pause_rules", options);
+  assert.deepEqual(reads[0], { protocol_version: 1, request_id: lookup, command: "status_by_key",
+    idempotency_key: options.requestId, session_id: CONTROL_SESSION });
+  receiveControl(restored, { protocol_version: 1, request_id: lookup, type: "error", status: 404, message: "Unconfirmed" });
+  assert.equal(restored.controlRequests()[0].settled, false);
+  restored.retryControl(options.requestId);
+  assert.ok(reads.every((request) => request.command === "status_by_key"));
+  assert.throws(() => restored.sendControl("pause_rules", { ...options, expectedConfigRevision: "9007199254740994" }), /different command/);
+  restored.tracker.sessionId = "72";
+  assert.throws(() => restored.retryControl(options.requestId), /another owner session/);
+  assert.equal(reads.length, 2);
+  for (const change of [
+    (item) => { delete item.rules; },
+    (item) => { delete item.expectedConfigRevision; },
+    (item) => { item.expectedConfigRevision = 8; },
+    (item) => { item.rules.auto_pause_age_above = 0x1_0000_0000; },
+    (item) => { delete item.rules.auto_pause_population_below; },
+    (item) => { item.speed = 1; },
+    (item) => { item.command = "pause"; },
+  ]) {
+    const invalid = JSON.parse(saved[0]); change(invalid.commands[0]);
+    assert.throws(() => parseRemoteControlRecovery(JSON.stringify(invalid)));
+  }
+});
 
 test("command recovery captures the original before send and follows only observed owner settlement", () => {
   const saved = [], onWire = [];
@@ -2083,6 +2177,41 @@ function ownerStatusFixture(sessionId = OWNER_SESSION, revision = "9007199254740
     playback: { paused: true, speedMultiplier: 1 } };
 }
 const settleOwnerStatus = () => new Promise((resolve) => setImmediate(resolve));
+
+test("owner automatic-pause settings and exact reason arrive as one immutable bounded publication", () => {
+  const legacy = validateRemoteOwnerStatus(ownerStatusFixture(), OWNER_SESSION);
+  assert.equal(Object.hasOwn(legacy, "pauseRules"), false, "an older host exposes no invented defaults");
+  assert.equal(Object.hasOwn(legacy, "autoPauseReason"), false);
+  const source = { ...ownerStatusFixture(), pauseRules: pauseRulesFixture(),
+    autoPauseReason: "Tick 9007199254740993: maximum age 0 reached 0" };
+  const observed = validateRemoteOwnerStatus(source, OWNER_SESSION);
+  assert.equal(observed.autoPauseReason, source.autoPauseReason);
+  assert.deepEqual(observed.pauseRules, source.pauseRules);
+  assert.ok(Object.isFrozen(observed.pauseRules));
+  source.pauseRules.auto_pause_age_above = 2;
+  assert.equal(observed.pauseRules.auto_pause_age_above, 0);
+  for (const change of [
+    (status) => { delete status.pauseRules; },
+    (status) => { delete status.autoPauseReason; },
+    (status) => { status.pauseRules = null; },
+    (status) => { delete status.pauseRules.auto_pause_population_below; },
+    (status) => { status.pauseRules.auto_pause_age_above = "10"; },
+    (status) => { status.pauseRules.auto_pause_population_below = 0x1_0000_0000; },
+    (status) => { status.pauseRules.auto_pause_on_spike_hit = null; },
+    (status) => { status.pauseRules.extra = null; },
+    (status) => { status.autoPauseReason = ""; },
+    (status) => { status.autoPauseReason = false; },
+    (status) => { status.autoPauseReason = "🦋".repeat(129); },
+    (status) => { status.playback.paused = false; },
+  ]) {
+    const invalid = structuredClone(source); change(invalid);
+    assert.throws(() => validateRemoteOwnerStatus(invalid, OWNER_SESSION));
+  }
+  const running = { ...source, autoPauseReason: null, playback: { paused: false, speedMultiplier: 32 } };
+  assert.equal(validateRemoteOwnerStatus(running, OWNER_SESSION).autoPauseReason, null);
+  const contradictory = structuredClone(observed); contradictory.autoPauseReason = null;
+  assert.throws(() => validateRemoteOwnerStatus(contradictory, OWNER_SESSION, observed), /contradicts/);
+});
 
 test("owner fault descriptions retain immutable diagnoses separately from published science", () => {
   const response = ownerStatusFixture();

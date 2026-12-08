@@ -137,6 +137,44 @@ test("same-endpoint recovery refuses changed original arguments, sessions and le
   }
 });
 
+test("pause-rule recovery cannot replace or release evidence with a changed original guard or rule", () => {
+  const command = { requestId: "original-rules", sessionId: "7", command: "pause_rules", speed: null,
+    commandId: "1".repeat(32), expectedConfigRevision: "9007199254740993", rules: {
+      auto_pause_on_spike_hit: true, auto_pause_age_above: null, auto_pause_population_below: 0,
+    } };
+  const original = remoteRecovery({ commands: [command] });
+  const complete = (client) => {
+    client.state = "connected"; client.tracker.acknowledge("7");
+    client.receive(JSON.stringify({ protocol_version: 1, request_id: command.requestId, type: "receipt",
+      receipt: { command_id: command.commandId, application_state: "applied", journal_state: "durable", settled: true } }));
+  };
+  for (const change of [
+    (entry) => { entry.expectedConfigRevision = "9007199254740994"; },
+    (entry) => { entry.rules.auto_pause_on_spike_hit = false; },
+    (entry) => { entry.rules.auto_pause_age_above = 10; },
+    (entry) => { entry.rules.auto_pause_population_below = null; },
+  ]) {
+    const storage = new TabRecoveryStorage(original), store = new RemoteCommandRecoveryStore(() => storage);
+    store.read();
+    const replacement = structuredClone(command); change(replacement);
+    const client = recoveryClient(store);
+    client.restoreControlRecovery(remoteRecovery({ commands: [replacement] }));
+    assert.equal(store.save(client).status, "conflict", "Every part of the guarded replacement belongs to its original key");
+    complete(client);
+    assert.equal(store.state.status, "conflict", "A receipt for changed rules cannot release the saved original evidence");
+    assert.equal(storage.raw, original);
+    assert.equal(storage.writes + storage.removals, 0);
+  }
+  const storage = new TabRecoveryStorage(original), store = new RemoteCommandRecoveryStore(() => storage);
+  store.read();
+  const exact = recoveryClient(store);
+  exact.restoreControlRecovery(original);
+  assert.equal(store.save(exact).status, "saved");
+  complete(exact);
+  assert.equal(store.state.status, "empty", "Observed completion of the exact original still releases its reference");
+  assert.equal(storage.raw, null);
+});
+
 test("remote recovery refuses malformed and oversized records until explicitly cleared", () => {
   for (const raw of ["{", remoteRecovery({ schema: "unknown" }), "x".repeat(REMOTE_CONTROL_RECOVERY_LIMITS.bytes + 1)]) {
     const storage = new TabRecoveryStorage(raw), store = new RemoteCommandRecoveryStore(() => storage);

@@ -83,6 +83,9 @@ export class RemoteCommandRecoveryStore {
     // must not erase originals it never loaded, including after a slot reread.
     const sameOriginal = (previous, next) => next && previous.requestId === next.requestId
       && previous.sessionId === next.sessionId && previous.command === next.command && previous.speed === next.speed
+      && (previous.command !== "pause_rules" || previous.expectedConfigRevision === next.expectedConfigRevision
+        && ["auto_pause_on_spike_hit", "auto_pause_age_above", "auto_pause_population_below"]
+          .every((field) => previous.rules[field] === next.rules?.[field]))
       && (previous.commandId === null || previous.commandId === next.commandId);
     const pending = new Map(record.commands.map((entry) => [entry.requestId, entry]));
     const observed = client.controlRequests();
