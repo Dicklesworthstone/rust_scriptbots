@@ -4,7 +4,7 @@
 // exercises reload and checkpoint validation through actual browser storage.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BrowserContinuationStore, BrowserRecoveryController, ContinuationStoreError, RemoteCommandRecoveryStore, pauseStoredContinuation } from "../continuation-store.js";
+import { BrowserContinuationStore, BrowserRecoveryController, ContinuationStoreError, RemoteCommandRecoveryStore, pauseStoredContinuation, validateStoredContinuation } from "../continuation-store.js";
 import { RemoteStreamClient, REMOTE_CONTROL_RECOVERY_LIMITS } from "../remote.js";
 
 const SAVED_AT = "2026-11-06T00:00:00.000Z";
@@ -412,6 +412,77 @@ test("one operation is admitted until abort settles, without a hidden work queue
   assert.equal((await finishRead(store, factory)).tick, "7");
 });
 
+test("manual operations cancelled before admission never open or change browser storage", async () => {
+  const previous = record(), factory = new IndexedDbEvents(previous);
+  const store = new BrowserContinuationStore(8, factory), cancelled = new AbortController();
+  cancelled.abort();
+  await assert.rejects(store.read({ signal: cancelled.signal }), codeIs("aborted"));
+  await assert.rejects(store.save(new Blob(["new"]), "8", SAVED_AT,
+    { signal: cancelled.signal }), codeIs("aborted"));
+  assert.equal(factory.opens, 0);
+  assert.equal(factory.transactions.length, 0);
+  assert.equal(factory.stored, previous);
+});
+
+test("manual cancellation while IndexedDB opens closes the late connection without admitting a transaction", async () => {
+  for (const write of [false, true]) {
+    const previous = record(), factory = new IndexedDbEvents(previous);
+    factory.stallOpen = true;
+    const store = new BrowserContinuationStore(8, factory), controller = new AbortController();
+    const pending = write
+      ? store.save(new Blob(["new"]), "8", SAVED_AT, { signal: controller.signal })
+      : store.read({ signal: controller.signal });
+    const refused = assert.rejects(pending, codeIs("aborted"));
+    assert.equal(factory.opens, 1);
+    controller.abort();
+    await refused;
+    assert.equal(factory.transactions.length, 0);
+    assert.equal(factory.stored, previous);
+    factory.lastOpen.onsuccess();
+    assert.equal(factory.closes, 1, "a cancelled caller cannot keep the late connection");
+    factory.stallOpen = false;
+    assert.equal(await finishRead(store, factory), previous);
+  }
+});
+
+test("manual read cancellation fences native work until abort and ignores late request success", async () => {
+  const previous = record(), factory = new IndexedDbEvents(previous);
+  factory.stallAbort = true;
+  const store = new BrowserContinuationStore(8, factory), controller = new AbortController();
+  const refused = assert.rejects(store.read({ signal: controller.signal }), codeIs("aborted"));
+  const transaction = await factory.nextTransaction(), lateRead = transaction.request;
+  controller.abort();
+  await assert.rejects(store.read(), codeIs("busy"));
+  lateRead.result = previous;
+  lateRead.onsuccess();
+  assert.equal(factory.stored, previous);
+  assert.equal(factory.transactions.length, 1);
+  transaction.deliverAbort();
+  await refused;
+  factory.stallAbort = false;
+  assert.equal(await finishRead(store, factory), previous);
+});
+
+test("manual save cancellation after request success preserves the prior committed slot", async () => {
+  const previous = record(), factory = new IndexedDbEvents(previous);
+  factory.stallAbort = true;
+  const store = new BrowserContinuationStore(8, factory), controller = new AbortController();
+  const refused = assert.rejects(store.save(new Blob(["new"]), "8", SAVED_AT,
+    { signal: controller.signal }), codeIs("aborted"));
+  const transaction = await factory.nextTransaction();
+  transaction.succeed();
+  assert.equal(factory.stored, previous, "a successful put has not committed its candidate");
+  controller.abort();
+  await assert.rejects(store.save(new Blob(["later"]), "9", SAVED_AT), codeIs("busy"));
+  transaction.request.onsuccess();
+  assert.equal(factory.stored, previous);
+  transaction.deliverAbort();
+  await refused;
+  assert.equal(factory.stored, previous, "an aborted transaction cannot replace latest");
+  factory.stallAbort = false;
+  assert.equal(await finishRead(store, factory), previous);
+});
+
 test("metadata discovery does not materialize checkpoint bytes and absent records stay absent", async () => {
   const factory = new IndexedDbEvents(record());
   const store = new BrowserContinuationStore(8, factory);
@@ -539,6 +610,31 @@ test("a restored checkpoint must match the saved cut before any pause command", 
   pauseStoredContinuation(owner, { schema: "scriptbots.browser-recovery.v1", tick: "37", source: cut });
   pauseStoredContinuation(owner, record({ tick: "37" }));
   assert.equal(paused, 3);
+});
+
+test("stored-cut validation checks the decoded identity without acknowledging an existing pause latch", () => {
+  const cut = source({ tick: "37" }), calls = [];
+  const frame = { schema: "scriptbots.browser-frame.v1", snapshot: { tick: 37 },
+    identity: { ...cut }, playback: { paused: true }, autoPauseReason: "Tick 37: population 2 at or below 3" };
+  const owner = {
+    frame() { return structuredClone(frame); },
+    setSpeed(value) { calls.push(value); }
+  };
+  validateStoredContinuation(owner, record({ tick: "37", source: cut }));
+  validateStoredContinuation(owner, record({ tick: "37" }));
+  validateStoredContinuation(owner, { schema: "scriptbots.browser-recovery.v1", tick: "37", source: cut });
+  assert.deepEqual(calls, [], "validation alone cannot mutate playback or owner revisions");
+  for (const invalid of [null, {}, { tick: "37", source: cut },
+    { schema: "scriptbots.browser-continuation.v2", tick: "37", source: cut }]) {
+    assert.throws(() => validateStoredContinuation(owner, invalid), codeIs("schema"));
+  }
+  for (const field of ["sessionId", "scientificRevision", "controlRevision", "configRevision"]) {
+    assert.throws(() => validateStoredContinuation(owner, record({ tick: "37",
+      source: { ...cut, [field]: String(BigInt(cut[field]) - 1n) } })), codeIs("source"));
+  }
+  assert.throws(() => validateStoredContinuation(owner, record({ tick: "38", source: cut })), codeIs("source"));
+  assert.deepEqual(calls, []);
+  assert.equal(frame.autoPauseReason, "Tick 37: population 2 at or below 3");
 });
 
 async function finishRecoveryRead(store, factory, options) {

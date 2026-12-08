@@ -10072,6 +10072,21 @@ cancel when hidden or disconnected, and preserve explicit unavailable/clipped
 states. This browser integration does not close native or packaged-browser
 acceptance, or the separate native pause-rule projection and control work.
 
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`, `bd-ywtv`; qualification open]**
+The public workbench now exposes the canonical full-owner browser continuation
+slot, with explicit save, saved-cut discovery and paused restore. Worker capture
+binds checkpoint bytes to the exact owner observation; restoration checks stored
+identity before replacing the active world. Pending reads and writes are fenced
+against changed sources, with explicit reporting when a committed write or
+already-requested restore may have completed before cancellation. DSR passed
+108 public-web tests, 614 shared browser tests and all 13 production-module
+bundles. UBS scanned the six changed JavaScript/test files but remained partial:
+its taint analyzer could not prove native array/iterator shapes in the workbench
+component. All nine critical equality findings concern public metadata, local
+write identities or a test option; they are not secret authentication checks.
+This bounded IndexedDB checkpoint feature does not complete the separate durable
+SQLite/journal path; native and packaged-browser acceptance remain open.
+
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations
 under `bd-2z0.12.3`. Bounded `sbb1` launch recipes retain the effective config,

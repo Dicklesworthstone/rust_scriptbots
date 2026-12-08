@@ -7,6 +7,7 @@ import { shareCard } from "./share.mjs";
 import { genomePanel } from "./genome-panel.mjs";
 import { downloadAsset } from "./download.mjs";
 import { nativeLab } from "./native-lab.mjs";
+import { browserContinuation } from "./browser-continuation.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -253,6 +254,9 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   let sampleTimer;
   let timelineDisplay = "";
   let timelineTimer;
+  const continuation = browserContinuation({ request, runAction: labAction,
+    getContext: () => ({ enabled, visible: active === "lab" && !document.hidden, busy,
+      native: nativeInspection !== null, frame: latest }) });
 
   const inspector = new InspectionController({
     enabled: false, autoRefresh: false,
@@ -633,6 +637,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     share.update(busy || !enabled);
     byId("checkpoint-hint").textContent = latest?.playback.paused
       ? "Files are stored on your device." : "Pause the world to save its current tick.";
+    continuation.sync();
   }
 
   studyWorker.addEventListener("message", ({ data }) => {
@@ -687,6 +692,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     experiments.enable(view === "lab" && !document.hidden, enabled);
     syncNativeControls();
     syncInspection();
+    continuation.sync();
     void refresh(true);
   }
 
@@ -726,6 +732,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     experiments.enable(active === "lab" && !document.hidden, enabled);
     syncNativeControls();
     syncInspection();
+    continuation.sync();
     void refresh(true);
   });
   const brains = byId("founder-brains");
@@ -882,6 +889,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
       nativeInspection = source ?? null;
       if (changed) syncNativeControls();
       syncInspection();
+      continuation.sync();
     },
     livePlayback: () => native.livePlayback(),
     controlLivePlayback: (action) => native.controlLivePlayback(action),

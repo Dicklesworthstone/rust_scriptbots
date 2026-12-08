@@ -165,9 +165,11 @@ function sameSource(left, right) {
   return SOURCE_FIELDS.every((field) => left[field] === right[field]);
 }
 
-/** Pause only after checking the source restored from the bytes. The pause
- * itself is an owner command and can advance the control revision. */
-export function pauseStoredContinuation(owner, record) {
+/** Validate the source restored from the bytes without issuing an owner command. */
+export function validateStoredContinuation(owner, record) {
+  if (!record || ![SCHEMA, RECOVERY_SCHEMA].includes(record.schema)) {
+    throw new ContinuationStoreError("schema", "Saved continuation metadata has an unsupported schema.");
+  }
   const frame = owner.frame();
   if (frame?.schema !== "scriptbots.browser-frame.v1" || !Number.isSafeInteger(frame.snapshot?.tick)
       || frame.identity?.tick !== record.tick || String(frame.snapshot.tick) !== record.tick) {
@@ -177,6 +179,12 @@ export function pauseStoredContinuation(owner, record) {
       && !sameSource(recoverySource(record.source), recoverySource(frame.identity))) {
     throw new ContinuationStoreError("source", "Saved continuation owner or revisions do not match its checkpoint bytes.");
   }
+}
+
+/** Pause only after checking the source restored from the bytes. The pause
+ * itself is an owner command and can advance the control revision. */
+export function pauseStoredContinuation(owner, record) {
+  validateStoredContinuation(owner, record);
   owner.setSpeed(0);
 }
 
@@ -269,19 +277,19 @@ export class BrowserContinuationStore {
     return record;
   }
 
-  async read() {
-    const record = await this.#transaction("readonly", (store, request) => request(store.get(SLOT)));
+  async read({ signal } = {}) {
+    const record = await this.#transaction("readonly", (store, request) => request(store.get(SLOT)), signal);
     return record === undefined ? null : this.#validate(record);
   }
 
-  async save(blob, tickOrIdentity, savedAt = new Date().toISOString()) {
+  async save(blob, tickOrIdentity, savedAt = new Date().toISOString(), { signal } = {}) {
     // Earlier callers and saved slots carry only a tick. New browser saves
     // retain the same exact source fields as automatic recovery.
     const boundary = typeof tickOrIdentity === "object" && tickOrIdentity !== null
       ? { tick: tickOrIdentity.tick, source: recoverySource(tickOrIdentity) }
       : { tick: tickOrIdentity };
     const record = this.#validate({ schema: SCHEMA, ...boundary, savedAt, blob });
-    await this.#transaction("readwrite", (store, request) => request(store.put(record, SLOT)));
+    await this.#transaction("readwrite", (store, request) => request(store.put(record, SLOT)), signal);
     return { tick: record.tick, savedAt: record.savedAt, byteLength: record.blob.size };
   }
 

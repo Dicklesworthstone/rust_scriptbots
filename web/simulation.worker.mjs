@@ -2,6 +2,7 @@ import * as serial from "./assets/wasm/scriptbots_web.js";
 import { defaultScenario, scenarios } from "./assets/meadow.mjs";
 import { startupPreset } from "./assets/presets/catalog.mjs";
 import { captureLocalStudy } from "./lib/local-study.js";
+import { validateStoredContinuation } from "./lib/continuation-store.js";
 
 const PRESENTATION_INTERVAL = { fast: 1000 / 60, balanced: 1000 / 30, normal: 50, quiet: 250 };
 const FAST_FORWARD_FRAME_INTERVAL = 250;
@@ -224,8 +225,19 @@ function startupSource(bytes) {
 }
 
 function openCheckpoint(source, playbackSpeed = 0, keepFastForward = false) {
+  if (source.storedRecord !== undefined && source.scientific) {
+    throw new Error("A saved browser continuation must contain full owner checkpoint bytes.");
+  }
   const decode = source.scientific ? owner.import_world_checkpoint : owner.restore_checkpoint;
   const next = decode(new Uint8Array(source.bytes));
+  try {
+    // Verify the recorded cut before Pause can change its control revision,
+    // and before a rejected candidate can replace the current owner.
+    if (source.storedRecord !== undefined) validateStoredContinuation(next, source.storedRecord);
+  } catch (error) {
+    next.free();
+    throw error;
+  }
   replaceOwner(next, source.label, source.seed, playbackSpeed, keepFastForward);
   checkpointSource = source;
 }
@@ -304,14 +316,18 @@ function handleRequest(data) {
     case "save": {
       if (speed !== 0) throw new Error("Pause the world before saving a checkpoint.");
       const bytes = data.scientific ? sim.worldCheckpoint() : sim.checkpoint();
-      return { bytes, tick: sim.ownerStatus().identity.tick };
+      const identity = sim.ownerStatus().identity;
+      return { bytes, tick: identity.tick, identity };
     }
     case "restore": {
+      if (data.storedRecord !== undefined && data.scientific) {
+        throw new Error("A saved browser continuation cannot be opened as a scientific cut.");
+      }
       if (data.scientific && data.presetId === startupPreset.id) {
         openCheckpoint(startupSource(data.bytes));
       } else {
         openCheckpoint({ bytes: data.bytes, scientific: data.scientific, seed: null,
-          label: data.label ?? (data.scientific ? "Imported world" : "Restored world") });
+          label: data.label ?? (data.scientific ? "Imported world" : "Restored world"), storedRecord: data.storedRecord });
       }
       return { tick: sim.ownerStatus().identity.tick };
     }

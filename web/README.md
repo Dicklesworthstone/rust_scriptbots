@@ -83,6 +83,20 @@ Run, Pause, Step, speed and Reset are available in all three views.
   the current world by name. **Diagnostics** samples the live owner and the
   WebGPU renderer on demand. Download the sample as local JSON, including
   the exact owner and last presented tick, canvas size, and thread count.
+  Under **Checkpoints**, **Save in browser** retains a full continuation of the
+  paused local owner, including its history, in one IndexedDB slot. This differs
+  from a scientific world cut or a named preset. **Read saved continuation**
+  displays the retained tick, save time and byte count; **Restore saved
+  continuation** validates retained identity metadata against its checkpoint bytes
+  before replacing the current owner, then opens the restored world paused.
+  Older tick-only records are identified as such and validate only that tick.
+  After reloading, read the saved continuation explicitly; restoration is never
+  automatic.
+  A failed or cancelled storage operation remains visible, and changed sources
+  cannot use a late read to replace the newer world. Storage is specific to this
+  browser and site, may be cleared or refused by the browser, and does not make
+  the owner's volatile journal a durable SQLite history. Keep a downloaded
+  checkpoint as a separate copy.
   Read the scientific
   timeline, stage ecological actions at a paused tick, and compare a
   control and treatment from one saved cut. Bloom, drought, feeding

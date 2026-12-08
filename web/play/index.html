@@ -293,6 +293,15 @@
               <input id="checkpoint-file" type="file" hidden>
               <input id="checkpoint-review-file" type="file" hidden>
               <p id="checkpoint-hint" class="subtle">Pause the world to save its current tick.</p>
+              <h5>Keep a continuation in this browser</h5>
+              <p class="subtle">Save the complete local owner and its history in one browser slot. Saving replaces that slot. Restore replaces the local world and starts paused; nothing is restored automatically on reload.</p>
+              <div class="inline-actions">
+                <button id="browser-continuation-save" type="button" disabled>Save in browser</button>
+                <button id="browser-continuation-refresh" type="button" disabled>Read saved continuation</button>
+                <button id="browser-continuation-restore" type="button" disabled>Restore saved continuation</button>
+              </div>
+              <p id="browser-continuation-status" class="subtle" role="status" aria-live="polite">Read the browser slot to check for a saved continuation.</p>
+              <p id="browser-continuation-detail" class="subtle">Browser storage is local to this device and site. Keep a downloaded checkpoint for a separate copy.</p>
             </section>
             <section class="instrument" aria-labelledby="preset-title">
               <div class="instrument-heading"><h4 id="preset-title">Presets</h4></div>

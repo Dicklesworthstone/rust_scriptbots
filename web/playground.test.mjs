@@ -80,7 +80,7 @@ function environment(values = {}) {
   const timers = new Map();
   const context = createContext({
     console, Uint8Array, Float32Array, ArrayBuffer, Blob, TextEncoder, TextDecoder,
-    structuredClone, AbortController, crypto: webcrypto,
+    structuredClone, AbortController, DOMException, crypto: webcrypto,
     performance: { now: () => 1000 },
     setTimeout: (callback, delay) => {
       const id = ++timerId;
@@ -144,6 +144,7 @@ class OwnerFixture {
   }
   frame() {
     return {
+      schema: "scriptbots.browser-frame.v1",
       identity: this.identity(),
       snapshot: { tick: this.state.tick, epoch: String(Math.floor(this.state.tick / 10000)),
         world: { width: 100, height: 100 }, agents: [],
@@ -1418,6 +1419,568 @@ test("restoring a paused continuation preserves its stop reason until an explici
   assert.equal(owner.state.tick, 8);
   assert.equal(owner.calls.tick, 1);
   assert.equal(harness.messages.some(({ type }) => type === "error"), false);
+});
+
+const continuationSource = (identity) => Object.fromEntries(
+  ["sessionId", "scientificRevision", "controlRevision", "configRevision", "tick"]
+    .map((field) => [field, identity[field]]));
+
+// A controlled transactional backend for the real shared storage adapter. A
+// request can succeed before its transaction commits or aborts; these fixtures
+// do not qualify a browser's actual IndexedDB implementation or WASM codec.
+class ManualIndexedDbFixture {
+  constructor(stored) {
+    this.stored = stored;
+    this.opens = 0;
+    this.closes = 0;
+    this.storeExists = stored !== undefined;
+    this.transactions = [];
+    this.queued = [];
+    this.ready = [];
+    this.active = null;
+  }
+  open(name, version) {
+    assert.equal(name, "scriptbots-continuations");
+    assert.equal(version, 2);
+    this.opens++;
+    if (this.openError) throw this.openError;
+    const factory = this;
+    const database = {
+      objectStoreNames: { contains: (name) => {
+        assert.equal(name, "continuations");
+        return factory.storeExists;
+      } },
+      createObjectStore(name) {
+        assert.equal(name, "continuations");
+        factory.storeExists = true;
+      },
+      close() { factory.closes++; },
+      transaction(name, mode) {
+        assert.equal(name, "continuations");
+        const transaction = {
+          mode, requests: [], candidates: new Map(), finished: false, error: null,
+          objectStore() {
+            function issue(operation) {
+              const request = { operation, result: undefined, error: null };
+              transaction.requests.push(request);
+              transaction.lastRequest = request;
+              factory.admit();
+              return request;
+            }
+            return {
+              get(key) {
+                assert.equal(key, "latest", "manual recovery must not consume automatic or native recovery slots");
+                return issue(() => factory.stored);
+              },
+              put(value, key) {
+                assert.equal(key, "latest");
+                assert.equal(mode, "readwrite");
+                if (factory.writeError) throw factory.writeError;
+                const copy = structuredClone(value);
+                return issue(() => { transaction.candidates.set(key, copy); return key; });
+              },
+            };
+          },
+          succeed() {
+            assert.equal(factory.active, transaction);
+            assert.equal(transaction.finished, false);
+            while (transaction.requests.length && !transaction.finished) {
+              const request = transaction.requests.shift();
+              request.result = request.operation();
+              request.onsuccess();
+            }
+          },
+          complete() {
+            assert.equal(factory.active, transaction);
+            assert.equal(transaction.finished, false);
+            assert.equal(transaction.requests.length, 0);
+            if (transaction.candidates.has("latest")) factory.stored = transaction.candidates.get("latest");
+            transaction.finished = true;
+            transaction.oncomplete();
+            factory.active = null;
+            factory.admit();
+          },
+          abort(error = new DOMException("Controlled abort", "AbortError")) {
+            if (transaction.finished) throw new DOMException("Transaction finished", "InvalidStateError");
+            transaction.finished = true;
+            transaction.error = error;
+            transaction.deliverAbort = () => {
+              transaction.onerror?.();
+              transaction.onabort();
+              if (factory.active === transaction) factory.active = null;
+              factory.queued = factory.queued.filter((row) => row !== transaction);
+              factory.admit();
+            };
+            if (!factory.stallAbort) queueMicrotask(transaction.deliverAbort);
+          },
+        };
+        factory.transactions.push(transaction);
+        factory.queued.push(transaction);
+        return transaction;
+      },
+    };
+    const request = { result: database, error: null,
+      transaction: { abort() { factory.upgradeAborted = true; } } };
+    this.lastOpen = request;
+    queueMicrotask(() => {
+      if (factory.stallOpen) return;
+      request.onupgradeneeded();
+      request.onsuccess();
+    });
+    return request;
+  }
+  admit() {
+    this.active ??= this.queued.shift() ?? null;
+    if (!this.active || this.active.notified || !this.active.requests.length) return;
+    this.active.notified = true;
+    this.ready.push(this.active);
+  }
+  async nextTransaction() {
+    await waitFor(() => this.ready.length > 0, "The public adapter must reach the real canonical storage transaction");
+    return this.ready.shift();
+  }
+  async commitNext() {
+    const transaction = await this.nextTransaction();
+    transaction.succeed();
+    transaction.complete();
+    await flush();
+    return transaction;
+  }
+}
+
+function manualContinuationRecord(state = {}, extra = {}) {
+  const owner = new OwnerFixture(state), identity = owner.identity();
+  return { schema: "scriptbots.browser-continuation.v1", tick: identity.tick,
+    source: continuationSource(identity), savedAt: "2026-12-08T00:00:00.000Z",
+    blob: new Blob([owner.checkpoint()]), ...extra };
+}
+
+async function createBrowserContinuationHarness({ stored, settings = {}, intercept } = {}) {
+  const simulation = await createSimulationHarness();
+  const elements = new Map(["save", "refresh", "restore", "status", "detail"]
+    .map((suffix) => ["browser-continuation-" + suffix, new ElementFixture()]));
+  const element = (suffix) => elements.get("browser-continuation-" + suffix);
+  const factory = new ManualIndexedDbFixture(stored), requests = [], failures = [];
+  const state = { enabled: true, visible: true, busy: false, native: null,
+    frame: simulation.frame, ...settings };
+  simulation.context.document = { hidden: !state.visible, getElementById: (id) => elements.get(id) };
+  simulation.context.indexedDB = factory;
+  simulation.context.DOMException = DOMException;
+  const { browserContinuation } = await loadModule("web/lib/browser-continuation.mjs", simulation.context);
+  let api;
+  const request = async (action, data = {}, transfer = [], worldId) => {
+    const issued = { action, data: structuredClone(data), worldId, transferCount: transfer.length };
+    if (action === "restore") assert.equal(transfer[0], data.bytes, "restore transfers the exact retained bytes");
+    requests.push(issued);
+    const proceed = async () => {
+      const response = await simulation.request(action, data, worldId);
+      if (action === "restore") {
+        simulation.send({ type: "ack" });
+        state.frame = simulation.messages.findLast(({ type }) => type === "frame");
+        api?.sync();
+      }
+      return response;
+    };
+    return intercept ? intercept(issued, proceed) : proceed();
+  };
+  const runAction = async (action) => {
+    if (state.busy || !state.enabled) return;
+    state.busy = true;
+    api?.sync();
+    try { await action(); }
+    catch (error) { failures.push(error); }
+    finally { state.busy = false; api?.sync(); }
+  };
+  api = browserContinuation({ request, runAction, getContext: () => state });
+  api.sync();
+  return { simulation, factory, state, requests, failures, api, element,
+    status: () => element("status").dataset.state,
+    change(values) {
+      Object.assign(state, values);
+      simulation.context.document.hidden = !state.visible;
+      api.sync();
+    },
+    async settled(expected) {
+      await waitFor(() => element("status").dataset.state === expected && !state.busy,
+        "The browser continuation operation must settle as " + expected);
+      assert.deepEqual(failures, [], "the public adapter must report storage errors in its own panel");
+    },
+    async discover() {
+      element("refresh").emit("click");
+      await factory.commitNext();
+      await this.settled(factory.stored ? "saved" : "empty");
+    },
+  };
+}
+
+test("public browser discovery and full-owner save/restore use the canonical committed slot", async () => {
+  const previous = manualContinuationRecord({ tick: 37 });
+  const h = await createBrowserContinuationHarness({ stored: previous });
+  const original = h.simulation.owners[0];
+  assert.equal(h.factory.opens, 0, "opening the Lab cannot silently read or write browser storage");
+  assert.deepEqual(h.requests, []);
+  await h.discover();
+  assert.deepEqual(h.requests.map(({ action }) => action), ["checkpointLimit"]);
+  assert.equal(h.simulation.owners.length, 1, "discovering a stored cut cannot replace the current owner");
+  assert.equal(h.element("detail").dataset.tick, "37");
+  assert.equal(h.element("detail").dataset.sessionId, previous.source.sessionId);
+  assert.equal(h.element("restore").disabled, false);
+  original.state.scientificRevision = "9007199254740993";
+  original.state.pauseReason = "Tick 7: population 2 at or below 3";
+  original.state.rules = { auto_pause_population_below: 3 };
+  h.change({ frame: { ...original.frame(), world: h.state.frame.world } });
+  const savedState = structuredClone(original.state), savedIdentity = original.identity();
+  h.element("save").emit("click");
+  const transaction = await h.factory.nextTransaction();
+  assert.equal(transaction.mode, "readwrite");
+  transaction.succeed();
+  await flush();
+  assert.equal(h.status(), "saving", "request success cannot claim a browser save");
+  assert.equal(h.factory.stored, previous);
+  assert.equal(h.element("save").disabled, true);
+  transaction.complete();
+  await h.settled("saved");
+  const saved = h.factory.stored;
+  assert.equal(saved.schema, "scriptbots.browser-continuation.v1");
+  assert.equal(saved.tick, "7");
+  assert.deepEqual(saved.source, continuationSource(savedIdentity));
+  assert.deepEqual(JSON.parse(await saved.blob.text()), savedState);
+  assert.deepEqual(original.state, savedState);
+  assert.equal(original.calls.tick, 0);
+  assert.equal(original.calls.setSpeed, 0);
+  assert.equal(h.requests.find(({ action }) => action === "save").worldId, 1);
+
+  // The observed immutable Blob remains the user's restore choice even if a
+  // second tab subsequently replaces the shared slot.
+  h.factory.stored = manualContinuationRecord({ tick: 91, sessionId: "91" });
+  const replacement = await h.simulation.request("scenario", { scenario: "meadow" });
+  h.simulation.send({ type: "ack" });
+  h.change({ frame: h.simulation.messages.findLast(({ type }) => type === "frame") });
+  assert.equal(replacement.worldId, 2);
+  const liveReplacement = h.simulation.owners.at(-1);
+  h.element("restore").emit("click");
+  await waitFor(() => h.requests.some(({ action }) => action === "restore"), "Explicit restore must reach the worker");
+  await h.settled("saved");
+  const restored = h.simulation.owners.at(-1), restore = h.requests.find(({ action }) => action === "restore");
+  assert.equal(restore.worldId, 2, "restoring targets the originally observed current local owner");
+  assert.equal(restore.data.scientific, false);
+  assert.equal(restore.transferCount, 1);
+  assert.deepEqual(restore.data.storedRecord, { schema: saved.schema, tick: saved.tick, source: saved.source });
+  assert.equal(restore.data.label, "Browser continuation");
+  assert.equal(liveReplacement.freed, true);
+  assert.deepEqual(restored.state, savedState);
+  assert.deepEqual(restored.identity(), savedIdentity);
+  assert.equal(restored.calls.tick, 0);
+  assert.equal(restored.calls.setSpeed, 0);
+  assert.equal(h.state.frame.playback.paused, true);
+  assert.equal(h.state.frame.autoPauseReason, savedState.pauseReason);
+  assert.equal(h.factory.stored.tick, "91", "restore cannot overwrite another tab's newer slot");
+  assert.match(h.element("status").textContent, /Restored.*paused/);
+});
+
+test("public browser discovery bounds and validates metadata before allocating or decoding bytes", async () => {
+  let materialized = 0;
+  class UnreadableBlob extends Blob {
+    async arrayBuffer() { materialized++; throw new Error("Invalid metadata reached checkpoint bytes"); }
+  }
+  for (const stored of [
+    manualContinuationRecord({}, { schema: "scriptbots.browser-continuation.v2" }),
+    manualContinuationRecord({}, { tick: "8" }),
+    manualContinuationRecord({}, { blob: new UnreadableBlob([new Uint8Array(1024 * 1024 + 1)]) }),
+    manualContinuationRecord({}, { blob: new UnreadableBlob([]) }),
+  ]) {
+    const h = await createBrowserContinuationHarness({ stored });
+    h.element("refresh").emit("click");
+    await h.factory.commitNext();
+    await h.settled("error");
+    assert.equal(h.element("restore").disabled, true);
+    h.element("restore").emit("click");
+    await flush();
+    assert.equal(h.simulation.owners.length, 1);
+    assert.equal(h.requests.some(({ action }) => action === "restore"), false);
+    assert.equal(h.factory.stored, stored);
+  }
+  assert.equal(materialized, 0);
+});
+
+test("public browser saves report quota and storage refusal without losing the previous slot", async () => {
+  for (const failure of ["quota", "permission"]) {
+    const previous = manualContinuationRecord({ tick: 37 });
+    const h = await createBrowserContinuationHarness({ stored: previous });
+    await h.discover();
+    const owner = h.simulation.owners[0], before = structuredClone(owner.state);
+    if (failure === "permission") h.factory.openError = new DOMException("Permission refused", "SecurityError");
+    h.element("save").emit("click");
+    if (failure === "quota") {
+      const transaction = await h.factory.nextTransaction();
+      transaction.succeed();
+      assert.equal(h.status(), "saving");
+      transaction.abort(new DOMException("Quota refused at commit", "QuotaExceededError"));
+    }
+    await h.settled("error");
+    assert.match(h.element("status").textContent, failure === "quota" ? /quota/i : /permission|unavailable/i);
+    assert.equal(h.factory.stored, previous);
+    assert.equal(h.element("detail").dataset.tick, "37");
+    assert.equal(h.element("restore").disabled, false, "an earlier observed copy remains available after a failed replacement");
+    assert.deepEqual(owner.state, before);
+    assert.equal(owner.freed, false);
+    assert.equal(owner.calls.tick, 0);
+    assert.equal(owner.calls.setSpeed, 0);
+  }
+});
+
+test("hiding a public browser save aborts its uncommitted write and retains the previous slot", async () => {
+  const previous = manualContinuationRecord({ tick: 37 });
+  const h = await createBrowserContinuationHarness({ stored: previous });
+  await h.discover();
+  h.factory.stallAbort = true;
+  h.element("save").emit("click");
+  const transaction = await h.factory.nextTransaction();
+  transaction.succeed();
+  h.change({ visible: false });
+  assert.equal(transaction.finished, true, "source/view cancellation must reach the real storage transaction");
+  assert.equal(h.status(), "cancelled");
+  assert.equal(h.state.busy, true, "an unsettled abort retains its in-flight admission");
+  assert.equal(h.factory.stored, previous);
+  transaction.lastRequest.onsuccess();
+  transaction.deliverAbort();
+  await h.settled("cancelled");
+  assert.equal(h.factory.stored, previous);
+  assert.equal(h.simulation.owners.length, 1);
+  assert.equal(h.simulation.owners[0].freed, false);
+  h.change({ visible: true });
+  assert.equal(h.factory.transactions.length, 2, "returning to the Lab cannot retry a cancelled save implicitly");
+  assert.equal(h.element("save").disabled, false);
+});
+
+test("a public save reply arriving after owner replacement cannot write the earlier owner's slot", async () => {
+  let captured = false, release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const previous = manualContinuationRecord({ tick: 37 });
+  const h = await createBrowserContinuationHarness({ stored: previous, intercept: async (issued, proceed) => {
+    const response = await proceed();
+    if (issued.action === "save") { captured = true; await waiting; }
+    return response;
+  } });
+  await h.discover();
+  h.element("save").emit("click");
+  await waitFor(() => captured, "Save must capture the owner before its delayed reply");
+  await h.simulation.request("scenario", { scenario: "meadow" });
+  h.simulation.send({ type: "ack" });
+  h.change({ frame: h.simulation.messages.findLast(({ type }) => type === "frame") });
+  release();
+  await h.settled("cancelled");
+  assert.equal(h.factory.stored, previous);
+  assert.equal(h.factory.transactions.length, 1, "the obsolete save cannot reach a write transaction");
+  assert.equal(h.simulation.owners.length, 2);
+  assert.equal(h.simulation.owners.at(-1).freed, false);
+  assert.equal(h.simulation.owners.at(-1).calls.setSpeed, 0);
+});
+
+test("hidden discovery ignores late IndexedDB reads without installing a checkpoint", async () => {
+  const previous = manualContinuationRecord({ tick: 37 });
+  const h = await createBrowserContinuationHarness({ stored: previous });
+  h.element("refresh").emit("click");
+  const transaction = await h.factory.nextTransaction(), lateRead = transaction.lastRequest;
+  h.change({ visible: false });
+  lateRead.result = previous;
+  lateRead.onsuccess();
+  await h.settled("cancelled");
+  assert.equal(h.element("detail").dataset.tick, "");
+  assert.equal(h.element("restore").disabled, true);
+  assert.equal(h.requests.some(({ action }) => ["save", "restore"].includes(action)), false);
+  assert.equal(h.simulation.owners.length, 1);
+  assert.equal(h.factory.stored, previous);
+  h.change({ visible: true });
+  assert.equal(h.factory.transactions.length, 1);
+  await h.discover();
+  assert.equal(h.element("detail").dataset.tick, "37");
+});
+
+test("delayed browser checkpoint bytes cannot restore into a replacement owner or hidden view", async () => {
+  for (const change of ["owner", "hidden"]) {
+    let reading = false, release;
+    const waiting = new Promise((resolve) => { release = resolve; });
+    class DelayedBlob extends Blob {
+      async arrayBuffer() { reading = true; await waiting; return super.arrayBuffer(); }
+    }
+    const original = manualContinuationRecord({ tick: 37 });
+    const stored = { ...original, blob: new DelayedBlob([original.blob]) };
+    const h = await createBrowserContinuationHarness({ stored });
+    await h.discover();
+    assert.equal(reading, false, "metadata discovery does not allocate checkpoint bytes");
+    h.element("restore").emit("click");
+    await waitFor(() => reading, "Restore must wait for the retained checkpoint bytes");
+    if (change === "owner") {
+      await h.simulation.request("scenario", { scenario: "meadow" });
+      h.simulation.send({ type: "ack" });
+      h.change({ frame: h.simulation.messages.findLast(({ type }) => type === "frame") });
+    } else h.change({ visible: false });
+    const owner = h.simulation.owners.at(-1), before = structuredClone(owner.state);
+    release();
+    await h.settled("cancelled");
+    assert.equal(h.requests.some(({ action }) => action === "restore"), false);
+    assert.deepEqual(owner.state, before);
+    assert.equal(owner.freed, false);
+    assert.equal(owner.calls.tick, 0);
+    assert.equal(owner.calls.setSpeed, 0);
+    assert.equal(h.factory.stored, stored);
+  }
+});
+
+test("an admitted browser restore may complete after hiding and is never reported as undone", async () => {
+  let admitted = false, release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const stored = manualContinuationRecord({ tick: 37, pauseReason: "Tick 37: population 2 at or below 3" });
+  const h = await createBrowserContinuationHarness({ stored, intercept: async (issued, proceed) => {
+    const response = await proceed();
+    if (issued.action === "restore") { admitted = true; await waiting; }
+    return response;
+  } });
+  await h.discover();
+  h.element("restore").emit("click");
+  await waitFor(() => admitted, "The actual worker must install the candidate before its delayed reply");
+  h.change({ visible: false });
+  assert.equal(h.status(), "cancelled");
+  assert.match(h.element("status").textContent, /already requested.*may still complete/i);
+  release();
+  await h.settled("cancelled");
+  const owner = h.simulation.owners.at(-1);
+  assert.equal(h.simulation.owners[0].freed, true);
+  assert.equal(owner.state.tick, 37);
+  assert.equal(owner.state.speed, 0);
+  assert.equal(owner.state.pauseReason, "Tick 37: population 2 at or below 3");
+  assert.equal(owner.calls.setSpeed, 0);
+  assert.equal(h.requests.filter(({ action }) => action === "restore").length, 1);
+  assert.equal(h.factory.stored, stored);
+});
+
+test("public browser storage controls remain isolated from native, historical, hidden and busy contexts", async () => {
+  for (const settings of [{ native: { mode: "live", sourceId: "native-owner" } },
+    { native: { mode: "checkpoint", sourceId: "native-cut" } },
+    { enabled: false }, { visible: false }, { busy: true }]) {
+    const h = await createBrowserContinuationHarness({ stored: manualContinuationRecord(), settings });
+    const owner = h.simulation.owners[0], before = structuredClone(owner.state);
+    for (const action of ["save", "refresh", "restore"]) {
+      assert.equal(h.element(action).disabled, true);
+      h.element(action).emit("click");
+    }
+    await flush();
+    assert.deepEqual(h.requests, []);
+    assert.equal(h.factory.opens, 0);
+    assert.deepEqual(owner.state, before);
+    assert.equal(owner.freed, false);
+  }
+  const h = await createBrowserContinuationHarness({ stored: manualContinuationRecord({ tick: 37 }) });
+  h.simulation.send({ type: "ack" });
+  h.simulation.send({ type: "speed", value: 4, worldId: 1 });
+  h.change({ frame: h.simulation.messages.findLast(({ type }) => type === "frame") });
+  assert.equal(h.element("save").disabled, true);
+  h.element("save").emit("click");
+  await h.discover();
+  assert.equal(h.requests.some(({ action }) => action === "save"), false);
+  assert.equal(h.element("restore").disabled, false, "an explicit stored restore can replace a running local owner");
+  h.element("restore").emit("click");
+  await waitFor(() => h.requests.some(({ action }) => action === "restore"), "Explicit restore must be dispatched");
+  await h.settled("saved");
+  assert.equal(h.state.frame.playback.paused, true);
+  assert.equal(h.simulation.owners.at(-1).state.tick, 37);
+});
+
+test("the worker captures full continuation bytes and their exact identity in one owner request", async () => {
+  const h = await createSimulationHarness(), original = h.owners[0];
+  original.state.sessionId = "340282366920938463463374607431768211455";
+  original.state.scientificRevision = "9007199254740993";
+  original.state.controlRevision = "9007199254740995";
+  original.state.publicationRevision = "9007199254740997";
+  original.state.pauseReason = "Tick 7: population 2 at or below 3";
+  original.state.rules = { auto_pause_on_spike_hit: false, auto_pause_age_above: null,
+    auto_pause_population_below: 3 };
+  const before = structuredClone(original.state), identity = original.identity();
+  const saved = await h.request("save", { scientific: false });
+  assert.equal(saved.worldId, 1);
+  assert.equal(saved.value.tick, identity.tick);
+  assert.deepEqual(saved.value.identity, identity);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(saved.value.bytes)), before);
+  assert.deepEqual(original.state, before, "capture cannot acknowledge an automatic pause or advance science");
+  const restored = await h.request("restore", { scientific: false, bytes: saved.value.bytes.buffer,
+    storedRecord: { schema: "scriptbots.browser-continuation.v1", tick: saved.value.tick,
+      source: continuationSource(saved.value.identity) }, label: "Browser continuation" });
+  const candidate = h.owners.at(-1);
+  assert.equal(restored.worldId, 2);
+  assert.equal(original.freed, true);
+  assert.deepEqual(candidate.state, before);
+  assert.deepEqual(candidate.identity(), identity);
+  assert.equal(candidate.calls.setSpeed, 0, "a saved paused cut retains its exact revisions and latch");
+  assert.equal(candidate.calls.tick, 0);
+  h.send({ type: "ack" });
+  const frame = h.messages.findLast(({ type }) => type === "frame");
+  assert.equal(frame.world.label, "Browser continuation");
+  assert.equal(frame.playback.paused, true);
+  assert.equal(frame.autoPauseReason, before.pauseReason);
+});
+
+test("stored metadata and corrupt checkpoint bytes cannot replace or pause the current owner", async () => {
+  const h = await createSimulationHarness(), original = h.owners[0];
+  original.state.pauseReason = "Tick 7: population 2 at or below 3";
+  const candidateState = { ...original.state, tick: 37, speed: 4, scientificRevision: 41,
+    controlRevision: 21, publicationRevision: 42 };
+  const candidateIdentity = new OwnerFixture(candidateState).identity();
+  const metadata = { schema: "scriptbots.browser-continuation.v1", tick: "37",
+    source: continuationSource(candidateIdentity) };
+  const bytes = new TextEncoder().encode(JSON.stringify(candidateState)).buffer;
+  const before = structuredClone(original.state), calls = { ...original.calls };
+  const invalid = [null, {}, { tick: "37", source: metadata.source },
+    { ...metadata, schema: "scriptbots.browser-continuation.v2" },
+    { ...metadata, tick: "38" }, { ...metadata, source: null },
+    ...["sessionId", "scientificRevision", "controlRevision", "configRevision", "tick"]
+      .map((field) => ({ ...metadata, source: { ...metadata.source,
+        [field]: String(BigInt(metadata.source[field]) + 1n) } }))];
+  for (const storedRecord of invalid) {
+    const count = h.owners.length;
+    await assert.rejects(h.request("restore", { bytes, scientific: false, storedRecord }));
+    assert.equal(h.owners.length, count + 1, "the rejected owner was decoded for metadata validation");
+    const candidate = h.owners.at(-1);
+    assert.equal(candidate.freed, true, "a decoded but rejected owner must release its WASM resources");
+    assert.equal(candidate.calls.setSpeed, 0, "source validation must precede any pause command");
+    assert.equal(candidate.calls.tick, 0);
+    assert.deepEqual(original.state, before);
+    assert.deepEqual(original.calls, calls);
+    assert.equal(original.freed, false);
+  }
+  const count = h.owners.length;
+  for (const corrupt of [new ArrayBuffer(0), new TextEncoder().encode("not a checkpoint").buffer]) {
+    await assert.rejects(h.request("restore", { bytes: corrupt, scientific: false, storedRecord: metadata }));
+  }
+  await assert.rejects(h.request("restore", { bytes, scientific: true, storedRecord: metadata }), /continuation/);
+  await assert.rejects(h.request("restore", { bytes, scientific: false, storedRecord: metadata }, 2), /previous world/);
+  assert.equal(h.owners.length, count, "invalid bytes, format and world identity cannot install a candidate");
+  assert.deepEqual(original.state, before);
+  assert.deepEqual(original.calls, calls);
+  assert.equal(original.freed, false);
+  assert.equal((await h.request("diagnostics")).value.identity.sessionId, original.identity().sessionId);
+});
+
+test("a validated running browser record pauses only after its original cut is checked", async () => {
+  for (const includeSource of [false, true]) {
+    const h = await createSimulationHarness();
+    const state = { tick: 37, speed: 4, scientificRevision: 41, controlRevision: 21, publicationRevision: 42 };
+    const source = continuationSource(new OwnerFixture(state).identity());
+    const storedRecord = { schema: "scriptbots.browser-continuation.v1", tick: source.tick,
+      ...(includeSource ? { source } : {}) };
+    const bytes = new TextEncoder().encode(JSON.stringify(state)).buffer;
+    const result = await h.request("restore", { bytes, scientific: false, storedRecord });
+    const candidate = h.owners.at(-1);
+    assert.equal(result.worldId, 2);
+    assert.equal(candidate.calls.setSpeed, 1);
+    assert.equal(candidate.state.speed, 0);
+    assert.equal(candidate.state.controlRevision, 22);
+    assert.equal(candidate.state.scientificRevision, 41);
+    assert.equal(candidate.state.tick, 37);
+    assert.equal(candidate.calls.tick, 0);
+    h.send({ type: "ack" });
+    assert.equal(h.messages.findLast(({ type }) => type === "frame").playback.paused, true);
+  }
 });
 
 test("Reset reopens the imported cut with its original state and current playback mode", async () => {
@@ -3299,6 +3862,11 @@ test("public workbench renders native physiology and activity without borrowing 
   assert.ok(nativeText(h.element("brain-activity")).includes("state"));
   assert.equal(h.element("start-scenario").disabled, true);
   assert.equal(h.element("save-checkpoint").disabled, true);
+  for (const operation of ["save", "refresh", "restore"]) {
+    assert.equal(h.element("browser-continuation-" + operation).disabled, true,
+      "native World cannot operate the local browser continuation slot");
+    h.element("browser-continuation-" + operation).emit("click");
+  }
   assert.equal(h.localReads.length, 0);
   const sampledReads = nativeInspectionRequests(h).length;
   const replacement = structuredClone(h.localFrame());
@@ -3317,6 +3885,11 @@ test("public workbench renders native physiology and activity without borrowing 
     "Painting a newer native frame updates provenance before the bounded next inspection");
   h.desk.inspectionSource({ ...h.nativeState(), mode: "checkpoint" });
   h.desk.setSpecimen("1", true);
+  for (const operation of ["save", "refresh", "restore"]) {
+    assert.equal(h.element("browser-continuation-" + operation).disabled, true,
+      "a historical native cut has no local browser continuation authority");
+    h.element("browser-continuation-" + operation).emit("click");
+  }
   await flush();
   assert.equal(nativeInspectionRequests(h).length, sampledReads, "Historical sources cannot inspect the current live owner");
   assert.equal(h.localReads.length, 0);
