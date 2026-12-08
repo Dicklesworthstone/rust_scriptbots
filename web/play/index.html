@@ -254,7 +254,7 @@
         </div>
 
         <div id="lab-panel" class="work-panel" role="tabpanel" aria-labelledby="lab-tab" hidden>
-          <header class="work-heading"><div><h3>Lab</h3><p class="subtle">Start a scenario or return to a saved moment.</p></div></header>
+          <header class="work-heading"><div><h3>Lab</h3><p class="subtle">Start a scenario, compare futures, or reopen a saved study.</p></div></header>
           <div class="lab-grid">
             <section class="instrument" aria-labelledby="scenario-title">
               <div class="instrument-heading"><h4 id="scenario-title">New world</h4></div>
@@ -397,6 +397,72 @@
               </details>
             </div>
           </section>
+          <details id="native-lab" class="instrument event-history native-lab">
+            <summary>Native host studies</summary>
+            <p class="subtle">Connect to your running desktop server to explore its saved worlds and study results. Your local world and portable comparisons stay independent.</p>
+            <label for="native-host-url">Host stream URL</label>
+            <input id="native-host-url" type="url" value="ws://127.0.0.1:8088/api/ws/stream" spellcheck="false" autocomplete="off" aria-describedby="native-host-help">
+            <p id="native-host-help" class="subtle">Use a ws:// or wss:// URL ending in /api/ws/stream. The host must allow this page’s browser Origin. Remote hosts require a secure wss:// connection.</p>
+            <div class="inline-actions">
+              <button id="native-connect" type="button">Connect</button>
+              <button id="native-disconnect" type="button" disabled>Disconnect</button>
+            </div>
+            <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
+            <p id="lab-source" class="subtle" role="status"></p>
+            <p id="lab-notice" class="subtle" role="status" aria-live="polite" tabindex="-1"></p>
+            <div class="native-lab-grid">
+              <section aria-labelledby="native-history-title">
+                <h5 id="native-history-title">Retained studies</h5>
+                <div class="inline-actions">
+                  <button id="lab-history-refresh" type="button" disabled>Refresh studies</button>
+                  <button id="lab-history-first" type="button" disabled>First page</button>
+                  <button id="lab-history-next" type="button" disabled>Next page</button>
+                </div>
+                <label for="lab-history-select">Study</label>
+                <select id="lab-history-select" disabled><option value="">No studies loaded</option></select>
+                <p id="lab-history-detail" class="subtle" role="status">Connect to discover retained studies.</p>
+                <button id="lab-branch-refresh" type="button" disabled>Refresh selected status</button>
+                <p id="lab-branch-detail" class="subtle" role="status"></p>
+              </section>
+              <section aria-labelledby="native-checkpoint-title">
+                <h5 id="native-checkpoint-title">Saved scientific worlds</h5>
+                <div class="inline-actions">
+                  <button id="lab-checkpoint-refresh" type="button" disabled>Refresh checkpoints</button>
+                  <button id="lab-checkpoint-first" type="button" disabled>First page</button>
+                  <button id="lab-checkpoint-next" type="button" disabled>Next page</button>
+                </div>
+                <label for="lab-checkpoint-select">Saved source</label>
+                <select id="lab-checkpoint-select" disabled><option value="">No checkpoints loaded</option></select>
+                <p id="lab-checkpoint-detail" class="subtle" role="status">No source selected.</p>
+                <button id="lab-checkpoint-download" type="button" disabled>Download selected checkpoint</button>
+              </section>
+            </div>
+            <section class="native-results" aria-labelledby="native-results-title">
+              <h5 id="native-results-title">Study observations</h5>
+              <p class="subtle">Select a completed study to inspect its saved report. Load its recorded trajectories to compare each observed tick. These describe one saved starting state.</p>
+              <div class="inline-actions">
+                <button id="lab-report-preview" type="button" disabled>Read verified report</button>
+                <button id="lab-trajectories-preview" type="button" disabled>Load recorded trajectories</button>
+                <button id="lab-report-download" type="button" disabled>Download report</button>
+              </div>
+              <section id="lab-study-report" aria-label="Verified native study report" hidden></section>
+              <section id="lab-study-trajectories" aria-label="Recorded native study trajectories" hidden></section>
+            </section>
+            <section class="native-results" aria-labelledby="native-artifacts-title">
+              <h5 id="native-artifacts-title">Complete study artifacts</h5>
+              <p class="subtle">Browse the retained source, plan, report and bundle files. Each download checks the recorded size and SHA-256 before saving.</p>
+              <div class="inline-actions">
+                <button id="lab-artifact-refresh" type="button" disabled>Refresh artifacts</button>
+                <button id="lab-artifact-first" type="button" disabled>First page</button>
+                <button id="lab-artifact-next" type="button" disabled>Next page</button>
+              </div>
+              <label for="lab-artifact-select">Artifact</label>
+              <select id="lab-artifact-select" disabled><option value="">No artifacts loaded</option></select>
+              <p id="lab-artifact-detail" class="subtle" role="status"></p>
+              <button id="lab-artifact-download" type="button" disabled>Download selected artifact</button>
+            </section>
+            <p id="native-download-status" class="subtle" role="status" aria-live="polite"></p>
+          </details>
           <section class="instrument event-history" aria-labelledby="timeline-title">
             <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>
             <p id="timeline-source" class="subtle"></p>

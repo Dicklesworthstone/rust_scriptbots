@@ -1,0 +1,329 @@
+import { RemoteStreamClient } from "./remote.js";
+import { CheckpointLabController, renderCheckpointLab } from "./checkpoint-lab.js";
+import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
+
+const CONNECTION_DEADLINE_MS = 20000;
+const POLL_MS = 1000;
+const errorText = (error) => String(error?.message || error || "Unknown host failure").slice(0, 1024);
+
+async function loadDecoder() {
+  // A protocol decoder is enough: connecting never constructs a simulation owner.
+  const wasm = await import("../assets/wasm/scriptbots_web.js");
+  await wasm.default();
+  return wasm;
+}
+
+function endpoint(value) {
+  if (typeof value !== "string" || value.length > 2048) throw new Error("Enter a native host endpoint of at most 2048 characters.");
+  const url = new URL(value.trim());
+  if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+      || !url.pathname.endsWith("/api/ws/stream")) {
+    throw new Error("Use a ws:// or wss:// endpoint ending in /api/ws/stream, without credentials, query parameters or a fragment.");
+  }
+  if (url.protocol === "ws:") {
+    const page = new URL(globalThis.location.href);
+    const sameInsecureHost = page.protocol === "http:" && url.host === page.host;
+    if (!sameInsecureHost && !["localhost", "127.0.0.1"].includes(url.hostname)) {
+      throw new Error("Use wss:// for a remote host. Unencrypted connections are limited to localhost, 127.0.0.1 or this page's HTTP host.");
+    }
+  }
+  return url.href;
+}
+
+/** Native saved studies have their own source and never borrow the local world's owner. */
+export function nativeLab({ loadWasm = loadDecoder } = {}) {
+  const byId = (id) => document.getElementById(id);
+  const panel = byId("native-lab");
+  const address = byId("native-host-url");
+  const connectButton = byId("native-connect");
+  const disconnectButton = byId("native-disconnect");
+  const connectionStatus = byId("native-connection-status");
+  const downloadStatus = byId("native-download-status");
+  let visible = false;
+  let generation = 0;
+  let client = null;
+  let frameReady = false;
+  let pendingConnection = null;
+  let decoder = null;
+  let connectionTimer = null;
+  let pollTimer = null;
+  let downloadUrl = null;
+  let pendingDownload = null;
+  let renderedReport;
+
+  const controller = new CheckpointLabController({
+    list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
+    listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
+    status: (request, signal) => sourceClient(request).checkpointBranchStatus(request.branchId,
+      { sessionId: request.sessionId, signal }),
+    artifacts: (request, signal) => sourceClient(request).checkpointBranchArtifacts(request.branchId,
+      { ...request, signal }),
+    download: (request, signal) => sourceClient(request).downloadArtifact(request.artifactId,
+      { sessionId: request.sessionId, expected: request.expected, maxBytes: request.maxBytes, signal }),
+    onChange: render,
+  });
+  controller.setOwnerWritable(false);
+
+  function sourceClient(request) {
+    if (!frameReady || !client || client.state !== "connected"
+        || client.tracker.sessionId !== request.sessionId) {
+      throw new Error("Reconnect to the observed native owner before reading its saved studies.");
+    }
+    return client;
+  }
+
+  function isVisible() { return visible && panel.open && !document.hidden; }
+
+  function render() {
+    renderCheckpointLab(panel, controller);
+    if (renderedReport !== controller.reportModel) {
+      renderStudyReport(byId("lab-study-report"), controller.reportModel);
+      renderedReport = controller.reportModel;
+    }
+    renderStudyTrajectories(byId("lab-study-trajectories"), controller.trajectoryModel);
+    if (!controller.source) byId("lab-source").textContent = "Connect to a native host to browse its retained checkpoints and studies.";
+    if (!controller.branch) byId("lab-branch-detail").textContent = "Select a retained study to read its status, observed results and saved artifacts.";
+    if (!controller.notice) byId("lab-notice").textContent = "Choose a saved checkpoint or a retained study from this host.";
+    const connecting = pendingConnection !== null || ["connecting", "subscribing"].includes(client?.state);
+    connectButton.disabled = !isVisible() || connecting;
+    disconnectButton.disabled = pendingConnection === null && client === null;
+  }
+
+  function clearConnectionTimer() {
+    if (connectionTimer !== null) clearTimeout(connectionTimer);
+    connectionTimer = null;
+  }
+
+  function clearPollTimer() {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  function revokeDownload() {
+    if (downloadUrl !== null) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = null;
+  }
+
+  function poll() {
+    pollTimer = null;
+    if (!controller.enabled) return;
+    controller.poll();
+    pollTimer = setTimeout(poll, POLL_MS);
+  }
+
+  function updateEnabled() {
+    if (!isVisible() && pendingConnection !== null) {
+      disconnect("Connection preparation cancelled. Open this panel and connect explicitly to continue.");
+      return;
+    }
+    const enabled = isVisible() && frameReady && client?.state === "connected";
+    controller.setEnabled(enabled);
+    if (enabled && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
+    if (!enabled) {
+      clearPollTimer();
+      if (pendingDownload !== null) {
+        pendingDownload = null;
+        downloadStatus.textContent = "Download cancelled because the native source or panel is inactive. Choose the artifact again to retry.";
+      }
+    }
+    render();
+  }
+
+  function disconnect(message = "Native host disconnected. The local world and saved comparisons remain available.") {
+    generation += 1;
+    pendingConnection = null;
+    clearConnectionTimer();
+    clearPollTimer();
+    const previous = client;
+    client = null;
+    frameReady = false;
+    previous?.disconnect();
+    controller.reset("Connect explicitly to browse retained native checkpoints and studies.");
+    revokeDownload();
+    pendingDownload = null;
+    downloadStatus.textContent = "";
+    connectionStatus.textContent = message;
+    render();
+  }
+
+  function connectDecoded() {
+    const request = pendingConnection;
+    if (!request || !decoder?.value || request.generation !== generation || !isVisible()) return;
+    pendingConnection = null;
+    clearConnectionTimer();
+    try {
+      const next = new RemoteStreamClient({
+        url: request.url,
+        channels: ["telemetry"],
+        maxFps: 1,
+        decodeFrame: decoder.value.decode_remote_frame_binary,
+        onState: (state) => {
+          if (client !== next || request.generation !== generation) return;
+          if (state.state !== "connected") frameReady = false;
+          connectionStatus.textContent = state.state === "connected" && !frameReady
+            ? "Native host subscribed. Waiting for its first verified publication…"
+            : state.message;
+          if (["error", "disconnected"].includes(state.state)) clearConnectionTimer();
+          updateEnabled();
+        },
+        onFrame: (frame) => {
+          if (client !== next || request.generation !== generation) return false;
+          controller.observe({ identity: frame.identity, snapshot: frame.payload }, next.url);
+          frameReady = true;
+          clearConnectionTimer();
+          connectionStatus.textContent = "Connected to " + next.url + " · owner " + frame.identity.sessionId
+            + " · observed tick " + frame.identity.tick + ".";
+          updateEnabled();
+          return true;
+        },
+      });
+      client = next;
+      connectionTimer = setTimeout(() => {
+        if (client === next && request.generation === generation && !frameReady) {
+          disconnect("The native host did not publish within 20 seconds. Check its endpoint and allowed browser Origin, then connect again.");
+        }
+      }, CONNECTION_DEADLINE_MS);
+      next.connect();
+      render();
+    } catch (error) {
+      if (request.generation === generation) disconnect("Native connection unavailable: " + errorText(error));
+    }
+  }
+
+  function prepareDecoder() {
+    if (decoder !== null) { connectDecoded(); return; }
+    // One initialization remains in flight even if the user's connection intent
+    // changes. Its completion can only serve the latest explicit pending intent.
+    const slot = { value: null };
+    decoder = slot;
+    Promise.resolve().then(loadWasm).then((wasm) => {
+      if (typeof wasm?.decode_remote_frame_binary !== "function") throw new Error("The shared WASM remote-frame decoder is unavailable.");
+      slot.value = wasm;
+      connectDecoded();
+    }).catch((error) => {
+      if (decoder !== slot) return;
+      decoder = null;
+      if (pendingConnection !== null) disconnect("Native protocol unavailable: " + errorText(error));
+    });
+  }
+
+  function connect() {
+    if (!isVisible() || connectButton.disabled) return;
+    let url;
+    try { url = endpoint(address.value); }
+    catch (error) { connectionStatus.textContent = errorText(error); return; }
+    disconnect("Preparing the native host protocol…");
+    address.value = url;
+    pendingConnection = { generation, url };
+    const request = pendingConnection;
+    connectionTimer = setTimeout(() => {
+      if (pendingConnection === request) {
+        disconnect("Native protocol initialization exceeded 20 seconds. Connect explicitly to try again.");
+      }
+    }, CONNECTION_DEADLINE_MS);
+    render();
+    prepareDecoder();
+  }
+
+  function action(id, operation) {
+    const button = byId(id);
+    button.addEventListener("click", async () => {
+      if (button.disabled || !controller.canOperate) return;
+      const source = client, revision = controller.generation;
+      try { await operation(); }
+      catch (error) {
+        if (client === source && controller.generation === revision && controller.enabled) {
+          controller.notice = errorText(error);
+          controller.emit();
+        }
+      }
+    });
+  }
+
+  function download(id, operation) {
+    const button = byId(id);
+    button.addEventListener("click", async () => {
+      if (button.disabled || !controller.canOperate) return;
+      const source = client, revision = generation, observation = controller.generation;
+      const pending = {};
+      pendingDownload = pending;
+      downloadStatus.textContent = "Verifying the selected artifact's recorded bytes…";
+      try {
+        const result = await operation();
+        if (client !== source || generation !== revision || controller.generation !== observation || !controller.enabled) return;
+        if (!result) {
+          downloadStatus.textContent = "Download unavailable. " + (controller.notice || "No verified artifact was returned.");
+          return;
+        }
+        revokeDownload();
+        downloadUrl = URL.createObjectURL(result.blob);
+        const link = document.createElement("a");
+        link.href = downloadUrl;
+        link.download = result.filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        downloadStatus.textContent = result.filename + " is ready to save. Its bytes match the recorded size and SHA-256; your browser manages the final save.";
+      } catch (error) {
+        if (client === source && generation === revision && controller.generation === observation && controller.enabled) {
+          downloadStatus.textContent = "Download unavailable: " + errorText(error);
+        }
+      } finally {
+        if (pendingDownload === pending) pendingDownload = null;
+      }
+    });
+  }
+
+  for (const [id, operation] of [
+    ["lab-checkpoint-refresh", () => controller.refresh(true)],
+    ["lab-checkpoint-first", () => controller.firstPage()],
+    ["lab-checkpoint-next", () => controller.nextPage()],
+    ["lab-history-refresh", () => controller.refreshHistory(true)],
+    ["lab-history-first", () => controller.firstHistoryPage()],
+    ["lab-history-next", () => controller.nextHistoryPage()],
+    ["lab-branch-refresh", () => controller.refreshBranch(true)],
+    ["lab-report-preview", () => controller.previewReport()],
+    ["lab-trajectories-preview", () => controller.previewTrajectories()],
+    ["lab-artifact-refresh", () => controller.refreshArtifacts(true)],
+    ["lab-artifact-first", () => controller.firstArtifactPage()],
+    ["lab-artifact-next", () => controller.nextArtifactPage()],
+  ]) action(id, operation);
+  for (const [id, select] of [
+    ["lab-checkpoint-select", (value) => controller.select(value)],
+    ["lab-history-select", (value) => controller.selectStudy(value)],
+    ["lab-artifact-select", (value) => controller.selectArtifact(value)],
+  ]) {
+    const input = byId(id);
+    input.addEventListener("change", async () => {
+      if (input.disabled || !controller.canOperate) return;
+      const source = client, revision = controller.generation;
+      try { await select(input.value); }
+      catch (error) {
+        if (client === source && controller.generation === revision && controller.enabled) {
+          controller.notice = errorText(error);
+          controller.emit();
+        }
+      }
+    });
+  }
+  download("lab-checkpoint-download", () => controller.downloadCheckpoint());
+  download("lab-report-download", () => controller.downloadReport());
+  download("lab-artifact-download", () => controller.downloadSelectedArtifact());
+  connectButton.addEventListener("click", connect);
+  disconnectButton.addEventListener("click", () => disconnect());
+  address.addEventListener("input", () => {
+    if (pendingConnection !== null) disconnect("The endpoint changed. Connect explicitly to the new address.");
+  });
+  address.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); connect(); }
+  });
+  panel.addEventListener("toggle", updateEnabled);
+  document.addEventListener("visibilitychange", updateEnabled);
+  window.addEventListener("pagehide", () => disconnect());
+  render();
+
+  return {
+    enable(value) { visible = Boolean(value); updateEnabled(); },
+    disconnect,
+  };
+}

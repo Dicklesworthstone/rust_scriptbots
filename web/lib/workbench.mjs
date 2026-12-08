@@ -6,6 +6,7 @@ import { presets, startupPreset } from "../assets/presets/catalog.mjs";
 import { shareCard } from "./share.mjs";
 import { genomePanel } from "./genome-panel.mjs";
 import { downloadAsset } from "./download.mjs";
+import { nativeLab } from "./native-lab.mjs";
 
 const byId = (id) => document.getElementById(id);
 const count = new Intl.NumberFormat();
@@ -227,6 +228,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   // Declared before the Lab reads it: a browser that restores the form can ask at once.
   let selected = null;
   const experiments = labExperiments(request, studyWorker, () => selected);
+  const native = nativeLab();
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
   const diagnostics = diagnosticsPanel(request, rendererStatus);
@@ -463,7 +465,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
   }
 
   function canShow(view) {
-    return view === "world" || enabled || (view === "lab" && reviewReady);
+    return view === "world" || view === "lab" || enabled;
   }
 
   function updateLab() {
@@ -525,6 +527,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
       observeTimeline(latest);
     } else timeline.setEnabled(false);
     experiments.enable(view === "lab" && !document.hidden, enabled);
+    native.enable(view === "lab" && !document.hidden);
     void refresh(true);
   }
 
@@ -562,6 +565,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     timeline.setEnabled(enabled && active === "lab" && !document.hidden);
     if (enabled && active === "lab" && latest && !document.hidden) observeTimeline(latest);
     experiments.enable(active === "lab" && !document.hidden, enabled);
+    native.enable(active === "lab" && !document.hidden);
     void refresh(true);
   });
   const brains = byId("founder-brains");
@@ -693,6 +697,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
     });
   });
   timelineRefresh.addEventListener("click", () => void timeline.refresh(true));
+  updateLab();
 
   return {
     loadStartupPreset(onProgress) {
@@ -706,6 +711,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, changeView, 
       enabled = value;
       if (!value) timeline.setEnabled(false);
       experiments.enable(active === "lab" && !document.hidden, enabled);
+      native.enable(active === "lab" && !document.hidden);
       updateLab();
     },
     show,

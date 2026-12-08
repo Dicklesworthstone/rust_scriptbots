@@ -9991,6 +9991,17 @@ packaged WASM/browser acceptance remain unverified; neither parent bead is close
 
 #### 5.3 browser live renderer
 
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
+Connect the public Lab to the existing native checkpoint and study services.
+The scoped workflow uses an explicitly selected host and its negotiated session
+to browse retained sources and studies, inspect verified reports and complete
+recorded trajectories, and download bounded, checksum-verified artifacts.
+Checkpoint capture and independent study creation follow through the same
+canonical controller, including its retained request identities and explicit
+retry semantics. Local browser simulation and portable comparisons keep their
+own owners. Native execution, packaged-browser acceptance, and the original
+broader web-parity criteria remain open until their evidence is observed.
+
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations
 under `bd-2z0.12.3`. Bounded `sbb1` launch recipes retain the effective config,

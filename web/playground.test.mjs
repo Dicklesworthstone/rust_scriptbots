@@ -4,7 +4,7 @@
 // WASM, browser rendering, performance, or scientific behavior.
 import assert from "node:assert/strict";
 import { Blob } from "node:buffer";
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -304,6 +304,7 @@ class ElementFixture {
   click() { this.clicks++; this.emit("click"); }
   remove() {}
   setAttribute(name, value) { this.attributes[name] = String(value); }
+  setCustomValidity(message) { this.validationMessage = message; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
 }
@@ -1066,4 +1067,487 @@ test("field frames transfer creature signals and paint and restore them after fa
   assert.equal(owners[0].cuesEnabled, true);
   assert.deepEqual(messages.findLast(({ type }) => type === "frame").creatureCues, frame.creatureCues);
   assert.equal(messages.some(({ type }) => type === "error"), false);
+});
+
+const NATIVE_SESSION = "340282366920938463463374607431768211455";
+const NATIVE_ENDPOINT = "wss://native.example/lab/api/ws/stream";
+const nativeHash = (value) => createHash("sha256").update(value).digest("hex");
+
+// Explicit protocol observations, not native simulation output. The real public
+// adapter, RemoteStreamClient, catalog validators, checksums and report/CSV
+// parsers all execute; only network transport and the WASM decoder are fixtures.
+function nativeStudyFixture() {
+  const worldDigest = (letter) => letter.repeat(16);
+  const sourceBytes = new Uint8Array(128).fill(7);
+  const checkpoint = { checkpoint_id: "ckpt-browser-source", tick: 10, agent_count: 3,
+    byte_size: sourceBytes.byteLength, world_digest_v1: worldDigest("b"),
+    checksum_blake3: "a".repeat(64), checksum_sha256: nativeHash(sourceBytes),
+    schema: "scriptbots.world-checkpoint.v1.3", created_at_utc: "1794000000" };
+  const status = { branch_id: "branch-browser-study", checkpoint_id: checkpoint.checkpoint_id,
+    branch_name: "browser-study", status: "completed", source_tick: 10, target_tick: 12,
+    world_digest_v1: checkpoint.world_digest_v1, artifact_id: "checkpoint-branch-report" };
+  const sample = { tick: 12, population: 3, food_total: 10, births: 0, deaths: 0,
+    total_energy: 3, average_health: 1, spike_hits: 0, digest_overall: worldDigest("c") };
+  const recovery = { baseline_tick: 10, pre_intervention_population: 3, trough_population: 3,
+    trough_tick: 10, final_population: 3, recovered: true, recovery_ratio: 1, recovery_ticks: 1 };
+  const control = { branch_id: "control", description: "unchanged scientific future",
+    command_applied_tick: null, first_divergence: null,
+    extinction: { extinct: false, extinction_tick: null, min_population: 3, final_population: 3 },
+    recovery, hysteresis: { integrated_trajectory_deficit: 0, normalized_trajectory_difference: 0,
+      terminal_trajectory_gap: 0, hysteresis_index: 0, path_dependence_detected: false },
+    effect_sizes: {}, final_digest: worldDigest("c"), terminal_sample: sample,
+    bundle_path: "/retained/branches/branch-browser-study/study/bundle_control", bundle_verified: true };
+  const effect = (metric, mean, sd) => ({ metric,
+    analysis_basis: { kind: "single_seed_trajectory", seed: 42 }, n_samples: 3, mean_diff: mean, sd_diff: sd });
+  const treatment = { branch_id: "treatment", description: "requested intervention", command_applied_tick: 10,
+    first_divergence: { branch_id: "treatment", tick: 11, stage: "food", control_digest: worldDigest("e"),
+      branch_digest: worldDigest("f"), command_applied_tick: 10, details: "first differing food lane" },
+    extinction: { extinct: false, extinction_tick: null, min_population: 2, final_population: 2 },
+    recovery: { ...recovery, trough_population: 2, trough_tick: 11, final_population: 2,
+      recovered: false, recovery_ratio: 2 / 3, recovery_ticks: null },
+    hysteresis: { integrated_trajectory_deficit: 2, normalized_trajectory_difference: 2 / 9,
+      terminal_trajectory_gap: 1 / 3, hysteresis_index: 1, path_dependence_detected: true },
+    effect_sizes: { population: effect("population", -2 / 3, Math.sqrt(1 / 3)),
+      food_total: effect("food_total", -8 / 3, Math.sqrt(16 / 3)),
+      total_energy: effect("total_energy", -5 / 6, Math.sqrt(7 / 12)) },
+    final_digest: worldDigest("d"), terminal_sample: { ...sample, population: 2, food_total: 6,
+      total_energy: 1.5, average_health: 0.75, deaths: 1, spike_hits: 1, digest_overall: worldDigest("d") },
+    bundle_path: "/retained/branches/branch-browser-study/study/bundle_treatment", bundle_verified: true };
+  const report = { study_id: status.branch_id, schema_version: 4, base_seed: 42,
+    source: { kind: "saved_checkpoint", artifact_path: "source_checkpoint.bin",
+      byte_size: checkpoint.byte_size, checksum_blake3: checkpoint.checksum_blake3 },
+    checkpoint_tick: 10, horizon_ticks: 2, pre_intervention_digest: checkpoint.world_digest_v1,
+    pre_intervention_digest_verified_for_all_branches: true, control_branch_id: "control",
+    branch_reports: [control, treatment], summary_markdown: "# Contract fixture\nDescriptive comparison." };
+  const header = "tick,population,food_total,births,deaths,total_energy,average_health,spike_hits,digest\n";
+  const csv = (rows) => header + rows.map((row) => row.join(",")).join("\n") + "\n";
+  const initial = [10, 3, "10.0000", 0, 0, "3.0000", "1.0000", 0, worldDigest("b")];
+  const contents = new Map(), artifacts = new Map();
+  const add = (artifactId, path, value, contentType) => {
+    const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+    const metadata = { artifact_id: artifactId, filename: path.split("/").at(-1), relative_path: path,
+      content_type: contentType, byte_size: bytes.byteLength, checksum_blake3: "a".repeat(64),
+      checksum_sha256: nativeHash(bytes), created_at_utc: "1794000000" };
+    contents.set(artifactId, bytes);
+    artifacts.set(artifactId, metadata);
+  };
+  add(checkpoint.checkpoint_id, "checkpoints/source.bin", sourceBytes, "application/octet-stream");
+  add(status.artifact_id, "branches/branch-browser-study/study/study_report.json", JSON.stringify(report), "application/json");
+  add("summary-control", "branches/branch-browser-study/study/bundle_control/exports/summary.csv", csv([
+    initial, [11, 3, "10.0000", 0, 0, "3.0000", "1.0000", 0, worldDigest("e")],
+    [12, 3, "10.0000", 0, 0, "3.0000", "1.0000", 0, worldDigest("c")],
+  ]), "text/csv");
+  add("summary-treatment", "branches/branch-browser-study/study/bundle_treatment/exports/summary.csv", csv([
+    initial, [11, 2, "6.0000", 0, 1, "2.0000", "0.9000", 1, worldDigest("f")],
+    [12, 2, "6.0000", 0, 1, "1.5000", "0.7500", 1, worldDigest("d")],
+  ]), "text/csv");
+  return { checkpoint, status, report, contents, artifacts };
+}
+
+const nativeText = (element) => [element.textContent,
+  ...element.children.map((child) => nativeText(child))].join(" ");
+
+async function createNativeLabHarness({ wasmReady } = {}) {
+  const simulation = await createSimulationHarness();
+  const context = simulation.context;
+  const fixture = nativeStudyFixture();
+  const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [];
+  const html = await readFile(new URL("web/play/index.html", root), "utf8");
+  const listeners = new Map();
+  const document = {
+    hidden: false, body: new ElementFixture(),
+    getElementById: (id) => elements.get(id) ?? null,
+    querySelector: (selector) => selector.startsWith("#") ? elements.get(selector.slice(1)) ?? null : null,
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(callback);
+    },
+    createElement(tag) {
+      const node = new ElementFixture();
+      node.tagName = tag.toUpperCase();
+      node.ownerDocument = document;
+      if (tag === "a") node.click = () => {
+        const file = objectUrls.get(node.href);
+        assert.ok(file instanceof Blob, "Native downloads must contain the actual verified Blob");
+        downloads.push({ name: node.download, file });
+      };
+      return node;
+    },
+    createElementNS(_namespace, tag) { return document.createElement(tag); },
+  };
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
+    const node = document.createElement("div");
+    node.id = match[1];
+    elements.set(node.id, node);
+  }
+  const element = (id) => {
+    assert.ok(elements.has(id), "Public markup must actually include " + id);
+    return elements.get(id);
+  };
+  const panel = element("native-lab");
+  panel.querySelector = document.querySelector;
+  panel.open = false;
+  element("native-host-url").value = NATIVE_ENDPOINT;
+  class SocketFixture {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      this.closes = [];
+      this.events = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, callback) {
+      if (!this.events.has(type)) this.events.set(type, []);
+      this.events.get(type).push(callback);
+    }
+    emit(type, value = {}) {
+      for (const callback of this.events.get(type) ?? []) callback(value);
+    }
+    open() { this.readyState = 1; this.emit("open"); }
+    send(value) { this.sent.push(JSON.parse(value)); }
+    close(code, reason) { this.readyState = 3; this.closes.push({ code, reason }); this.emit("close", { code }); }
+    message(value) { this.emit("message", { data: typeof value === "string" ? value : JSON.stringify(value) }); }
+    frame(value) { this.emit("message", { data: new TextEncoder().encode(JSON.stringify(value)).buffer }); }
+  }
+  const json = (value, status = 200) => new Response(JSON.stringify(value),
+    { status, headers: { "Content-Type": "application/json" } });
+  const page = (items) => ({ items, total: items.length, limit: 12, offset: 0, has_more: false });
+  const checkpointPage = () => ({ ...page([fixture.checkpoint]), retention: {
+    max_count: 128, max_bytes: 64 * 1024 * 1024, file_count: 1, file_bytes: fixture.checkpoint.byte_size } });
+  function defaultResponse({ url }) {
+    assert.equal(url.origin, "https://native.example");
+    const path = url.pathname;
+    if (path === "/lab/api/v1/checkpoints") return json(checkpointPage());
+    if (path === "/lab/api/v1/checkpoints/branches") return json(page([fixture.status]));
+    if (path === "/lab/api/v1/checkpoints/branches/" + fixture.status.branch_id) return json(fixture.status);
+    if (path === "/lab/api/v1/checkpoints/branches/" + fixture.status.branch_id + "/artifacts") {
+      return json(page([...fixture.artifacts.values()].filter((row) => row.relative_path.startsWith("branches/"))));
+    }
+    const artifact = path.match(/^\/lab\/api\/v1\/artifacts\/([^/]+)(\/download)?$/);
+    if (artifact && fixture.artifacts.has(artifact[1])) {
+      const metadata = fixture.artifacts.get(artifact[1]);
+      return artifact[2] ? new Response(fixture.contents.get(artifact[1]), { headers: {
+        "Content-Type": metadata.content_type, "Content-Length": String(metadata.byte_size),
+      } }) : json(metadata);
+    }
+    assert.fail("Unexpected native service request: " + url.href);
+  }
+  let route = null, wasmLoads = 0;
+  Object.assign(context, {
+    document, window: { addEventListener: document.addEventListener },
+    location: new URL("https://scriptbots.org/play/"), URLSearchParams,
+    URL: class extends URL {
+      static createObjectURL(blob) {
+        const url = "blob:native-fixture-" + objectUrls.size;
+        objectUrls.set(url, blob);
+        return url;
+      }
+      static revokeObjectURL(url) { objectUrls.delete(url); }
+    },
+    WebSocket: SocketFixture,
+    Worker: class { constructor() { assert.fail("Native Lab must not create or command a local scientific worker"); } },
+    fetch: async (value, options = {}) => {
+      const request = { url: new URL(String(value)), options };
+      requests.push(request);
+      const response = await route?.(request);
+      return response ?? defaultResponse(request);
+    },
+  });
+  const { nativeLab } = await loadModule("web/lib/native-lab.mjs", context);
+  const api = nativeLab({ loadWasm: async () => {
+    wasmLoads++;
+    if (wasmReady) await wasmReady;
+    return { decode_remote_frame_binary: (bytes) => JSON.parse(new TextDecoder().decode(bytes)) };
+  } });
+  api.enable(true);
+  const observe = (socket, sessionId = NATIVE_SESSION, tick = 12, changes = {}) => {
+    socket.frame({ schema: "scriptbots.remote-frame.v2", kind: "telemetry", coalescedPublications: "0",
+      identity: { sessionId, tick: String(tick), publicationRevision: String(tick),
+        scientificRevision: String(tick), controlRevision: "0", configRevision: "0" },
+      playback: { paused: true, speedMultiplier: 1 }, payload: { tick, epoch: "0", agentCount: 3 }, ...changes });
+  };
+  const acknowledge = (socket, sessionId = NATIVE_SESSION) => {
+    const subscription = socket.sent.findLast((row) => row.command === "subscribe");
+    assert.ok(subscription, "The real stream client must negotiate its subscription");
+    socket.message({ protocol_version: 1, type: "subscribed", request_id: subscription.request_id,
+      stream_protocol_version: 2, session_id: sessionId, channels: subscription.channels, max_fps: subscription.max_fps });
+  };
+  return { api, context, document, element, panel, sockets, requests, downloads, fixture, simulation,
+    json, page, checkpointPage, defaultResponse, observe, acknowledge,
+    wasmLoads: () => wasmLoads,
+    route(handler) { route = handler; },
+    visibility(hidden) {
+      document.hidden = hidden;
+      for (const callback of listeners.get("visibilitychange") ?? []) callback();
+    },
+    openPanel() { panel.open = true; panel.emit("toggle"); },
+    async connect(sessionId = NATIVE_SESSION, waitForCatalog = true) {
+      panel.open = true; panel.emit("toggle");
+      const count = sockets.length;
+      element("native-connect").emit("click");
+      await waitFor(() => sockets.length === count + 1, "Explicit connect must load the decoder and create one socket");
+      const socket = sockets.at(-1);
+      socket.open();
+      acknowledge(socket, sessionId);
+      observe(socket, sessionId);
+      if (waitForCatalog) await waitFor(() => element("lab-checkpoint-refresh").disabled === false,
+        "Only a consumed source-bound publication can enable native catalog actions");
+      return socket;
+    },
+    select(id, value) { element(id).value = value; element(id).emit("change"); },
+    assertLocalUnchanged() {
+      assert.equal(simulation.owners.length, 1);
+      assert.equal(simulation.owners[0].state.tick, 7);
+      assert.deepEqual(simulation.owners[0].calls, { tick: 0, reset: 0, setSpeed: 0, checkpoint: 0 });
+      assert.deepEqual(simulation.owners[0].actions, []);
+      assert.equal(simulation.messages.filter((row) => row.type === "reply").length, 0);
+    },
+  };
+}
+
+test("public native Lab negotiates read-only telemetry and displays verified study reports and recorded curves", async () => {
+  const h = await createNativeLabHarness();
+  assert.equal(h.wasmLoads(), 0);
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.requests.length, 0);
+  h.openPanel();
+  assert.equal(h.wasmLoads(), 0, "Opening the panel must not initialize WASM or contact a host");
+  const socket = await h.connect();
+  assert.equal(h.wasmLoads(), 1);
+  assert.equal(socket.url, NATIVE_ENDPOINT);
+  assert.deepEqual(socket.sent[0].channels, ["telemetry"]);
+  assert.equal(socket.sent[0].max_fps, 1);
+  assert.match(h.element("lab-source").textContent, new RegExp(NATIVE_SESSION));
+  assert.ok(h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id));
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  assert.match(h.element("lab-checkpoint-detail").textContent, /Saved tick 10; 3 agents/);
+  h.element("lab-checkpoint-download").emit("click");
+  await waitFor(() => h.downloads.length === 1, "The actual HTTP client must verify a saved source before download");
+  assert.equal(nativeHash(new Uint8Array(await h.downloads[0].file.arrayBuffer())), h.fixture.checkpoint.checksum_sha256);
+  h.element("lab-history-refresh").emit("click");
+  await waitFor(() => h.element("lab-history-select").children.some((row) => row.value === h.fixture.status.branch_id),
+    "Retained studies must come from the host's bounded history response");
+  h.select("lab-history-select", h.fixture.status.branch_id);
+  await waitFor(() => !h.element("lab-report-preview").disabled, "Selecting a study must observe its current completed status");
+  assert.match(h.element("lab-branch-detail").textContent, /Selected from retained history/);
+  assert.match(h.element("lab-branch-detail").textContent, /original treatment is unknown/);
+  h.element("lab-report-preview").emit("click");
+  await waitFor(() => !h.element("lab-study-report").hidden, "Verified JSON must pass the canonical report parser");
+  const reportText = nativeText(h.element("lab-study-report"));
+  assert.match(reportText, /Saved tick 10 → observed terminal tick 12/);
+  assert.match(reportText, /independent-seed confidence intervals and significance tests are unavailable/);
+  const endpointTable = h.element("lab-study-report").children.find((node) => node.tagName === "TABLE");
+  const population = endpointTable.children[2].children.find((row) => row.children[0].textContent === "Population");
+  assert.deepEqual(population.children.map((node) => node.textContent), ["Population", "3", "2", "-1"]);
+  h.element("lab-trajectories-preview").emit("click");
+  await waitFor(() => !h.element("lab-study-trajectories").hidden, "Verified CSV must pass the canonical trajectory parser");
+  const trajectories = h.element("lab-study-trajectories");
+  assert.match(nativeText(trajectories), /Recorded tick 12/);
+  assert.match(nativeText(trajectories), /Every completed tick is shown/);
+  const controls = trajectories.children.find((node) => node.children.some((child) => child.type === "range"));
+  const slider = controls.children.find((node) => node.type === "range");
+  slider.value = "0";
+  slider.emit("input");
+  assert.match(nativeText(trajectories), /Recorded tick 10.*intervention boundary/);
+  const requestsBeforeInspection = h.requests.length;
+  slider.value = "1";
+  slider.emit("input");
+  assert.match(nativeText(trajectories), /Recorded tick 11/);
+  assert.equal(h.requests.length, requestsBeforeInspection, "Inspecting recorded ticks must not send simulation commands");
+  h.element("lab-artifact-refresh").emit("click");
+  await waitFor(() => h.element("lab-artifact-select").children.some((row) => row.value === "summary-treatment"),
+    "The actual study catalog must expose complete retained files");
+  h.select("lab-artifact-select", "summary-treatment");
+  h.element("lab-artifact-download").emit("click");
+  await waitFor(() => h.downloads.length === 2, "The selected catalog artifact must download");
+  assert.equal(h.downloads[1].name, "summary.csv");
+  assert.equal(await h.downloads[1].file.text(), new TextDecoder().decode(h.fixture.contents.get("summary-treatment")));
+  assert.ok(h.requests.every(({ options }) => (options.method ?? "GET") === "GET" && options.body === undefined));
+  assert.ok(h.requests.every(({ options }) => options.credentials === "omit"
+    && options.headers["X-ScriptBots-Session"] === NATIVE_SESSION));
+  assert.ok(h.requests.filter(({ url }) => url.pathname.endsWith("/checkpoints")
+    || url.pathname.endsWith("/branches") || url.pathname.endsWith("/artifacts"))
+    .every(({ url }) => url.searchParams.get("limit") === "12"));
+  assert.ok(socket.sent.every((row) => ["subscribe", "stream_ack"].includes(row.command)),
+    "Reading native studies must send only subscription and consumed-frame credit messages");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public native Lab rejects invalid negotiation before any host data becomes available", async () => {
+  const h = await createNativeLabHarness();
+  h.openPanel();
+  for (const value of ["https://native.example/api/ws/stream", "wss://user:secret@native.example/api/ws/stream"]) {
+    h.element("native-host-url").value = value;
+    h.element("native-connect").emit("click");
+    await flush();
+    assert.equal(h.sockets.length, 0);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.element("lab-checkpoint-refresh").disabled, true);
+  }
+  h.element("native-host-url").value = NATIVE_ENDPOINT;
+  h.element("native-connect").emit("click");
+  await waitFor(() => h.sockets.length === 1, "A valid explicit endpoint must reach socket negotiation");
+  const socket = h.sockets[0];
+  socket.open();
+  const request = socket.sent[0];
+  socket.message({ protocol_version: 1, type: "subscribed", request_id: request.request_id,
+    stream_protocol_version: 2, session_id: NATIVE_SESSION, channels: ["canvas"], max_fps: 1 });
+  assert.equal(socket.closes.length, 1);
+  assert.match(h.element("native-connection-status").textContent, /acknowledgement|subscription|match/i);
+  h.observe(socket);
+  assert.equal(h.requests.length, 0, "Frames from a refused connection cannot activate a catalog");
+  assert.equal(h.element("lab-checkpoint-refresh").disabled, true);
+  h.assertLocalUnchanged();
+});
+
+test("disconnecting while the native decoder loads cannot open a stale socket", async () => {
+  let release;
+  const wasmReady = new Promise((resolve) => { release = resolve; });
+  const h = await createNativeLabHarness({ wasmReady });
+  h.openPanel();
+  h.element("native-connect").emit("click");
+  await waitFor(() => h.wasmLoads() === 1, "The explicit connection must begin its lazy decoder load");
+  h.element("native-disconnect").emit("click");
+  const disconnected = h.element("native-connection-status").textContent;
+  release();
+  await flush();
+  await flush();
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.element("native-connection-status").textContent, disconnected);
+  const socket = await h.connect();
+  assert.equal(h.sockets.length, 1, "A later explicit connection must remain usable");
+  assert.equal(socket.closes.length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("a disconnected native catalog cannot overwrite the replacement host session", async () => {
+  const h = await createNativeLabHarness();
+  let finish, staleRequest;
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/checkpoints") && !staleRequest) {
+      staleRequest = request;
+      return new Promise((resolve) => { finish = resolve; });
+    }
+  });
+  const old = await h.connect(NATIVE_SESSION, false);
+  await waitFor(() => !!staleRequest, "The old session must own an in-flight catalog read");
+  h.element("native-disconnect").emit("click");
+  assert.equal(staleRequest.options.signal.aborted, true);
+  assert.equal(old.closes.length, 1);
+  const replacement = await h.connect("17", false);
+  const maliciouslyLate = h.checkpointPage();
+  maliciouslyLate.items = [{ ...h.fixture.checkpoint, checkpoint_id: "obsolete-source" }];
+  finish(h.json(maliciouslyLate));
+  await flush();
+  await flush();
+  h.observe(replacement, "17", 13);
+  await waitFor(() => !h.element("lab-checkpoint-refresh").disabled,
+    "The replacement session must recover after the old response drains");
+  h.element("lab-checkpoint-refresh").emit("click");
+  await waitFor(() => h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id),
+    "Only replacement-session checkpoint metadata may populate the selector");
+  assert.equal(h.element("lab-checkpoint-select").children.some((row) => row.value === "obsolete-source"), false);
+  assert.match(h.element("lab-source").textContent, /session 17\b/);
+  h.observe(old, NATIVE_SESSION, 99);
+  assert.match(h.element("lab-source").textContent, /session 17\b/);
+  assert.ok(h.requests.some(({ options }) => options.headers["X-ScriptBots-Session"] === "17"));
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native catalog metadata and artifact bytes must pass their independent validation", async () => {
+  const h = await createNativeLabHarness();
+  h.route(({ url }) => {
+    if (!url.pathname.endsWith("/checkpoints")) return;
+    const invalid = h.checkpointPage();
+    invalid.items = [{ ...h.fixture.checkpoint, agent_count: h.fixture.checkpoint.byte_size + 1 }];
+    return h.json(invalid);
+  });
+  await h.connect();
+  assert.match(h.element("lab-notice").textContent, /invalid or inexact checkpoint metadata/);
+  assert.equal(h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id), false);
+  h.route(null);
+  h.element("lab-checkpoint-refresh").emit("click");
+  await waitFor(() => h.element("lab-checkpoint-select").children.some((row) => row.value === h.fixture.checkpoint.checkpoint_id),
+    "A fresh valid catalog must recover after a rejected response");
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  h.route(({ url }) => url.pathname.endsWith("/download")
+    ? new Response(new Uint8Array(h.fixture.checkpoint.byte_size).fill(8)) : undefined);
+  h.element("lab-checkpoint-download").emit("click");
+  await waitFor(() => /SHA-256 differs/.test(h.element("lab-notice").textContent),
+    "Equal-length tampering must fail checksum validation");
+  assert.equal(h.downloads.length, 0);
+  h.route(null);
+  h.element("lab-checkpoint-download").emit("click");
+  await waitFor(() => h.downloads.length === 1, "A verified download remains possible after refusal");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("a verified native download finishing after disconnect cannot trigger a browser save", async () => {
+  const h = await createNativeLabHarness();
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  let finish, read;
+  h.route((request) => {
+    if (request.url.pathname.endsWith("/download")) {
+      read = request;
+      return new Promise((resolve) => { finish = resolve; });
+    }
+  });
+  h.element("lab-checkpoint-download").emit("click");
+  await waitFor(() => !!read, "The download must first reach actual byte retrieval");
+  h.api.disconnect();
+  assert.equal(read.options.signal.aborted, true);
+  finish(h.defaultResponse(read));
+  await flush();
+  await flush();
+  assert.equal(h.downloads.length, 0);
+  assert.equal(h.element("lab-checkpoint-download").disabled, true);
+  h.assertLocalUnchanged();
+});
+
+test("native Lab refuses checksum-valid report and trajectory substitutions", async () => {
+  const h = await createNativeLabHarness();
+  await h.connect();
+  h.element("lab-history-refresh").emit("click");
+  await waitFor(() => h.element("lab-history-select").children.some((row) => row.value === h.fixture.status.branch_id),
+    "The retained study must be available for source-bound inspection");
+  h.select("lab-history-select", h.fixture.status.branch_id);
+  await waitFor(() => !h.element("lab-report-preview").disabled, "The selected study must be completed");
+  const reportId = h.fixture.status.artifact_id;
+  const correctReport = h.fixture.contents.get(reportId);
+  const wrongReport = new TextEncoder().encode(JSON.stringify({ ...h.fixture.report, study_id: "other-study" }));
+  const replace = (id, bytes) => {
+    h.fixture.contents.set(id, bytes);
+    Object.assign(h.fixture.artifacts.get(id), { byte_size: bytes.byteLength, checksum_sha256: nativeHash(bytes) });
+  };
+  replace(reportId, wrongReport);
+  h.element("lab-report-preview").emit("click");
+  await waitFor(() => /Study report unavailable/.test(h.element("lab-notice").textContent),
+    "Matching download checksums cannot authorize another study's report");
+  assert.equal(h.element("lab-study-report").hidden, true);
+  assert.equal(h.element("lab-trajectories-preview").disabled, true);
+  replace(reportId, correctReport);
+  h.element("lab-report-preview").emit("click");
+  await waitFor(() => !h.element("lab-study-report").hidden, "The exact retained report must still be accepted");
+  const summaryId = "summary-treatment";
+  const correctCsv = h.fixture.contents.get(summaryId);
+  const wrongCsv = new TextEncoder().encode(new TextDecoder().decode(correctCsv).replace("d".repeat(16), "f".repeat(16)));
+  replace(summaryId, wrongCsv);
+  h.element("lab-trajectories-preview").emit("click");
+  await waitFor(() => /Study trajectories unavailable/.test(h.element("lab-notice").textContent),
+    "Checksum-valid CSV must still match the report's observed terminal digest");
+  assert.equal(h.element("lab-study-trajectories").hidden, true);
+  assert.equal(h.element("lab-study-report").hidden, false, "A rejected curve must preserve the independently verified report");
+  replace(summaryId, correctCsv);
+  h.element("lab-trajectories-preview").emit("click");
+  await waitFor(() => !h.element("lab-study-trajectories").hidden, "The bound original curve must recover after refusal");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
 });

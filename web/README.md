@@ -117,6 +117,20 @@ Run, Pause, Step, speed and Reset are available in all three views.
   started, the comparison slot remains occupied until the shared worker
   finishes. Imported studies and their results remain independent when the
   live world is replaced.
+  **Native host studies** connects explicitly to a running native server.
+  Browse its paged checkpoint and study catalogs, reopen a retained study,
+  inspect its current status, and read its verified report and recorded
+  trajectories. The trajectory viewer compares actual stored timepoints and
+  retains the single-source statistical limitations of the shared report.
+  Download the selected checkpoint, report, or any listed study artifact;
+  every download checks its bounded byte count and SHA-256 before saving.
+  The connection uses the canonical telemetry stream to establish the owner
+  session and the same bounded HTTP services as the native workbench. It
+  creates no local simulation owner, and never replaces or controls the
+  browser world. Catalog reads pause when the panel or tab is hidden.
+  Disconnecting cancels pending reads and invalidates their source; reconnect
+  explicitly to continue. The native panel remains reachable even when both
+  local WebGPU startup and the comparison worker are unavailable.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and
@@ -176,8 +190,49 @@ files offline. Keep the tab connected while the comparison worker initializes
 and Food-funded Meadow downloads. Once those finish, comparisons and both
 packaged scenarios are available offline. Reloading offline depends on the
 browser cache.
-The site has no API, account, or telemetry service. The desktop edition
-provides native control servers and recorded-run review.
+The site has no hosted API, account, or telemetry collection service. The
+optional native Lab connects only to the host URL entered by the user. Native
+recorded-run review remains available in the desktop edition; the public
+native panel currently exposes retained study and artifact inspection.
+
+### Connect a native study host
+
+In **Lab › Native host studies**, enter the native server's WebSocket stream
+endpoint, such as `ws://127.0.0.1:8088/api/ws/stream` for a local server, or
+`wss://lab.example/api/ws/stream` for a secure remote endpoint. Choose
+**Connect**. The browser initializes the shared WASM binary decoder lazily,
+negotiates a telemetry-only subscription at one frame per second, and reads
+the catalogs for that observed session. Merely opening the panel sends no
+network request to a native host.
+
+The native control server must explicitly allow the page's exact Origin. For
+the public workbench, a local server can be started with:
+
+```bash
+SCRIPTBOTS_CONTROL_REST_ENABLED=1 \
+SCRIPTBOTS_CONTROL_REST_ADDR=127.0.0.1:8088 \
+SCRIPTBOTS_CONTROL_ALLOWED_ORIGINS=https://scriptbots.org \
+scriptbots-app --mode server --storage file
+```
+
+Use the actual workbench origin when self-hosting, including its port. The
+server continues to enforce its authority, Origin and session checks. HTTP
+reads omit credentials, endpoint URLs cannot contain credentials, and a saved
+endpoint does not establish permission to access a different owner.
+For a remote deployment, supply HTTPS/WSS and configure
+`SCRIPTBOTS_CONTROL_ALLOWED_AUTHORITIES` for the authority reaching the native
+listener. Its targeting policy refuses forwarded headers, so the deployment
+must preserve the configured Host without adding `Forwarded` or
+`X-Forwarded-*` headers. These allowlists are request-target checks, not user
+authentication. Keep access to the host within the intended operator boundary.
+The public page's content policy permits HTTPS/WSS and loopback HTTP/WS;
+browser mixed-content or local-network restrictions may still require a
+secure endpoint. A failed connection leaves the local Lab available.
+
+Retained studies may survive a server restart. Their catalog comes from the
+newly negotiated session; no earlier observation is rebound to a different
+owner. Reports and bundles describe saved scientific state and artifact
+integrity, without claiming that another build can reproduce their digests.
 
 The site icon (`brand/icon.svg`, a ScriptBot with its spike raised) and its
 favicon, Apple touch, PWA and maskable rasters are published at the site root
