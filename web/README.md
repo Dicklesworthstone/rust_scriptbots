@@ -206,7 +206,11 @@ Run, Pause, Step, speed and Reset are available in all three views.
   keeps its own playback state.
   Seek to an exact tick within 256 steps after the save. The review runs
   a separate continuation from that state and can rewind to the saved tick.
-  **Live** closes the review and restores the live view.
+  Seeking yields between batches of at most eight simulation ticks. **Live** closes
+  the review, cancels its remaining steps, and restores the live view; it cannot
+  interrupt a running batch. The last reviewed frame remains visible until a seek
+  succeeds. Failed seeks can retry from the original saved state. Running imports
+  are paused once inside their independent review owner, without changing live playback.
   Share and fork copies a `#world=sbb1.…` link that rebuilds
   the open world at tick zero (the Wasm's `permalinkOf` launch recipe), or
   opens a fork with one registry setting changed (`fork`). The page opens a

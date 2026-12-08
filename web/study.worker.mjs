@@ -31,19 +31,33 @@ function prepare(module) {
   }
 }
 
+function releaseReviewOwner(review) {
+  const owner = review.owner;
+  review.owner = undefined;
+  review.terrainConfig = undefined;
+  owner?.free();
+}
+
+function requireCurrentReview(review) {
+  if (review !== checkpoint) throw new Error("The checkpoint review was closed.");
+}
+
 function closeCheckpoint(sourceId) {
-  if (checkpoint?.id !== sourceId) return;
-  checkpoint.owner?.free();
-  checkpoint.owner = undefined;
+  const review = checkpoint;
+  if (!review || review.id !== sourceId) return;
   checkpoint = undefined;
+  releaseReviewOwner(review);
 }
 
 async function restoreReview(review) {
-  review.owner?.free();
-  review.owner = undefined;
+  requireCurrentReview(review);
+  releaseReviewOwner(review);
   const bytes = new Uint8Array(await review.file.arrayBuffer());
-  if (review !== checkpoint) throw new Error("The checkpoint review was closed.");
+  requireCurrentReview(review);
   review.owner = review.scientific ? import_world_checkpoint(bytes) : restore_checkpoint(bytes);
+  // Full owner checkpoints retain playback. Review advances only explicit ticks;
+  // pause a running import once, preserving an already-paused stop reason.
+  if (!review.owner.ownerStatus().paused) review.owner.setSpeed(0);
   review.owner.setCreatureCuesEnabled?.(true);
 }
 
@@ -71,18 +85,21 @@ async function openCheckpoint({ sourceId: id, file, scientific }) {
   checkpoint = review;
   try {
     await initialize();
-    if (checkpoint !== review) throw new Error("The checkpoint review was closed.");
+    requireCurrentReview(review);
     const limit = scientific ? world_checkpoint_byte_limit() : checkpoint_byte_limit();
     if (!(file instanceof Blob) || !file.size || file.size > limit) {
       throw new Error("Choose a checkpoint between 1 and " + limit.toLocaleString() + " bytes.");
     }
     await restoreReview(review);
+    requireCurrentReview(review);
     const frame = reviewFrame(review, true);
     review.start = BigInt(frame.identity.tick);
     review.end = review.start + MAX_SEEK_TICKS < MAX_TICK ? review.start + MAX_SEEK_TICKS : MAX_TICK;
     return { frame, start: String(review.start), end: String(review.end) };
   } catch (error) {
-    closeCheckpoint(id);
+    // An obsolete open must not close a newer review, even if its source ID was reused.
+    if (checkpoint === review) checkpoint = undefined;
+    releaseReviewOwner(review);
     throw error;
   } finally { review.busy = false; }
 }
@@ -96,23 +113,27 @@ async function seekCheckpoint({ sourceId, tick }) {
   review.busy = true;
   try {
     if (!review.owner || target < BigInt(review.owner.ownerStatus().identity.tick)) await restoreReview(review);
-    let remaining = Number(target - BigInt(review.owner.ownerStatus().identity.tick));
-    while (remaining > 0) {
-      const count = Math.min(remaining, SEEK_BATCH_TICKS);
+    requireCurrentReview(review);
+    let current = BigInt(review.owner.ownerStatus().identity.tick);
+    while (current < target) {
+      const count = Math.min(Number(target - current), SEEK_BATCH_TICKS);
       review.owner.tick(count);
-      remaining -= count;
-      if (remaining > 0) {
-        // Let a queued close or replacement reclaim this owner before more science runs.
+      const next = BigInt(review.owner.ownerStatus().identity.tick);
+      if (next !== current + BigInt(count)) throw new Error("The independent simulation did not complete its requested tick batch.");
+      current = next;
+      if (current < target) {
+        // Yield a task between bounded batches so close/replacement messages can
+        // reclaim this owner. A microtask-only yield would keep starving them.
         await new Promise((resolve) => setTimeout(resolve, 0));
-        if (checkpoint !== review) throw new Error("The checkpoint review was closed.");
+        requireCurrentReview(review);
       }
     }
+    requireCurrentReview(review);
     const frame = reviewFrame(review, false);
     if (frame.identity.tick !== tick) throw new Error("The independent simulation did not reach that tick.");
     return { frame };
   } catch (error) {
-    review.owner?.free();
-    review.owner = undefined;
+    releaseReviewOwner(review);
     throw error;
   } finally { review.busy = false; }
 }

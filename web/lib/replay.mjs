@@ -52,6 +52,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
 
   function renderSaved() {
     const tick = saved.frame.identity.tick;
+    savedStrip.setAttribute("aria-busy", "false");
     savedCaption.textContent = "Tick " + ticks.format(BigInt(tick));
     tickEntry.value = tick;
     backTick.disabled = tick === saved.start;
@@ -65,7 +66,8 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
     const review = saved;
     if (!review || seekButton.disabled) return;
     backTick.disabled = nextTick.disabled = seekButton.disabled = tickEntry.disabled = true;
-    reviewStatus.textContent = "Seeking…";
+    savedStrip.setAttribute("aria-busy", "true");
+    reviewStatus.textContent = "Seeking… Choose Live to stop the review.";
     try {
       const { frame } = await seekCheckpoint(review.id, String(tick).trim());
       if (saved !== review) return;
@@ -75,7 +77,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
     } catch (error) {
       if (saved !== review) return;
       renderSaved();
-      reviewStatus.textContent = error.message;
+      reviewStatus.textContent = String(error?.message ?? error);
     }
   }
   savedForm.addEventListener("submit", (event) => {
@@ -117,10 +119,13 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint }
 
   function clearSaved() {
     if (!saved) return;
-    closeCheckpoint(saved.id);
+    const review = saved;
+    // Invalidate pending seek completions before notifying the worker to release it.
     saved = undefined;
     savedStrip.hidden = true;
+    savedStrip.setAttribute("aria-busy", "false");
     trigger.disabled = frames.length < 2;
+    closeCheckpoint(review.id);
   }
 
   trigger.addEventListener("click", () => {

@@ -1078,6 +1078,199 @@ test("a completed comparison from a previous world cannot replace the current La
   harness.api.enable(false);
 });
 
+async function createCheckpointReviewHarness({ initialize = async () => {} } = {}) {
+  const tasks = [], messages = [], owners = [];
+  const restore = (bytes) => {
+    const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
+    owner.freeCount = 0;
+    owner.tickSizes = [];
+    const tick = owner.tick.bind(owner);
+    owner.tick = (steps) => {
+      assert.equal(owner.freed, false, "A released review cannot execute more science");
+      owner.tickSizes.push(steps);
+      tick(steps);
+    };
+    owner.free = () => {
+      assert.equal(++owner.freeCount, 1, "Each independently owned simulation must be freed exactly once");
+      owner.freed = true;
+    };
+    owners.push(owner);
+    return owner;
+  };
+  const context = environment({
+    postMessage: (data, transfer = []) => messages.push(structuredClone(data, { transfer })),
+    setTimeout: (callback, delay) => { tasks.push({ callback, delay }); return tasks.length; },
+  });
+  await loadModule("web/study.worker.mjs", context, {
+    [new URL("web/assets/wasm/scriptbots_web.js", root).href]: {
+      default: initialize, checkpoint_byte_limit: () => 1024 * 1024,
+      world_checkpoint_byte_limit: () => 1024 * 1024,
+      restore_checkpoint: restore, import_world_checkpoint: restore,
+    },
+  });
+  const send = (data) => context.onmessage({ data });
+  const file = (state = {}) => new Blob([new OwnerFixture(state).checkpoint()]);
+  return { tasks, messages, owners, send, file,
+    reply: (id) => messages.findLast((row) => row.reviewId === id),
+    async open(sourceId = 1, state = {}) {
+      await send({ type: "open-checkpoint", sourceId, reviewId: sourceId, file: file(state), scientific: false });
+      const reply = messages.findLast((row) => row.reviewId === sourceId);
+      assert.ok(reply?.result, "A real checkpoint worker must open the fixture: " + reply?.error);
+      return reply.result;
+    },
+    async advanceTask() {
+      await waitFor(() => tasks.length, "A cancellable seek must yield a worker task before further science");
+      const task = tasks.shift();
+      assert.equal(task.delay, 0);
+      task.callback();
+      await flush();
+    },
+  };
+}
+
+test("checkpoint review yields between bounded batches and closing stops the remaining seek without harming a replacement", async () => {
+  for (const replace of [false, true]) {
+    const h = await createCheckpointReviewHarness();
+    const opened = await h.open();
+    assert.equal(opened.start, "7");
+    assert.equal(opened.end, "263");
+    const original = h.owners[0];
+    const seeking = h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 20, tick: "263" });
+    assert.deepEqual(original.tickSizes, [8], "The first batch must stay within the cancellation boundary");
+    await h.advanceTask();
+    assert.deepEqual(original.tickSizes, [8, 8]);
+    assert.equal(original.state.tick, 23);
+    await h.send({ type: "close-checkpoint", sourceId: 1 });
+    assert.equal(original.freeCount, 1);
+    if (replace) await h.open(1, { tick: 42 });
+    await h.advanceTask();
+    await seeking;
+    assert.match(h.reply(20).error, /closed/);
+    assert.equal(h.reply(20).result, undefined);
+    assert.deepEqual(original.tickSizes, [8, 8], "Cancellation must prevent all 240 remaining ticks");
+    assert.equal(original.freeCount, 1);
+    if (replace) {
+      const replacement = h.owners[1];
+      assert.equal(replacement.freed, false, "An obsolete seek cannot release a reused source ID's new owner");
+      await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 21, tick: "43" });
+      assert.equal(h.reply(21).result.frame.identity.tick, "43");
+      await h.send({ type: "close-checkpoint", sourceId: 1 });
+      assert.equal(replacement.freeCount, 1);
+    }
+  }
+});
+
+test("checkpoint review pauses running imports once and preserves an already-paused stop reason", async () => {
+  for (const speed of [0, 2]) {
+    const h = await createCheckpointReviewHarness();
+    await h.open(1, { speed, pauseReason: "Tick 7: population 2 at or below 3" });
+    const owner = h.owners[0];
+    assert.equal(owner.state.speed, 0);
+    assert.equal(owner.state.tick, 7);
+    assert.equal(owner.calls.setSpeed, speed === 0 ? 0 : 1);
+    if (speed === 0) assert.equal(owner.state.pauseReason, "Tick 7: population 2 at or below 3");
+    await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "9" });
+    assert.equal(h.reply(2).result.frame.identity.tick, "9");
+    assert.equal(owner.calls.setSpeed, speed === 0 ? 0 : 1, "Seeking cannot repeatedly change playback");
+    await h.send({ type: "close-checkpoint", sourceId: 1 });
+  }
+});
+
+test("an obsolete asynchronous checkpoint open cannot close a replacement with the same source ID", async () => {
+  const h = await createCheckpointReviewHarness();
+  let release, reading = false;
+  const gate = new Promise((resolve) => { release = resolve; });
+  class DeferredCheckpoint extends Blob {
+    async arrayBuffer() { reading = true; await gate; return super.arrayBuffer(); }
+  }
+  const opening = h.send({ type: "open-checkpoint", sourceId: 1, reviewId: 10,
+    file: new DeferredCheckpoint([h.file()]), scientific: false });
+  await waitFor(() => reading, "The original checkpoint must still be reading its bytes");
+  await h.open(1, { tick: 42 });
+  const replacement = h.owners[0];
+  release();
+  await opening;
+  assert.match(h.reply(10).error, /closed/);
+  assert.equal(h.owners.length, 1, "Cancelled bytes cannot create an unobserved simulation");
+  assert.equal(replacement.freed, false);
+  await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 11, tick: "43" });
+  assert.equal(h.reply(11).result.frame.identity.tick, "43");
+  await h.send({ type: "close-checkpoint", sourceId: 1 });
+  assert.equal(replacement.freeCount, 1);
+});
+
+test("failed checkpoint seeks restore a clean owner and terrain while invalid ticks cannot start work", async () => {
+  const h = await createCheckpointReviewHarness();
+  await h.open();
+  for (const tick of ["6", "264", "-1", "0008", "7.5", "1e2"]) {
+    await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 10, tick });
+    assert.ok(h.reply(10).error, tick + " must refuse before executing science");
+  }
+  assert.equal(h.tasks.length, 0);
+  assert.equal(h.owners[0].calls.tick, 0);
+  h.owners[0].tick = () => {};
+  await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 11, tick: "9" });
+  assert.match(h.reply(11).error, /requested tick batch/);
+  assert.equal(h.owners[0].freeCount, 1);
+  const retry = h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 12, tick: "17" });
+  await h.advanceTask();
+  await retry;
+  assert.equal(h.owners.length, 2);
+  assert.deepEqual(h.owners[1].tickSizes, [8, 2]);
+  assert.equal(h.reply(12).result.frame.identity.tick, "17");
+  assert.ok(h.reply(12).result.frame.terrain?.elevations instanceof Float32Array,
+    "Restoring after a failure must republish terrain, even if configRevision is unchanged");
+  const rewind = h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 13, tick: "7" });
+  await rewind;
+  assert.equal(h.reply(13).result.frame.identity.tick, "7");
+  assert.equal(h.owners[1].freeCount, 1);
+  assert.equal(h.owners[2].calls.tick, 0);
+  await h.send({ type: "close-checkpoint", sourceId: 1 });
+  assert.ok(h.owners.every((owner) => owner.freeCount === 1));
+});
+
+test("checkpoint reviews remain independent of comparison cancellation across asynchronous Wasm initialization", async () => {
+  const lab = await createLabHarness();
+  lab.element("run-study").emit("click");
+  await waitFor(() => lab.posted.length === 1, "Use the public Lab's actual validated comparison job");
+  const job = lab.posted[0].job;
+  lab.api.enable(false);
+  for (const first of ["study", "review"]) {
+    let initialize;
+    const initialized = new Promise((resolve) => { initialize = resolve; });
+    const h = await createCheckpointReviewHarness({ initialize: () => initialized });
+    const opening = { type: "open-checkpoint", sourceId: 1, reviewId: 1, file: h.file(), scientific: false };
+    const work = h.send(first === "study" ? { id: 20, job } : opening);
+    const independent = h.send(first === "study" ? opening : { id: 20, job });
+    await h.send({ id: 21, job });
+    assert.match(h.messages.find((row) => row.id === 21).error, /comparison/);
+    assert.equal(h.owners.length, 0, "No simulation may exist before initialization completes");
+    await h.send({ type: "cancel-study", id: 20 });
+    initialize();
+    await Promise.all([work, independent]);
+    assert.equal(h.messages.findLast((row) => row.id === 20).cancelled, true);
+    assert.equal(h.owners.length, 1, "A cancelled comparison must not restore either arm");
+    const review = h.owners[0];
+    assert.equal(h.reply(1).result.frame.identity.tick, "7");
+    assert.equal(review.freed, false);
+    await h.send({ type: "seek-checkpoint", sourceId: 1, reviewId: 2, tick: "9" });
+    assert.equal(h.reply(2).result.frame.identity.tick, "9");
+    const comparison = h.send({ id: 22, job });
+    await waitFor(() => h.tasks.length, "The new comparison must reach its first observed sample");
+    const control = h.owners[1];
+    assert.equal(control.freed, false);
+    await h.send({ type: "close-checkpoint", sourceId: 1 });
+    assert.equal(review.freeCount, 1);
+    assert.equal(control.freed, false, "Closing a review cannot release an independent comparison arm");
+    await h.send({ type: "cancel-study", id: 22 });
+    await h.advanceTask();
+    await comparison;
+    const completed = h.messages.findLast((row) => row.id === 22);
+    assert.equal(completed.cancelled, true);
+    assert.ok(h.owners.every((owner) => owner.freeCount === 1));
+  }
+});
+
 test("field controls reject previous and missing world identities without stopping the replacement", async () => {
   const harness = await createSimulationHarness();
   const opened = await harness.request("scenario", { scenario: "meadow" }, 1);
@@ -1820,6 +2013,37 @@ test("public history refuses foreign rows retains valid observations and isolate
   h.element("narrative-population-load").emit("click");
   await waitFor(() => h.element("narrative-population-results").children.length === 1, "The replacement owner must serve fresh observations");
   assert.equal(historyRequests(h, "/population").at(-1).options.headers["X-ScriptBots-Session"], "88");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("public history cancels searches on abrupt transport loss before reconnecting to a new native owner", async () => {
+  const h = await createNativeLabHarness();
+  let pending, release;
+  h.route((request) => {
+    if (request.url.pathname !== "/lab/api/narrative/search" || pending) return historyResponse(h, request);
+    pending = request;
+    return new Promise((resolve) => { release = resolve; });
+  });
+  const socket = await h.connect();
+  h.openInvestigation();
+  chooseHistoryScope(h);
+  h.element("narrative-query").value = "population";
+  h.element("narrative-search-form").emit("submit");
+  await waitFor(() => pending, "A search must be outstanding before transport loss");
+  socket.close(1006, "connection lost");
+  assert.equal(h.element("narrative-investigation").hidden, true);
+  assert.equal(pending.options.signal.aborted, true);
+  await h.connect("88");
+  h.element("narrative-search-form").emit("submit");
+  assert.equal(historyRequests(h, "/search").length, 1, "Reconnection cannot release the old transport operation");
+  release(historyResponse(h, pending));
+  const submit = h.element("narrative-search-form").querySelector('button[type="submit"]');
+  await waitFor(() => !submit.disabled, "The obsolete search must settle before a new search");
+  assert.equal(h.element("narrative-search-results").children.length, 0);
+  h.element("narrative-search-form").emit("submit");
+  await waitFor(() => h.element("narrative-search-results").children.length === 1, "Explicit new-owner search must succeed");
+  assert.equal(historyRequests(h, "/search").at(-1).options.headers["X-ScriptBots-Session"], "88");
   h.assertLocalUnchanged();
   h.api.disconnect();
 });
