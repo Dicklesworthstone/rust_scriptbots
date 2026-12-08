@@ -409,6 +409,19 @@
             </div>
             <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
             <p id="native-owner-status" class="subtle" role="status" aria-live="polite"></p>
+            <section class="native-results" aria-labelledby="native-live-title">
+              <h5 id="native-live-title">Watch the live native World</h5>
+              <p class="subtle">Follow the connected owner's latest observed population and terrain in World. Watching is read only; use the native controls below to operate that owner.</p>
+              <div class="inline-actions">
+                <button id="native-live-watch" type="button" disabled>Watch live native World</button>
+                <button id="native-live-stop" type="button" disabled>Stop watching</button>
+                <button id="native-live-open" type="button" disabled>Open live World</button>
+              </div>
+              <p id="native-live-status" class="subtle" role="status" aria-live="polite">Not watching a native world. Connect to its owner, then choose Watch.</p>
+              <p class="subtle">The watch requests at most 20 frames per second and retains the latest accepted state. Returning to Lab keeps watching and displays that state below. Opening World pauses step-batch continuation; return to Lab and choose Resume retained batch to continue its original steps. Hiding this browser tab ends watching; restart it explicitly when you return. If World cannot display the source, Open live World retries the latest cached state.</p>
+              <div id="native-live-field"></div>
+              <p id="native-live-caption" class="subtle"></p>
+            </section>
             <details id="native-owner-controls" class="native-results native-owner-controls">
               <summary>Operate the native world</summary>
               <p class="subtle">These controls change the connected host's live world. Its observed health must permit commands. Your browser's local world has its own controls.</p>

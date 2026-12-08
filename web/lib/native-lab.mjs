@@ -9,6 +9,7 @@ import { bindNarrativeInvestigation } from "./narrative.js";
 
 const CONNECTION_DEADLINE_MS = 20000;
 const POLL_MS = 1000;
+const LIVE_MAX_FPS = 20;
 const errorText = (error) => String(error?.message || error || "Unknown host failure").slice(0, 1024);
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
@@ -37,7 +38,7 @@ function endpoint(value) {
 }
 
 /** Native saved studies have their own source and never borrow the local world's owner. */
-export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
+export function nativeLab({ loadWasm = loadDecoder, onReview, onLive } = {}) {
   const byId = (id) => document.getElementById(id);
   const panel = byId("native-lab");
   const address = byId("native-host-url");
@@ -62,6 +63,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   let renderedReport;
   let renderedReplay;
   let renderedPreview = null;
+  let liveWatch = null;
+  let liveSequence = 0;
+  let liveNotice = "Not watching a native world. Connect to its owner, then choose Watch.";
 
   const controls = nativeControls({
     getClient: () => client,
@@ -101,6 +105,188 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   }
 
   function isVisible() { return visible && panel.open && !document.hidden; }
+
+  function liveContext(watch, activate = false) {
+    return { endpoint: watch.endpoint, sessionId: watch.sessionId, sourceId: watch.sourceId, activate };
+  }
+
+  function liveSourceIsCurrent(watch) {
+    return liveWatch === watch && client === watch.owner && generation === watch.ownerGeneration
+      && frameReady && client?.state === "connected" && client.tracker.sessionId === watch.sessionId
+      && !document.hidden;
+  }
+
+  function renderLive() {
+    const watch = liveWatch;
+    byId("native-live-watch").disabled = !isVisible() || !frameReady || client?.state !== "connected" || Boolean(watch);
+    byId("native-live-stop").disabled = !watch;
+    byId("native-live-open").disabled = !watch?.frame || typeof onLive !== "function";
+    byId("native-live-status").textContent = liveNotice
+      + (watch?.displayError ? " World display unavailable: " + watch.displayError
+        + " The latest native state remains available here. Open live World retries its display." : "");
+    const field = byId("native-live-field"), caption = byId("native-live-caption");
+    const frame = watch?.frame;
+    if (!frame) {
+      field.replaceChildren();
+      caption.textContent = "";
+      return;
+    }
+    const description = "Host " + watch.endpoint + " · owner " + watch.sessionId
+      + " · last accepted tick " + frame.identity.tick + " · publication " + frame.identity.publicationRevision
+      + " · observed " + (frame.playback.paused ? "paused" : "unpaused")
+      + " · speed " + frame.playback.speedMultiplier + "×.";
+    caption.textContent = description + (watch.inlineError ? " Canvas unavailable: " + watch.inlineError : "");
+    // Only the latest accepted frame is retained. Remember a scalar drawing key,
+    // not a second historical frame while the Lab panel is hidden.
+    if (!isVisible() || watch.renderedPublication === frame.identity.publicationRevision) return;
+    watch.renderedPublication = frame.identity.publicationRevision;
+    try {
+      if (!watch.renderer) {
+        watch.canvas = document.createElement("canvas");
+        watch.renderer = new CanvasRenderer(watch.canvas);
+      }
+      const { width, height } = frame.payload.world;
+      const scale = Math.min(720 / width, 480 / height);
+      const canvasWidth = Math.max(1, Math.round(width * scale));
+      const canvasHeight = Math.max(1, Math.round(height * scale));
+      if (watch.canvas.width !== canvasWidth) watch.canvas.width = canvasWidth;
+      if (watch.canvas.height !== canvasHeight) watch.canvas.height = canvasHeight;
+      watch.canvas.setAttribute("aria-label", "Observed native world at tick " + frame.identity.tick);
+      watch.renderer.render(frame.payload,
+        { environment: frame.environment, identity: frame.identity, generation: watch.sourceId });
+      if (field.children[0] !== watch.canvas) field.replaceChildren(watch.canvas);
+      watch.inlineError = null;
+      caption.textContent = description;
+    } catch (error) {
+      watch.renderer?.destroy();
+      watch.renderer = null;
+      watch.canvas = null;
+      watch.inlineError = errorText(error);
+      field.replaceChildren();
+      caption.textContent = description + " Canvas unavailable: " + watch.inlineError;
+    }
+  }
+
+  function presentLive(watch, activate) {
+    if (!liveSourceIsCurrent(watch) || !watch.frame || typeof onLive !== "function") return false;
+    try {
+      onLive(watch.frame, liveContext(watch, activate));
+      if (liveWatch !== watch) return false;
+      watch.deliveryEnabled = true;
+      watch.displayError = null;
+      return true;
+    } catch (error) {
+      if (liveWatch !== watch) return false;
+      watch.deliveryEnabled = false;
+      watch.displayError = errorText(error);
+      try { onLive(null, liveContext(watch)); }
+      catch (closeError) { watch.displayError += " Could not close the previous World display: " + errorText(closeError); }
+      renderLive();
+      return false;
+    }
+  }
+
+  function stopLive(message = "Native watching stopped. Choose Watch to start again.", sourceId) {
+    const watch = liveWatch;
+    if (!watch || (sourceId !== undefined && sourceId !== watch.sourceId)) return false;
+    // Retire the source before disconnecting or notifying a reentrant consumer.
+    liveWatch = null;
+    clearTimeout(watch.deadline);
+    watch.observer?.disconnect();
+    watch.renderer?.destroy();
+    liveNotice = message;
+    try { onLive?.(null, liveContext(watch)); }
+    catch (error) { liveNotice += " Could not close the World display: " + errorText(error); }
+    renderLive();
+    return true;
+  }
+
+  function openLive() {
+    const watch = liveWatch;
+    if (!watch?.frame || typeof onLive !== "function") return;
+    if (!liveSourceIsCurrent(watch)) {
+      stopLive("The native source changed. Reconnect to its owner and choose Watch again.");
+      return;
+    }
+    presentLive(watch, true);
+    renderLive();
+  }
+
+  function startLive() {
+    if (byId("native-live-watch").disabled || !isVisible() || !frameReady
+        || !client || client.state !== "connected" || !decoder?.value || liveWatch) return;
+    const owner = client, ownerGeneration = generation, sessionId = client.tracker.sessionId;
+    controller.returnToLive();
+    if (client !== owner || generation !== ownerGeneration || !frameReady || client.state !== "connected") return;
+    const watch = { owner, ownerGeneration, sessionId, endpoint: owner.url,
+      sourceId: "native-watch-" + (++liveSequence), observer: null, deadline: null,
+      frame: null, renderer: null, canvas: null, renderedPublication: null,
+      deliveryEnabled: typeof onLive === "function", displayError: null, inlineError: null };
+    liveWatch = watch;
+    liveNotice = "Connecting a read-only native World stream…";
+    try {
+      // This observer never replaces the main command/intervention connection
+      // or resets the original identities of its pending work.
+      const observer = new RemoteStreamClient({
+        url: watch.endpoint,
+        channels: ["canvas"],
+        maxFps: LIVE_MAX_FPS,
+        decodeFrame: decoder.value.decode_remote_frame_binary,
+        onState: (state) => {
+          if (liveWatch !== watch) return;
+          if (!liveSourceIsCurrent(watch)) {
+            stopLive("The connected native owner changed. Choose Watch again after reconnecting.");
+            return;
+          }
+          if (state.state === "connected") {
+            if (state.sessionId !== watch.sessionId) {
+              stopLive("The World stream belongs to a different native owner session. Reconnect and choose Watch again.");
+              return;
+            }
+            liveNotice = watch.frame ? "Receiving native publications. Watching is read only."
+              : "Native World stream subscribed. Waiting for its first verified publication…";
+          } else if (["error", "disconnected"].includes(state.state)) {
+            stopLive("Native World stream ended: " + state.message + ". Choose Watch to try again.");
+            return;
+          } else liveNotice = state.message;
+          renderLive();
+        },
+        onFrame: (frame) => {
+          if (!liveSourceIsCurrent(watch)) return false;
+          if (frame.schema !== "scriptbots.remote-frame.v2" || frame.kind !== "canvas"
+              || frame.identity.sessionId !== watch.sessionId) {
+            stopLive("The native World publication differs from the selected owner. Reconnect and choose Watch again.");
+            return false;
+          }
+          const first = watch.frame === null;
+          // Publish acceptance before callbacks can hide Lab. The stream ACK
+          // records synchronous consumption, not successful painting in World.
+          watch.frame = frame;
+          clearTimeout(watch.deadline);
+          watch.deadline = null;
+          liveNotice = "Receiving native publications. Watching is read only.";
+          if (watch.deliveryEnabled) presentLive(watch, first);
+          if (liveWatch === watch) renderLive();
+          return true;
+        },
+      });
+      watch.observer = observer;
+      watch.deadline = setTimeout(() => {
+        if (liveWatch === watch && !watch.frame) {
+          stopLive("The native World stream did not publish within 20 seconds. Choose Watch to try again.");
+        }
+      }, CONNECTION_DEADLINE_MS);
+      observer.connect();
+    } catch (error) {
+      if (liveWatch === watch) stopLive("Native World stream unavailable: " + errorText(error) + ". Choose Watch to try again.");
+    }
+    renderLive();
+  }
+
+  function returnToLive() {
+    stopLive("Native watching stopped. Returned to the local live World.");
+    controller.returnToLive();
+  }
 
   function renderReplay() {
     const preview = controller.canvasPreview;
@@ -145,6 +331,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     // Installing a preview can switch panels and synchronously render again.
     // Mark it delivered first; hiding Lab only cancels unaccepted reads.
     renderedPreview = preview;
+    if (preview !== null) stopLive("Native watching stopped to review the selected saved state.");
     const context = { endpoint: controller.source?.token ?? null };
     try { onReview?.(preview, context); }
     catch (error) {
@@ -163,6 +350,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
 
   function render() {
     renderCheckpointLab(panel, controller);
+    renderLive();
     renderReplay();
     if (renderedReport !== controller.reportModel) {
       renderStudyReport(byId("lab-study-report"), controller.reportModel);
@@ -194,7 +382,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
     disconnectButton.disabled = pendingConnection === null && client === null;
     controls.render();
     const returnLive = byId("native-review-live");
-    returnLive.disabled = controller.canvasPreview === null && !controller.reviewPending;
+    returnLive.disabled = controller.canvasPreview === null && !controller.reviewPending && !liveWatch;
     returnLive.textContent = controller.reviewPending ? "Cancel review" : "Return to local live World";
     if (renderedPreview !== controller.canvasPreview) presentReview(controller.canvasPreview);
   }
@@ -224,6 +412,11 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   }
 
   function updateEnabled() {
+    if (document.hidden && liveWatch) {
+      stopLive("Native watching ended while this browser tab was hidden. Choose Watch again when you return.");
+    } else if (!isVisible() && liveWatch && !liveWatch.frame) {
+      stopLive("Native watching cancelled before its first publication. Open Lab and choose Watch again.");
+    }
     if (!isVisible()) fileRead?.abort();
     if (!isVisible() && pendingConnection !== null) {
       disconnect("Connection preparation cancelled. Open this panel and connect explicitly to continue.");
@@ -251,6 +444,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
 
   function disconnect(message = "Native host disconnected. The local world and saved comparisons remain available.") {
     generation += 1;
+    stopLive("Native watching ended because the connected owner was disconnected.");
     pendingConnection = null;
     clearConnectionTimer();
     clearPollTimer();
@@ -299,6 +493,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
           if (client !== next || request.generation !== generation) return;
           if (state.state !== "connected") {
             frameReady = false;
+            stopLive("Native watching ended because its owner connection is unavailable. Reconnect and choose Watch again.");
             // An accepted read can outlive the Lab panel, but not its source.
             if (controller.canvasPreview !== null || controller.reviewPending) controller.returnToLive();
           }
@@ -310,6 +505,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
         },
         onFrame: (frame) => {
           if (client !== next || request.generation !== generation) return false;
+          if (liveWatch && frame.identity.sessionId !== liveWatch.sessionId) {
+            stopLive("Native watching ended because the observed owner session changed. Choose Watch again.");
+          }
           controller.observe({ identity: frame.identity, snapshot: frame.payload }, next.url);
           experiments.observe(frame, next.url);
           frameReady = true;
@@ -570,7 +768,10 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
   byId("lab-replay-tick").addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); void controller.seekReplay(); }
   });
-  byId("native-review-live").addEventListener("click", () => controller.returnToLive());
+  byId("native-review-live").addEventListener("click", returnToLive);
+  byId("native-live-watch").addEventListener("click", startLive);
+  byId("native-live-stop").addEventListener("click", () => stopLive());
+  byId("native-live-open").addEventListener("click", openLive);
   byId("lab-replay-close").addEventListener("click", () => {
     if (!byId("lab-replay-close").disabled) controller.returnToLive();
   });
@@ -630,7 +831,10 @@ export function nativeLab({ loadWasm = loadDecoder, onReview } = {}) {
 
   return {
     enable(value) { visible = Boolean(value); updateEnabled(); },
-    returnToLive() { controller.returnToLive(); },
+    returnToLive,
+    closeReview() { controller.returnToLive(); },
+    stopLive(sourceId) { return stopLive(undefined, sourceId); },
+    openLive,
     disconnect,
   };
 }

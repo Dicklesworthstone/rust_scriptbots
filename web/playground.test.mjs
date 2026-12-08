@@ -1559,7 +1559,7 @@ function nativeTabStorage() {
   };
 }
 
-async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview } = {}) {
+async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview, onLive } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
   // Node's injected structuredClone creates outer-realm plain objects. Browser
@@ -1584,7 +1584,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     "Native module DTO clones must use the same realm as the actual protocol validators");
   const fixture = nativeStudyFixture();
   fixture.experiment = nativeExperimentStatus();
-  const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [], reviews = [];
+  const elements = new Map(), downloads = [], objectUrls = new Map(), sockets = [], requests = [], reviews = [], liveFrames = [];
   const html = await readFile(new URL("web/play/index.html", root), "utf8");
   const listeners = new Map();
   const generatedElement = (id) => {
@@ -1774,6 +1774,9 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   const api = nativeLab({ onReview(preview, source) {
     reviews.push({ preview, source });
     onReview?.(preview, source);
+  }, onLive(frame, source) {
+    liveFrames.push({ frame, source });
+    return onLive?.(frame, source);
   }, loadWasm: async () => {
     wasmLoads++;
     if (wasmReady) await wasmReady;
@@ -1793,7 +1796,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     socket.message({ protocol_version: 1, type: "subscribed", request_id: subscription.request_id,
       stream_protocol_version: 2, session_id: sessionId, channels: subscription.channels, max_fps: subscription.max_fps });
   };
-  return { api, context, document, element, panel, sockets, requests, downloads, reviews, fixture, simulation, tabStorage,
+  return { api, context, document, element, panel, sockets, requests, downloads, reviews, liveFrames, fixture, simulation, tabStorage,
     json, page, checkpointPage, defaultResponse, observe, acknowledge,
     wasmLoads: () => wasmLoads,
     route(handler) { route = handler; },
@@ -2118,13 +2121,24 @@ test("native World display refusal preserves the inline canvas and retries its a
 // Parse the module's actual static markup. This fixture supplies DOM mechanics;
 // source ownership, validation, request ordering and presentation stay in replay.mjs.
 class ReplayElementFixture extends NativeElementFixture {
+  get firstChild() { return this._leadingText ?? this.children[0] ?? null; }
   set innerHTML(markup) {
     this.replaceChildren();
+    this._leadingText = null;
     const stack = [this];
     for (const token of markup.matchAll(/<\/?[^>]+>|[^<]+/g)) {
       const value = token[0];
       if (value.startsWith("</")) { stack.pop(); continue; }
-      if (!value.startsWith("<")) { stack.at(-1).textContent += value; continue; }
+      if (!value.startsWith("<")) {
+        const parent = stack.at(-1);
+        if (!parent.children.length && !parent._leadingText) {
+          parent._leadingText = { nodeType: 3,
+            get textContent() { return parent.textContent; },
+            set textContent(text) { parent.textContent = String(text); } };
+        }
+        parent.textContent += value;
+        continue;
+      }
       const [, tag, attributes] = value.match(/^<([a-z][a-z0-9-]*)([^>]*)>$/);
       const node = this.ownerDocument.createElement(tag);
       for (const attribute of attributes.matchAll(/([a-z][a-z0-9-]*)(?:="([^"]*)")?/g)) {
@@ -2173,17 +2187,18 @@ async function createReplayHarness({ seekCheckpoint } = {}) {
   world.id = "world-tab";
   back.className = "site-back";
   dock.append(world, back);
-  const { recentReplay, nativeReviewFrame } = await loadModule("web/lib/replay.mjs", environment({ document }));
-  const changes = [], localCloses = [], localSeeks = [];
+  const { recentReplay, nativeReviewFrame, nativeLiveFrame } = await loadModule("web/lib/replay.mjs", environment({ document }));
+  const changes = [], localCloses = [], localSeeks = [], liveCloses = [];
   let nativeCloses = 0, labOpens = 0;
   const api = recentReplay(dock, {
     onChange: (sourceChanged) => changes.push(sourceChanged),
     seekCheckpoint: (...args) => { localSeeks.push(args); return seekCheckpoint?.(...args); },
     closeCheckpoint: (id) => localCloses.push(id),
     closeNativeReview: () => { nativeCloses++; api.closeNativeReview(); },
+    closeNativeLive: (sourceId) => { liveCloses.push(sourceId); api.closeNativeLive(sourceId); },
     openNativeLab: () => { labOpens++; },
   });
-  return { api, dock, document, nativeReviewFrame, changes, localCloses, localSeeks,
+  return { api, dock, document, nativeReviewFrame, nativeLiveFrame, changes, localCloses, localSeeks, liveCloses,
     nativeCloses: () => nativeCloses, labOpens: () => labOpens,
     nativeStrip: dock.querySelector(".native-review"),
     savedStrip: dock.querySelector('[aria-label="Checkpoint review"]') };
@@ -2293,6 +2308,519 @@ test("native source replacement fences pending local checkpoint seeks and obsole
   assert.equal(h.nativeCloses(), 1);
   assert.deepEqual(h.localCloses, [7]);
   assert.deepEqual(h.localSeeks, [[7, "23"]]);
+});
+
+function nativeLivePublication({ sessionId = NATIVE_SESSION, tick = 12, revision = tick,
+  epoch = String(Math.floor(tick / 10000)), controlRevision = "0",
+  count = 3, x = 20, terrainRevision = "1", paused = false, speed = 2 } = {}) {
+  const { frame } = nativePreview();
+  const agents = Array.from({ length: count }, (_, index) => ({
+    uid: String(index + 1), id: String(index + 1), position: [x + index * 20, 30],
+    velocity: [0, 0], color: [.4, .6, .5], heading: 0, energy: 1, health: 1,
+    spikeLength: 0, boost: false, age: tick, generation: 0, herbivoreTendency: .5, brainKey: null,
+  }));
+  frame.environment.width = 4;
+  frame.environment.cells.push(...frame.environment.cells.map((cell) => ({ ...cell })));
+  frame.environment.terrainRevision = terrainRevision;
+  frame.environment.foodRevision = String(tick);
+  return { schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
+    identity: { sessionId, tick: String(tick), publicationRevision: String(revision),
+      scientificRevision: String(tick), controlRevision, configRevision: "0" },
+    playback: { paused, speedMultiplier: speed },
+    payload: { ...frame.snapshot, tick, epoch, world: { ...frame.snapshot.world, closed: true }, agents,
+      summary: { ...frame.snapshot.summary, agentCount: count, totalEnergy: count } },
+    environment: frame.environment };
+}
+
+function installNativeCanvasFixture(h) {
+  const create = h.document.createElement, arcs = [], rasters = [];
+  h.document.createElement = (tag) => {
+    const node = create(tag);
+    if (tag === "canvas") node.getContext = () => ({
+      fillRect() {}, beginPath() {}, fill() {}, drawImage() {}, moveTo() {}, lineTo() {}, stroke() {},
+      arc(x, y) { arcs.push([x, y]); }, putImageData(image) { rasters.push(image); },
+    });
+    return node;
+  };
+  h.context.ImageData = class {
+    constructor(data, width, height) { Object.assign(this, { data, width, height }); }
+  };
+  return { arcs, rasters };
+}
+
+const nativeCanvasAcks = (socket) => socket.sent.filter((row) => row.command === "stream_ack" && row.channel === "canvas");
+function assertNativeCanvasAck(socket, frame) {
+  assert.deepEqual(nativeCanvasAcks(socket).at(-1), { protocol_version: 1, command: "stream_ack",
+    session_id: frame.identity.sessionId, channel: "canvas", publication_revision: frame.identity.publicationRevision });
+}
+
+async function openNativeWatch(h, sessionId = NATIVE_SESSION) {
+  await waitFor(() => !h.element("native-live-watch").disabled,
+    "Watching needs the explicitly connected and observed owner");
+  const count = h.sockets.length;
+  h.element("native-live-watch").emit("click");
+  await waitFor(() => h.sockets.length === count + 1, "Watch must create one separate read-only canvas connection");
+  const socket = h.sockets.at(-1);
+  socket.open();
+  h.acknowledge(socket, sessionId);
+  return socket;
+}
+
+test("native live canvas consumption advances the latest World independently of transport and paint acknowledgements", async () => {
+  const view = await createReplayHarness();
+  const beforeAck = [];
+  let h, observer;
+  h = await createNativeLabHarness({ onLive(frame, source) {
+    if (!frame) { view.api.closeNativeLive(source.sourceId); return; }
+    beforeAck.push(nativeCanvasAcks(observer).length);
+    assert.equal(view.api.openNativeLive(frame, source), true);
+    if (source.activate) h.api.enable(false);
+  } });
+  const drawing = installNativeCanvasFixture(h);
+  h.simulation.send({ type: "speed", value: 4, worldId: 1 });
+  const local = structuredClone({ state: h.simulation.owners[0].state, calls: h.simulation.owners[0].calls });
+  const control = await h.connect();
+  const mainCanvas = nativeLivePublication({ paused: true, speed: 1 });
+  control.frame(mainCanvas);
+  assertNativeCanvasAck(control, mainCanvas);
+  assert.equal(h.liveFrames.length, 0, "The existing intervention canvas must not activate a World watch");
+  observer = await openNativeWatch(h);
+  assert.equal(h.wasmLoads(), 1, "The two streams share the existing decoder rather than constructing a local owner");
+  assert.deepEqual(control.sent[0].channels, ["telemetry", "canvas"]);
+  assert.equal(control.sent[0].max_fps, 1);
+  assert.deepEqual(observer.sent[0].channels, ["canvas"]);
+  assert.equal(observer.sent[0].max_fps, 20);
+  const first = nativeLivePublication();
+  observer.frame(first);
+  assert.equal(h.liveFrames.length, 1);
+  assert.equal(h.liveFrames[0].source.activate, true);
+  assert.equal(h.liveFrames[0].source.endpoint, NATIVE_ENDPOINT);
+  assert.equal(h.liveFrames[0].source.sessionId, NATIVE_SESSION);
+  assert.equal(typeof h.liveFrames[0].source.sourceId, "string");
+  assert.deepEqual(beforeAck, [0], "Credit cannot return before the consumer commits the frame");
+  assert.equal(nativeCanvasAcks(observer).length, 1);
+  assertNativeCanvasAck(observer, first);
+  assert.equal(observer.closes.length, 0, "Hiding Lab reentrantly after acceptance must preserve this watch");
+  assert.equal(drawing.arcs.length, 0, "The synchronous World switch hides Lab before inline painting");
+  assert.equal(h.element("native-live-field").children.length, 0);
+  const painted = view.api.current;
+  assert.equal(view.nativeStrip.attributes["aria-busy"], "true",
+    "A returned stream credit does not claim the World frame was painted");
+  view.api.presented(painted);
+  assert.equal(view.nativeStrip.attributes["aria-busy"], "false");
+  const changed = nativeLivePublication({ tick: 13, count: 2, x: 90 });
+  observer.frame(changed);
+  assert.equal(h.liveFrames.at(-1).source.activate, false);
+  assert.equal(h.liveFrames.at(-1).source.sourceId, h.liveFrames[0].source.sourceId);
+  assert.equal(view.api.current.snapshot.tick, 13);
+  assert.equal(view.api.current.snapshot.agents.length, 2);
+  assert.deepEqual([...view.api.current.snapshot.agents[0].position], [90, 30]);
+  assert.equal(view.api.current.terrain, painted.terrain, "New food/population observations do not rebuild unchanged terrain");
+  view.api.presented(painted);
+  assert.equal(view.nativeStrip.attributes["aria-busy"], "true", "An older completed paint cannot acknowledge a newer publication");
+  view.api.presented(view.api.current);
+  assert.equal(view.nativeStrip.attributes["aria-busy"], "false");
+  observer.frame(changed);
+  assert.equal(h.liveFrames.length, 2, "A duplicate publication returns credit without another delivery");
+  assert.equal(nativeCanvasAcks(observer).length, 3);
+  assertNativeCanvasAck(observer, changed);
+  for (let tick = 14; tick <= 29; tick++) observer.frame(nativeLivePublication({ tick, count: tick % 4, x: 40 + tick }));
+  assert.equal(view.api.current.identity.tick, "29");
+  assert.equal(view.api.native.frame, view.api.current);
+  assert.equal(drawing.arcs.length, 0, "Hidden Lab publications update the retained source without painting");
+  assert.equal(h.element("native-live-field").children.length, 0);
+  h.api.enable(true);
+  assert.equal(h.element("native-live-field").children.length, 1, "Reopening creates one canvas for the latest accepted observation");
+  assert.match(h.element("native-live-caption").textContent, /29/);
+  assert.equal(drawing.arcs.length, 1, "Only the one-agent latest observation is painted on reopening");
+  observer.frame(nativeLivePublication({ tick: 30, count: 2 }));
+  observer.frame(nativeLivePublication({ tick: 31, count: 3 }));
+  assert.equal(view.api.current.identity.tick, "31");
+  assert.equal(h.element("native-live-field").children.length, 1);
+  assert.equal(drawing.arcs.length, 6, "The actual CanvasRenderer draws each visible changing population");
+  assert.equal(view.changes.filter(Boolean).length, 1, "Same-watch updates preserve selection/follow ownership");
+  const deliveries = h.liveFrames.length;
+  const nextMainCanvas = nativeLivePublication({ tick: 32, paused: true, speed: 1 });
+  control.frame(nextMainCanvas);
+  assertNativeCanvasAck(control, nextMainCanvas);
+  assert.equal(h.liveFrames.length, deliveries, "Intervention canvas updates stay on their original independent consumer");
+  assert.equal(control.sent.filter((row) => row.command === "subscribe").length, 1);
+  assert.equal(control.closes.length, 0);
+  assert.equal(nativeControlMutations(control).length, 0);
+  assert.deepEqual({ state: h.simulation.owners[0].state, calls: h.simulation.owners[0].calls }, local);
+  h.api.returnToLive();
+  assert.equal(view.api.current, undefined);
+  assert.equal(observer.closes.length, 1);
+  assert.equal(control.closes.length, 0);
+  h.api.disconnect();
+});
+
+test("Watch and Stop preserve original command lookups and an in-flight retained batch on the control connection", async () => {
+  const h = await createNativeLabHarness();
+  installNativeCanvasFixture(h);
+  const control = await h.connect();
+  const originalCanvas = nativeLivePublication({ paused: true, speed: 1 });
+  control.frame(originalCanvas);
+  assertNativeCanvasAck(control, originalCanvas);
+  h.openControls();
+  await waitFor(() => !h.element("native-owner-step").disabled, "Current health must authorize the original command");
+  h.element("native-owner-step").emit("click");
+  const original = nativeControlMutations(control)[0];
+  h.element("native-owner-recover").emit("click");
+  const lookup = nativeControlLookups(control)[0];
+  assert.equal(lookup.idempotency_key, original.request_id);
+  const commandReference = h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY);
+  let advance, finish;
+  h.route((request) => {
+    if (request.url.pathname === "/lab/api/control/step-batches") return h.json(nativeBatchPage());
+    if (request.url.pathname.endsWith("/retained-public-batch/advance")) {
+      advance = request;
+      return new Promise((resolve) => { finish = () => resolve(h.json(nativeCompletedBatch(2))); });
+    }
+  });
+  h.openBatches();
+  await waitFor(() => !h.element("native-batch-run").disabled, "The same healthy owner permits an explicit retained batch");
+  h.element("native-batch-count").value = "2";
+  h.element("native-batch-count").emit("input");
+  h.element("native-batch-run").emit("click");
+  await waitFor(() => !!advance, "The actual HTTP advance must be pending before toggling the watch");
+  const batchReference = h.tabStorage.getItem(NATIVE_BATCH_REFERENCE);
+  const observer = await openNativeWatch(h);
+  const observed = nativeLivePublication({ tick: 13, revision: 14, controlRevision: "1", paused: true, speed: 1 });
+  observer.frame(observed);
+  assertNativeCanvasAck(observer, observed);
+  h.element("native-live-stop").emit("click");
+  assert.equal(observer.closes.length, 1);
+  control.frame(observed);
+  assertNativeCanvasAck(control, observed);
+  assert.equal(control.closes.length, 0);
+  assert.deepEqual(control.sent[0].channels, ["telemetry", "canvas"]);
+  assert.equal(control.sent[0].max_fps, 1);
+  assert.equal(control.sent.filter((row) => row.command === "subscribe").length, 1);
+  assert.equal(nativeControlMutations(control).length, 1);
+  assert.equal(nativeControlLookups(control).length, 1);
+  assert.equal(nativeControlMutations(control)[0], original);
+  assert.equal(nativeControlLookups(control)[0], lookup);
+  assert.equal(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY), commandReference);
+  assert.equal(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE), batchReference);
+  assert.equal(advance.options.signal.aborted, false, "Stopping read-only video cannot cancel the independent batch");
+  assert.equal(nativeBatchRequests(h).length, 2);
+  assert.equal(observer.sent.some((row) => !["subscribe", "stream_ack"].includes(row.command)), false);
+  nativeControlReceipt(control, lookup.request_id, { journal_state: "durable", settled: true });
+  assert.equal(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY), null);
+  finish();
+  await waitFor(() => h.element("native-batch-status").dataset.state === "complete"
+    && h.element("native-batch-status").dataset.pending === "false", "The original retained request must still settle");
+  assert.equal(JSON.parse(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE)).creation.idempotency_key,
+    JSON.parse(batchReference).creation.idempotency_key);
+  assert.equal(nativeBatchRequests(h).length, 2, "Watch/Stop may not reserve or advance replacement work");
+  assert.equal(nativeControlMutations(control).length, 1);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("entering native World pauses a pending batch and returning to Lab resumes only its retained original", async () => {
+  const view = await createReplayHarness();
+  let h;
+  h = await createNativeLabHarness({ onLive(frame, source) {
+    if (!frame) { view.api.closeNativeLive(source.sourceId); return; }
+    assert.equal(view.api.openNativeLive(frame, source), true);
+    if (source.activate) h.api.enable(false);
+  } });
+  installNativeCanvasFixture(h);
+  const control = await h.connect();
+  h.openBatches();
+  let pendingAdvance, finishLate, advances = 0;
+  const observedFirst = nativeBatchPage({ phase: "ready", attempted_count: 1, admitted_count: 1,
+    applied_count: 1, settled_count: 1, entries: [nativeBatchEntry(0)] });
+  h.route((request) => {
+    const path = request.url.pathname;
+    if (path === "/lab/api/control/step-batches") return h.json(nativeBatchPage());
+    if (path === "/lab/api/control/step-batches/retained-public-batch/advance") {
+      if (++advances > 1) return h.json(nativeCompletedBatch(2));
+      pendingAdvance = request;
+      // Deliberately deliver after abort: losing the response cannot cancel a
+      // step that the owner may already have admitted or applied.
+      return new Promise((resolve) => { finishLate = () => resolve(h.json(observedFirst)); });
+    }
+    if (path === "/lab/api/control/step-batches/retained-public-batch") return h.json(observedFirst);
+  });
+  await waitFor(() => !h.element("native-batch-run").disabled, "The visible healthy owner must permit the original batch");
+  h.element("native-batch-count").value = "2";
+  h.element("native-batch-count").emit("input");
+  h.element("native-batch-run").emit("click");
+  await waitFor(() => pendingAdvance, "The original retained advance must be pending before World activation");
+  const reference = h.tabStorage.getItem(NATIVE_BATCH_REFERENCE);
+  const original = JSON.parse(reference);
+  const observer = await openNativeWatch(h);
+  const frame = nativeLivePublication({ paused: true, speed: 1 });
+  observer.frame(frame);
+  assertNativeCanvasAck(observer, frame);
+  assert.equal(view.api.native.mode, "live");
+  assert.equal(pendingAdvance.options.signal.aborted, true,
+    "Actual first-frame activation hides Lab and pauses its client-side batch continuation");
+  assert.equal(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE), reference);
+  assert.equal(control.closes.length, 0);
+  assert.equal(observer.closes.length, 0, "The accepted World stream survives the reentrant Lab hide");
+  assert.match(h.element("native-batch-status").textContent, /paused/);
+  finishLate();
+  await waitFor(() => h.element("native-batch-status").dataset.pending === "false",
+    "The late original response must release the transport slot without starting another continuation");
+  assert.equal(advances, 1);
+  assert.equal(nativeBatchRequests(h).length, 2);
+  assert.equal(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE), reference);
+  h.api.enable(true);
+  await waitFor(() => !h.element("native-batch-resume").disabled,
+    "Returning to Lab must recover current health before permitting explicit continuation");
+  assert.equal(nativeBatchRequests(h).length, 2, "Returning to Lab cannot resume the paused batch automatically");
+  assert.equal(view.api.native.mode, "live", "Returning to Lab retains the selected native watch");
+  h.element("native-batch-resume").emit("click");
+  await waitFor(() => h.element("native-batch-status").dataset.state === "complete"
+    && h.element("native-batch-status").dataset.pending === "false",
+  "Explicit Resume must read and finish the same retained batch");
+  const requests = nativeBatchRequests(h);
+  assert.equal(requests.length, 4);
+  assert.equal(requests.filter(({ url }) => url.pathname === "/lab/api/control/step-batches").length, 1);
+  assert.deepEqual(JSON.parse(requests[0].options.body), original.creation);
+  assert.equal(requests[2].url.pathname, "/lab/api/control/step-batches/" + original.batchId);
+  assert.equal(requests[2].options.method ?? "GET", "GET");
+  assert.equal(requests[3].url.pathname, pendingAdvance.url.pathname);
+  assert.equal(requests[3].options.method, "POST");
+  assert.equal(requests[3].options.body, undefined);
+  assert.equal(advances, 2);
+  assert.equal(h.tabStorage.getItem(NATIVE_BATCH_REFERENCE), reference);
+  assert.ok(requests.every(({ options }) => options.headers["X-ScriptBots-Session"] === original.sessionId));
+  assert.equal(control.sent.filter((row) => row.command === "subscribe").length, 1);
+  assert.equal(nativeControlMutations(control).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native live Watch fences pending activation, obsolete frames, foreign owners and checkpoint replacement", async () => {
+  for (const action of ["stop", "hidden before first frame", "hidden page", "disconnect", "replacement",
+    "foreign handshake", "foreign frame", "checkpoint"]) {
+    const h = await createNativeLabHarness();
+    installNativeCanvasFixture(h);
+    const control = await h.connect();
+    const observer = await openNativeWatch(h, action === "foreign handshake" ? "17" : NATIVE_SESSION);
+    const pending = action === "hidden before first frame" || action === "foreign handshake";
+    if (!pending) {
+      observer.frame(nativeLivePublication());
+      assert.equal(h.liveFrames.filter((row) => row.frame).length, 1, action + ": establish the actual source");
+    }
+    let replacement;
+    if (action === "stop") h.element("native-live-stop").emit("click");
+    else if (action === "hidden before first frame") h.api.enable(false);
+    else if (action === "hidden page") h.visibility(true);
+    else if (action === "disconnect") h.api.disconnect();
+    else if (action === "replacement") {
+      h.api.disconnect();
+      replacement = await h.connect("19");
+      const next = await openNativeWatch(h, "19");
+      next.frame(nativeLivePublication({ sessionId: "19", tick: 13 }));
+      assert.equal(h.liveFrames.at(-1).source.sessionId, "19");
+      assert.notEqual(h.liveFrames.at(-1).source.sourceId, h.liveFrames[0].source.sourceId);
+    } else if (action === "foreign frame") {
+      observer.frame(nativeLivePublication({ sessionId: "17", tick: 13 }));
+    } else if (action === "checkpoint") {
+      h.route((request) => nativeReviewRoute(h, request));
+      h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+      h.element("lab-checkpoint-review").emit("click");
+      await waitFor(() => h.reviews.some((row) => row.preview), "An explicitly accepted checkpoint replaces the live source");
+    }
+    assert.equal(observer.closes.length, 1, action + ": retire the old canvas connection exactly once");
+    const deliveries = h.liveFrames.length, credits = nativeCanvasAcks(observer).length;
+    const current = h.liveFrames.at(-1);
+    observer.frame(nativeLivePublication({ tick: 99, x: 190 }));
+    assert.equal(h.liveFrames.length, deliveries, action + ": a late publication cannot reactivate its retired source");
+    assert.equal(nativeCanvasAcks(observer).length, credits, action + ": no new credit belongs to the retired connection");
+    assert.equal(h.liveFrames.at(-1), current);
+    if (action !== "replacement") assert.equal(h.element("native-live-field").children.length, 0);
+    if (!["replacement", "disconnect"].includes(action)) {
+      assert.equal(control.closes.length, 0, action + ": the independent control connection must survive");
+    }
+    if (pending) assert.equal(h.liveFrames.some((row) => row.frame), false);
+    if (action === "foreign handshake") assert.match(h.element("native-live-status").textContent, /different native owner session/i);
+    if (action === "foreign frame") assert.equal(credits, 1, "A foreign publication must never receive accepted-frame credit");
+    const sockets = h.sockets.length;
+    h.api.enable(true);
+    h.visibility(false);
+    assert.equal(h.sockets.length, sockets, "Visibility restoration never starts another watch automatically");
+    assert.equal(nativeControlMutations(replacement ?? control).length, 0);
+    h.assertLocalUnchanged();
+    h.api.disconnect();
+  }
+});
+
+test("native live renderer refusal retains inline animation and explicitly retries the newest cached frame", async () => {
+  let available = false;
+  const h = await createNativeLabHarness({ onLive(frame) {
+    if (frame && !available) throw new Error("World renderer unavailable");
+  } });
+  const drawing = installNativeCanvasFixture(h);
+  const control = await h.connect();
+  const observer = await openNativeWatch(h);
+  observer.frame(nativeLivePublication());
+  assert.equal(h.liveFrames.length, 2);
+  assert.equal(h.liveFrames[0].frame.payload.tick, 12);
+  assert.equal(h.liveFrames[1].frame, null);
+  assert.match(h.element("native-live-status").textContent, /World renderer unavailable/);
+  assert.equal(h.element("native-live-field").children.length, 1);
+  assert.equal(drawing.arcs.length, 3);
+  assert.equal(nativeCanvasAcks(observer).length, 1, "A committed inline observation still returns stream credit");
+  observer.frame(nativeLivePublication({ tick: 13, count: 2, x: 80 }));
+  assert.equal(h.liveFrames.length, 2, "A failed World renderer is not retried automatically every publication");
+  assert.match(h.element("native-live-caption").textContent, /13/);
+  assert.equal(h.element("native-live-field").children.length, 1);
+  assert.equal(drawing.arcs.length, 5, "The real inline renderer continues consuming later native populations");
+  assert.equal(nativeCanvasAcks(observer).length, 2);
+  const requests = h.requests.length;
+  available = true;
+  h.element("native-live-open").emit("click");
+  assert.equal(h.liveFrames.length, 3);
+  assert.equal(h.liveFrames[2].frame.payload.tick, 13, "Cached reopening must use the newest accepted publication");
+  assert.equal(h.liveFrames[2].source.activate, true);
+  assert.equal(h.liveFrames[2].source.sourceId, h.liveFrames[0].source.sourceId);
+  assert.equal(h.requests.length, requests);
+  assert.equal(h.sockets.length, 2);
+  assert.equal(observer.sent.filter((row) => row.command === "subscribe").length, 1);
+  observer.frame(nativeLivePublication({ tick: 14, count: 1 }));
+  assert.equal(h.liveFrames.at(-1).frame.payload.tick, 14);
+  assert.equal(h.liveFrames.at(-1).source.activate, false, "An explicit successful reopening restores later display updates");
+  h.element("native-live-stop").emit("click");
+  assert.equal(h.liveFrames.at(-1).frame, null);
+  assert.equal(h.element("native-live-field").children.length, 0);
+  assert.equal(control.closes.length, 0);
+  assert.equal(nativeControlMutations(control).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("native live projection validates source continuity and reuses terrain only across the same geometry and terrain revision", async () => {
+  const { nativeLiveFrame } = await loadModule("web/lib/replay.mjs", environment());
+  const source = { endpoint: NATIVE_ENDPOINT, sessionId: NATIVE_SESSION, sourceId: "watch-a" };
+  const first = nativeLivePublication();
+  const frame = nativeLiveFrame(first, source);
+  assert.equal(frame.identity, first.identity);
+  assert.equal(frame.snapshot, first.payload);
+  assert.equal(frame.nativeSource.endpoint, NATIVE_ENDPOINT);
+  assert.equal(frame.nativeSource.sessionId, NATIVE_SESSION);
+  assert.equal(frame.nativeSource.sourceId, "watch-a");
+  assert.ok(Object.isFrozen(frame.nativeSource));
+  assert.deepEqual([...frame.terrain.elevations], [0, .125, .25, .75, 0, .125, .25, .75]);
+  assert.equal(frame.bodyRadius, 10);
+  assert.equal(frame.desktopKey, undefined);
+  const next = nativeLivePublication({ tick: 13, count: 1, x: 90 });
+  next.environment.foodRevision = "7";
+  next.environment.hydrologyRevision = "9";
+  const moved = nativeLiveFrame(next, source, frame);
+  assert.equal(moved.terrain, frame.terrain);
+  assert.equal(moved.snapshot.agents.length, 1);
+  assert.equal(moved.snapshot.agents[0].position[0], 90);
+  const terrain = nativeLivePublication({ tick: 14, terrainRevision: "2" });
+  terrain.environment.cells[0].elevation = .875;
+  const changed = nativeLiveFrame(terrain, source, moved);
+  assert.notEqual(changed.terrain, moved.terrain);
+  assert.equal(changed.terrain.elevations[0], .875);
+  const resized = nativeLivePublication({ tick: 15, terrainRevision: "2" });
+  resized.payload.world.width = 800;
+  resized.environment.width = resized.environment.sourceWidth = 8;
+  resized.environment.cells.push(...resized.environment.cells.map((cell) => ({ ...cell })));
+  assert.notEqual(nativeLiveFrame(resized, source, changed).terrain, changed.terrain);
+  assert.throws(() => nativeLiveFrame(first, source, moved), "A source cannot regress its observed identity");
+  const replacement = nativeLiveFrame(next, { ...source, sourceId: "watch-b" }, frame);
+  assert.notEqual(replacement.terrain, frame.terrain, "A different explicit watch builds its own terrain projection");
+  assert.equal(replacement.nativeSource.sourceId, "watch-b");
+  assert.throws(() => nativeLiveFrame(next, { ...source, endpoint: "wss://other.example/api/ws/stream" }, frame),
+    "An existing watch cannot silently change endpoint");
+  assert.throws(() => nativeLiveFrame(nativeLivePublication({ sessionId: "17", tick: 13 }),
+    { ...source, sessionId: "17" }, frame), "An existing watch cannot silently change native owner");
+  const beforeEpoch = nativeLiveFrame(nativeLivePublication({ tick: 9999 }), source, moved);
+  const afterEpoch = nativeLiveFrame(nativeLivePublication({ tick: 10000 }), source, beforeEpoch);
+  assert.equal(afterEpoch.snapshot.epoch, "1");
+  assert.equal(afterEpoch.terrain, beforeEpoch.terrain, "A normal evolution epoch boundary does not replace unchanged terrain");
+  assert.throws(() => nativeLiveFrame(nativeLivePublication({ tick: 10001, epoch: "0" }), source, afterEpoch),
+    "Monotonic ticks cannot disguise a decreasing evolution epoch");
+  for (const mutate of [
+    (value) => { value.schema = "scriptbots.remote-frame.v1"; },
+    (value) => { value.kind = "telemetry"; },
+    (value) => { value.identity.sessionId = "17"; },
+    (value) => { value.identity.tick = 12; },
+    (value) => { value.payload.tick = 13; },
+    (value) => { value.payload.epoch = "01"; },
+    (value) => { value.payload.summary.agentCount++; },
+    (value) => { value.playback.speedMultiplier = Infinity; },
+    (value) => { value.environment.cells.pop(); },
+    (value) => { value.environment.terrainRevision = "01"; },
+  ]) {
+    const invalid = nativeLivePublication();
+    mutate(invalid);
+    assert.throws(() => nativeLiveFrame(invalid, source), "Malformed or foreign native observations cannot become a World source");
+  }
+});
+
+test("native live updates preserve same-source selection identity and cannot replace later checkpoints or local owners", async () => {
+  const h = await createReplayHarness();
+  const source = { endpoint: NATIVE_ENDPOINT, sessionId: NATIVE_SESSION, sourceId: "watch-a", activate: true };
+  const first = nativeLivePublication();
+  assert.equal(h.api.openNativeLive(first, { ...source, activate: false }), false,
+    "An unsolicited update cannot open a new World source");
+  assert.equal(h.api.current, undefined);
+  assert.equal(h.api.openNativeLive(first, source), true);
+  const oldFrame = h.api.current;
+  assert.equal(h.api.native.mode, "live");
+  assert.equal(h.api.native.sourceId, "watch-a");
+  assert.equal(h.nativeStrip.attributes["aria-label"], "Native live World");
+  assert.equal(h.nativeStrip.querySelector(".checkpoint-heading").firstChild.textContent, "Native live World");
+  assert.equal(h.nativeStrip.querySelector("summary").textContent, "Source and presentation");
+  const provenance = h.nativeStrip.querySelector(".native-review-source").textContent;
+  assert.ok(provenance.includes(NATIVE_ENDPOINT));
+  assert.ok(provenance.includes(NATIVE_SESSION));
+  assert.doesNotMatch(provenance, /checkpoint|digest/i, "A live observation has no saved-cut or reconstructed endpoint proof");
+  assert.deepEqual(h.changes, [true]);
+  const second = nativeLivePublication({ tick: 13, count: 1, x: 90 });
+  assert.equal(h.api.openNativeLive(second, { ...source, activate: false }), true);
+  assert.deepEqual(h.changes, [true, false], "A publication update preserves the existing source's selection/follow context");
+  assert.equal(h.api.current.snapshot.agents[0].uid, oldFrame.snapshot.agents[0].uid);
+  assert.equal(h.api.current.snapshot.agents[0].position[0], 90);
+  h.api.presented(oldFrame);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "true");
+  h.api.presented(h.api.current);
+  assert.equal(h.nativeStrip.attributes["aria-busy"], "false");
+  const terrain = h.api.current.terrain;
+  h.api.openNativeLive(nativeLivePublication({ tick: 9999 }), { ...source, activate: false });
+  h.api.openNativeLive(nativeLivePublication({ tick: 10000 }), { ...source, activate: false });
+  assert.equal(h.api.current.snapshot.epoch, "1");
+  assert.equal(h.api.current.terrain, terrain);
+  assert.deepEqual(h.changes, [true, false, false, false], "The scientific epoch boundary preserves the watch's selection identity");
+  const epochFrame = h.api.current;
+  assert.throws(() => h.api.openNativeLive(nativeLivePublication({ tick: 10001, epoch: "0" }), { ...source, activate: false }));
+  assert.equal(h.api.current, epochFrame, "A refused publication preserves the last accepted World state");
+  h.api.closeNativeLive("watch-foreign");
+  assert.equal(h.api.native.sourceId, "watch-a");
+  h.api.openNativeReview(nativePreview());
+  const checkpoint = h.api.current;
+  assert.equal(h.api.native.mode, "checkpoint");
+  assert.deepEqual(h.liveCloses, ["watch-a"]);
+  assert.equal(h.api.openNativeLive(nativeLivePublication({ tick: 10001 }), { ...source, activate: false }), false);
+  assert.equal(h.api.current, checkpoint);
+  h.api.closeNativeLive("watch-a");
+  assert.equal(h.api.current, checkpoint, "An obsolete watch close cannot clear a checkpoint review");
+  h.api.openNativeLive(first, { ...source, sourceId: "watch-b" });
+  const local = new OwnerFixture().frame();
+  local.snapshot.agents = [{ uid: "1", position: [3, 4], color: [.1, .2, .3], health: 1 }];
+  local.snapshot.summary.agentCount = 1;
+  h.api.openCheckpoint({ id: 7, start: "7", end: "263", frame: local }, "Local owner with the same UID");
+  assert.equal(h.api.current, local);
+  assert.equal(h.api.current.snapshot.agents[0].uid, "1");
+  assert.notEqual(h.api.current.identity.sessionId, NATIVE_SESSION);
+  assert.deepEqual(h.liveCloses, ["watch-a", "watch-b"]);
+  assert.equal(h.api.openNativeLive(second, { ...source, sourceId: "watch-b", activate: false }), false);
+  assert.equal(h.api.current, local);
+  assert.deepEqual(h.localSeeks, []);
+  assert.deepEqual(h.localCloses, [], "Watching and stopping native frames cannot release the current local review owner");
+  h.api.exit();
+  assert.deepEqual(h.localCloses, [7], "The local owner is released only when its own review is explicitly closed");
 });
 
 const HISTORY_RUN = "a".repeat(32);

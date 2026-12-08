@@ -9991,6 +9991,18 @@ packaged WASM/browser acceptance remain unverified; neither parent bead is close
 
 #### 5.3 browser live renderer
 
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`; qualification open]**
+The public World view follows the selected native owner's live canvas stream,
+preserving native command, intervention and step-batch recovery on the existing
+control connection. It uses the shared binary decoder and source tracker, a
+bounded latest publication, revision-cached terrain and separate presentation
+acknowledgements. Entering World retains the batch panel's pause-on-hide policy;
+returning to Lab does not automatically resume the original batch. Live viewing,
+historical review and the local browser owner remain distinct. Native organism
+inspection remains a subsequent implementation
+gap. Native and packaged-browser acceptance remain open until their execution
+evidence exists.
+
 **[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
 The public native Lab exposes the existing recorded-run investigation service:
 explicit run/island discovery, bounded population history, exact-tick navigation,

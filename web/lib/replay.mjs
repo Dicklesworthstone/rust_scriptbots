@@ -1,4 +1,5 @@
 import { validateCheckpointCanvas, validateCheckpointReplay } from "./checkpoint-lab.js";
+import { exactIdentity } from "./inspector.js";
 
 const SAMPLE_INTERVAL = 500;
 const MAX_FRAMES = 96;
@@ -10,7 +11,46 @@ export function nativeReviewFrame(preview) {
   if (preview?.schema === "scriptbots.checkpoint-replay.v1") {
     validateCheckpointReplay(preview, { ...source, targetTick: preview.targetTick });
   } else validateCheckpointCanvas(preview, source);
-  const { frame } = preview;
+  return projectNativeFrame(preview.frame);
+}
+
+/** Drawing projection of a validated live publication; the remote owner keeps scientific time. */
+export function nativeLiveFrame(value, { endpoint, sessionId, sourceId }, previous = null) {
+  exactIdentity(sessionId, 128);
+  if (typeof endpoint !== "string" || !endpoint || endpoint.length > 2048
+      || typeof sourceId !== "string" || !sourceId || sourceId.length > 256
+      || value?.schema !== "scriptbots.remote-frame.v2" || value.kind !== "canvas"
+      || value.identity?.sessionId !== sessionId) {
+    throw new Error("The live native frame belongs to a different watch or host.");
+  }
+  const fields = ["publicationRevision", "scientificRevision", "controlRevision", "configRevision", "tick"];
+  for (const key of fields) exactIdentity(value.identity[key]);
+  exactIdentity(value.payload?.epoch);
+  exactIdentity(value.coalescedPublications);
+  exactIdentity(value.environment?.terrainRevision);
+  const snapshot = value.payload;
+  if (!Number.isSafeInteger(snapshot.tick) || snapshot.tick < 0 || String(snapshot.tick) !== value.identity.tick
+      || !Array.isArray(snapshot.agents) || snapshot.summary?.agentCount !== snapshot.agents.length
+      || typeof value.playback?.paused !== "boolean" || !Number.isFinite(value.playback.speedMultiplier)
+      || value.playback.speedMultiplier < 0) {
+    throw new Error("The live native publication has inconsistent world or playback data.");
+  }
+  const sameWatch = previous?.nativeSource?.sourceId === sourceId;
+  if (sameWatch && (previous.nativeSource.endpoint !== endpoint || previous.nativeSource.sessionId !== sessionId
+      || BigInt(snapshot.epoch) < BigInt(previous.snapshot.epoch)
+      || fields.some((key) => BigInt(value.identity[key]) < BigInt(previous.identity[key])))) {
+    throw new Error("The live native watch changed source or regressed behind its displayed publication.");
+  }
+  const environment = value.environment;
+  const sameTerrain = sameWatch && previous.environment.terrainRevision === environment.terrainRevision
+    && ["width", "height", "sourceWidth", "sourceHeight", "cellSize"].every((key) => previous.environment[key] === environment[key])
+    && previous.snapshot.world.width === snapshot.world?.width && previous.snapshot.world.height === snapshot.world?.height;
+  return { ...projectNativeFrame({ schema: "scriptbots.browser-frame.v1", identity: value.identity,
+    snapshot, playback: value.playback, environment }, sameTerrain ? previous.terrain : null),
+    nativeSource: Object.freeze({ endpoint, sessionId, sourceId }), coalescedPublications: value.coalescedPublications };
+}
+
+function projectNativeFrame(frame, cachedTerrain = null) {
   const { environment, snapshot } = frame;
   const positive = (value) => Number.isSafeInteger(value) && value > 0;
   if (![environment.width, environment.height, environment.sourceWidth, environment.sourceHeight,
@@ -22,12 +62,16 @@ export function nativeReviewFrame(preview) {
       || environment.cells.some((cell) => !Number.isFinite(cell?.elevation))) {
     throw new Error("The native review has incomplete or inconsistent terrain geometry.");
   }
-  const elevations = Float32Array.from(environment.cells, (cell) => cell.elevation);
-  if (elevations.some((value) => !Number.isFinite(value))) {
-    throw new Error("The native review has terrain outside the drawing range.");
+  let terrain = cachedTerrain;
+  if (!terrain) {
+    const elevations = Float32Array.from(environment.cells, (cell) => cell.elevation);
+    if (elevations.some((value) => !Number.isFinite(value))) {
+      throw new Error("The native review has terrain outside the drawing range.");
+    }
+    terrain = { width: environment.width, height: environment.height, elevations };
   }
   return { ...frame,
-    terrain: { width: environment.width, height: environment.height, elevations },
+    terrain,
     // The compact remote protocol omits the configured body radius and visual cues.
     // This is a disclosed glyph scale, never a reconstructed scientific parameter.
     bodyRadius: 10,
@@ -35,7 +79,7 @@ export function nativeReviewFrame(preview) {
 }
 
 export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
-  closeNativeReview, openNativeLab }) {
+  closeNativeReview, closeNativeLive, openNativeLab }) {
   const trigger = document.createElement("button");
   trigger.type = "button";
   trigger.id = "recent-replay";
@@ -90,6 +134,8 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
     + 'native body size, contact limits and detailed activity are not included in this snapshot.</p></details>';
   dock.prepend(nativeStrip);
   const nativeCaption = nativeStrip.querySelector("strong");
+  const nativeHeading = nativeStrip.querySelector(".checkpoint-heading").firstChild;
+  const nativeSummary = nativeStrip.querySelector("summary");
   const nativeStatus = nativeStrip.querySelector(".checkpoint-range");
   const nativeSource = nativeStrip.querySelector(".native-review-source");
   const [nativeLabButton, closeNativeButton] = nativeStrip.querySelector(".native-review-actions").children;
@@ -105,22 +151,39 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
 
   function renderNative() {
     const { preview, frame } = native;
-    const source = preview.checkpoint;
-    const verification = preview.verification ?? { kind: "saved_cut" };
+    const live = native.mode === "live";
+    nativeStrip.setAttribute("aria-label", live ? "Native live World" : "Native checkpoint review");
+    nativeStrip.dataset.mode = native.mode;
+    nativeHeading.textContent = live ? "Native live World" : "Native · read only";
+    nativeSummary.textContent = live ? "Source and presentation" : "Source and verification";
+    nativeLabButton.textContent = live ? "View in Lab" : "Seek in Lab";
+    closeNativeButton.textContent = live ? "Local World" : "Live";
     nativeCaption.textContent = "Tick " + ticks.format(BigInt(frame.identity.tick));
-    nativeStatus.textContent = "Preparing the native view…";
+    nativeStatus.textContent = live ? "Preparing native publication " + frame.identity.publicationRevision + "…" : "Preparing the native view…";
+    nativeStatus.setAttribute("aria-live", live ? "off" : "polite");
     nativeStrip.setAttribute("aria-busy", "true");
-    nativeStrip.dataset.session = preview.sourceSessionId;
+    nativeStrip.dataset.session = frame.identity.sessionId;
     nativeStrip.dataset.tick = frame.identity.tick;
-    nativeSource.textContent = (native.endpoint ? "Host " + native.endpoint + ". " : "")
-      + "Host session " + preview.sourceSessionId + ". Checkpoint " + source.checkpoint_id
-      + " at tick " + source.tick + "; source world digest " + source.world_digest_v1 + ". Target tick "
-      + frame.identity.tick + ". " + (verification.kind === "saved_cut"
+    nativeStrip.dataset.publication = frame.identity.publicationRevision;
+    const host = (native.endpoint ? "Host " + native.endpoint + ". " : "") + "Host session " + frame.identity.sessionId + ". ";
+    if (live) {
+      nativeSource.textContent = host + "Live publication " + frame.identity.publicationRevision
+        + " at tick " + frame.identity.tick + ". Native owner " + (frame.playback.paused ? "paused" : "unpaused")
+        + "; speed " + frame.playback.speedMultiplier + "×. Scientific revision " + frame.identity.scientificRevision
+        + "; control revision " + frame.identity.controlRevision + "; configuration revision " + frame.identity.configRevision
+        + ". Coalesced publications before this frame: " + frame.coalescedPublications + ".";
+    } else {
+      const source = preview.checkpoint;
+      const verification = preview.verification ?? { kind: "saved_cut" };
+      nativeSource.textContent = host + "Checkpoint " + source.checkpoint_id
+        + " at tick " + source.tick + "; source world digest " + source.world_digest_v1 + ". Target tick "
+        + frame.identity.tick + ". " + (verification.kind === "saved_cut"
         ? "This is the saved cut itself."
         : "Recorded inputs were replayed through captured tick " + verification.verifiedThroughTick
           + " and verified against captured world digest " + verification.capturedCurrentDigest
-          + ". The host does not provide a separate digest for the target tick.")
-      + " Terrain overview " + frame.environment.width + " × " + frame.environment.height
+          + ". The host does not provide a separate digest for the target tick.");
+    }
+    nativeSource.textContent += " Terrain overview " + frame.environment.width + " × " + frame.environment.height
       + " from " + frame.environment.sourceWidth + " × " + frame.environment.sourceHeight + " source cells.";
   }
 
@@ -205,12 +268,16 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
 
   function clearNative(notify) {
     if (!native) return false;
+    const source = native;
     // Fence callbacks and pending paints before clearing the source in the Lab.
     native = undefined;
     nativeStrip.hidden = true;
     nativeStrip.setAttribute("aria-busy", "false");
     trigger.disabled = Boolean(saved) || frames.length < 2;
-    if (notify) closeNativeReview?.();
+    if (notify) {
+      if (source.mode === "live") closeNativeLive?.(source.sourceId);
+      else closeNativeReview?.();
+    }
     return true;
   }
 
@@ -248,7 +315,8 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
       const frame = nativeReviewFrame(preview);
       hide();
       clearSaved();
-      native = { preview, frame, endpoint };
+      if (native?.mode === "live") clearNative(true);
+      native = { mode: "checkpoint", preview, frame, endpoint };
       trigger.disabled = true;
       nativeStrip.hidden = false;
       renderNative();
@@ -256,13 +324,36 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
       nativeStrip.focus({ preventScroll: true });
     },
     closeNativeReview() {
-      if (clearNative(false)) onChange(true);
+      if (native?.mode === "checkpoint" && clearNative(false)) onChange(true);
+    },
+    openNativeLive(value, context) {
+      const sameWatch = native?.mode === "live" && native.sourceId === context.sourceId;
+      // Only explicit activation can replace another mode or reopen a closed view.
+      if (!sameWatch && context.activate !== true) return false;
+      const frame = nativeLiveFrame(value, context, sameWatch ? native.frame : null);
+      if (!sameWatch) {
+        hide();
+        clearSaved();
+        clearNative(true);
+      }
+      native = { mode: "live", frame, endpoint: context.endpoint, sourceId: context.sourceId };
+      trigger.disabled = true;
+      nativeStrip.hidden = false;
+      renderNative();
+      onChange(!sameWatch);
+      if (context.activate === true) nativeStrip.focus({ preventScroll: true });
+      return true;
+    },
+    closeNativeLive(sourceId) {
+      if (native?.mode === "live" && native.sourceId === sourceId && clearNative(false)) onChange(true);
     },
     presented(frame) {
       if (!native || native.frame !== frame) return;
       nativeStrip.setAttribute("aria-busy", "false");
-      nativeStatus.textContent = "Viewing native tick " + native.frame.identity.tick
-        + ". Local playback controls are disabled; Live returns to the local field.";
+      nativeStatus.textContent = native.mode === "live"
+        ? "Watching native tick " + frame.identity.tick + " · " + (frame.playback.paused ? "owner paused" : "speed " + frame.playback.speedMultiplier + "×")
+          + ". Local World returns to your browser simulation."
+        : "Viewing native tick " + frame.identity.tick + ". Local playback controls are disabled; Live returns to the local field.";
     },
     exit,
     clear({ keepNative = false } = {}) {

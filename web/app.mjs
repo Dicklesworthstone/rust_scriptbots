@@ -45,7 +45,8 @@ const replay = recentReplay(document.querySelector(".dock"), {
   onChange: replayChanged,
   seekCheckpoint: (sourceId, tick) => reviewRequest("seek-checkpoint", { sourceId, tick }),
   closeCheckpoint,
-  closeNativeReview: () => desk.returnNativeToLive(),
+  closeNativeReview: () => desk.closeNativeReview(),
+  closeNativeLive: (sourceId) => desk.stopNativeLive(sourceId),
   openNativeLab: () => desk.show("lab", true),
 });
 
@@ -135,6 +136,7 @@ function fail(error) {
   replay.clear();
   field.removeAttribute("data-replaying");
   field.removeAttribute("data-native-review");
+  field.removeAttribute("data-native-live");
   worker?.terminate();
   for (const { reject } of requests.values()) reject(error);
   requests.clear();
@@ -385,13 +387,16 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
     pauseRulesWorld = world.id;
   }
   const native = replay.native;
+  const liveNative = native?.mode === "live";
   const shown = native?.frame ?? { identity, snapshot };
   syncPlaybackControls();
   byId("pause-reason").hidden = Boolean(native) || !autoPauseReason;
   byId("pause-reason").textContent = autoPauseReason ?? "";
   field.dataset.tick = shown.identity.tick;
-  field.dataset.world = native ? "native:" + native.preview.sourceSessionId + ":" + native.preview.checkpoint.checkpoint_id : world.id;
-  byId("field-title").textContent = native ? "Native checkpoint · Read only" : world.label;
+  field.dataset.publication = shown.identity.publicationRevision;
+  const sourceKey = liveNative ? native.sourceId : native?.preview.checkpoint.checkpoint_id;
+  field.dataset.world = native ? "native:" + shown.identity.sessionId + ":" + sourceKey : world.id;
+  byId("field-title").textContent = liveNative ? "Native live World" : native ? "Native checkpoint · Read only" : world.label;
   byId("seed-label").hidden = Boolean(native) || world.seed == null;
   byId("seed").textContent = world.seed ?? "";
   byId("tick").textContent = tickFormat.format(BigInt(shown.identity.tick));
@@ -399,8 +404,10 @@ function reportChanges({ identity, snapshot, playback, world, pauseRules, autoPa
   byId("births").textContent = tickFormat.format(shown.snapshot.summary.births);
   byId("deaths").textContent = tickFormat.format(shown.snapshot.summary.deaths);
   updateRunLabel(playback.paused);
-  setStatus(native ? "Native review · Read only" : playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
-    native || playback.paused ? "idle" : "live");
+  const nativeStatus = liveNative ? (shown.playback.paused ? "Native owner paused" : "Native owner · " + shown.playback.speedMultiplier + "×")
+    : "Native review · Read only";
+  setStatus(native ? nativeStatus : playback.paused ? "Paused" : fastForward ? "Fast-forward · 32×" : "Running locally",
+    native ? (liveNative && !shown.playback.paused && shown.playback.speedMultiplier > 0 ? "live" : "idle") : playback.paused ? "idle" : "live");
   if (fastForward) {
     const generation = snapshot.agents.reduce((highest, agent) => Math.max(highest, agent.generation), 0);
     byId("fast-forward-generation").textContent = snapshot.agents.length
@@ -535,18 +542,18 @@ function stopFollowing() {
 function replayChanged(changedSource = false) {
   field.toggleAttribute("data-replaying", Boolean(replay.current));
   field.toggleAttribute("data-native-review", Boolean(replay.native));
+  field.toggleAttribute("data-native-live", replay.native?.mode === "live");
   const hideField = fastForward && !replay.checkpoint;
   field.dataset.fastForward = String(hideField);
   fastForwardMessage.hidden = !hideField;
   run.title = replay.native ? "Return to the local live field to use playback controls"
     : replay.current ? "Return to the live field and run" : "Space";
   if (latest) reportChanges(latest);
-  desk.enable(ready && !failed && !replay.native);
+  if (changedSource) desk.enable(ready && !failed && !replay.native);
   syncPresentation();
   if (changedSource) {
     creatures?.clearCues();
     select(null);
-    byId("follow-oldest").disabled = !ready || !(replay.current ?? latest)?.snapshot.agents.length;
   } else if (selection !== null) {
     const agent = findAgent(selection);
     if (agent) {
@@ -558,6 +565,7 @@ function replayChanged(changedSource = false) {
     censusAt = -Infinity;
     showDietMix(performance.now());
   }
+  byId("follow-oldest").disabled = !ready || !(replay.current ?? latest)?.snapshot.agents.length;
   creaturesNeedRefresh = true;
   viewRevision++;
 }
@@ -644,12 +652,15 @@ async function accept(frame, now, initialLink) {
 }
 
 function applyCreatures(now, interpolate) {
-  const { identity, snapshot, spikeTipLimits, creatureCues } = replay.current ?? latest;
+  const frame = replay.current ?? latest;
+  const { identity, snapshot, spikeTipLimits, creatureCues } = frame;
+  const playing = replay.native?.mode === "live"
+    ? !frame.playback.paused && frame.playback.speedMultiplier > 0 : !replay.current && !latest.playback.paused;
   illuminateMeadow(creatureCues);
   // Solid ticks can include a bounce. The straight chord between two safe
   // endpoints may go through another body.
   creatures.setAgents(snapshot.agents, now, interpolate && !spikeTipLimits, spikeTipLimits,
-    creatureCues, identity.tick, !replay.current && !latest.playback.paused);
+    creatureCues, identity.tick, playing);
   sceneTick = identity.tick;
   creaturesNeedRefresh = false;
   layout = dirty = true;
@@ -697,7 +708,10 @@ async function updateScene(now) {
     if (terrainFrame.terrain !== (replay.checkpoint ?? liveTerrain).terrain || !worldVisible || !viewportVisible) return;
   }
   if (field.dataset.fastForward === "true") resized();
-  if (creaturesNeedRefresh) applyCreatures(now, false);
+  if (creaturesNeedRefresh) {
+    const native = replay.native;
+    applyCreatures(now, native?.mode === "live" && !native.frame.playback.paused && native.frame.playback.speedMultiplier > 0);
+  }
   if (layout || animate) layoutCreatures(now);
   if (dirty) {
     dirty = false;
@@ -1220,6 +1234,20 @@ const desk = workbench({
     nextCheckpoint++;
     replay.openNativeReview(preview, context);
     desk.show("world", true);
+  },
+  onNativeLive(frame, context) {
+    if (!frame) {
+      replay.closeNativeLive(context?.sourceId);
+      return;
+    }
+    // Background publications may update an active watch, never choose the view.
+    const sameWatch = replay.native?.mode === "live" && replay.native.sourceId === context?.sourceId;
+    if (!sameWatch && context?.activate !== true) return false;
+    if (!ready || failed) throw new Error("The 3D field must be available before displaying the live native world.");
+    if (context.activate === true) nextCheckpoint++;
+    const accepted = replay.openNativeLive(frame, context);
+    if (accepted && context.activate === true) desk.show("world", true);
+    return accepted;
   },
   changeView(view) {
     worldVisible = view === "world";

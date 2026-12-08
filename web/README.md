@@ -133,6 +133,22 @@ Run, Pause, Step, speed and Reset are available in all three views.
   Disconnecting cancels pending reads and invalidates their source; reconnect
   explicitly to continue. The native panel remains reachable even when both
   local WebGPU startup and the comparison worker are unavailable.
+  **Watch live native World** displays the connected owner's current population
+  and terrain in World. The read-only observer requests at most 20 canvas
+  publications per second and retains the latest accepted state; drawing does
+  not advance either simulation. Starting or stopping it preserves the existing
+  native control connection, command outcomes and retained step batches.
+  Opening World follows the batch panel's pause-on-hide behavior: it retains the
+  original batch reference but pauses further continuation. Return to Lab and
+  explicitly resume that same batch when you want it to continue.
+  Source details identify the endpoint, owner session, observed publication and
+  playback state. **View in Lab** keeps watching while returning to native
+  controls; **Local World** stops watching and returns to the independent browser
+  world. Opening a saved native review stops live watching so later publications
+  cannot replace the historical state. Disconnects and owner-session changes
+  also stop watching. Hiding the browser tab ends the watch; restart it explicitly
+  when you return. If World cannot open the source, an inline canvas displays the
+  latest accepted state in Lab. **Open live World** retries that cached state.
   **Operate the native world** adds Pause, Run, one Step, and a speed multiplier
   from 0 to 32 for the connected native owner. These commands require both a
   verified publication from the current connection and current owner health

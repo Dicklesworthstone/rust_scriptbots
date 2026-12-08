@@ -315,6 +315,7 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .checkpoint-range { margin: 0 2px; color: var(--muted); font-size: .72rem; }
 .field:not([data-panel="world"]) .native-review { display: none; }
 .native-review .checkpoint-heading { flex-wrap: wrap; }
+.native-review[data-mode="live"] .checkpoint-heading > span { color: var(--green); }
 .native-review-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .native-review details { font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }
 .native-review summary { cursor: pointer; }

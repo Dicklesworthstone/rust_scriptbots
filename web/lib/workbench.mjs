@@ -202,7 +202,7 @@ function diagnosticsPanel(request, rendererStatus) {
   return { clear };
 }
 
-export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, changeView, follow, visit, rendererStatus }) {
+export function workbench({ request, studyWorker, reviewCheckpoint, onNativeReview, onNativeLive, changeView, follow, visit, rendererStatus }) {
   const tabs = [...document.querySelectorAll("[role=tab][data-view]")];
   const windows = [...document.querySelectorAll("button[data-window]")];
   const start = byId("start-scenario");
@@ -228,7 +228,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   // Declared before the Lab reads it: a browser that restores the form can ask at once.
   let selected = null;
   const experiments = labExperiments(request, studyWorker, () => selected);
-  const native = nativeLab({ onReview: onNativeReview });
+  const native = nativeLab({ onReview: onNativeReview, onLive: onNativeLive });
   const share = shareCard({ request, labAction, indicate });
   const genome = genomePanel({ request });
   const diagnostics = diagnosticsPanel(request, rendererStatus);
@@ -718,6 +718,9 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     },
     show,
     returnNativeToLive: () => native.returnToLive(),
+    closeNativeReview: () => native.closeReview(),
+    stopNativeLive: (sourceId) => native.stopLive(sourceId),
+    openNativeLive: () => native.openLive(),
     openLink: (link) => share.open(link),
     frame(frame, initialLink) {
       if (latest && latest.world.id !== frame.world.id) {
