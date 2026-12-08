@@ -944,6 +944,108 @@ fn test_bd_2z0_11_8_summarize_and_sql_conformance_agreement() {
 }
 
 #[test]
+fn summarize_selects_one_island_and_preserves_observations_after_migration() {
+    use scriptbots_analytics::summarize_population;
+    use scriptbots_core::rng_domains::{IslandId, OrganismId};
+    use scriptbots_runtime::{AppliedMigration, migrator::EmigrantSelectionRule};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("populations.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).unwrap();
+    for tick in 0_u16..=1 {
+        let population = |diet, brain: &str, base| {
+            let mut agent = make_agent(1, u64::from(tick), 0, None, diet, brain);
+            agent.data.health = base + f32::from(tick);
+            let mut births = Vec::new();
+            if tick == 0 {
+                let mut birth = make_birth(0, 1, None, 0, BirthOrigin::Seeded, diet, brain);
+                birth.position = agent.data.position;
+                births.push(birth);
+            }
+            let mut batch = fixture_batch(u64::from(tick), 1, 0, vec![agent], births);
+            batch.metrics = vec![MetricSample::new("probe", f64::from(base) + f64::from(tick))];
+            batch.replay_events.clear();
+            batch
+        };
+        let zero = population(0.1, "mlp", 20.0);
+        let seven = population(0.9, "assembly", 50.0);
+        let mut empty = fixture_batch(u64::from(tick), 0, 0, Vec::new(), Vec::new());
+        empty.replay_events.clear();
+        let islands = [
+            (IslandId(0), &zero),
+            (IslandId(7), &seven),
+            (IslandId(9), &empty),
+        ];
+        if tick == 0 {
+            storage.persist_barrier(&islands).unwrap();
+        } else {
+            // Migration occurs after this tick's observations.
+            let movement = AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(1),
+                },
+                to: OrganismId {
+                    island: IslandId(9),
+                    uid: AgentUid(2),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 0,
+                key_value: 1.0,
+            };
+            storage
+                .persist_barrier_with_migrations(&islands, &[movement])
+                .unwrap();
+        }
+    }
+    storage.close().unwrap();
+
+    let reader = StorageReader::open_finished(&path).unwrap();
+    assert!(summarize_run(&reader, 10, 2).is_err());
+    assert!(summarize_population(&reader, Some(IslandId(8)), 10, 2).is_err());
+    let selected = summarize_population(&reader, Some(IslandId(7)), 10, 2).unwrap();
+    assert_eq!(selected.island_id, Some(7));
+    assert_eq!(selected.diet_summaries.len(), 1);
+    let diet = &selected.diet_summaries[0];
+    assert_eq!(diet.diet_class, "Herbivore");
+    assert_eq!(diet.population, 2);
+    assert_float_identical(diet.mean_health, 50.5);
+    assert_float_identical(diet.std_health, 0.5_f64.sqrt());
+    assert_eq!(selected.brain_summaries.len(), 1);
+    assert_eq!(selected.brain_summaries[0].brain_binding, "assembly");
+    assert_eq!(selected.rolling_metrics.len(), 2);
+    assert_float_identical(selected.rolling_metrics[1].smoothed_value, 50.5);
+    assert_eq!(selected.founder_lineages.len(), 1);
+    assert_eq!(selected.founder_lineages[0].founder_uid, 1);
+    assert!(selected.founder_lineages_unavailable.is_none());
+    reader.close().unwrap();
+
+    let output = dir.path().join("island-zero.json");
+    let status = Command::new(env!("CARGO_BIN_EXE_sb-analyze"))
+        .arg(&path)
+        .args([
+            "summarize",
+            "--island-id",
+            "0",
+            "--rolling-window",
+            "2",
+            "--json",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let report: RunSummaryReport = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(report.island_id, Some(0));
+    assert_eq!(report.diet_summaries[0].diet_class, "Carnivore");
+    assert_float_identical(report.rolling_metrics[1].smoothed_value, 20.5);
+    assert!(report.founder_lineages.is_empty());
+    assert!(report.founder_lineages_unavailable.unwrap().contains("migration"));
+    assert!(report.markdown_table.contains("Selected island: 0"));
+    assert!(report.markdown_table.contains("Founder contributions unavailable"));
+}
+
+#[test]
 fn paged_summary_matches_materialized_statistics_and_upstream_rolling() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = build_summary_fixture_db(&dir);

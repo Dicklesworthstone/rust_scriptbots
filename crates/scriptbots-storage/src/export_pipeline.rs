@@ -1,5 +1,6 @@
 //! Typed storage exports, canonical schemas, and completion-receipt verification.
 
+use scriptbots_core::rng_domains::IslandId;
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read, Write};
 use std::time::SystemTime;
@@ -1644,10 +1645,11 @@ impl ExportPageSource {
     }
 }
 
-fn visit_export_source<E: From<StorageError>>(
+fn visit_source_rows<E: From<StorageError>>(
     reader: &StorageReader,
     source: ExportPageSource,
-    visit: &mut impl FnMut(ExportTablePage) -> Result<(), E>,
+    island: IslandId,
+    visit: &mut impl FnMut(&[Row]) -> Result<(), E>,
 ) -> Result<bool, E> {
     // A birth can contribute two parent edges; bound the resulting canonical page.
     let row_limit = if matches!(source, ExportPageSource::BirthParents) {
@@ -1662,10 +1664,15 @@ fn visit_export_source<E: From<StorageError>>(
     loop {
         let mut params = vec![sqlite_run_id(reader.run_id())];
         params.extend(cursor.iter().cloned());
+        // Cursor parameters occupy ?2 onward on continuation pages.
+        let island_parameter = params.len() + 1;
+        params.push(i64::from(island.0).into());
         let limit_parameter = params.len() + 1;
         params.push(sql_limit.into());
         let predicate = if cursor.is_empty() { "" } else { after };
-        let sql = format!("{select}{predicate} ORDER BY {order} LIMIT ?{limit_parameter}");
+        let sql = format!(
+            "{select} AND island_id = ?{island_parameter}{predicate} ORDER BY {order} LIMIT ?{limit_parameter}"
+        );
         let rows = reader
             .connection()?
             .query_with_params(&sql, &params)
@@ -1675,10 +1682,48 @@ fn visit_export_source<E: From<StorageError>>(
         };
         cursor = source.cursor(last)?;
         observed_rows = true;
-        visit(source.decode(&rows)?)?;
+        visit(&rows)?;
         if rows.len() < row_limit {
             return Ok(true);
         }
+    }
+}
+
+/// Agent snapshots and metric observations for one population in a finished run.
+/// The reader's lease keeps both traversals (and repeated passes) on the same database state.
+pub struct PopulationObservations<'a> {
+    reader: &'a StorageReader,
+    island: IslandId,
+}
+
+impl<'a> PopulationObservations<'a> {
+    /// Resolve an explicit island, or require an unambiguous island-zero run.
+    pub fn new(reader: &'a StorageReader, island: Option<IslandId>) -> Result<Self, StorageError> {
+        reader.finished_connection()?;
+        let island = reader.select_science_island(island, "summary.island_scope")?;
+        Ok(Self { reader, island })
+    }
+
+    /// Visit agent snapshots in (tick, agent UID) order in bounded pages.
+    pub fn visit_agents<E: From<StorageError>>(
+        &self,
+        mut visit: impl FnMut(Vec<AgentExportRow>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        visit_source_rows(self.reader, ExportPageSource::Agent, self.island, &mut |rows| {
+            visit(rows.iter().map(agent_export_row).collect::<Result<_, _>>()?)
+        })?;
+        Ok(())
+    }
+
+    /// Visit metrics in (tick, name) order in bounded pages.
+    pub fn visit_metrics<E: From<StorageError>>(
+        &self,
+        mut visit: impl FnMut(Vec<MetricExportRow>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        visit_source_rows(self.reader, ExportPageSource::Metric, self.island, &mut |rows| {
+            visit(rows.iter().map(metric_export_row).collect::<Result<_, _>>()?)
+        })?;
+        Ok(())
     }
 }
 
@@ -1711,9 +1756,14 @@ fn visit_export_pages_validated<E: From<StorageError>>(
         ExportTable::Event => ExportPageSource::Event,
         ExportTable::Metric => ExportPageSource::Metric,
     };
-    let populated = visit_export_source(reader, source, visit)?;
+    let populated = visit_source_rows(reader, source, IslandId(0), &mut |rows| {
+        visit(source.decode(rows)?)
+    })?;
     if matches!(source, ExportPageSource::Lineage) && !populated {
-        visit_export_source(reader, ExportPageSource::BirthParents, visit)?;
+        let parents = ExportPageSource::BirthParents;
+        visit_source_rows(reader, parents, IslandId(0), &mut |rows| {
+            visit(parents.decode(rows)?)
+        })?;
     }
     Ok(())
 }

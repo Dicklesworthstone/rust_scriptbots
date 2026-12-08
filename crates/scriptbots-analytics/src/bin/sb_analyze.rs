@@ -10,6 +10,7 @@
 //!   sb-analyze runs/scriptbots-123.sqlite export --format parquet --out-dir ./exports --verify
 //!   sb-analyze runs/scriptbots-123.sqlite summarize --epoch-size 100 --rolling-window 10 --md summary.md
 //!   sb-analyze runs/scriptbots-123.sqlite verify-narrative --json verification.json
+//!   sb-analyze runs/archipelago.sqlite summarize --island-id 2 --json island-2-summary.json
 //!   sb-analyze runs/archipelago.sqlite verify-narrative --island-id 2 --json island-2.json
 //!   sb-analyze runs/archipelago.sqlite verify-narrative --all-islands --json archipelago.json
 //!   sb-analyze runs/meadow.sqlite verify-narrative-budget --spec quiet.json --json verdict.json
@@ -23,7 +24,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use scriptbots_analytics::dataframe::{
-    AnalyticsExportFormat, export_database_table, summarize_run,
+    AnalyticsExportFormat, export_database_table, summarize_population,
 };
 use scriptbots_analytics::{
     AnalyticsError, ReaderCtx, Registry, ReportParams, verify_archipelago_narrative,
@@ -123,6 +124,9 @@ enum Command {
     },
     /// Generate per-epoch `FrankenPandas` summary and rolling metrics report (bd-2z0.11.8).
     Summarize {
+        /// Select one island in an archipelago recording.
+        #[arg(long)]
+        island_id: Option<u32>,
         /// Epoch tick interval for demographic grouping (default: 100).
         #[arg(long, default_value_t = 100)]
         epoch_size: u64,
@@ -410,6 +414,7 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
             export_tables(&reader, *format, tables, out_dir, *verify, databases)
         }
         Command::Summarize {
+            island_id,
             epoch_size,
             rolling_window,
             out_dir,
@@ -433,7 +438,12 @@ fn run(cli: &Cli) -> Result<(), AnalyticsError> {
                 .collect();
             report_output::preflight(&paths, databases, None)?;
             let reader = open_reader()?;
-            let summary = summarize_run(&reader, *epoch_size, *rolling_window)?;
+            let summary = summarize_population(
+                &reader,
+                island_id.map(scriptbots_core::rng_domains::IslandId),
+                *epoch_size,
+                *rolling_window,
+            )?;
             let payload = serde_json::to_vec_pretty(&summary)?;
             let outputs: Vec<_> = destinations
                 .iter()
