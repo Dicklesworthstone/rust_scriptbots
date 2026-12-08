@@ -6744,9 +6744,6 @@ fn run_headless_simulation(
     if run_config.persistence_interval == 0 {
         run_config.persistence_interval = 1;
     }
-    if run_config.replay_event_tick_cap == 0 {
-        run_config.replay_event_tick_cap = 65536;
-    }
     let (mut world, mut persistence) =
         WorldState::with_persistence(run_config, Box::new(collector))?;
     let brain_keys = install_brains(&mut world, brain_preset)?.population;
@@ -12213,7 +12210,7 @@ activation = "Sigmoid"
         let path = database.to_str().expect("temporary UTF-8 path");
         let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
         let (mut config, _) = replay_culling_fixture();
-        config.replay_event_tick_cap = 128;
+        config.replay_event_tick_cap = 0;
         let (mut world, persistence) =
             WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
         let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
@@ -12258,6 +12255,7 @@ activation = "Sigmoid"
         submit_durable_replay_command(&mut port, CommandId::new(2), HostCommand::FlushPersistence)?;
         let mut operator_config = config.clone();
         operator_config.food_growth_rate = 0.2;
+        operator_config.replay_event_tick_cap = 128;
         submit_durable_replay_command(
             &mut port,
             CommandId::new(3),
@@ -12316,6 +12314,13 @@ activation = "Sigmoid"
         canonicalize_replay_event_order(&mut recorded)?;
         let batch_ticks = reader.summary_ticks()?;
         assert_eq!(batch_ticks, [1, 2, 3, 4]);
+        assert!(recorded.iter().any(|entry| {
+            entry.tick == 1 && matches!(entry.event.kind, ReplayEventKind::NarrativeInputV1 { .. })
+        }));
+        let first_action = recorded
+            .iter()
+            .find(|entry| matches!(entry.event.kind, ReplayEventKind::Action { .. }));
+        assert_eq!(first_action.map(|entry| entry.tick), Some(2));
         let history = recorded_input_history(&reader, None)?;
         assert!(history.has_host_journal);
         assert!(matches!(
@@ -12688,6 +12693,45 @@ activation = "Sigmoid"
             assert_eq!(res.seq, exp.seq, "seq mismatch at event {i}");
             assert_eq!(res.event.kind, exp.event.kind, "kind mismatch at event {i}");
         }
+
+        // A raw checkpoint uses the supplied recording policy until the next operator update.
+        let quiet = ScriptBotsConfig {
+            persistence_interval: 1,
+            replay_event_tick_cap: 0,
+            ..config.clone()
+        };
+        let enabled = ScriptBotsConfig {
+            replay_event_tick_cap: 8,
+            ..quiet.clone()
+        };
+        let activation = ReplayMirror {
+            operator_commands: BTreeMap::from([(
+                11,
+                vec![ReplayOperatorCommand::World(
+                    scriptbots_core::ControlCommand::UpdateConfig(Box::new(enabled)),
+                )],
+            )]),
+            ..ReplayMirror::default()
+        };
+        let activated = run_headless_simulation_from_checkpoint(
+            &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
+            &quiet,
+            12,
+            &[],
+            &activation,
+        )
+        .expect("enable capture after a disabled checkpoint boundary");
+        assert!(activated.events.iter().any(|entry| {
+            entry.tick == 11 && matches!(entry.event.kind, ReplayEventKind::NarrativeInputV1 { .. })
+        }));
+        let first_action = activated
+            .events
+            .iter()
+            .find(|entry| matches!(entry.event.kind, ReplayEventKind::Action { .. }));
+        assert_eq!(first_action.map(|entry| entry.tick), Some(12));
+        assert!(activated.events.iter().any(|entry| {
+            entry.tick == 12 && matches!(entry.event.kind, ReplayEventKind::WorldDigest { .. })
+        }));
 
         // Negative controls:
         // A. Attempting to resume when checkpoint is already at tick_limit must fail.

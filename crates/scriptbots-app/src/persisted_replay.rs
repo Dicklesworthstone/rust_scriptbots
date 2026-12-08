@@ -778,17 +778,13 @@ impl ReplayCheckpointSource {
                     .context("failed to restore full-owner replay admission cursor")?;
                 Ok(persistence)
             }
-            Self::Science(checkpoint) => {
-                let interval = fallback.persistence_interval.max(1);
-                let replay_cap = if fallback.replay_event_tick_cap == 0 {
-                    checkpoint.config().replay_event_tick_cap.max(65536)
-                } else {
-                    fallback.replay_event_tick_cap
-                };
-                world
-                    .bind_continuation_persistence(sink, interval, replay_cap)
-                    .context("failed to bind scientific-checkpoint replay persistence")
-            }
+            Self::Science(_) => world
+                .bind_continuation_persistence(
+                    sink,
+                    fallback.persistence_interval.max(1),
+                    fallback.replay_event_tick_cap,
+                )
+                .context("failed to bind scientific-checkpoint replay persistence"),
         }
     }
 
