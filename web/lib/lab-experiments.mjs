@@ -1,7 +1,7 @@
 import { InterventionController, interventionReceiptText } from "./interventions.js";
 import {
   createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
-  compareLocalStudySamples, compareTerminalDigest, validateLocalStudyJob,
+  compareLocalStudySamples, compareTerminalDigest, describeTerminalDigest, validateLocalStudyJob,
   validateLocalStudyResult, validateLocalStudySchedule, MAX_LOCAL_STUDY_FILE_BYTES,
   MAX_STUDY_INTERVENTIONS,
 } from "./local-study.js";
@@ -327,6 +327,20 @@ export function labExperiments(request, worker, selection = () => null) {
       }
       return row;
     });
+    if (control.tick === result.control.finalTick && result.control.terminalDigest) {
+      const row = document.createElement("tr");
+      const heading = document.createElement("th");
+      heading.scope = "row";
+      heading.textContent = "Terminal scientific digest";
+      row.append(heading);
+      const left = result.control.terminalDigest, right = result.treatment.terminalDigest;
+      for (const value of [describeTerminalDigest(left), describeTerminalDigest(right), compareTerminalDigest(left, right)]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      rows.push(row);
+    }
     byId("study-measures").replaceChildren(...rows);
   }
 

@@ -1,5 +1,5 @@
 import { captureLocalStudy, createLocalStudyFile, readLocalStudyFile, readLocalStudyReference,
-  compareLocalStudySamples, compareTerminalDigest, validateLocalStudyResult,
+  compareLocalStudySamples, compareTerminalDigest, describeTerminalDigest, validateLocalStudyResult,
   validateLocalStudySchedule, MAX_STUDY_INTERVENTIONS } from "./local-study.js";
 
 function describeAction(action) {
@@ -156,15 +156,8 @@ export function attachLocalStudy(panel, { getOwner, getAction, getLimit, createW
       row("td", [label, format(control[key]), format(treatment[key]), format(diff)]);
     }
     if (index === report.control.samples.length - 1 && report.control.terminalDigest) {
-      const describe = digest => {
-        if (digest.status === "unavailable") return "Unavailable: " + digest.reason;
-        const omissions = [];
-        if (!digest.evaluatorStateCovered) omissions.push("evaluator state");
-        if (!digest.factoryStateCovered) omissions.push("factory state");
-        return digest.overall + (omissions.length ? " (excludes some " + omissions.join(" and ") + ")" : "");
-      };
       const left = report.control.terminalDigest, right = report.treatment.terminalDigest;
-      row("td", ["Terminal scientific digest", describe(left), describe(right), compareTerminalDigest(left, right)]);
+      row("td", ["Terminal scientific digest", describeTerminalDigest(left), describeTerminalDigest(right), compareTerminalDigest(left, right)]);
     }
   }
   samplePicker.addEventListener("input", showSample);

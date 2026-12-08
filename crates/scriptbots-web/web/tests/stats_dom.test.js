@@ -348,11 +348,14 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
     const repeated = await page.evaluate(async () => (await fetch(document.querySelector("#local-study-export").href)).json());
     for (const arm of ["control", "treatment"]) {
       const firstDigest = paired[arm].terminalDigest, nextDigest = repeated[arm].terminalDigest;
-      if (paired.schema !== "scriptbots.local-paired-study.v3" || repeated.schema !== paired.schema
+      if (paired.schema !== "scriptbots.local-paired-study.v4" || repeated.schema !== paired.schema
           || firstDigest?.status !== "observed" || nextDigest?.status !== "observed"
           || firstDigest.tick !== paired[arm].finalTick || nextDigest.tick !== firstDigest.tick
           || !/^[0-9a-f]{16}$/.test(firstDigest.overall) || firstDigest.overall !== nextDigest.overall
-          || firstDigest.schema !== nextDigest.schema || firstDigest.algorithm !== nextDigest.algorithm) {
+          || firstDigest.schema !== nextDigest.schema || firstDigest.algorithm !== nextDigest.algorithm
+          || !/^[0-9a-f]{16}$/.test(firstDigest.components?.brains)
+          || Object.keys(firstDigest.components?.rng?.domains ?? {}).length !== 6
+          || JSON.stringify(firstDigest.components) !== JSON.stringify(nextDigest.components)) {
         throw new Error(`The repeated ${arm} terminal scientific digest was missing or inconsistent`);
       }
       if (JSON.stringify(repeated[arm].samples) !== JSON.stringify(paired[arm].samples)) {

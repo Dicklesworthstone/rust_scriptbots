@@ -459,6 +459,32 @@ for (const delayTicks of [0, 3]) {
 }
 
 
+test("the public Lab shows endpoint hashes and explains missing coverage only at the observed tick", async () => {
+  const h = await createLabHarness();
+  h.element("run-study").emit("click");
+  await waitFor(() => h.posted.length === 1, "The live study must reach its worker slot");
+  const { id, job } = h.posted[0];
+  let restores = 0;
+  const result = h.protocol.runLocalStudy(job, bytes => {
+    const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
+    const control = restores++ === 0;
+    owner.scientificDigest = () => {
+      if (!control) throw new Error("Unsettled observation");
+      return { schema: "scriptbots.world-digest.v1.6", algorithm: "fnv1a64-v0", tick: owner.state.tick,
+        overall: "1234567890abcdef", evaluator_state_covered: false, factory_state_covered: true };
+    };
+    return owner;
+  });
+  h.emitStudy({ id, result });
+  const table = h.element("study-measures");
+  assert.deepEqual(table.children.at(-1).children.map(cell => cell.textContent), [
+    "Terminal scientific digest", "1234567890abcdef (excludes some evaluator state)", "Unavailable: Unsettled observation", "unavailable",
+  ]);
+  h.element("study-cursor").value = "0";
+  h.element("study-cursor").emit("input");
+  assert.equal(table.children.length, 3);
+});
+
 async function prepareStudyFixture(harness, { state = {}, ticks = 6, schedule = [
   { delayTicks: 3, action: { kind: "bloom", region: { shape: "all" }, amount: 0.2 } },
 ] } = {}) {

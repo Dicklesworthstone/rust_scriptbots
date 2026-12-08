@@ -952,7 +952,7 @@ test("terminal digests detect hidden drift even when every sampled measurement r
       calls++;
       const tick = owner.frame().snapshot.tick;
       assert.equal(tick, 75);
-      return { tick, schema: "scriptbots.world-digest.v1.7", algorithm: "fnv1a64-v0", overall: hash,
+      return { tick, schema: "scriptbots.world-digest.v1.6", algorithm: "fnv1a64-v0", overall: hash,
         evaluator_state_covered: true, factory_state_covered: true };
     };
     return owner;
@@ -991,4 +991,95 @@ test("a refused terminal digest preserves completed observations and its reason"
   const legacy = validateLocalStudyResult(runLocalStudy(job, f.owner), job);
   assert.equal(legacy.schema, "scriptbots.local-paired-study.v2");
   assert.equal(compareTerminalDigest(legacy.control.terminalDigest, result.control.terminalDigest), "unavailable");
+});
+
+function componentObservation(tick) {
+  const digest = "1".repeat(16);
+  return {
+    tick, schema: "scriptbots.world-digest.v1.7", codec_version: 7, algorithm: "fnv1a64-v0", agent_identity: "AgentUid",
+    overall: digest, agents: digest, brains: digest, food: digest, terrain: digest, hydrology: undefined,
+    counters: digest, brain_registry: digest, config: digest, effects: digest, derived_transition: digest, origins: digest,
+    rng: { overall: digest, domains: { environment: digest, food: digest, population: digest,
+      lineage: digest, mutation: digest, crossover: digest } },
+    evaluator_state_covered: true, uncovered_families: [], factory_state_covered: true, uncovered_factory_families: [],
+  };
+}
+
+function componentRun(job, f, edit = () => {}) {
+  let arm = 0;
+  return runLocalStudy(job, () => {
+    const name = arm++ ? "treatment" : "control";
+    const owner = f.owner();
+    owner.scientificDigest = () => {
+      const observation = componentObservation(owner.frame().snapshot.tick);
+      edit(observation, name);
+      return observation;
+    };
+    return owner;
+  });
+}
+
+test("saved results retain endpoint components and identify hidden treatment drift when the samples repeat", async () => {
+  const f = fixture(), v = viewFixture(f);
+  const prepared = await createLocalStudyFile(captureOne(f.live, action, 4, 1024), 1024);
+  v.field("import").files = [prepared.file];
+  await v.field("import").dispatch("change");
+  await v.field("replay").dispatch("click");
+  v.workers[0].finish(componentRun(v.workers[0].job, f));
+  const exported = await (await fetch(v.field("export").href)).json();
+  assert.equal(exported.schema, "scriptbots.local-paired-study.v4");
+  assert.equal(exported.control.terminalDigest.components.hydrology, null);
+  assert.deepEqual(exported.control.terminalDigest.components.rng, componentObservation(75).rng);
+  v.field("reference").files = [new Blob([JSON.stringify(exported)])];
+  await v.field("reference").dispatch("change");
+  await v.field("replay").dispatch("click");
+  v.workers[1].finish(componentRun(v.workers[1].job, f, (observation, arm) => {
+    if (arm === "treatment") {
+      const changed = "2".repeat(16);
+      observation.overall = observation.brains = observation.rng.overall = observation.rng.domains.mutation = changed;
+      observation.factory_state_covered = false;
+      observation.uncovered_factory_families = ["custom"];
+    }
+  }));
+  assert.match(v.field("status").textContent, /All 30 sampled measurements match/);
+  assert.match(v.field("status").textContent, /control matches, treatment differs \(brains, RNG mutation, factory coverage\)/);
+  const repeated = await (await fetch(v.field("export").href)).json();
+  assert.deepEqual(repeated.treatment.terminalDigest.components.uncovered_factory_families, ["custom"]);
+  v.controller.reset();
+});
+
+test("component evidence rejects missing or invented fields and reads aggregate-only historical references", async () => {
+  const f = fixture(), prepared = await createLocalStudyFile(captureOne(f.live, action, 4, 1024), 1024);
+  const expected = { ...prepared.job, checkpoint: prepared.checkpoint };
+  const result = componentRun(prepared.job, f);
+  const read = value => readLocalStudyReference(new Blob([JSON.stringify({ ...value, checkpoint: prepared.checkpoint })]), expected);
+  for (const edit of [
+    c => { delete c.brains; },
+    c => { c.extra = "unused"; },
+    c => { c.hydrology = "unknown"; },
+    c => { delete c.rng.domains.lineage; },
+    c => { c.rng.domains.mutation = "short"; },
+    c => { c.uncovered_factory_families = ["undeclared"]; },
+  ]) {
+    const bad = structuredClone(result);
+    edit(bad.treatment.terminalDigest.components);
+    await assert.rejects(read(bad));
+  }
+  assert.throws(() => componentRun(prepared.job, f, d => { delete d.agents; }));
+  const source = result.control.terminalDigest;
+  const changed = structuredClone(source);
+  changed.components.hydrology = "4".repeat(16);
+  assert.match(compareTerminalDigest(source, changed), /component evidence differs despite matching overall hash \(hydrology\)/);
+  const old = structuredClone(result);
+  old.schema = "scriptbots.local-paired-study.v3";
+  for (const arm of [old.control, old.treatment]) delete arm.terminalDigest.components;
+  const historical = await read(old);
+  assert.equal(compareTerminalDigest(historical.control.terminalDigest, source), "matches (component comparison unavailable)");
+  assert.equal(compareTerminalDigest(historical.control.terminalDigest, { ...source, overall: "9".repeat(16) }),
+    "differs (component comparison unavailable)");
+  const partial = componentRun(prepared.job, f, (_, arm) => {
+    if (arm === "control") throw new Error("Unsettled observation");
+  });
+  assert.equal((await read(partial)).control.terminalDigest.reason, "Unsettled observation");
+  assert.equal(compareTerminalDigest(source, partial.control.terminalDigest), "unavailable");
 });

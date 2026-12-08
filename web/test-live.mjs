@@ -570,12 +570,17 @@ try {
   await page.getByRole("button", { name: "Run comparison" }).click();
   await page.locator("#study-result").waitFor();
   assert.equal(await tick(), offlineStep, "The separate comparison advanced the live world");
-  assert.equal(await page.locator("#study-measures tr").count(), 3);
+  const endpointDigest = page.locator("#study-measures tr").filter({ hasText: "Terminal scientific digest" });
+  assert.equal(await endpointDigest.count(), 1);
+  const endpointCells = await endpointDigest.locator("td").allTextContents();
+  assert.match(endpointCells[0], /^[0-9a-f]{16}\b/);
+  assert.match(endpointCells[1], /^[0-9a-f]{16}\b/);
   const studyEndpoint = await page.locator("#study-source").textContent();
   assert(studyEndpoint.endsWith("viewing tick " + String(offlineStep + 24n)), studyEndpoint);
   await page.locator("#study-cursor").focus();
   await page.keyboard.press("Home");
   assert((await page.locator("#study-source").textContent()).endsWith("viewing tick " + String(offlineStep)));
+  assert.equal(await endpointDigest.count(), 0);
   await page.keyboard.press("End");
   await page.locator("#intervention-title").scrollIntoViewIfNeeded();
   await save("workbench-comparison.png");

@@ -13,6 +13,15 @@ export const MAX_LOCAL_STUDY_FILE_BYTES = FILE_HEADER_BYTES + MAX_METADATA_BYTES
 const revisions = ["sessionId", "tick", "scientificRevision", "configRevision", "controlRevision"];
 const sourceFields = [...revisions, "publicationRevision", "epoch"];
 const metricFields = ["population", "averageEnergy", "averageHealth"];
+// WorldDigestV1.7 components from the Rust owner. A different digest schema can
+// still supply an aggregate, but its component layout needs its own decoder.
+const digestLanes = {
+  agents: "agents", brains: "brains", food: "food", terrain: "terrain", hydrology: "hydrology",
+  counters: "counters", brain_registry: "brain registry", config: "configuration", effects: "active effects",
+  derived_transition: "derived transition state", origins: "ancestry origins",
+};
+const rngDomains = ["environment", "food", "population", "lineage", "mutation", "crossover"];
+const digestHash = value => typeof value === "string" && /^[0-9a-f]{16}$/.test(value);
 
 function shape(value, keys) {
   if (!value || typeof value !== "object" || Array.isArray(value)
@@ -196,11 +205,24 @@ function terminalDigest(owner, tick) {
   const digest = { status: "observed", tick, schema: observation.schema, algorithm: observation.algorithm,
     overall: observation.overall, evaluatorStateCovered: observation.evaluator_state_covered,
     factoryStateCovered: observation.factory_state_covered };
-  validateTerminalDigest(digest, tick);
+  if (observation.schema === "scriptbots.world-digest.v1.7") {
+    if (observation.codec_version !== 7 || observation.agent_identity !== "AgentUid") {
+      throw new Error("Unsupported scientific digest component identity");
+    }
+    digest.components = {
+      ...Object.fromEntries(Object.keys(digestLanes).map(key => [key, observation[key]])),
+      // Wasm represents Option::None as undefined. Keep absence explicit in JSON.
+      hydrology: observation.hydrology ?? null,
+      rng: observation.rng,
+      uncovered_families: observation.uncovered_families,
+      uncovered_factory_families: observation.uncovered_factory_families,
+    };
+  }
+  validateTerminalDigest(digest, tick, Boolean(digest.components));
   return digest;
 }
 
-function validateTerminalDigest(digest, tick) {
+function validateTerminalDigest(digest, tick, withComponents) {
   if (digest?.status === "unavailable") {
     shape(digest, ["status", "reason"]);
     if (typeof digest.reason !== "string" || !digest.reason.length || digest.reason.length > 256) {
@@ -208,12 +230,28 @@ function validateTerminalDigest(digest, tick) {
     }
     return;
   }
-  shape(digest, ["status", "tick", "schema", "algorithm", "overall", "evaluatorStateCovered", "factoryStateCovered"]);
+  shape(digest, ["status", "tick", "schema", "algorithm", "overall", "evaluatorStateCovered", "factoryStateCovered",
+    ...(withComponents ? ["components"] : [])]);
   if (digest.status !== "observed" || digest.tick !== tick || typeof digest.schema !== "string"
       || !/^scriptbots\.world-digest\.v1\.\d{1,3}$/.test(digest.schema)
-      || digest.algorithm !== "fnv1a64-v0" || typeof digest.overall !== "string" || !/^[0-9a-f]{16}$/.test(digest.overall)
+      || digest.algorithm !== "fnv1a64-v0" || !digestHash(digest.overall)
       || typeof digest.evaluatorStateCovered !== "boolean" || typeof digest.factoryStateCovered !== "boolean") {
     throw new Error("Invalid terminal scientific digest");
+  }
+  if (!withComponents) return;
+  const parts = digest.components;
+  shape(parts, [...Object.keys(digestLanes), "rng", "uncovered_families", "uncovered_factory_families"]);
+  shape(parts.rng, ["overall", "domains"]);
+  shape(parts.rng.domains, rngDomains);
+  const validCoverage = (families, covered) => Array.isArray(families) && (families.length === 0) === covered
+    && families.every(name => typeof name === "string" && name.length > 0)
+    && new Set(families).size === families.length;
+  if (digest.schema !== "scriptbots.world-digest.v1.7"
+      || Object.keys(digestLanes).some(key => !(key === "hydrology" && parts[key] === null) && !digestHash(parts[key]))
+      || !digestHash(parts.rng.overall) || rngDomains.some(key => !digestHash(parts.rng.domains[key]))
+      || !validCoverage(parts.uncovered_families, digest.evaluatorStateCovered)
+      || !validCoverage(parts.uncovered_factory_families, digest.factoryStateCovered)) {
+    throw new Error("Invalid terminal scientific digest components");
   }
 }
 
@@ -366,7 +404,9 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
   if (Boolean(control.terminalDigest) !== Boolean(treatment.terminalDigest)) {
     throw new Error("The study owners expose different scientific digest capabilities");
   }
-  const schema = control.terminalDigest ? "scriptbots.local-paired-study.v3" : "scriptbots.local-paired-study.v2";
+  const components = control.terminalDigest?.components || treatment.terminalDigest?.components;
+  const schema = components ? "scriptbots.local-paired-study.v4"
+    : control.terminalDigest ? "scriptbots.local-paired-study.v3" : "scriptbots.local-paired-study.v2";
   return { schema, source, ticks, schedule, control, treatment, difference };
 }
 
@@ -374,7 +414,8 @@ export function runLocalStudy(input, restore, onProgress = () => {}) {
 export function validateLocalStudyResult(result, expected) {
   shape(result, ["schema", "source", "ticks", "schedule", "control", "treatment", "difference"]);
   const selected = plan(expected);
-  const hasDigest = result.schema === "scriptbots.local-paired-study.v3";
+  const withComponents = result.schema === "scriptbots.local-paired-study.v4";
+  const hasDigest = withComponents || result.schema === "scriptbots.local-paired-study.v3";
   if ((!hasDigest && result.schema !== "scriptbots.local-paired-study.v2") || canonical(plan(result)) !== canonical(selected)) {
     throw new Error("Study result differs from the selected source or intervention");
   }
@@ -388,7 +429,7 @@ export function validateLocalStudyResult(result, expected) {
   for (const name of ["control", "treatment"]) {
     const arm = result[name];
     shape(arm, ["start", "end", "finalTick", "receipts", "samples", ...(hasDigest ? ["terminalDigest"] : [])]);
-    if (hasDigest) validateTerminalDigest(arm.terminalDigest, arm.finalTick);
+    if (hasDigest) validateTerminalDigest(arm.terminalDigest, arm.finalTick, withComponents);
     for (const boundary of [arm.start, arm.end]) { shape(boundary, metricFields); validMetrics(boundary); }
     if (arm.finalTick !== String(start + selected.ticks) || !Array.isArray(arm.samples) || arm.samples.length !== ticks.length) {
       throw new Error("Study result does not contain the requested scientific horizon");
@@ -471,12 +512,43 @@ export function compareLocalStudySamples(reference, repeated) {
   return { measurements, differences, first };
 }
 
+/** Describe the available endpoint evidence without implying coverage of opaque brain state. */
+export function describeTerminalDigest(digest) {
+  if (digest.status === "unavailable") return "Unavailable: " + digest.reason;
+  const omissions = [];
+  if (!digest.evaluatorStateCovered) omissions.push("evaluator state");
+  if (!digest.factoryStateCovered) omissions.push("factory state");
+  return digest.overall + (omissions.length ? " (excludes some " + omissions.join(" and ") + ")" : "");
+}
+
 /** Compare each arm with its own previous endpoint, independently of sampled means. */
 export function compareTerminalDigest(previous, repeated) {
   if (previous?.status !== "observed" || repeated?.status !== "observed") return "unavailable";
   if (previous.schema !== repeated.schema || previous.algorithm !== repeated.algorithm
       || previous.tick !== repeated.tick) return "incomparable";
-  if (previous.overall !== repeated.overall || previous.evaluatorStateCovered !== repeated.evaluatorStateCovered
-      || previous.factoryStateCovered !== repeated.factoryStateCovered) return "differs";
-  return previous.evaluatorStateCovered && previous.factoryStateCovered ? "matches" : "matches (partial brain coverage)";
+  const left = previous.components, right = repeated.components;
+  const different = previous.overall !== repeated.overall || previous.evaluatorStateCovered !== repeated.evaluatorStateCovered
+    || previous.factoryStateCovered !== repeated.factoryStateCovered;
+  if (left && right) {
+    const changes = Object.keys(digestLanes).filter(key => left[key] !== right[key]).map(key => digestLanes[key]);
+    const domains = rngDomains.filter(key => left.rng.domains[key] !== right.rng.domains[key]);
+    changes.push(...domains.map(key => "RNG " + key));
+    if (!domains.length && left.rng.overall !== right.rng.overall) changes.push("RNG aggregate");
+    const sameFamilies = (a, b) => {
+      const names = new Set(a);
+      return a.length === b.length && b.every(name => names.has(name));
+    };
+    if (!sameFamilies(left.uncovered_families, right.uncovered_families)) changes.push("evaluator coverage");
+    if (!sameFamilies(left.uncovered_factory_families, right.uncovered_factory_families)) changes.push("factory coverage");
+    if (changes.length) {
+      const label = previous.overall === repeated.overall ? "component evidence differs despite matching overall hash" : "differs";
+      return label + " (" + changes.join(", ") + ")";
+    }
+  }
+  const missingComponents = Boolean(left) !== Boolean(right);
+  if (different) return missingComponents ? "differs (component comparison unavailable)" : "differs";
+  const limits = [];
+  if (!previous.evaluatorStateCovered || !previous.factoryStateCovered) limits.push("partial brain coverage");
+  if (missingComponents) limits.push("component comparison unavailable");
+  return limits.length ? "matches (" + limits.join(", ") + ")" : "matches";
 }
