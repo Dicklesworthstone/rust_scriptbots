@@ -369,6 +369,14 @@ Run, Pause, Step, speed and Reset are available in all three views.
   and a fixed display radius because the compact protocol omits native body size,
   contact limits and detailed activity. This connected reconstruction does not
   provide a portable offline native-run replay file.
+  A completed paired comparison can also open either arm in World at its selected
+  sample. For an offline review, open the original `.sbstudy` and its matching
+  results JSON, then choose **Review saved control in World** or **Review saved
+  treatment in World**. Seek anywhere from the saved tick through the recorded
+  endpoint. Every seek restores the embedded browser continuation, reapplies
+  the chosen arm's scheduled inputs in order, and checks its sampled measurements
+  and complete terminal scientific digest before displaying the requested frame.
+  The frame at a treatment boundary precedes actions queued for the following step.
   Save and load browser continuations or compatible scientific world cuts using
   local files. The filename extension selects the format when loading or
   reviewing `.sbcheckpoint` and `.sbworld` files. **Review checkpoint** and

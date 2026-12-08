@@ -1,7 +1,7 @@
 import init, {
   checkpoint_byte_limit, import_world_checkpoint, restore_checkpoint, world_checkpoint_byte_limit,
 } from "./assets/wasm/scriptbots_web.js";
-import { localStudyProgress, validateLocalStudyJob } from "./lib/local-study.js";
+import { localStudyProgress, readLocalStudyFile, replayLocalStudyArm, validateLocalStudyJob } from "./lib/local-study.js";
 
 let prepared = false;
 let compiled;
@@ -61,8 +61,7 @@ async function restoreReview(review) {
   review.owner.setCreatureCuesEnabled?.(true);
 }
 
-function reviewFrame(review, withTerrain) {
-  const { owner } = review;
+function reviewFrame(review, withTerrain, owner = review.owner) {
   const source = withTerrain ? owner.frame() : owner.canvasFrame();
   const { identity, snapshot, bodyRadius, spikeTipLimits, creatureCues } = source;
   const frame = { identity, snapshot, bodyRadius, spikeTipLimits, creatureCues };
@@ -79,13 +78,44 @@ function reviewFrame(review, withTerrain) {
   return frame;
 }
 
-async function openCheckpoint({ sourceId: id, file, scientific }) {
+async function reconstructStudyFrame(review, tick) {
+  const { job, result, arm } = review.study;
+  const replay = replayLocalStudyArm(job, result, arm, tick, restore_checkpoint, owner => {
+    owner.setCreatureCuesEnabled?.(true);
+    return reviewFrame(review, true, owner);
+  });
+  try {
+    while (true) {
+      requireCurrentReview(review);
+      const step = replay.next();
+      if (step.done) return step.value;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  } finally { replay.return(); }
+}
+
+async function openCheckpoint({ sourceId: id, file, scientific, study }) {
   if (checkpoint) closeCheckpoint(checkpoint.id);
   const review = { id, file, scientific, busy: true };
   checkpoint = review;
   try {
     await initialize();
     requireCurrentReview(review);
+    if (study) {
+      const loaded = await readLocalStudyFile(file, checkpoint_byte_limit());
+      requireCurrentReview(review);
+      if (loaded.checkpoint.sha256 !== study.checkpoint?.sha256 || loaded.checkpoint.bytes !== study.checkpoint.bytes) {
+        throw new Error("The study results identify different checkpoint bytes.");
+      }
+      review.study = { job: loaded.job, arm: study.arm, result: study.result };
+      review.start = BigInt(loaded.job.source.tick);
+      review.end = review.start + BigInt(loaded.job.ticks);
+      const frame = await reconstructStudyFrame(review, study.tick);
+      requireCurrentReview(review);
+      const digest = study.result[study.arm].terminalDigest;
+      return { frame, start: String(review.start), end: String(review.end),
+        evidence: `${study.arm === "control" ? "Control" : "Treatment"} arm · Samples and terminal digest ${digest.overall} verified through tick ${review.end}` };
+    }
     const limit = scientific ? world_checkpoint_byte_limit() : checkpoint_byte_limit();
     if (!(file instanceof Blob) || !file.size || file.size > limit) {
       throw new Error("Choose a checkpoint between 1 and " + limit.toLocaleString() + " bytes.");
@@ -112,6 +142,11 @@ async function seekCheckpoint({ sourceId, tick }) {
   if (target < review.start || target > review.end) throw new Error("Tick is outside this checkpoint’s review range.");
   review.busy = true;
   try {
+    if (review.study) {
+      const frame = await reconstructStudyFrame(review, tick);
+      requireCurrentReview(review);
+      return { frame };
+    }
     if (!review.owner || target < BigInt(review.owner.ownerStatus().identity.tick)) await restoreReview(review);
     requireCurrentReview(review);
     let current = BigInt(review.owner.ownerStatus().identity.tick);

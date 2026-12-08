@@ -228,7 +228,9 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
   const dashboard = observatory({ follow, visit });
   // Declared before the Lab reads it: a browser that restores the form can ask at once.
   let selected = null;
-  const experiments = labExperiments(request, studyWorker, () => selected);
+  const experiments = labExperiments(request, studyWorker, () => selected, (file, study, signal) =>
+    reviewCheckpoint(file, false, `Paired study · ${study.arm} · saved tick ${study.result.source.tick}`,
+      undefined, study, signal));
   const native = nativeLab({ onReview: onNativeReview, onLive: onNativeLive, onPlaybackChange: onNativePlaybackChange });
   const share = shareCard({ request, labAction, indicate });
   const diagnostics = diagnosticsPanel(request, rendererStatus);

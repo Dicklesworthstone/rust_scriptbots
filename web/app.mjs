@@ -199,15 +199,23 @@ function closeCheckpoint(sourceId) {
   studyWorker.postMessage({ type: "close-checkpoint", sourceId });
 }
 
-async function reviewCheckpoint(file, scientific, label, worldId) {
+async function reviewCheckpoint(file, scientific, label, worldId, study, signal) {
   const id = ++nextCheckpoint;
-  const result = await reviewRequest("open-checkpoint", { sourceId: id, file, scientific });
-  if (failed || id !== nextCheckpoint || latest.world.id !== worldId || field.dataset.panel !== "lab" || replay.native) {
-    closeCheckpoint(id);
-    return;
-  }
-  desk.show("world", true);
-  replay.openCheckpoint({ ...result, id }, label);
+  const close = () => closeCheckpoint(id);
+  if (signal?.aborted) return;
+  signal?.addEventListener("abort", close, { once: true });
+  try {
+    const result = await reviewRequest("open-checkpoint", { sourceId: id, file, scientific, study });
+    if (failed || signal?.aborted || id !== nextCheckpoint || (!study && latest.world.id !== worldId)
+        || field.dataset.panel !== "lab" || replay.native) {
+      close();
+      return;
+    }
+    // Switching panels retires pending Lab work. This verified frame is now accepted.
+    signal?.removeEventListener("abort", close);
+    desk.show("world", true);
+    replay.openCheckpoint({ ...result, id }, label);
+  } finally { signal?.removeEventListener("abort", close); }
 }
 
 function configureScene() {

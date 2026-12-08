@@ -196,7 +196,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
     nextTick.disabled = tick === saved.end;
     seekButton.disabled = tickEntry.disabled = false;
     reviewStatus.textContent = ticks.format(BigInt(saved.start)) + "–" + ticks.format(BigInt(saved.end))
-      + " · Continuation from the saved state";
+      + " · " + (saved.evidence ?? "Continuation from the saved state");
   }
 
   async function goTo(tick) {

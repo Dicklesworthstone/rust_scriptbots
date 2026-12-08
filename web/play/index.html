@@ -375,6 +375,10 @@
                 <tbody id="study-measures"></tbody>
               </table>
               <label for="study-cursor">Comparison interval</label><input id="study-cursor" type="range" min="0" max="0" value="0">
+              <div class="inline-actions">
+                <button id="review-study-control" type="button" disabled>Review control in World</button>
+                <button id="review-study-treatment" type="button" disabled>Review treatment in World</button>
+              </div>
             </div>
             <p id="study-status" class="subtle" role="status"></p>
             <div class="study-files" role="group" aria-labelledby="study-files-title">
@@ -396,6 +400,10 @@
                   <button id="clear-study-reference" type="button" disabled>Clear reference</button>
                 </div>
                 <input id="study-reference" type="file" accept=".json,application/json" aria-label="Open saved reference results" hidden disabled>
+                <div class="inline-actions">
+                  <button id="review-reference-control" type="button" disabled>Review saved control in World</button>
+                  <button id="review-reference-treatment" type="button" disabled>Review saved treatment in World</button>
+                </div>
                 <p id="study-reference-status" class="subtle" role="status">No reference results selected.</p>
               </details>
             </div>

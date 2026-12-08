@@ -319,7 +319,7 @@ class ElementFixture {
   replaceChildren(...children) { this.children = children; }
 }
 
-async function createLabHarness(delayTicks = 0, selection = () => null) {
+async function createLabHarness(delayTicks = 0, selection = () => null, { reviewArm, withDigest } = {}) {
   const simulation = await createSimulationHarness();
   const elements = new Map();
   const element = (id) => {
@@ -353,6 +353,11 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
       import_world_checkpoint: () => assert.fail("Lab comparisons restore a browser continuation"),
       restore_checkpoint: (bytes) => {
         const owner = new OwnerFixture(JSON.parse(new TextDecoder().decode(bytes)));
+        if (withDigest) owner.scientificDigest = () => ({
+          schema: "scriptbots.world-digest.v1.6", algorithm: "fnv1a64-v0", tick: owner.state.tick,
+          overall: Math.round(owner.state.energy * 10000).toString(16).padStart(16, "0"),
+          evaluator_state_covered: true, factory_state_covered: true,
+        });
         restored.push(owner);
         return owner;
       },
@@ -410,7 +415,7 @@ async function createLabHarness(delayTicks = 0, selection = () => null) {
     requests.push({ action, data: structuredClone(data) });
     if (!liveAvailable) throw new Error("The live owner is unavailable in this test");
     return simulation.request(action, data, worldId);
-  }, worker, selection);
+  }, worker, selection, reviewArm);
   api.frame(simulation.frame);
   api.enable(true);
   await studyContext.onmessage({ data: { type: "init" } });
@@ -554,6 +559,58 @@ async function openStudyFile(harness, file) {
   await waitFor(() => !harness.element("reproduce-study").disabled, "The verified source must become repeatable");
 }
 
+
+test("World review replays completed and offline reference arms, checks the endpoint, and supports exact rewind", async () => {
+  const opens = [];
+  const h = await createLabHarness(2, undefined, { withDigest: true, reviewArm: async (file, study) => {
+    opens.push({ file, study });
+    await h.sendWorker({ type: "open-checkpoint", sourceId: 9, reviewId: 50, file, study });
+  } });
+  h.element("run-study").emit("click");
+  await waitFor(() => h.posted.length === 1, "Study capture must finish");
+  await h.runStudy();
+  const original = structuredClone(h.simulation.owners[0].state);
+  h.element("study-cursor").value = "3";
+  h.element("review-study-treatment").emit("click");
+  await waitFor(() => h.emitted.some(m => m.reviewId === 50), "Treatment World review must complete");
+  const initial = h.emitted.findLast(m => m.reviewId === 50).result;
+  assert.equal(initial.frame.identity.tick, "10");
+  assert.equal(initial.frame.snapshot.summary.averageEnergy, 1.2);
+  assert.match(initial.evidence, /Treatment arm.*verified through tick 13/);
+  await h.sendWorker({ type: "seek-checkpoint", sourceId: 9, reviewId: 51, tick: "9" });
+  assert.equal(h.emitted.at(-1).result.frame.snapshot.summary.averageEnergy, 1);
+  await h.sendWorker({ type: "seek-checkpoint", sourceId: 9, reviewId: 52, tick: "12" });
+  assert.equal(h.emitted.at(-1).result.frame.snapshot.summary.averageEnergy, 1.2);
+  const { file, study } = opens[0];
+  h.element("save-study-result").emit("click");
+  const resultsFile = h.downloads.at(-1).file;
+  const altered = structuredClone(study);
+  altered.result.treatment.terminalDigest.overall = "ffffffffffffffff";
+  await h.sendWorker({ type: "open-checkpoint", sourceId: 10, reviewId: 53, file, study: altered });
+  assert.match(h.emitted.at(-1).error, /terminal scientific digest differs/);
+  assert.equal(h.emitted.at(-1).result, undefined);
+  assert.deepEqual(h.simulation.owners[0].state, original);
+  assert.ok(h.restored.every(owner => owner.freed));
+  h.api.enable(false);
+
+  const offline = await createLabHarness(0, undefined, { withDigest: true, reviewArm: async (file, study) => {
+    await offline.sendWorker({ type: "open-checkpoint", sourceId: 1, reviewId: 60, file, study });
+  } });
+  offline.api.enable(true, false);
+  offline.failLiveRequests();
+  const requestsBefore = offline.requests.length;
+  await openStudyFile(offline, file);
+  offline.chooseFile("study-reference", resultsFile);
+  await waitFor(() => !offline.element("review-reference-control").disabled, "Verified reference must open without repeating the comparison");
+  offline.element("review-reference-control").emit("click");
+  await waitFor(() => offline.emitted.some(m => m.reviewId === 60), "Offline World review must finish");
+  assert.equal(offline.emitted.at(-1).result.frame.identity.tick, "7");
+  await offline.sendWorker({ type: "seek-checkpoint", sourceId: 1, reviewId: 61, tick: "13" });
+  assert.equal(offline.emitted.at(-1).result.frame.snapshot.summary.averageEnergy, 1);
+  assert.equal(offline.requests.length, requestsBefore);
+  assert.ok(offline.restored.every(owner => owner.freed));
+  offline.api.enable(false);
+});
 
 function studyPlanControl(harness, index, action) {
   const row = harness.element("study-plan").children[index];

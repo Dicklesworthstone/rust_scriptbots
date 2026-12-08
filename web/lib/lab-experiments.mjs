@@ -39,7 +39,7 @@ const EFFECT_NAMES = {
   set_closed_world: "closed-world setting",
 };
 
-export function labExperiments(request, worker, selection = () => null) {
+export function labExperiments(request, worker, selection = () => null, reviewArm) {
   const action = byId("intervention-kind");
   const strength = byId("effect-strength");
   const scorch = byId("effect-scorch");
@@ -53,6 +53,10 @@ export function labExperiments(request, worker, selection = () => null) {
   const run = byId("run-study");
   const cursor = byId("study-cursor");
   const studyStatus = byId("study-status");
+  const reviewButtons = [
+    [byId("review-study-control"), "control", false], [byId("review-study-treatment"), "treatment", false],
+    [byId("review-reference-control"), "control", true], [byId("review-reference-treatment"), "treatment", true],
+  ];
   const saveStudy = byId("save-study");
   const saveResult = byId("save-study-result");
   const openStudy = byId("open-study");
@@ -252,6 +256,13 @@ export function labExperiments(request, worker, selection = () => null) {
       || Boolean(pending || controller.commandPending || planIssue);
     saveStudy.disabled = !enabled || Boolean(pending) || !resultFile;
     saveResult.disabled = !enabled || Boolean(pending) || !result;
+    for (const [button, arm, saved] of reviewButtons) {
+      const evidence = (saved ? reference : result)?.[arm].terminalDigest;
+      button.disabled = !enabled || !workerReady || !reviewArm || Boolean(pending) || !(saved ? imported?.file : resultFile)
+        || evidence?.status !== "observed" || !evidence.evaluatorStateCovered || !evidence.factoryStateCovered;
+      button.title = evidence && (!evidence.evaluatorStateCovered || !evidence.factoryStateCovered)
+        ? "This arm lacks a complete terminal scientific digest." : "";
+    }
     openStudy.disabled = !enabled || !workerReady || Boolean(pending) || !globalThis.crypto?.subtle;
     studyFile.disabled = openStudy.disabled;
     reproduce.disabled = openStudy.disabled || !imported || referenceRefused;
@@ -567,6 +578,18 @@ export function labExperiments(request, worker, selection = () => null) {
     }
   }
 
+  for (const [button, arm, saved] of reviewButtons) button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    const observations = saved ? reference : result;
+    const tick = saved ? observations.source.tick : observations[arm].samples[Number(cursor.value)].tick;
+    const sourceFile = saved ? imported.file : resultFile;
+    const proof = saved ? imported.checkpoint : resultCheckpoint;
+    const job = begin("review", "file", `Reconstructing the ${arm} arm at tick ${tick} and checking its endpoint…`);
+    try {
+      await reviewArm(sourceFile, { result: observations, arm, tick, checkpoint: proof }, job.abort.signal);
+      finish(job, "Study frame review finished.");
+    } catch (error) { finish(job, text(error)); }
+  });
   saveStudy.addEventListener("click", () => {
     if (saveStudy.disabled) return;
     try {
@@ -741,6 +764,7 @@ export function labExperiments(request, worker, selection = () => null) {
     enable(value, liveAvailable = true) {
       enabled = value;
       ownerAvailable = liveAvailable;
+      if (!enabled && pending?.kind === "review") cancelPending("Study review closed.");
       if (!ownerAvailable && pending?.origin === "current") {
         cancelPending("The live world became unavailable; its comparison result was discarded.");
       }
