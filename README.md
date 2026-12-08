@@ -992,8 +992,11 @@ therefore preserves the available spawn, crossover, mutation-rate and interventi
 inputs alongside the saved configuration audit. The existing entry and byte limits
 still apply: evicted, oversized or unsupported inputs leave gaps, and review refuses
 any interval whose inputs are incomplete. Restoring the history does not reapply its
-commands or change the saved scientific state. Owner-envelope codec revision 5 makes
-this history mandatory; earlier owner-envelope revisions are explicitly refused.
+commands or change the saved scientific state. Owner-envelope codec revision 6
+requires this history and the exact automatic-pause reason from the saved stopped
+publication, validated against the retained latch and completed tick summary.
+Earlier owner-envelope revisions, including revision 5, are explicitly refused.
+Scientific world checkpoints and remote binary frame layouts are unchanged.
 
 Source IDs are embedded at build time. RCH's plain hexadecimal commit stamp supplies
 the revision when `SCRIPTBOTS_SOURCE_REVISION` was not supplied; explicit ScriptBots

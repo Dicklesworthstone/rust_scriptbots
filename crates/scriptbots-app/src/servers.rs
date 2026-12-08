@@ -57,9 +57,9 @@ use crate::control::{
 };
 use crate::narrative_search::{
     NarrativeAroundQuery, NarrativeIslandCatalogDto, NarrativeIslandCatalogEntryDto,
-    NarrativeIslandCatalogQuery, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
+    NarrativeIslandCatalogQuery, NarrativePopulationDto, NarrativePopulationQuery,
+    NarrativePopulationTickDto, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
     NarrativeRunCatalogQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
-    NarrativePopulationDto, NarrativePopulationTickDto, NarrativePopulationQuery,
 };
 use crate::{ScenarioIdentityV0, ScenarioInterventionV1};
 use scriptbots_core::{
@@ -2013,14 +2013,17 @@ impl From<ControlError> for AppError {
                 crate::narrative_search::NarrativeSearchError::Storage(err) => {
                     Self::internal(err.to_string())
                 }
-                error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
-                    Self::service_unavailable(error.to_string())
-                }
+                error
+                @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge {
+                    ..
+                } => Self::service_unavailable(error.to_string()),
                 crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
-                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message)
-                | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(message) => {
-                    Self::internal(message)
-                }
+                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(
+                    message,
+                )
+                | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(
+                    message,
+                ) => Self::internal(message),
                 other => Self::bad_request(other.to_string()),
             },
         }
@@ -2627,6 +2630,10 @@ struct WsControlRequest {
     idempotency_key: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    expected_config_revision: Option<String>,
+    #[serde(default)]
+    rules: Option<scriptbots_core::ControlSettings>,
 }
 
 const fn ws_control_protocol_version() -> u16 {
@@ -2685,6 +2692,8 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
             limit: None,
             idempotency_key: None,
             session_id: None,
+            expected_config_revision: None,
+            rules: None,
         }
     } else {
         if !text.starts_with('{') {
@@ -2711,8 +2720,8 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
         }
     }
     if text.starts_with('{') {
-        // Recovery has an exact read-only shape. Check presence as well as the
-        // decoded Options so extra fields set to null cannot bypass the shape.
+        // Recovery and pause-rule changes have exact shapes. Check presence as
+        // well as decoded Options so unrelated null fields cannot bypass them.
         let fields: serde_json::Map<String, Value> =
             serde_json::from_str(text).map_err(|error| {
                 AppError::bad_request(format!("invalid WebSocket control request: {error}"))
@@ -2728,12 +2737,38 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
                 ]
                 .iter()
                 .all(|field| fields.contains_key(*field))
+        } else if request.command == "pause_rules" {
+            let required = [
+                "protocol_version",
+                "request_id",
+                "command",
+                "session_id",
+                "expected_config_revision",
+                "rules",
+            ];
+            let rule_fields = [
+                "auto_pause_on_spike_hit",
+                "auto_pause_age_above",
+                "auto_pause_population_below",
+            ];
+            fields.len() == required.len()
+                && required.iter().all(|field| fields.contains_key(*field))
+                && fields.get("request_id").and_then(Value::as_str) == request.request_id.as_deref()
+                && fields
+                    .get("rules")
+                    .and_then(Value::as_object)
+                    .is_some_and(|rules| {
+                        rules.len() == rule_fields.len()
+                            && rule_fields.iter().all(|field| rules.contains_key(*field))
+                    })
         } else {
-            !fields.contains_key("session_id")
+            !["session_id", "expected_config_revision", "rules"]
+                .iter()
+                .any(|field| fields.contains_key(*field))
         };
         if !valid_fields {
             return Err(AppError::bad_request(
-                "status_by_key requires only protocol_version, request_id, command, idempotency_key and session_id; session_id is not accepted by other controls",
+                "status_by_key requires only its exact recovery fields; pause_rules requires protocol_version, request_id, command, session_id, expected_config_revision and all three rules; other controls cannot carry pause-rule or session fields",
             ));
         }
     }
@@ -2749,6 +2784,24 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
         .is_some_and(|id| !id.is_empty() && id.len() <= MAX_STEP_BATCH_ID_BYTES);
     let valid_shape = match request.command.as_str() {
         "pause" | "resume" | "step" => no_single_fields && no_batch_fields,
+        "pause_rules" => {
+            no_single_fields
+                && no_batch_fields
+                && request.request_id.is_some()
+                && request.rules.is_some()
+                && [
+                    request.session_id.as_deref(),
+                    request.expected_config_revision.as_deref(),
+                ]
+                .iter()
+                .all(|value| {
+                    value.is_some_and(|value| {
+                        value
+                            .parse::<u64>()
+                            .is_ok_and(|number| number.to_string() == value)
+                    })
+                })
+        }
         "speed" => {
             no_batch_fields
                 && request
@@ -2836,6 +2889,19 @@ async fn apply_ws_control_message(handle: ControlHandle, text: String) -> WsCont
             "resume" => ControlCommand::Resume,
             "step" => ControlCommand::Step,
             "speed" => ControlCommand::SetSpeed(request.speed.expect("validated speed")),
+            "pause_rules" => {
+                return handle
+                    .set_pause_rules(
+                        request.rules.expect("validated pause rules"),
+                        request.session_id.as_deref().expect("validated owner session"),
+                        request
+                            .expected_config_revision
+                            .as_deref()
+                            .expect("validated config revision"),
+                        request.request_id.as_deref().expect("validated original key"),
+                    )
+                    .map(|receipt| WsControlOutcome::Receipt { receipt });
+            }
             "status" => {
                 let command_id = request.command_id.as_deref().expect("validated command id");
                 return handle
@@ -3691,7 +3757,8 @@ async fn get_narrative_population(
 ) -> Result<Json<NarrativePopulationDto>, AppError> {
     let page = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_population(query)
-    }).await?;
+    })
+    .await?;
     Ok(Json(page))
 }
 
@@ -5475,7 +5542,8 @@ fn replay_observation(
 pub fn portable_replay_observation(package: &[u8], target_tick: u64) -> anyhow::Result<Vec<u8>> {
     let review = crate::control::seek_portable_replay(package, target_tick)?;
     anyhow::ensure!(
-        review.snapshot.session_id == review.session_id && review.snapshot.world.tick == target_tick,
+        review.snapshot.session_id == review.session_id
+            && review.snapshot.world.tick == target_tick,
         "reconstructed snapshot differs from the portable replay source or target"
     );
     let verification = if target_tick == review.checkpoint.tick {
@@ -5587,9 +5655,13 @@ async fn get_v1_checkpoint_replay_package(
         return Err(AppError::conflict("replay package source session changed"));
     }
     reconstruct_checkpoint_bytes(move || {
-        let bytes = state.handle.export_portable_replay(expected_session, &checkpoint_id)?;
+        let bytes = state
+            .handle
+            .export_portable_replay(expected_session, &checkpoint_id)?;
         if state.handle.session_id() != expected_session {
-            return Err(AppError::conflict("replay package source session changed during export"));
+            return Err(AppError::conflict(
+                "replay package source session changed during export",
+            ));
         }
         Ok(bytes)
     })
@@ -8049,8 +8121,8 @@ impl ToolHandler for ControlTool {
                 make_tool_result(status)
             }
             ControlToolKind::NarrativeRuns => {
-                let query: NarrativeRunCatalogQuery = serde_json::from_value(Value::Object(arguments))
-                    .map_err(|error| {
+                let query: NarrativeRunCatalogQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
                         McpError::new(
                             McpErrorCode::InvalidParams,
                             format!("invalid narrative_runs parameters: {error}"),
@@ -8063,8 +8135,10 @@ impl ToolHandler for ControlTool {
             ControlToolKind::NarrativePopulation => {
                 let query: NarrativePopulationQuery =
                     serde_json::from_value(Value::Object(arguments)).map_err(|error| {
-                        McpError::new(McpErrorCode::InvalidParams,
-                            format!("invalid narrative_population parameters: {error}"))
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_population parameters: {error}"),
+                        )
                     })?;
                 let handle = self.handle.clone();
                 let page = run_control_mcp_sync(move || handle.narrative_population(query))?;
@@ -8991,11 +9065,13 @@ fn map_control_error(err: ControlError) -> McpError {
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
             }
-            error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge { .. } => {
-                McpError::new(McpErrorCode::ToolExecutionError, error.to_string())
-            }
+            error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge {
+                ..
+            } => McpError::new(McpErrorCode::ToolExecutionError, error.to_string()),
             crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
-            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(message)
+            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(
+                message,
+            )
             | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(message) => {
                 McpError::new(McpErrorCode::InternalError, message)
             }
@@ -10000,9 +10076,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let package = axum::body::to_bytes(package.into_body(), crate::control::MAX_PORTABLE_REPLAY_BYTES)
-            .await
-            .unwrap();
+        let package = axum::body::to_bytes(
+            package.into_body(),
+            crate::control::MAX_PORTABLE_REPLAY_BYTES,
+        )
+        .await
+        .unwrap();
         let offline: CheckpointReplayResponse = serde_json::from_slice(
             &portable_replay_observation(&package, target.world.tick).unwrap(),
         )
@@ -10011,11 +10090,17 @@ mod tests {
         assert_eq!(offline.target_tick, response.target_tick);
         assert_eq!(offline.source_session_id, response.source_session_id);
         assert_eq!(offline.verification, response.verification);
-        let decoded = base64::engine::general_purpose::STANDARD.decode(offline.frame_base64).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(offline.frame_base64)
+            .unwrap();
         let decoded = scriptbots_runtime::remote::decode_remote_frame(&decoded).unwrap();
         assert_eq!(decoded.identity.tick, target.world.tick);
-        assert_eq!(decoded.environment.unwrap().cells,
-            scriptbots_runtime::remote::RemoteEnvironmentSnapshot::capture(&target).unwrap().cells);
+        assert_eq!(
+            decoded.environment.unwrap().cells,
+            scriptbots_runtime::remote::RemoteEnvironmentSnapshot::capture(&target)
+                .unwrap()
+                .cells
+        );
         assert!(portable_replay_observation(&package, live.world.tick + 1).is_err());
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&response.frame_base64)
@@ -12909,8 +12994,15 @@ mod tests {
             json!({"offset": 0}),
         ] {
             let error = tool.call(&ctx, arguments.clone()).unwrap_err();
-            assert_eq!(error.code, McpErrorCode::InvalidParams, "{arguments}: {error}");
-            assert!(!error.message.contains("storage unavailable"), "{arguments}: {error}");
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(
+                !error.message.contains("storage unavailable"),
+                "{arguments}: {error}"
+            );
         }
     }
 
@@ -16525,6 +16617,210 @@ mod tests {
                 .speed_multiplier,
             2.0
         );
+    }
+
+    #[test]
+    fn websocket_pause_rules_require_complete_exact_source_and_rule_fields() {
+        let valid = json!({
+            "protocol_version": 1,
+            "request_id": "native-rule-edit",
+            "command": "pause_rules",
+            "session_id": u64::MAX.to_string(),
+            "expected_config_revision": "9007199254740993",
+            "rules": {
+                "auto_pause_on_spike_hit": true,
+                "auto_pause_age_above": u32::MAX,
+                "auto_pause_population_below": 0,
+            },
+        });
+        let parsed = parse_ws_control_message(&valid.to_string()).unwrap();
+        assert_eq!(parsed.session_id.as_deref(), Some("18446744073709551615"));
+        assert_eq!(
+            parsed.expected_config_revision.as_deref(),
+            Some("9007199254740993")
+        );
+        assert_eq!(
+            parsed.rules.unwrap(),
+            scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: true,
+                auto_pause_age_above: Some(u32::MAX),
+                auto_pause_population_below: Some(0),
+            }
+        );
+        let mut disabled = valid.clone();
+        disabled["rules"] = json!({
+            "auto_pause_on_spike_hit": false,
+            "auto_pause_age_above": null,
+            "auto_pause_population_below": null,
+        });
+        assert_eq!(
+            parse_ws_control_message(&disabled.to_string())
+                .unwrap()
+                .rules
+                .unwrap(),
+            scriptbots_core::ControlSettings::default()
+        );
+
+        for field in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_ws_control_message(&missing.to_string()).is_err(),
+                "missing {field}"
+            );
+        }
+        for field in valid["rules"].as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing["rules"].as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_ws_control_message(&missing.to_string()).is_err(),
+                "missing {field}"
+            );
+        }
+        for field in [
+            "speed",
+            "command_id",
+            "count",
+            "idempotency_key",
+            "unrecognized",
+        ] {
+            let mut extra = valid.clone();
+            extra[field] = Value::Null;
+            assert!(
+                parse_ws_control_message(&extra.to_string()).is_err(),
+                "extra {field}"
+            );
+        }
+        let mut extra_rule = valid.clone();
+        extra_rule["rules"]["future_condition"] = Value::Null;
+        assert!(parse_ws_control_message(&extra_rule.to_string()).is_err());
+        for field in ["session_id", "expected_config_revision"] {
+            for invalid in [
+                json!(0),
+                json!(null),
+                json!("01"),
+                json!("+1"),
+                json!("18446744073709551616"),
+                json!(" 1"),
+                json!("1.0"),
+            ] {
+                let mut request = valid.clone();
+                request[field] = invalid;
+                assert!(
+                    parse_ws_control_message(&request.to_string()).is_err(),
+                    "{field}: {request}"
+                );
+            }
+        }
+        for field in ["auto_pause_age_above", "auto_pause_population_below"] {
+            for invalid in [
+                json!(-1),
+                json!(1.5),
+                json!(4294967296_u64),
+                json!("1"),
+                json!(false),
+            ] {
+                let mut request = valid.clone();
+                request["rules"][field] = invalid;
+                assert!(
+                    parse_ws_control_message(&request.to_string()).is_err(),
+                    "{field}: {request}"
+                );
+            }
+        }
+        for invalid in [json!(null), json!(0), json!("true")] {
+            let mut request = valid.clone();
+            request["rules"]["auto_pause_on_spike_hit"] = invalid;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for invalid in [json!(""), json!(" edited-key "), json!(null)] {
+            let mut request = valid.clone();
+            request["request_id"] = invalid;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for field in ["rules", "expected_config_revision"] {
+            let mut request = json!({"command": "step"});
+            request[field] = Value::Null;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn websocket_pause_rules_return_owner_receipts_and_recover_without_resubmission() {
+        let (handle, owner) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = "native-pause-edit-with-lost-reply";
+        let request = json!({
+            "protocol_version": 1,
+            "request_id": key,
+            "command": "pause_rules",
+            "session_id": before.session_id.get().to_string(),
+            "expected_config_revision": before.revisions.config.get().to_string(),
+            "rules": {
+                "auto_pause_on_spike_hit": true,
+                "auto_pause_age_above": 123,
+                "auto_pause_population_below": 7,
+            },
+        });
+        let admission = websocket_receipt(runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            request.to_string(),
+        )));
+        let applied = owner.wait_applied(&admission);
+        let after = handle.read_snapshot().unwrap();
+        let mut expected = before.config.as_ref().clone();
+        expected.control = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(123),
+            auto_pause_population_below: Some(7),
+        };
+        assert_eq!(after.config.as_ref(), &expected);
+        assert_eq!(after.world.tick, before.world.tick);
+        assert_eq!(after.playback, before.playback);
+
+        let recovery = json!({
+            "protocol_version": 1,
+            "request_id": "recover-native-rule-edit",
+            "command": "status_by_key",
+            "idempotency_key": key,
+            "session_id": before.session_id.get().to_string(),
+        });
+        let recovered = websocket_receipt(runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            recovery.to_string(),
+        )));
+        assert_eq!(recovered.command_id, applied.command_id);
+        assert_eq!(recovered.application_state, "applied");
+        assert_eq!(recovered.config_revision, after.revisions.config.get());
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+        let status = serde_json::to_value(handle.remote_owner_status().unwrap()).unwrap();
+        assert_eq!(status["pauseRules"], request["rules"]);
+        assert!(status["autoPauseReason"].is_null());
+
+        let mut stale = request.clone();
+        stale["request_id"] = json!("stale-rule-edit");
+        let refusal = runtime.block_on(apply_ws_control_message(handle.clone(), stale.to_string()));
+        assert!(matches!(
+            refusal.outcome,
+            WsControlOutcome::Error { status: 409, .. }
+        ));
+        let mut foreign = request;
+        foreign["request_id"] = json!("foreign-rule-edit");
+        foreign["session_id"] = json!("18446744073709551615");
+        foreign["expected_config_revision"] = json!(after.revisions.config.get().to_string());
+        let refusal = runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            foreign.to_string(),
+        ));
+        assert!(matches!(
+            refusal.outcome,
+            WsControlOutcome::Error { status: 409, .. }
+        ));
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
     }
 
     #[test]

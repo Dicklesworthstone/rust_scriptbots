@@ -583,6 +583,25 @@ pub struct SnapshotBuildStats {
     pub total_payload_capacity_bytes: usize,
 }
 
+/// UTF-8 byte ceiling for the owner's exact automatic-pause diagnosis.
+pub const MAX_AUTO_PAUSE_REASON_BYTES: usize = 512;
+
+fn deserialize_auto_pause_reason<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let reason = Option::<String>::deserialize(deserializer)?;
+    if reason
+        .as_ref()
+        .is_some_and(|value| value.is_empty() || value.len() > MAX_AUTO_PAUSE_REASON_BYTES)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "automatic-pause reason must contain 1..={MAX_AUTO_PAUSE_REASON_BYTES} UTF-8 bytes"
+        )));
+    }
+    Ok(reason)
+}
+
 /// Immutable renderer-neutral publication from the sole-owner host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderSnapshot {
@@ -594,6 +613,13 @@ pub struct RenderSnapshot {
     pub revisions: HostRevisions,
     /// Playback state captured at this boundary.
     pub playback: PlaybackSnapshot,
+    /// Exact owner-latched automatic-pause reason for this completed, stopped boundary.
+    ///
+    /// Manual pauses, explicit steps and faults do not invent a trigger. The field is
+    /// required in serialized snapshots, including an explicit `null` when absent.
+    /// Host checkpoint codec 6 validates it against the retained latch and summary.
+    #[serde(deserialize_with = "deserialize_auto_pause_reason")]
+    pub auto_pause_reason: Option<String>,
     /// Host lifecycle captured at this boundary.
     pub lifecycle: HostLifecycle,
     /// Queryable health captured at this boundary.
@@ -6247,6 +6273,7 @@ mod tests {
                 config: ConfigRevision::new(2),
             },
             playback: PlaybackSnapshot::default(),
+            auto_pause_reason: None,
             lifecycle: HostLifecycle::Running,
             health: HostHealth::Healthy,
             command_queue_depth: 0,
@@ -8193,6 +8220,7 @@ mod tests {
                 revision,
                 revisions: self.revisions,
                 playback: self.playback,
+                auto_pause_reason: None,
                 lifecycle: self.lifecycle,
                 health: HostHealth::Healthy,
                 command_queue_depth: self.queue.len(),

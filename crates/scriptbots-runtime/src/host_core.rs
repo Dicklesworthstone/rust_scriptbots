@@ -64,7 +64,11 @@ pub const MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES: usize = 1024 * 1024;
 /// Full owner checkpoint schema; distinct from the science-only core schema.
 pub const HOST_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.host-checkpoint.v1";
 /// Canonical envelope revision for [`HostCheckpointV1`].
-pub const HOST_CHECKPOINT_V1_CODEC_VERSION: u16 = 5;
+///
+/// Revision 6 requires the immutable publication's exact automatic-pause reason and
+/// validates it against the retained owner latch. Revision 5 artifacts are refused;
+/// the scientific world-checkpoint format and remote binary frames are unchanged.
+pub const HOST_CHECKPOINT_V1_CODEC_VERSION: u16 = 6;
 /// Actual envelope, payload and corruption-checksum codecs.
 pub const HOST_CHECKPOINT_V1_CODEC: &str = "postcard-envelope+json+blake3-v1";
 /// Fixed resource ceiling for a complete encoded host artifact.
@@ -861,6 +865,7 @@ impl HostCheckpointV1 {
             ));
         }
         self.validate_owner_counters()?;
+        self.validate_auto_pause_reason()?;
         self.validate_command_history()?;
         self.validate_scientific_command_history()?;
         self.validate_schedule()?;
@@ -990,6 +995,27 @@ impl HostCheckpointV1 {
             return Err(checkpoint_error(
                 "owner.counters",
                 "incoherent owner revision, publication or sequence",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_auto_pause_reason(&self) -> Result<(), HostCheckpointError> {
+        let state = &self.state;
+        let expected = if state.snapshot.completed_summary == state.latest_completed_summary {
+            published_auto_pause_reason(
+                state.auto_pause,
+                state.snapshot.playback,
+                state.snapshot.world.tick,
+                state.snapshot.completed_summary.as_ref(),
+            )
+        } else {
+            None
+        };
+        if state.snapshot.auto_pause_reason != expected {
+            return Err(checkpoint_error(
+                "owner.auto_pause_reason",
+                "publication reason differs from its retained stopped boundary",
             ));
         }
         Ok(())
@@ -3777,6 +3803,7 @@ impl HostCore {
             revision: SnapshotRevision::new(1),
             revisions,
             playback,
+            auto_pause_reason: None,
             lifecycle,
             health: health.clone(),
             command_queue_depth: 0,
@@ -4303,7 +4330,7 @@ impl HostCore {
     /// The automatic-pause observation at the latest published stopped boundary.
     #[must_use]
     pub fn auto_pause_reason(&self) -> Option<String> {
-        let rule = self.auto_pause?;
+        self.auto_pause?;
         let publication = self.snapshots.latest();
         let summary = publication.completed_summary.as_ref()?;
         if !self.playback.paused
@@ -4313,22 +4340,7 @@ impl HostCore {
         {
             return None;
         }
-        let tick = summary.tick.0;
-        Some(match rule {
-            AutoPauseRule::SpikeHit => format!("Tick {tick}: {} spike hits", summary.spike_hits),
-            AutoPauseRule::MaxAge(limit) => {
-                format!(
-                    "Tick {tick}: maximum age {} reached {limit}",
-                    summary.max_age
-                )
-            }
-            AutoPauseRule::LowPopulation(limit) => {
-                format!(
-                    "Tick {tick}: population {} at or below {limit}",
-                    summary.agent_count
-                )
-            }
-        })
+        publication.auto_pause_reason.clone()
     }
 
     /// Next admission sequence, exposed as a monotonic accounting cursor.
@@ -6055,6 +6067,7 @@ impl HostCore {
         snapshot.revision = self.next_snapshot;
         snapshot.revisions.control = self.revisions.control;
         snapshot.playback = self.playback;
+        snapshot.auto_pause_reason = None;
         snapshot.lifecycle = self.lifecycle;
         snapshot.health = self.health.clone();
         (snapshot.command_queue_depth, snapshot.last_applied_command) =
@@ -6142,6 +6155,12 @@ impl HostCore {
             revision,
             revisions: self.revisions,
             playback: self.playback,
+            auto_pause_reason: published_auto_pause_reason(
+                self.auto_pause,
+                self.playback,
+                dynamic_world.tick,
+                self.latest_completed_summary.as_ref(),
+            ),
             lifecycle: self.lifecycle,
             health: self.health.clone(),
             command_queue_depth,
@@ -7787,6 +7806,34 @@ fn validate_options(options: HostCoreOptions) -> Result<(), HostCoreBuildError> 
         });
     }
     Ok(())
+}
+
+fn published_auto_pause_reason(
+    rule: Option<AutoPauseRule>,
+    playback: PlaybackSnapshot,
+    tick: u64,
+    summary: Option<&TickSummary>,
+) -> Option<String> {
+    let rule = rule?;
+    let summary = summary?;
+    if !playback.paused || summary.tick.0 != tick || !rule.matches(summary) {
+        return None;
+    }
+    Some(match rule {
+        AutoPauseRule::SpikeHit => format!("Tick {tick}: {} spike hits", summary.spike_hits),
+        AutoPauseRule::MaxAge(limit) => {
+            format!(
+                "Tick {tick}: maximum age {} reached {limit}",
+                summary.max_age
+            )
+        }
+        AutoPauseRule::LowPopulation(limit) => {
+            format!(
+                "Tick {tick}: population {} at or below {limit}",
+                summary.agent_count
+            )
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14061,6 +14108,10 @@ mod tests {
                 .expect("catch up");
             assert_eq!(result.scientific_steps, if should_pause { 1 } else { 4 });
             assert_eq!(core.latest_snapshot().playback.paused, should_pause);
+            assert_eq!(
+                core.latest_snapshot().auto_pause_reason.as_deref(),
+                should_pause.then_some("Tick 1: population 0 at or below 0")
+            );
             if should_pause {
                 assert_eq!(
                     core.drive(ManualInstant::from_nanos(200))
@@ -14082,6 +14133,7 @@ mod tests {
         let publication = core.latest_snapshot();
         assert!(!publication.playback.paused);
         assert_eq!(publication.world.tick, 0);
+        assert!(publication.auto_pause_reason.is_none());
 
         let next_snapshot = core.next_snapshot;
         core.next_snapshot = SnapshotRevision::new(u64::MAX);
@@ -14093,6 +14145,7 @@ mod tests {
         assert_eq!(core.world_tick(), Tick(1));
         assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(0)));
         assert!(Arc::ptr_eq(&publication, &core.latest_snapshot()));
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
         assert!(
             core.auto_pause_reason().is_none(),
             "an unpublished stop must not be attached to the old running frame"
@@ -14111,6 +14164,302 @@ mod tests {
             core.auto_pause_reason().as_deref(),
             Some("Tick 1: population 0 at or below 0")
         );
+        assert_eq!(
+            core.latest_snapshot().auto_pause_reason,
+            core.auto_pause_reason()
+        );
+        assert!(
+            publication.auto_pause_reason.is_none(),
+            "the retained running publication cannot acquire a later trigger"
+        );
+    }
+
+    #[test]
+    fn explicit_step_clears_published_auto_pause_without_disabling_rules() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut core = HostCore::new(
+            HostSessionId::new(0xa072),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let trigger = core.latest_snapshot();
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Step), 100);
+        let stepped = core.latest_snapshot();
+        assert_eq!(stepped.world.tick, 2);
+        assert!(stepped.playback.paused);
+        assert!(stepped.auto_pause_reason.is_none());
+        assert!(core.auto_pause_reason().is_none());
+        assert_eq!(stepped.config.control.auto_pause_population_below, Some(0));
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0"),
+            "a retained publication keeps its original diagnosis"
+        );
+        settle_continuation_command(&mut core, envelope(2, HostCommand::Pause), 100);
+        assert_eq!(core.latest_snapshot().world.tick, 2);
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+    }
+
+    #[test]
+    fn real_spike_hit_publishes_its_completed_trigger_and_run_overrides_it() {
+        struct SpikeBrain;
+
+        impl BrainRunner for SpikeBrain {
+            fn kind(&self) -> &'static str {
+                "runtime.pause-rule-spike"
+            }
+
+            fn tick(&mut self, _inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+                let mut outputs = [0.0; OUTPUT_SIZE];
+                outputs[scriptbots_core::OutputChannel::SpikeTarget.index()] = 1.0;
+                outputs
+            }
+
+            fn state_digest(&self) -> Option<u64> {
+                Some(0xa076)
+            }
+        }
+
+        let mut config = sensing_failure_world().config().clone();
+        config.control.auto_pause_on_spike_hit = true;
+        config.spike_radius = 20.0;
+        config.spike_damage = 0.1;
+        config.spike_energy_cost = 0.0;
+        config.spike_min_length = 0.1;
+        config.spike_alignment_cosine = 0.1;
+        config.spike_speed_damage_bonus = 0.0;
+        config.spike_length_damage_bonus = 0.0;
+        let mut world = WorldState::new(config).unwrap();
+        let attacker = world
+            .try_spawn_agent_with(
+                AgentData {
+                    position: Position::new(10.0, 10.0),
+                    spike_length: 1.0,
+                    ..AgentData::default()
+                },
+                |runtime| {
+                    runtime.herbivore_tendency = 0.0;
+                    runtime.energy = 1.0;
+                },
+            )
+            .unwrap();
+        let victim = world
+            .try_spawn_agent_with(
+                AgentData {
+                    position: Position::new(15.0, 10.0),
+                    ..AgentData::default()
+                },
+                |runtime| {
+                    runtime.herbivore_tendency = 1.0;
+                    runtime.energy = 1.0;
+                },
+            )
+            .unwrap();
+        let registry = world.brain_registry_mut().unwrap();
+        let attacker_family =
+            registry.register_with_state_digest("runtime.pause-rule-spike", 0xa076, |_rng| {
+                Ok(Box::new(SpikeBrain))
+            });
+        let victim_family = registry.register_with_state_digest(
+            "runtime.projection",
+            PROJECTION_BRAIN_DIGEST,
+            |_rng| Ok(Box::new(ProjectionBrain)),
+        );
+        assert!(world.bind_agent_brain(attacker, attacker_family).unwrap());
+        assert!(world.bind_agent_brain(victim, victim_family).unwrap());
+        let mut core = HostCore::new(HostSessionId::new(0xa076), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            1
+        );
+        let trigger = core.latest_snapshot();
+        assert_eq!(trigger.world.tick, 1);
+        assert_eq!(trigger.completed_summary.as_ref().unwrap().spike_hits, 1);
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: 1 spike hits")
+        );
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Resume), 100);
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+        assert!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps
+                > 1
+        );
+        assert_eq!(
+            core.latest_snapshot()
+                .completed_summary
+                .as_ref()
+                .unwrap()
+                .spike_hits,
+            1
+        );
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+    }
+
+    #[test]
+    fn incomplete_step_fault_cannot_keep_an_old_auto_pause_diagnosis() {
+        let mut world = sensing_failure_world();
+        let mut config = world.config().clone();
+        config.control.auto_pause_population_below = Some(1);
+        world.apply_config_update(config).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa073), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let trigger = core.latest_snapshot();
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
+        );
+        core.world
+            .set_sense_provider(Box::new(FailingSenseProvider {
+                malformed: false,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }));
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let faulted = core.latest_snapshot();
+        assert!(matches!(faulted.health, HostHealth::Faulted(_)));
+        assert_eq!(faulted.world, trigger.world);
+        assert!(faulted.playback.paused);
+        assert!(faulted.auto_pause_reason.is_none());
+        assert!(core.auto_pause_reason().is_none());
+        assert!(trigger.auto_pause_reason.is_some());
+    }
+
+    #[test]
+    fn host_checkpoint_preserves_published_auto_pause_and_run_override() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut original = HostCore::new(
+            HostSessionId::new(0xa074),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        original.drive(ManualInstant::from_nanos(0)).unwrap();
+        original.drive(ManualInstant::from_nanos(100)).unwrap();
+        settle_continuation_command(
+            &mut original,
+            envelope(1, HostCommand::FlushPersistence),
+            100,
+        );
+        let triggered = original.latest_snapshot();
+        let paired = original.capture_volatile_host_checkpoint_v1().unwrap();
+        let encoded = paired.encode().unwrap();
+        let decoded = VolatileHostCheckpointV1::decode(&encoded).unwrap();
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        assert_eq!(
+            decoded.host.state.snapshot.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+        let world = decoded
+            .host_checkpoint()
+            .restore_world(scriptbots_core::BrainRegistry::new())
+            .unwrap();
+        let persistence = world.bind_persistence(Box::new(NullPersistence)).unwrap();
+        let mut restored = HostCore::restore_volatile_host_checkpoint_v1(
+            &decoded,
+            world,
+            persistence,
+            None,
+            ManualInstant::from_nanos(1_000),
+        )
+        .unwrap();
+        assert_eq!(restored.latest_snapshot().as_ref(), triggered.as_ref());
+        assert_eq!(restored.auto_pause_reason(), triggered.auto_pause_reason);
+        settle_continuation_command(&mut restored, envelope(2, HostCommand::Resume), 1_000);
+        assert!(restored.latest_snapshot().auto_pause_reason.is_none());
+        assert!(!restored.latest_snapshot().playback.paused);
+        assert!(
+            restored
+                .drive(ManualInstant::from_nanos(1_100))
+                .unwrap()
+                .scientific_steps
+                > 1
+        );
+        assert!(restored.latest_snapshot().auto_pause_reason.is_none());
+        assert_eq!(
+            restored.latest_snapshot().config.control,
+            triggered.config.control
+        );
+        assert_eq!(
+            triggered.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+    }
+
+    #[test]
+    fn host_checkpoint_refuses_missing_or_forged_auto_pause_publications() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut core = HostCore::new(
+            HostSessionId::new(0xa075),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        settle_continuation_command(&mut core, envelope(1, HostCommand::FlushPersistence), 100);
+        let checkpoint = core.capture_host_checkpoint_v1().unwrap();
+        let encoded = checkpoint.encode().unwrap();
+        for (reason, expected_path) in [
+            (None, "payload.decode"),
+            (Some(serde_json::Value::Null), "owner.auto_pause_reason"),
+            (
+                Some(serde_json::json!("Tick 2: population 0 at or below 0")),
+                "owner.auto_pause_reason",
+            ),
+            (Some(serde_json::json!("")), "payload.decode"),
+            (
+                Some(serde_json::json!(
+                    "x".repeat(crate::MAX_AUTO_PAUSE_REASON_BYTES + 1)
+                )),
+                "payload.decode",
+            ),
+        ] {
+            let mut wire: HostCheckpointWireV1 = postcard::from_bytes(&encoded).unwrap();
+            let mut payload: serde_json::Value = serde_json::from_slice(&wire.payload).unwrap();
+            let snapshot = payload["snapshot"].as_object_mut().unwrap();
+            if let Some(reason) = reason {
+                snapshot.insert("auto_pause_reason".to_owned(), reason);
+            } else {
+                snapshot.remove("auto_pause_reason");
+            }
+            wire.payload = serde_json::to_vec(&payload).unwrap();
+            wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+            assert!(
+                matches!(
+                    HostCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()),
+                    Err(HostCheckpointError::Contract { path, .. }) if path == expected_path
+                ),
+                "recomputed checksums cannot authorize an absent or invented trigger"
+            );
+        }
+        let mut without_latch = checkpoint;
+        without_latch.state.auto_pause = None;
+        assert!(matches!(
+            without_latch.encode(),
+            Err(HostCheckpointError::Contract {
+                path: "owner.auto_pause_reason",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -14194,9 +14543,15 @@ mod tests {
         );
         assert_eq!(core.world_tick(), Tick(1));
         assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(1)));
+        let population_trigger = core.latest_snapshot();
+        assert_eq!(
+            population_trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
+        );
 
         settle_continuation_command(&mut core, envelope(1, HostCommand::Resume), 100);
         assert!(core.auto_pause_reason().is_none());
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
         assert_eq!(
             core.drive(ManualInstant::from_nanos(200))
                 .unwrap()
@@ -14209,6 +14564,14 @@ mod tests {
         assert_eq!(
             core.auto_pause_reason().as_deref(),
             Some("Tick 3: maximum age 3 reached 3")
+        );
+        assert_eq!(
+            core.latest_snapshot().auto_pause_reason,
+            core.auto_pause_reason()
+        );
+        assert_eq!(
+            population_trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
         );
         assert!(core.latest_snapshot().playback.paused);
 

@@ -89,6 +89,11 @@ pub struct RemoteOwnerStatusDto {
     #[schema(value_type = String)]
     pub lifecycle: scriptbots_runtime::HostLifecycle,
     pub playback: RemoteOwnerPlaybackDto,
+    /// Rules and reason belong to this exact publication, never a later config read.
+    #[schema(value_type = Object)]
+    pub pause_rules: scriptbots_core::ControlSettings,
+    /// The owner latched this reason at a completed tick; manual pauses have none.
+    pub auto_pause_reason: Option<String>,
     pub health: String,
     pub blocker: Option<String>,
     pub fault: Option<RemoteOwnerFaultDto>,
@@ -199,6 +204,8 @@ impl RemoteOwnerStatusDto {
                 paused: snapshot.playback.paused,
                 speed_multiplier: snapshot.playback.speed_multiplier,
             },
+            pause_rules: snapshot.config.control.clone(),
+            auto_pause_reason: snapshot.auto_pause_reason.clone(),
             health: match &snapshot.health {
                 HostHealth::Healthy => "healthy",
                 HostHealth::Blocked(_) => "blocked",
@@ -8066,7 +8073,8 @@ impl ControlHandle {
         if target_tick == metadata.tick {
             return Ok(None);
         }
-        self.acknowledged_replay_checkpoint(session_id, metadata).map(Some)
+        self.acknowledged_replay_checkpoint(session_id, metadata)
+            .map(Some)
     }
 
     fn acknowledged_replay_checkpoint(
@@ -8176,7 +8184,8 @@ impl ControlHandle {
         limits: Option<CanvasReplayLimits>,
     ) -> Result<EventCanvasReview, ControlError> {
         let current = self.host.scientific_digest_cut()?;
-        let (config_audit, scientific_commands) = self.capture_replay_inputs(retained, &current, target_tick)?;
+        let (config_audit, scientific_commands) =
+            self.capture_replay_inputs(retained, &current, target_tick)?;
         if let Some(limits) = limits {
             limits.validate_config(
                 checkpoint.science().config(),
@@ -8217,7 +8226,8 @@ impl ControlHandle {
         Self::validate_event_review_boundary(retained, current, target_tick)?;
         let published = self.read_snapshot()?;
         Self::validate_event_review_schedule(retained, current, &published)?;
-        Ok(match Self::validate_event_review_span(retained, current, target_tick) {
+        Ok(
+            match Self::validate_event_review_span(retained, current, target_tick) {
                 Ok(()) => (Vec::new(), Vec::new()),
                 Err(error) => {
                     if retained.source_config_revision > current.config_revision
@@ -8239,7 +8249,8 @@ impl ControlHandle {
                     )?;
                     (audit, commands)
                 }
-        })
+            },
+        )
     }
 
     #[cfg(test)]
@@ -8599,17 +8610,25 @@ impl ControlHandle {
         config_audit: &[ConfigAuditEntry],
     ) -> Result<Vec<ReplayScientificInput>, ControlError> {
         Self::validate_event_review_boundary(retained, current, target_tick)?;
-        let commands: Vec<_> = current.scientific_commands.iter()
-            .filter(|entry| entry.boundary().revisions.scientific > retained.source_scientific_revision
-                && entry.boundary().revisions.scientific <= current.scientific_revision)
+        let commands: Vec<_> = current
+            .scientific_commands
+            .iter()
+            .filter(|entry| {
+                entry.boundary().revisions.scientific > retained.source_scientific_revision
+                    && entry.boundary().revisions.scientific <= current.scientific_revision
+            })
             .map(ReplayScientificInput::from)
             .collect();
         Self::validate_replay_inputs(
             &retained.metadata,
-            (retained.source_scientific_revision, retained.source_config_revision),
+            (
+                retained.source_scientific_revision,
+                retained.source_config_revision,
+            ),
             current.digest.tick,
             (current.scientific_revision, current.config_revision),
-            config_audit, &commands,
+            config_audit,
+            &commands,
         )?;
         Ok(commands)
     }
@@ -8617,9 +8636,15 @@ impl ControlHandle {
     /// Validate detached and live journals against the same revision arithmetic.
     fn validate_replay_inputs(
         metadata: &CheckpointMetadataDto,
-        (source_scientific_revision, source_config_revision): (ScientificRevision, scriptbots_runtime::ConfigRevision),
+        (source_scientific_revision, source_config_revision): (
+            ScientificRevision,
+            scriptbots_runtime::ConfigRevision,
+        ),
         endpoint_tick: Tick,
-        (endpoint_scientific_revision, endpoint_config_revision): (ScientificRevision, scriptbots_runtime::ConfigRevision),
+        (endpoint_scientific_revision, endpoint_config_revision): (
+            ScientificRevision,
+            scriptbots_runtime::ConfigRevision,
+        ),
         config_audit: &[ConfigAuditEntry],
         commands: &[ReplayScientificInput],
     ) -> Result<(), ControlError> {
@@ -8649,7 +8674,11 @@ impl ControlHandle {
         {
             return Err(missing());
         }
-        let span = endpoint_tick.0.checked_sub(metadata.tick).filter(|span| *span <= MAX_EVENT_REVIEW_TICKS).ok_or_else(missing)?;
+        let span = endpoint_tick
+            .0
+            .checked_sub(metadata.tick)
+            .filter(|span| *span <= MAX_EVENT_REVIEW_TICKS)
+            .ok_or_else(missing)?;
         let source_revision = source_scientific_revision.get();
         let current_revision = endpoint_scientific_revision.get();
         let mut previous_tick = metadata.tick;
@@ -9475,6 +9504,70 @@ impl ControlHandle {
             insert_path(&mut patch_map, &update.path, update.value.clone())?;
         }
         self.apply_patch(Value::Object(patch_map))
+    }
+
+    /// Change only the selected owner's pause rules at the observed config revision.
+    ///
+    /// The original key remains queryable through `command_status_by_key` when a
+    /// reply is lost. Recovery reads that receipt; it never rebuilds a replacement
+    /// configuration from a later publication or automatically submits it again.
+    pub fn set_pause_rules(
+        &self,
+        rules: scriptbots_core::ControlSettings,
+        session_id: &str,
+        expected_config_revision: &str,
+        idempotency_key: &str,
+    ) -> Result<CommandStatusDto, ControlError> {
+        let envelope =
+            self.prepare_pause_rules(rules, session_id, expected_config_revision, idempotency_key)?;
+        let status = self.host.clone().submit(envelope)?;
+        let receipt = self.status_dto(status)?;
+        *lock_cache(&self.knobs_cache) = None;
+        Ok(receipt)
+    }
+
+    fn prepare_pause_rules(
+        &self,
+        rules: scriptbots_core::ControlSettings,
+        session_id: &str,
+        expected_config_revision: &str,
+        idempotency_key: &str,
+    ) -> Result<CommandEnvelope, ControlError> {
+        let exact = |value: &str, field: &str| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| number.to_string() == value)
+                .ok_or_else(|| {
+                    ControlError::InvalidPatch(format!("{field} must be a canonical decimal u64"))
+                })
+        };
+        let session = exact(session_id, "session_id")?;
+        let expected = exact(expected_config_revision, "expected_config_revision")?;
+        if session != self.host.session_id().get() {
+            return Err(ControlError::Conflict(
+                "pause rules belong to a different owner session".into(),
+            ));
+        }
+        let snapshot = self.read_snapshot()?;
+        if snapshot.revisions.config.get() != expected {
+            return Err(ControlError::Conflict(
+                "pause rules were drafted against a different configuration revision; observe the current rules before submitting a new request".into(),
+            ));
+        }
+        let mut config = snapshot.config.as_ref().clone();
+        config.control = rules;
+        // Guard the same immutable config used for this narrow replacement. A
+        // concurrent edit or science tick after preparation must reject at the
+        // ordered boundary: SetClosedWorld can change config during a tick
+        // without advancing its config revision.
+        Ok(self
+            .prepare_control_command(
+                ControlCommand::UpdateConfig(Box::new(config)),
+                Some(idempotency_key),
+            )?
+            .expecting_config_revision(snapshot.revisions.config)
+            .expecting_scientific_revision(snapshot.revisions.scientific))
     }
 
     /// Pause simulation ticks.
@@ -14181,17 +14274,30 @@ pub(crate) mod tests {
 
     #[test]
     fn portable_replay_reconstructs_mixed_command_and_configuration_boundaries_after_shutdown() {
-        let AgentCanvasJourney { handle, host, directory, checkpoint_id, oracles } = mixed_canvas_journey();
+        let AgentCanvasJourney {
+            handle,
+            host,
+            directory,
+            checkpoint_id,
+            oracles,
+        } = mixed_canvas_journey();
         let session = handle.session_id();
         let endpoint = host.port.scientific_digest_v1().unwrap();
         let saved = handle.get_checkpoint(&checkpoint_id).unwrap();
         let saved_snapshot = handle.checkpoint_canvas(&checkpoint_id).unwrap();
-        let bytes = handle.export_portable_replay(session, &checkpoint_id).unwrap();
-        let expected = oracles.iter().map(|(publication, _)| {
-            let tick = publication.world.tick;
-            let (_, review) = handle.replay_canvas_from_checkpoint_bounded(session, &checkpoint_id, tick).unwrap();
-            (tick, serde_json::to_value(&review.snapshot.world).unwrap())
-        }).collect::<Vec<_>>();
+        let bytes = handle
+            .export_portable_replay(session, &checkpoint_id)
+            .unwrap();
+        let expected = oracles
+            .iter()
+            .map(|(publication, _)| {
+                let tick = publication.world.tick;
+                let (_, review) = handle
+                    .replay_canvas_from_checkpoint_bounded(session, &checkpoint_id, tick)
+                    .unwrap();
+                (tick, serde_json::to_value(&review.snapshot.world).unwrap())
+            })
+            .collect::<Vec<_>>();
         assert_eq!(host.port.scientific_digest_v1().unwrap(), endpoint);
         drop(handle);
         drop(host);
@@ -14200,31 +14306,54 @@ pub(crate) mod tests {
         let base = seek_portable_replay(&bytes, saved.tick).unwrap();
         assert_eq!(base.session_id, session);
         assert_eq!(base.checkpoint, saved);
-        assert_eq!(serde_json::to_value(&base.snapshot.world).unwrap(), serde_json::to_value(&saved_snapshot.world).unwrap());
+        assert_eq!(
+            serde_json::to_value(&base.snapshot.world).unwrap(),
+            serde_json::to_value(&saved_snapshot.world).unwrap()
+        );
         for (tick, observed) in expected {
             let replay = seek_portable_replay(&bytes, tick).unwrap();
             assert_eq!(replay.verified_through_tick, endpoint.tick.0);
             assert_eq!(replay.captured_current_digest, endpoint.overall);
-            assert_eq!(serde_json::to_value(&replay.snapshot.world).unwrap(), observed);
+            assert_eq!(
+                serde_json::to_value(&replay.snapshot.world).unwrap(),
+                observed
+            );
         }
         assert!(seek_portable_replay(&bytes, endpoint.tick.0 + 1).is_err());
 
         // Reseal forged files to prove a valid envelope checksum cannot bypass
         // completeness, source bytes, or independent endpoint verification.
-        for fault in ["missing_command", "missing_config", "endpoint", "source_bytes"] {
+        for fault in [
+            "missing_command",
+            "missing_config",
+            "endpoint",
+            "source_bytes",
+        ] {
             let mut outer: Value = serde_json::from_slice(&bytes).unwrap();
             let payload = &mut outer["payload"];
             match fault {
-                "missing_command" => { payload["scientific_commands"].as_array_mut().unwrap().remove(0); }
-                "missing_config" => { payload["config_audit"].as_array_mut().unwrap().remove(0); }
-                "endpoint" => payload["endpoint"]["overall"] = Value::String("0000000000000000".into()),
+                "missing_command" => {
+                    payload["scientific_commands"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(0);
+                }
+                "missing_config" => {
+                    payload["config_audit"].as_array_mut().unwrap().remove(0);
+                }
+                "endpoint" => {
+                    payload["endpoint"]["overall"] = Value::String("0000000000000000".into())
+                }
                 "source_bytes" => payload["checkpoint_base64"] = Value::String("AAAA".into()),
                 _ => unreachable!(),
             }
             let hash = compute_blake3(&serde_json::to_vec(payload).unwrap());
             outer["checksum_blake3"] = Value::String(hash);
             let forged = serde_json::to_vec(&outer).unwrap();
-            assert!(seek_portable_replay(&forged, saved.tick).is_err(), "{fault}");
+            assert!(
+                seek_portable_replay(&forged, saved.tick).is_err(),
+                "{fault}"
+            );
         }
     }
 
@@ -14378,7 +14507,11 @@ pub(crate) mod tests {
                 &saved,
                 &changed_digest,
                 &[],
-                &current.scientific_commands.iter().map(ReplayScientificInput::from).collect::<Vec<_>>(),
+                &current
+                    .scientific_commands
+                    .iter()
+                    .map(ReplayScientificInput::from)
+                    .collect::<Vec<_>>(),
                 2,
                 0,
                 source.source_config_revision,
@@ -21517,6 +21650,11 @@ pub(crate) mod tests {
         assert_eq!(observed["health"], "healthy");
         assert!(observed["fault"].is_null());
         assert_eq!(
+            observed["pauseRules"],
+            serde_json::to_value(&publication.config.control).unwrap()
+        );
+        assert!(observed["autoPauseReason"].is_null());
+        assert_eq!(
             observed["playback"],
             serde_json::json!({"paused": true, "speedMultiplier": 1.0})
         );
@@ -21532,6 +21670,63 @@ pub(crate) mod tests {
         assert_eq!(stopped["identity"]["sessionId"], u64::MAX.to_string());
         assert_eq!(stopped["lifecycle"], "stopped");
         assert_eq!(stopped["identity"]["tick"], "0");
+    }
+
+    #[test]
+    fn remote_owner_status_projects_the_latched_pause_from_one_immutable_publication() {
+        use scriptbots_runtime::{HostCore, HostCoreOptions, ManualHostDriver, ManualInstant};
+
+        let world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(77),
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            persistence_interval: 0,
+            control: scriptbots_core::ControlSettings {
+                auto_pause_population_below: Some(0),
+                ..scriptbots_core::ControlSettings::default()
+            },
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let mut owner = HostCore::new(
+            scriptbots_runtime::HostSessionId::new(u64::MAX),
+            world,
+            HostCoreOptions::default(),
+        )
+        .unwrap();
+        owner.drive(ManualInstant::from_nanos(0)).unwrap();
+        owner.drive(ManualInstant::from_nanos(100_000_000)).unwrap();
+        let stopped = owner.latest_snapshot();
+        let reason = "Tick 1: population 0 at or below 0";
+        assert_eq!(stopped.world.tick, 1);
+        let observed = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&stopped)).unwrap();
+        assert_eq!(observed["autoPauseReason"], reason);
+        assert_eq!(observed["identity"]["tick"], "1");
+        assert_eq!(observed["identity"]["sessionId"], u64::MAX.to_string());
+        assert_eq!(observed["playback"]["paused"], true);
+        assert_eq!(observed["pauseRules"]["auto_pause_population_below"], 0);
+
+        owner
+            .local_port()
+            .submit(CommandEnvelope::new(
+                CommandId::new(77),
+                HostCommand::Resume,
+            ))
+            .unwrap();
+        owner.drive(ManualInstant::from_nanos(100_000_000)).unwrap();
+        let running = owner.latest_snapshot();
+        let current = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&running)).unwrap();
+        assert_eq!(current["playback"]["paused"], false);
+        assert!(current["autoPauseReason"].is_null());
+        assert_eq!(
+            current["pauseRules"], observed["pauseRules"],
+            "Run overrides the latch without silently disabling configured rules"
+        );
+        assert_eq!(
+            serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&stopped)).unwrap(),
+            observed,
+            "retained publications never borrow a later owner's reason or rules"
+        );
     }
 
     #[test]
@@ -21899,6 +22094,227 @@ pub(crate) mod tests {
                 < f64::from(f32::EPSILON),
             "the owner-applied receipt must agree with a later config read"
         );
+    }
+
+    #[test]
+    fn pause_rules_update_only_control_and_recover_the_original_receipt() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let session = before.session_id.get().to_string();
+        let revision = before.revisions.config.get().to_string();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(u32::MAX),
+            auto_pause_population_below: Some(0),
+        };
+        let key = "native-pause-rules-original";
+        let admitted = handle
+            .set_pause_rules(rules.clone(), &session, &revision, key)
+            .unwrap();
+        let applied = host.wait_applied(&admitted);
+        let after = handle.read_snapshot().unwrap();
+        let mut expected = before.config.as_ref().clone();
+        expected.control = rules;
+        assert_eq!(after.config.as_ref(), &expected);
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.playback, before.playback);
+        assert_eq!(
+            after.revisions.config.get(),
+            before.revisions.config.get() + 1
+        );
+        assert_eq!(
+            after.revisions.control.get(),
+            before.revisions.control.get() + 1
+        );
+        assert_eq!(after.revisions.scientific, before.revisions.scientific);
+
+        let recovered = handle
+            .command_status_by_key(key, &session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.command_id, applied.command_id);
+        assert_eq!(recovered.application_state, "applied");
+        assert_eq!(recovered.config_revision, after.revisions.config.get());
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+        let observed = handle.remote_owner_status().unwrap();
+        assert_eq!(observed.pause_rules, expected.control);
+        assert!(observed.auto_pause_reason.is_none());
+
+        for (wrong_session, wrong_revision) in [
+            ("1", revision.as_str()),
+            (session.as_str(), revision.as_str()),
+            (session.as_str(), "18446744073709551615"),
+        ] {
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    wrong_session,
+                    wrong_revision,
+                    "refused-stale-pause-draft"
+                ),
+                Err(ControlError::Conflict(_))
+            ));
+        }
+        for invalid in ["", "01", "+1", " 1", "1.0", "18446744073709551616"] {
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    invalid,
+                    &after.revisions.config.get().to_string(),
+                    "invalid-pause-source"
+                ),
+                Err(ControlError::InvalidPatch(_))
+            ));
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    &session,
+                    invalid,
+                    "invalid-pause-source"
+                ),
+                Err(ControlError::InvalidPatch(_))
+            ));
+        }
+        assert!(
+            handle
+                .command_status_by_key("refused-stale-pause-draft", &session)
+                .unwrap()
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+    }
+
+    #[test]
+    fn pause_rules_reject_a_config_race_at_the_owner_boundary() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_age_above: Some(120),
+            ..scriptbots_core::ControlSettings::default()
+        };
+        let key = "native-pause-rules-racing-edit";
+        let envelope = handle
+            .prepare_pause_rules(
+                rules.clone(),
+                &before.session_id.get().to_string(),
+                &before.revisions.config.get().to_string(),
+                key,
+            )
+            .unwrap();
+        let peer = handle
+            .apply_patch(serde_json::json!({"food_max": 0.75}))
+            .unwrap();
+        host.wait_applied(&peer);
+        let peer_snapshot = handle.read_snapshot().unwrap();
+        let submission = handle.host.clone().submit(envelope).unwrap();
+        let refused = host.wait_finished(&submission.command_id().to_string());
+        assert_eq!(refused.application_state, "rejected");
+        assert_eq!(
+            refused.rejection_reason,
+            Some(serde_json::json!({
+                "kind": "config_revision_conflict",
+                "expected": before.revisions.config.get(),
+                "actual": peer_snapshot.revisions.config.get(),
+            }))
+        );
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.config, peer_snapshot.config);
+        assert_eq!(after.world, peer_snapshot.world);
+        assert_eq!(after.revisions, peer_snapshot.revisions);
+        assert_eq!(
+            handle
+                .command_status_by_key(key, &before.session_id.get().to_string())
+                .unwrap()
+                .unwrap()
+                .command_id,
+            refused.command_id
+        );
+
+        let fresh = handle
+            .set_pause_rules(
+                rules,
+                &after.session_id.get().to_string(),
+                &after.revisions.config.get().to_string(),
+                "native-pause-rules-reviewed-draft",
+            )
+            .unwrap();
+        host.wait_applied(&fresh);
+        let applied = handle.read_snapshot().unwrap();
+        assert_eq!(applied.config.food_max.to_bits(), 0.75_f32.to_bits());
+        assert_eq!(applied.config.control.auto_pause_age_above, Some(120));
+        assert_eq!(applied.world.tick, before.world.tick);
+        assert_ne!(fresh.command_id, refused.command_id);
+    }
+
+    #[test]
+    fn pause_rules_cannot_overwrite_a_tick_stage_closed_world_intervention() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_population_below: Some(0),
+            ..scriptbots_core::ControlSettings::default()
+        };
+        let envelope = handle
+            .prepare_pause_rules(
+                rules.clone(),
+                &before.session_id.get().to_string(),
+                &before.revisions.config.get().to_string(),
+                "rules-prepared-before-closure",
+            )
+            .unwrap();
+        let closed = !before.config.closed;
+        let intervention = handle
+            .submit_command(
+                ControlCommand::Intervention(Box::new(scriptbots_core::InterventionCommand::new(
+                    scriptbots_core::Intervention::SetClosedWorld { closed },
+                    scriptbots_core::InterventionSurface::Script,
+                    "pause-rules-race",
+                ))),
+                None,
+            )
+            .unwrap();
+        host.wait_applied(&intervention);
+        assert_eq!(
+            handle.read_snapshot().unwrap().config.closed,
+            before.config.closed
+        );
+        let step = handle.step().unwrap();
+        host.wait_applied(&step);
+        let changed = handle.read_snapshot().unwrap();
+        assert_eq!(changed.config.closed, closed);
+        assert_eq!(changed.world.tick, before.world.tick + 1);
+        assert_eq!(changed.revisions.config, before.revisions.config);
+        assert!(changed.revisions.scientific > before.revisions.scientific);
+
+        let submission = handle.host.clone().submit(envelope).unwrap();
+        let refused = host.wait_finished(&submission.command_id().to_string());
+        assert_eq!(refused.application_state, "rejected");
+        assert_eq!(
+            refused.rejection_reason,
+            Some(serde_json::json!({
+                "kind": "scientific_revision_conflict",
+                "expected": before.revisions.scientific.get(),
+                "actual": changed.revisions.scientific.get(),
+            }))
+        );
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.config, changed.config);
+        assert_eq!(after.world, changed.world);
+        assert_eq!(after.revisions, changed.revisions);
+
+        let fresh = handle
+            .set_pause_rules(
+                rules.clone(),
+                &after.session_id.get().to_string(),
+                &after.revisions.config.get().to_string(),
+                "rules-reviewed-after-closure",
+            )
+            .unwrap();
+        host.wait_applied(&fresh);
+        let current = handle.read_snapshot().unwrap();
+        assert_eq!(current.config.closed, closed);
+        assert_eq!(current.config.control, rules);
+        assert_eq!(current.world.tick, changed.world.tick);
     }
 
     #[test]
