@@ -115,7 +115,7 @@ async function loadModule(path, context, replacements = {}) {
     let url = new URL(specifier, source.identifier);
     // build-site.sh copies these exact shared modules into the public release.
     if (url.href.startsWith(new URL("web/lib/", root).href) && url.pathname.endsWith(".js")) {
-      url = new URL(url.pathname.split("/").at(-1), shared);
+      url = new URL(url.href.slice(new URL("web/lib/", root).href.length), shared);
     }
     return load(url);
   });
@@ -2013,6 +2013,91 @@ test("public history refuses foreign rows retains valid observations and isolate
   h.element("narrative-population-load").emit("click");
   await waitFor(() => h.element("narrative-population-results").children.length === 1, "The replacement owner must serve fresh observations");
   assert.equal(historyRequests(h, "/population").at(-1).options.headers["X-ScriptBots-Session"], "88");
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
+test("recorded native review renders the requested tick and keeps its endpoint proof separate", async () => {
+  const h = await createNativeLabHarness();
+  await h.connect();
+  const { checkpoint } = h.fixture;
+  h.select("lab-checkpoint-select", checkpoint.checkpoint_id);
+  const input = h.element("lab-replay-tick"), seek = h.element("lab-replay-seek");
+  const field = h.element("lab-replay-field"), caption = h.element("lab-replay-caption");
+  const arcs = [], rasters = [], queries = [];
+  const create = h.document.createElement;
+  h.document.createElement = (tag) => {
+    const node = create(tag);
+    if (tag === "canvas") node.getContext = () => ({
+      fillRect() {}, beginPath() {}, fill() {}, drawImage() {},
+      arc(x, y) { arcs.push([x, y]); },
+      putImageData(image) { rasters.push(image); },
+    });
+    return node;
+  };
+  Object.assign(h.context, { atob, btoa, ImageData: class {
+    constructor(data, width, height) { Object.assign(this, { data, width, height }); }
+  } });
+  function reply(tick, endpoint = "14") {
+    const agents = Array.from({ length: tick === 10 ? 3 : 1 }, (_, i) => ({
+      uid: String(i + 1), position: [12 + i, 6], color: [0.4, 0.6, 0.5], health: 1,
+    }));
+    const frame = { schema: "scriptbots.remote-frame.v2", kind: "canvas", coalescedPublications: "0",
+      identity: { sessionId: NATIVE_SESSION, tick: String(tick), publicationRevision: "7",
+        scientificRevision: "6", controlRevision: "0", configRevision: "1" },
+      playback: { paused: true, speedMultiplier: 1 },
+      payload: { tick, epoch: "1", summary: { agentCount: agents.length }, world: { width: 24, height: 12 }, agents },
+      environment: { width: 2, height: 1, sourceWidth: 2, sourceHeight: 1, cellSize: 12,
+        terrainRevision: "1", foodRevision: "1", hydrologyRevision: "0", foodMax: 1, hydrologyEnabled: false,
+        cells: Array.from({ length: 2 }, () => ({ terrain: "Grass", elevation: 0.5, food: 0.3, waterDepth: 0 })) } };
+    return h.json({ schema: "scriptbots.checkpoint-replay.v1", sourceSessionId: NATIVE_SESSION,
+      checkpoint, targetTick: String(tick), maxVerificationTicks: "16", frameBase64: Buffer.from(JSON.stringify(frame)).toString("base64"),
+      verification: tick === 10 ? { kind: "saved_cut" } : { kind: "captured_interval",
+        verifiedThroughTick: endpoint, capturedCurrentDigest: "c".repeat(16) } });
+  }
+  let complete, delay = false, badEndpoint = false, pendingSignal;
+  h.route(({ url, options }) => {
+    if (!url.pathname.endsWith("/replay")) return;
+    assert.equal(url.pathname, "/lab/api/v1/checkpoints/" + checkpoint.checkpoint_id + "/replay");
+    assert.equal(url.searchParams.get("session_id"), NATIVE_SESSION);
+    const tick = Number(url.searchParams.get("target_tick"));
+    queries.push(tick);
+    if (delay) {
+      pendingSignal = options.signal;
+      return new Promise((resolve) => { complete = () => resolve(reply(tick)); });
+    }
+    return reply(tick, badEndpoint ? "10" : "14");
+  });
+  assert.equal(input.value, "10");
+  seek.emit("click");
+  await waitFor(() => field.children.length === 1, "A verified source should draw its saved population");
+  assert.match(caption.textContent, /Viewing tick 10 · 3 creatures.*Host verified the saved cut/);
+  assert.equal(arcs.length, 3);
+  assert.equal(rasters[0].width, 2);
+  function edit(tick) { input.value = tick; input.emit("input"); }
+  edit("9");
+  assert.equal(seek.disabled, true);
+  edit("12");
+  seek.emit("click");
+  await waitFor(() => caption.textContent.includes("Viewing tick 12"), "A historical target must replace the saved cut");
+  assert.match(caption.textContent, /1 creatures?.*Checkpoint ckpt-browser-source at tick 10.*through tick 14, endpoint digest c{16}/);
+  assert.deepEqual(arcs.at(-1), [360, 180]);
+  const accepted = field.children[0];
+  badEndpoint = true;
+  edit("13"); seek.emit("click");
+  await waitFor(() => h.element("lab-notice").textContent.includes("outside its observed bounds"), "Incomplete evidence must be refused");
+  assert.equal(field.children[0], accepted);
+  badEndpoint = false;
+  delay = true;
+  edit("14"); seek.emit("click");
+  await waitFor(() => complete, "A pending historical read must be cancellable");
+  h.element("lab-replay-close").emit("click");
+  assert.equal(pendingSignal.aborted, true);
+  complete();
+  await waitFor(() => !seek.disabled, "The cancelled slot must release when transport settles");
+  assert.equal(field.children.length, 0);
+  assert.equal(caption.textContent, "");
+  assert.deepEqual(queries, [10, 12, 13, 14]);
   h.assertLocalUnchanged();
   h.api.disconnect();
 });

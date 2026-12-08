@@ -263,9 +263,13 @@ and Food-funded Meadow downloads. Once those finish, comparisons and both
 packaged scenarios are available offline. Reloading offline depends on the
 browser cache.
 The site has no hosted API, account, or telemetry collection service. The
-optional native Lab connects only to the host URL entered by the user. Native
-recorded-run review remains available in the desktop edition; the public
-native panel exposes recorded population and event investigation, saved-source
+optional native Lab connects only to the host URL entered by the user. To
+reconstruct a recorded tick, select a native checkpoint and enter the target
+under **Review recorded history**. Choose **Review tick** to draw its creatures
+and environment. For later ticks, the host replays its retained inputs and
+checks the interval through its captured endpoint. The caption identifies the
+displayed tick, checkpoint digest and verified endpoint separately.
+The public native panel also supports recorded population and event investigation, saved-source
 studies, checkpoint capture, and retained study inspection, as well as matched-seed
 experiment authoring, batch control, statistical reports and verified artifact downloads.
 

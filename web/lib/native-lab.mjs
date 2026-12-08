@@ -3,6 +3,7 @@ import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { nativeExperiments } from "./native-experiments.mjs";
+import { CanvasRenderer } from "./renderers/canvas.js";
 import { bindNarrativeInvestigation } from "./narrative.js";
 
 const CONNECTION_DEADLINE_MS = 20000;
@@ -57,10 +58,13 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
   let downloadUrl = null;
   let pendingDownload = null;
   let renderedReport;
+  let renderedReplay;
 
   const controller = new CheckpointLabController({
     tabStorage: () => window.sessionStorage,
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
+    replay: (request, signal) => sourceClient(request).checkpointReplay(request.checkpoint.checkpoint_id,
+      { sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal }),
     listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
     save: (request, signal) => sourceClient(request).saveCheckpoint(request, { signal }),
     launch: (request, signal) => sourceClient(request).launchCheckpointBranch(request, { signal }),
@@ -88,8 +92,41 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
 
   function isVisible() { return visible && panel.open && !document.hidden; }
 
+  function renderReplay() {
+    const preview = controller.canvasPreview;
+    byId("lab-replay-close").disabled = !controller.enabled || (!preview && !controller.reviewPending);
+    if (preview === renderedReplay) return;
+    renderedReplay = preview;
+    const field = byId("lab-replay-field"), caption = byId("lab-replay-caption");
+    field.replaceChildren();
+    caption.textContent = "";
+    if (!preview) return;
+    const { frame, checkpoint, verification } = preview;
+    const source = "Checkpoint " + checkpoint.checkpoint_id + " at tick " + checkpoint.tick
+      + ", digest " + checkpoint.world_digest_v1 + ". ";
+    const proof = verification.kind === "captured_interval"
+      ? "Host verified through tick " + verification.verifiedThroughTick + ", endpoint digest " + verification.capturedCurrentDigest + "."
+      : "Host verified the saved cut.";
+    const count = frame.snapshot.agents.length;
+    caption.textContent = "Viewing tick " + frame.identity.tick + " · " + count
+      + (count === 1 ? " creature. " : " creatures. ") + source + proof;
+    try {
+      const canvas = document.createElement("canvas");
+      const { width, height } = frame.snapshot.world;
+      const scale = Math.min(720 / width, 480 / height);
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      canvas.setAttribute("aria-label", "Reconstructed native world at tick " + frame.identity.tick);
+      new CanvasRenderer(canvas).render(frame.snapshot, { environment: frame.environment, identity: frame.identity });
+      field.append(canvas);
+    } catch (error) {
+      caption.textContent += " Canvas unavailable: " + errorText(error);
+    }
+  }
+
   function render() {
     renderCheckpointLab(panel, controller);
+    renderReplay();
     if (renderedReport !== controller.reportModel) {
       renderStudyReport(byId("lab-study-report"), controller.reportModel);
       renderedReport = controller.reportModel;
@@ -157,6 +194,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     client?.setOwnerStatusEnabled(enabled);
     controller.setOwnerWritable(Boolean(enabled && client?.ownerAllowsMutation));
     controller.setEnabled(enabled);
+    if (!enabled && controller.canvasPreview) controller.returnToLive();
     if (enabled && pollTimer === null) pollTimer = setTimeout(poll, POLL_MS);
     if (!enabled) {
       clearPollTimer();
@@ -402,6 +440,7 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     ["lab-checkpoint-refresh", () => controller.refresh(true)],
     ["lab-checkpoint-first", () => controller.firstPage()],
     ["lab-checkpoint-next", () => controller.nextPage()],
+    ["lab-replay-seek", () => controller.seekReplay()],
     ["lab-history-refresh", () => controller.refreshHistory(true)],
     ["lab-history-first", () => controller.firstHistoryPage()],
     ["lab-history-next", () => controller.nextHistoryPage()],
@@ -415,6 +454,14 @@ export function nativeLab({ loadWasm = loadDecoder } = {}) {
     ["lab-artifact-first", () => controller.firstArtifactPage()],
     ["lab-artifact-next", () => controller.nextArtifactPage()],
   ]) action(id, operation);
+  const replayTick = byId("lab-replay-tick");
+  replayTick.addEventListener("input", () => controller.editReplayTick(replayTick.value));
+  replayTick.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); void controller.seekReplay(); }
+  });
+  byId("lab-replay-close").addEventListener("click", () => {
+    if (!byId("lab-replay-close").disabled) controller.returnToLive();
+  });
   for (const [id, select] of [
     ["lab-checkpoint-select", (value) => controller.select(value)],
     ["lab-history-select", (value) => controller.selectStudy(value)],

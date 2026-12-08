@@ -70,7 +70,8 @@ bun web/research/defaults.mjs "$release/assets/wasm" > "$work/defaults.json"
 cp "$desktop_assets/"{water,grass,rock}.png "$release/assets/native/"
 gzip -n -c "$desktop_assets/creatures.bin" > "$release/assets/native/creatures.bin.gz"
 bun build "$work/engine.mjs" --target=browser --format=esm --minify --outfile "$release/assets/engine.mjs"
-for module in inspector genome narrative interventions local-study remote checkpoint-lab study-report experiments experiment-view; do
+mkdir -p "$release/lib/renderers"
+for module in inspector genome narrative interventions local-study remote checkpoint-lab study-report experiments experiment-view renderers/canvas; do
     bun build "crates/scriptbots-web/web/$module.js" --target=browser --format=esm --minify \
         --outfile "$release/lib/$module.js"
 done

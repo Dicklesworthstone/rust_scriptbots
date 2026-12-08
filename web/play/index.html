@@ -524,6 +524,18 @@
                 </div>
               </section>
             </div>
+            <section class="native-results" aria-labelledby="native-replay-title">
+              <h5 id="native-replay-title">Review recorded history</h5>
+              <p class="subtle">Select a saved checkpoint above. The host reconstructs your target tick using its retained inputs and checks the recorded interval. Your local world keeps running independently.</p>
+              <label for="lab-replay-tick">Historical tick</label>
+              <input id="lab-replay-tick" type="text" inputmode="numeric" maxlength="20" disabled>
+              <div class="inline-actions">
+                <button id="lab-replay-seek" type="button" disabled>Review tick</button>
+                <button id="lab-replay-close" type="button" disabled>Close review</button>
+              </div>
+              <div id="lab-replay-field"></div>
+              <p id="lab-replay-caption" class="subtle" role="status"></p>
+            </section>
             <section class="native-results" aria-labelledby="native-create-title">
               <h5 id="native-create-title">Run a future from a saved world</h5>
               <p class="subtle">An unchanged future runs one trajectory. A treatment runs beside an unchanged control from the identical saved state. Both execute on the connected host independently of its live world.</p>
