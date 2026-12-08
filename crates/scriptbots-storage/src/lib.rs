@@ -23205,6 +23205,36 @@ impl Storage {
         }
         let session = encode_journal_u64(batch_id.session_id().get());
         let journal = encode_journal_u64(batch_id.sequence());
+        // Ordinary scientific ticks have no command. Probe all three keyed projections
+        // without loading envelopes, command payloads or transition histories.
+        let Some(expected) = expected.filter(|_| state >= HostJournalState::Applied) else {
+            let unexpected = connection.read_rows(
+                "SELECT 1 FROM host_command_records
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 UNION ALL
+                 SELECT 1 FROM host_command_application_transitions
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 UNION ALL
+                 SELECT 1 FROM host_command_storage_transitions
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 LIMIT 1",
+                &[
+                    sqlite_run_id(run_id),
+                    session.as_str().into(),
+                    journal.as_str().into(),
+                ],
+            )?;
+            if !unexpected.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "host_command_records.journal_sequence",
+                    reason: format!(
+                        "{} journal batch {batch_id:?} unexpectedly has command projection rows",
+                        state.as_str()
+                    ),
+                });
+            }
+            return Ok(());
+        };
         let record_rows = connection.read_rows(
             "SELECT command_id, source_client_namespace, client_sequence,
                     admission_sequence, lifecycle_schema_version,
@@ -23248,25 +23278,6 @@ impl Storage {
                 journal.as_str().into(),
             ],
         )?;
-        if state < HostJournalState::Applied || expected.is_none() {
-            if !record_rows.is_empty() || !application_rows.is_empty() || !storage_rows.is_empty() {
-                return Err(StorageError::InvalidData {
-                    context: "host_command_records.journal_sequence",
-                    reason: format!(
-                        "{} journal batch {batch_id:?} unexpectedly has command projection rows {}/{}/{}",
-                        state.as_str(),
-                        record_rows.len(),
-                        application_rows.len(),
-                        storage_rows.len()
-                    ),
-                });
-            }
-            return Ok(());
-        }
-        let expected = expected.ok_or(StorageError::InvalidData {
-            context: "host_command_records.journal_sequence",
-            reason: "applied command archive has no prepared command projection".to_owned(),
-        })?;
         let [record] = record_rows.as_slice() else {
             return Err(StorageError::InvalidData {
                 context: "host_command_records.journal_sequence",
@@ -37516,6 +37527,70 @@ mod tests {
         Ok(())
     }
 
+    fn assert_commandless_projection_checks(
+        storage: &Storage,
+        session: HostSessionId,
+        journal: &str,
+        parameters: &[SqliteValue; 3],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let connection = storage.connection()?;
+        let commandless = JournalBatchId::new(session, u64::MAX);
+        let commandless_sequence = encode_journal_u64(commandless.sequence());
+        let check_commandless = |reader: &Transaction<'_>, batch_id| {
+            Storage::validate_command_projection_for_connection(
+                reader,
+                storage.run_id(),
+                batch_id,
+                HostJournalState::Durable,
+                None,
+            )
+        };
+        let mut transaction = connection.transaction()?;
+        check_commandless(&transaction, commandless)?;
+        // Leave only the record, then isolate each child projection in turn.
+        for (table, _, _) in COMMAND_TRANSITION_JOURNAL_INDEXES {
+            let moved = transaction.execute_with_params(
+                &format!(
+                    "UPDATE {table} SET journal_sequence = ?4
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3"
+                ),
+                &[
+                    parameters[0].clone(),
+                    parameters[1].clone(),
+                    parameters[2].clone(),
+                    commandless_sequence.as_str().into(),
+                ],
+            )?;
+            assert!(moved > 0);
+            assert_invalid_data_context(
+                check_commandless(&transaction, commandless),
+                "host_command_records.journal_sequence",
+            );
+            transaction.execute_with_params(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3"
+                ),
+                &[
+                    parameters[0].clone(),
+                    parameters[1].clone(),
+                    commandless_sequence.as_str().into(),
+                ],
+            )?;
+            check_commandless(&transaction, commandless)?;
+        }
+        let record_only = JournalBatchId::new(
+            session,
+            decode_journal_u64("host_command_records.journal_sequence", journal)?,
+        );
+        assert_invalid_data_context(
+            check_commandless(&transaction, record_only),
+            "host_command_records.journal_sequence",
+        );
+        transaction.rollback()?;
+        Ok(())
+    }
+
     fn assert_indexed_journal_lookup_rejects_cross_command_rows(
         storage: &Storage,
         session: HostSessionId,
@@ -37543,6 +37618,7 @@ mod tests {
         let request = CommandAuthorityRequest::Status {
             max_envelope_bytes: MAX_COMMAND_ENVELOPE_BYTES,
         };
+        assert_commandless_projection_checks(storage, session, &journal, &parameters)?;
         let original = storage.resolve_command_authority(session, first.command_id, &request)?;
         assert!(matches!(original, CommandAuthorityLookup::Found(_)));
         for (table, _, columns) in COMMAND_TRANSITION_JOURNAL_INDEXES {
