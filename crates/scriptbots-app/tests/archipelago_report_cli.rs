@@ -1578,6 +1578,16 @@ impl scriptbots_runtime::JournalPort for HarnessJournal {
 #[test]
 fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
 -> Result<(), Box<dyn std::error::Error>> {
+    exercise_archipelago_report(false)
+}
+
+#[test]
+fn local_injections_and_migration_are_conserved_at_their_own_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    exercise_archipelago_report(true)
+}
+
+fn exercise_archipelago_report(with_injections: bool) -> Result<(), Box<dyn std::error::Error>> {
     const ISLANDS: u32 = 4;
     const BARRIERS: u32 = 3;
 
@@ -1594,7 +1604,11 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
         world_height: 64,
         food_cell_size: 16,
         rng_seed: Some(0x0151_a4d0),
-        closed: true,
+        closed: !with_injections,
+        population_minimum: 0,
+        population_spawn_interval: 1,
+        population_spawn_count: 1,
+        population_crossover_chance: 0.0,
         history_capacity: 8,
         persistence_interval: 1,
         narrative_interval: 0,
@@ -1684,6 +1698,11 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
         verify_conservation: true,
     };
 
+    let collision = ReportArchipelagoArgs { json: Some(db_path.clone()), ..args.clone() };
+    let bytes_before = std::fs::read(&db_path)?;
+    assert!(run_archipelago_report(&collision).is_err());
+    assert_eq!(std::fs::read(&db_path)?, bytes_before);
+
     let pass = run_archipelago_report(&args)?;
     assert!(
         pass,
@@ -1721,6 +1740,32 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
         ISLANDS as usize
     );
     assert_eq!(reconstructed.conservation_audit.breaches.len(), 0);
+    let expected_injections = if with_injections { i64::from(ISLANDS * (BARRIERS - 1)) } else { 0 };
+    assert_eq!(reconstructed.conservation_audit.local_injections, expected_injections);
+
+    if with_injections {
+        // Re-express the final local injection at a start-of-step cohort's timestamp.
+        // Its identity was absent at the previous cut, present at the new cut, and is
+        // not the re-identified destination of a movement. Only its phase changes.
+        let conn = Connection::open(&path_str)?;
+        let uid: i64 = conn.query_row(
+            "SELECT b.agent_uid FROM births b WHERE b.island_id = 0 AND b.tick = 3
+             AND b.origin = 'injected' AND NOT EXISTS (
+                 SELECT 1 FROM migrations m WHERE m.run_id = b.run_id AND m.tick = b.tick
+                 AND m.island_id_to = b.island_id AND m.agent_uid_to = b.agent_uid
+             ) LIMIT 1",
+        )?.get_typed(0)?;
+        assert_eq!(conn.execute_with_params(
+            "UPDATE births SET tick = 2 WHERE island_id = 0 AND agent_uid = ?1",
+            &[uid.into()],
+        )?, 1);
+        conn.close()?;
+        let reader = StorageReader::open(&path_str)?;
+        let adjusted = reader.audit_archipelago_conservation()?;
+        assert!(adjusted.passed, "{adjusted:?}");
+        assert_eq!(adjusted.local_injections, expected_injections);
+        reader.close()?;
+    }
 
     // =======================================================================
     // 3. Negative control: inject a phantom death to break conservation

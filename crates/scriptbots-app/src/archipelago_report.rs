@@ -1612,12 +1612,20 @@ pub struct ReportArchipelagoArgs {
 
 /// Generate a human-readable text report and optional JSON for an archipelago run database.
 pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
+    let destination = if let Some(path) = &args.json {
+        scriptbots_storage::evidence_output::destinations(
+            &[path.as_path()], std::slice::from_ref(&args.db), None,
+        )?.pop()
+    } else {
+        None
+    };
     let path_str = args.db.to_string_lossy().to_string();
     let reader = StorageReader::open(&path_str)
         .with_context(|| format!("failed to open run database at {}", args.db.display()))?;
     let report = reader
         .archipelago_report()
         .context("failed to reconstruct archipelago report from database")?;
+    reader.close()?;
 
     println!("=== ARCHIPELAGO OFFLINE RECONSTRUCTION REPORT ===");
     println!("Database:   {}", args.db.display());
@@ -1655,6 +1663,7 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
 
     println!("--- POPULATION CONSERVATION AUDIT ---");
     println!("  Passed:          {}", report.conservation_audit.passed);
+    println!("  Local injections (checked intervals): {}", report.conservation_audit.local_injections);
     println!(
         "  Islands Checked: {}",
         report.conservation_audit.total_islands_checked
@@ -1673,12 +1682,13 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
         eprintln!("CONSERVATION BREACHES DETECTED:");
         for breach in &report.conservation_audit.breaches {
             eprintln!(
-                "  Island {} at tick {}: expected {}, recorded {} (births: {}, deaths: {}, immigrations: {}, emigrations: {})",
+                "  Island {} at tick {}: expected {}, recorded {} (births: {}, local injections: {}, deaths: {}, immigrations: {}, emigrations: {})",
                 breach.island_id,
                 breach.tick,
                 breach.expected_population,
                 breach.recorded_population,
                 breach.births,
+                breach.local_injections,
                 breach.deaths,
                 breach.immigrations,
                 breach.emigrations
@@ -1686,12 +1696,17 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
         }
     }
 
-    if let Some(json_path) = &args.json {
-        let json_str = serde_json::to_string_pretty(&report)?;
-        if let Some(parent) = json_path.parent() {
-            fs::create_dir_all(parent)?;
+    if let Some((json_path, existed)) = destination {
+        let parent = json_path.parent().context("resolved report path has no parent")?;
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(temporary.as_file_mut(), &report)?;
+        temporary.as_file().sync_all()?;
+        if existed {
+            temporary.persist(&json_path)?;
+        } else {
+            temporary.persist_noclobber(&json_path)?;
         }
-        fs::write(json_path, json_str)?;
         println!();
         println!("Wrote archipelago report JSON to {}", json_path.display());
     }

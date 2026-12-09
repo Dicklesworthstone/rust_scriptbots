@@ -7969,6 +7969,9 @@ pub struct IslandConservationBreach {
     pub recorded_population: i64,
     /// Biological births recorded at this tick (origin = 'born').
     pub births: i64,
+    /// Local non-migrant injections counted in this interval.
+    #[serde(default)]
+    pub local_injections: i64,
     /// Deaths recorded at this tick.
     pub deaths: i64,
     /// Immigrations arriving at this island before this tick.
@@ -7986,6 +7989,9 @@ pub struct ArchipelagoConservationAudit {
     pub total_islands_checked: usize,
     /// Total barrier / summary steps verified.
     pub total_ticks_checked: usize,
+    /// Local injections counted across all audited intervals (baseline excluded).
+    #[serde(default)]
+    pub local_injections: i64,
     /// Any conservation breaches detected.
     pub breaches: Vec<IslandConservationBreach>,
 }
@@ -15054,6 +15060,17 @@ impl StorageReader {
         context: &'static str,
         read: impl FnOnce(&Self, IslandId) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        self.read_consistent(|reader| {
+            reader.require_island_zero_science(context)?;
+            reader.require_nonmigrating_ancestry(IslandId(0))?;
+            read(reader, IslandId(0))
+        })
+    }
+
+    fn read_consistent<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
         let connection = self.connection()?;
         // A caller's existing read transaction already binds scope and rows. Never
         // commit or roll back that caller-owned observation, including on refusal.
@@ -15062,9 +15079,7 @@ impl StorageReader {
             connection.execute("BEGIN DEFERRED")?;
         }
         let result = (|| {
-            self.require_island_zero_science(context)?;
-            self.require_nonmigrating_ancestry(IslandId(0))?;
-            let records = read(self, IslandId(0))?;
+            let records = read(self)?;
             if owns_transaction {
                 connection.execute("COMMIT")?;
             }
@@ -15074,7 +15089,7 @@ impl StorageReader {
             && result.is_err()
             && let Err(error) = connection.execute("ROLLBACK")
         {
-            warn!(%error, "failed to roll back refused ancestry read");
+            warn!(%error, "failed to roll back refused read transaction");
         }
         result
     }
@@ -16257,14 +16272,79 @@ impl StorageReader {
         Ok(IslandHistory { island_id, points })
     }
 
+    /// Attribute each local injection to its first affected summary interval. A
+    /// policy spawn carries the tick being produced. A start-of-step cohort carries
+    /// the preceding tick, whose completed snapshot cannot already include it.
+    /// At an exact summary, retained membership or a same-tick death establishes
+    /// that the arrival happened before the cut. A migration has its own flow term.
+    fn local_injections_by_tick(
+        &self,
+        island: u32,
+        summaries: &BTreeMap<u64, i64>,
+    ) -> Result<BTreeMap<u64, i64>, StorageError> {
+        let connection = self.connection()?;
+        let rows = connection.query_with_params(
+            "SELECT b.tick, COUNT(*),
+                    SUM(CASE WHEN EXISTS (
+                            SELECT 1 FROM agents a WHERE a.run_id = b.run_id
+                            AND a.island_id = b.island_id AND a.tick = b.tick
+                            AND a.agent_uid = b.agent_uid
+                        ) OR EXISTS (
+                            SELECT 1 FROM deaths d WHERE d.run_id = b.run_id
+                            AND d.island_id = b.island_id AND d.tick = b.tick
+                            AND d.agent_uid = b.agent_uid
+                        ) THEN 1 ELSE 0 END)
+             FROM births b
+             WHERE b.run_id = ?1 AND b.island_id = ?2 AND b.origin = 'injected'
+             AND NOT EXISTS (
+                 SELECT 1 FROM migrations m WHERE m.run_id = b.run_id AND m.tick = b.tick
+                 AND m.island_id_to = b.island_id AND m.agent_uid_to = b.agent_uid
+             )
+             GROUP BY b.tick ORDER BY b.tick",
+            &[sqlite_run_id(self.run_id), i64::from(island).into()],
+        )?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let tick = checked_u64("births.tick", decode(&row, 0, "births.tick")?)?;
+            let total: i64 = decode(&row, 1, "births.injection_count")?;
+            let present: i64 = decode(&row, 2, "births.injections_before_cut")?;
+            if let Some(&population) = summaries.get(&tick)
+                && total > present
+            {
+                // Absence supports post-cut attribution only in a complete snapshot.
+                let retained: i64 = connection.query_row_with_params(
+                    "SELECT COUNT(*) FROM agents WHERE run_id = ?1 AND island_id = ?2 AND tick = ?3",
+                    &[sqlite_run_id(self.run_id), i64::from(island).into(), encode_u64("agents.tick", tick)?.into()],
+                )?.get_typed(0)?;
+                if retained != population {
+                    return Err(StorageError::InvalidData {
+                        context: "conservation.injection_phase",
+                        reason: format!("island {island} tick {tick} has {retained} agent rows for population {population}; local injection phase is unresolved"),
+                    });
+                }
+                *counts.entry(tick).or_default() += present;
+                *counts.entry(tick + 1).or_default() += total - present;
+            } else {
+                // Either every arrival was already observable, or this tick lies
+                // strictly inside a sparse summary interval and its phase is immaterial.
+                *counts.entry(tick).or_default() += total;
+            }
+        }
+        Ok(counts)
+    }
+
     /// Audit population conservation for every island at every recorded barrier/tick (bd-16g.5.5.5).
     ///
     /// The conservation identity:
-    ///   pop[t] = pop[prev] + births - deaths + immigrations - emigrations
+    ///   pop[t] = pop[prev] + births + local injections - deaths + immigrations - emigrations
     /// must hold PER ISLAND across all recorded simulation boundaries from the DB alone.
     pub fn audit_archipelago_conservation(
         &self,
     ) -> Result<ArchipelagoConservationAudit, StorageError> {
+        self.read_consistent(Self::archipelago_conservation_in_snapshot)
+    }
+
+    fn archipelago_conservation_in_snapshot(&self) -> Result<ArchipelagoConservationAudit, StorageError> {
         let connection = self.connection()?;
         let island_rows = connection.query_with_params(
             "SELECT DISTINCT island_id FROM tick_summaries WHERE run_id = ?1 ORDER BY island_id ASC",
@@ -16273,6 +16353,7 @@ impl StorageReader {
         let mut breaches = Vec::new();
         let mut total_ticks_checked = 0usize;
         let total_islands_checked = island_rows.len();
+        let mut audited_injections = 0_i64;
 
         for i_row in island_rows {
             let island_id_raw: i64 = decode(&i_row, 0, "tick_summaries.island_id")?;
@@ -16284,24 +16365,19 @@ impl StorageReader {
                  ORDER BY tick ASC",
                 &[sqlite_run_id(self.run_id), island_id_raw.into()],
             )?;
-            if summary_rows.is_empty() {
-                continue;
+            let mut populations = BTreeMap::new();
+            for row in &summary_rows {
+                let tick = checked_u64("tick_summaries.tick", decode(row, 0, "tick_summaries.tick")?)?;
+                populations.insert(tick, decode(row, 1, "tick_summaries.agent_count")?);
             }
+            let injections = self.local_injections_by_tick(island_id, &populations)?;
+            let mut intervals = populations.into_iter();
+            let Some((mut prev_tick, mut expected_pop)) = intervals.next() else {
+                continue;
+            };
 
-            let mut prev_tick: u64 = checked_u64(
-                "tick_summaries.tick",
-                decode(&summary_rows[0], 0, "tick_summaries.tick")?,
-            )?;
-            let mut expected_pop: i64 = decode(&summary_rows[0], 1, "tick_summaries.agent_count")?;
-
-            for row in summary_rows.iter().skip(1) {
+            for (cur_tick, recorded_pop) in intervals {
                 total_ticks_checked += 1;
-                let cur_tick = checked_u64(
-                    "tick_summaries.tick",
-                    decode(row, 0, "tick_summaries.tick")?,
-                )?;
-                let recorded_pop: i64 = decode(row, 1, "tick_summaries.agent_count")?;
-
                 let births: i64 = connection
                     .query_row_with_params(
                         "SELECT COUNT(*) FROM births
@@ -16354,7 +16430,16 @@ impl StorageReader {
                     )?
                     .get_typed(0)?;
 
-                expected_pop = expected_pop + births - deaths + immigrations - emigrations;
+                let local_injections: i64 = injections.range((prev_tick + 1)..=cur_tick)
+                    .map(|(_, count)| *count).sum();
+                audited_injections += local_injections;
+                let reconstructed = i128::from(expected_pop) + i128::from(births)
+                    + i128::from(local_injections) - i128::from(deaths)
+                    + i128::from(immigrations) - i128::from(emigrations);
+                expected_pop = i64::try_from(reconstructed).map_err(|_| StorageError::InvalidData {
+                    context: "conservation.expected_population",
+                    reason: format!("island {island_id} tick {cur_tick} reconstructed population exceeds the storage integer range"),
+                })?;
                 if expected_pop != recorded_pop {
                     breaches.push(IslandConservationBreach {
                         island_id,
@@ -16362,6 +16447,7 @@ impl StorageReader {
                         expected_population: expected_pop,
                         recorded_population: recorded_pop,
                         births,
+                        local_injections,
                         deaths,
                         immigrations,
                         emigrations,
@@ -16374,6 +16460,7 @@ impl StorageReader {
 
         Ok(ArchipelagoConservationAudit {
             passed: breaches.is_empty(),
+            local_injections: audited_injections,
             total_islands_checked,
             total_ticks_checked,
             breaches,
@@ -16382,6 +16469,10 @@ impl StorageReader {
 
     /// Complete offline reconstruction of an archipelago simulation run from the DB alone (bd-16g.5.5.5).
     pub fn archipelago_report(&self) -> Result<ArchipelagoReport, StorageError> {
+        self.read_consistent(Self::archipelago_report_in_snapshot)
+    }
+
+    fn archipelago_report_in_snapshot(&self) -> Result<ArchipelagoReport, StorageError> {
         let mut islands = self.archipelago_islands()?;
         if islands.is_empty() {
             let connection = self.connection()?;
@@ -16411,7 +16502,7 @@ impl StorageReader {
             .map(|((from, to), count)| MigrationEdgeSummary { from, to, count })
             .collect();
         let migrations = self.migrations()?;
-        let conservation_audit = self.audit_archipelago_conservation()?;
+        let conservation_audit = self.archipelago_conservation_in_snapshot()?;
 
         Ok(ArchipelagoReport {
             run_id: self.run_id,
