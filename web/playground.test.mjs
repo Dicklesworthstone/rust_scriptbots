@@ -6864,6 +6864,69 @@ test("native catalog metadata and artifact bytes must pass their independent val
   h.api.disconnect();
 });
 
+test("a detached recording seeks through a different helper while retaining the recorded source", async () => {
+  let h;
+  h = await createNativeLabHarness({ withCanvas: true, onReview(preview) {
+    if (preview) h.api.enable(false);
+  } });
+  const helper = "88";
+  await h.connect(helper);
+  const picker = h.element("portable-review-file"), tick = h.element("portable-review-tick");
+  const submit = h.element("portable-review-submit"), status = h.element("portable-review-status");
+  const file = new Blob(['{"recorded_command":18446744073709551615}']);
+  const checksum = createHash("sha256").update(await file.text()).digest("hex");
+  const calls = [];
+  let wrongDigest = false, defer = false, finish;
+  h.route(async (request) => {
+    if (!request.url.pathname.endsWith("/api/v1/replay/package")) return;
+    calls.push(request);
+    assert.equal(request.options.method, "POST");
+    assert.equal(request.options.headers["X-ScriptBots-Session"], helper);
+    assert.equal(request.options.redirect, "error");
+    assert.equal(request.options.body, file, "reconstruction must preserve exact package bytes");
+    const targetTick = request.url.searchParams.get("target_tick") ?? "10";
+    const preview = nativePreview(h.fixture.checkpoint, { sessionId: NATIVE_SESSION, targetTick });
+    const observation = await nativePreviewResponse(h, preview).json();
+    const response = h.json({ schema: "scriptbots.detached-replay.v1", packageSha256: wrongDigest ? "0".repeat(64) : checksum,
+      verifiedThroughTick: "50", capturedCurrentDigest: "e".repeat(16), observation });
+    if (defer) return new Promise((resolve) => { finish = () => resolve(response); });
+    return response;
+  });
+  picker.files = [file];
+  picker.emit("change");
+  assert.equal(calls.length, 0, "selecting a local file alone cannot upload it");
+  assert.match(h.element("portable-review-helper").textContent, /native\.example.*session 88/);
+  submit.emit("click");
+  await waitFor(() => h.reviews.length === 1, "the saved cut should open without knowing its tick");
+  assert.equal(calls[0].url.searchParams.has("target_tick"), false);
+  assert.equal(h.reviews[0].preview.targetTick, "10");
+  assert.equal(h.reviews[0].preview.sourceSessionId, NATIVE_SESSION);
+  assert.equal(h.reviews[0].source.helperSessionId, helper);
+  assert.equal(h.reviews[0].source.packageSha256, checksum);
+  assert.match(status.textContent, /ticks 10–50/);
+  h.api.enable(true);
+  tick.value = "12"; tick.emit("input");
+  submit.emit("click");
+  await waitFor(() => h.reviews.length === 2, "seek should install the exact selected tick from the recording");
+  assert.equal(h.reviews[1].preview.frame.identity.tick, "12");
+  assert.equal(calls[1].url.searchParams.get("target_tick"), "12");
+  h.api.enable(true);
+  wrongDigest = true;
+  submit.emit("click");
+  await waitFor(() => status.textContent.includes("does not identify the selected replay file"), "refuse an unbound response");
+  assert.equal(h.reviews.length, 2);
+  wrongDigest = false;
+  defer = true;
+  submit.emit("click");
+  await waitFor(() => finish, "a historical seek must be cancellable");
+  h.api.disconnect();
+  assert.equal(calls.at(-1).options.signal.aborted, true);
+  finish();
+  await flush();
+  assert.equal(h.reviews.length, 2, "a stale helper cannot replace the World view");
+  h.assertLocalUnchanged();
+});
+
 test("portable native replay downloads keep exact scientific bytes and refuse a replacement source", async () => {
   const h = await createNativeLabHarness();
   await h.connect();

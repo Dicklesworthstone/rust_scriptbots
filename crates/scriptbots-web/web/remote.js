@@ -10,6 +10,7 @@ const VERSION = 1;
 const STREAM_VERSION = 2;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const MAX_CHECKPOINT_CANVAS_BYTES = 12 * 1024 * 1024;
+export const MAX_REPLAY_PACKAGE_BYTES = 32 * 1024 * 1024;
 const MAX_CONTROL_BYTES = 16 * 1024;
 const MAX_SEND_BUFFER_BYTES = 64 * 1024;
 const MAX_REQUESTS = 32;
@@ -183,7 +184,7 @@ async function boundedOwnerJson(url, byteLimit, { signal, method = "GET", body, 
     const headers = { ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       ...(sessionId === undefined ? {} : { "X-ScriptBots-Session": sessionId }) };
     const response = await fetch(url, { method, body, cache: "no-store", credentials: "omit",
-      ...(Object.keys(headers).length ? { headers } : {}), signal: abort.signal });
+      ...(Object.keys(headers).length ? { headers } : {}), ...(body !== undefined && typeof body !== "string" ? { redirect: "error" } : {}), signal: abort.signal });
     const advertised = response.headers.get("content-length");
     if (advertised !== null && (!/^\d+$/.test(advertised) || Number(advertised) > byteLimit)) {
       await response.body?.cancel();
@@ -1841,7 +1842,7 @@ export class RemoteStreamClient {
   async downloadReplayPackage(checkpoint, { sessionId, signal } = {}) {
     validateLabCheckpoint(checkpoint);
     const id = labIdentifier(checkpoint.checkpoint_id);
-    return this.labJson(`/api/v1/checkpoints/${id}/replay-package`, sessionId, 32 * 1024 * 1024, {
+    return this.labJson(`/api/v1/checkpoints/${id}/replay-package`, sessionId, MAX_REPLAY_PACKAGE_BYTES, {
       query: { session_id: sessionId }, signal, timeoutMs: 35000,
       parse(text, bytes) {
         const envelope = JSON.parse(text);
@@ -1855,6 +1856,45 @@ export class RemoteStreamClient {
         return new Blob([bytes], { type: "application/json" });
       },
     });
+  }
+
+  /** Send the original bytes to an explicitly selected reconstruction helper. Its
+   * live session identifies the recipient, independently of the recorded owner. */
+  async reviewReplayPackage(file, { sessionId, targetTick = "", signal } = {}) {
+    if (!(file instanceof Blob) || file.size < 1 || file.size > MAX_REPLAY_PACKAGE_BYTES) {
+      throw new Error("Choose a portable replay between 1 byte and 32 MiB");
+    }
+    if (targetTick !== "") parseReplayTarget(targetTick);
+    if (!globalThis.crypto?.subtle) throw new Error("Checking a replay package requires a secure browser context");
+    const generation = this.generation;
+    signal?.throwIfAborted();
+    const bytes = await file.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    const checksum = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    signal?.throwIfAborted();
+    this.requireLabSource(sessionId, generation);
+    const result = await this.labJson("/api/v1/replay/package", sessionId, MAX_CHECKPOINT_CANVAS_BYTES, {
+      method: "POST", body: file, signal, timeoutMs: 65000,
+      query: targetTick === "" ? {} : { target_tick: targetTick },
+    });
+    if (result?.schema !== "scriptbots.detached-replay.v1" || result.packageSha256 !== checksum) {
+      throw new Error("The helper's observation does not identify the selected replay file");
+    }
+    const wire = result.observation;
+    const preview = decodeReplayObservation(wire, { schema: "scriptbots.checkpoint-replay.v1",
+      sessionId: wire?.sourceSessionId, checkpoint: wire?.checkpoint,
+      targetTick: targetTick || String(wire?.checkpoint?.tick) }, this.decodeFrame);
+    const endpoint = decimal(result.verifiedThroughTick);
+    if (typeof result.capturedCurrentDigest !== "string" || !/^[0-9a-f]{16}$/.test(result.capturedCurrentDigest)
+        || endpoint < BigInt(preview.targetTick)
+        || endpoint - BigInt(preview.checkpoint.tick) > BigInt(preview.maxVerificationTicks)
+        || (preview.verification.kind === "captured_interval"
+          && (preview.verification.verifiedThroughTick !== result.verifiedThroughTick
+            || preview.verification.capturedCurrentDigest !== result.capturedCurrentDigest))) {
+      throw new Error("The helper's endpoint proof differs from the observed interval");
+    }
+    return { preview, packageSha256: checksum, verifiedThroughTick: result.verifiedThroughTick,
+      capturedCurrentDigest: result.capturedCurrentDigest };
   }
 
   async checkpointObservation(path, expected, query, signal, includeObservationFile) {

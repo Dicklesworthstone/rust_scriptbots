@@ -1,4 +1,4 @@
-import { RemoteStreamClient, describeRemoteOwnerFault, readReplayObservation, MAX_CHECKPOINT_CANVAS_BYTES,
+import { RemoteStreamClient, describeRemoteOwnerFault, readReplayObservation, MAX_CHECKPOINT_CANVAS_BYTES, MAX_REPLAY_PACKAGE_BYTES,
   remoteControlApplicationPending, remotePauseDockState } from "./remote.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
@@ -63,6 +63,8 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
   let downloadUrl = null;
   let pendingDownload = null;
   let fileRead = null;
+  let packageRead = null;
+  let acceptedPackage = null;
   let renderedReport;
   let renderedReplay;
   let renderedPreview = null;
@@ -515,7 +517,29 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     }
   }
 
+  function renderPackageControls() {
+    const file = byId("portable-review-file").files?.[0];
+    const helper = isVisible() && frameReady && client?.state === "connected";
+    byId("portable-review-helper").textContent = helper
+      ? "Reconstruction host: " + client.url + " · session " + client.tracker.sessionId
+      : "Connect to a native host to reconstruct a package.";
+    byId("portable-review-submit").disabled = !helper || !file || !file.size || file.size > MAX_REPLAY_PACKAGE_BYTES || !!packageRead;
+    byId("portable-review-open").disabled = !acceptedPackage || typeof onReview !== "function";
+  }
+
+  function openAcceptedPackage() {
+    if (!isVisible() || !acceptedPackage || typeof onReview !== "function") return;
+    stopLive("Native watching stopped to review a recorded package.");
+    controller.returnToLive();
+    try { onReview(acceptedPackage.preview, acceptedPackage.context); }
+    catch (error) {
+      byId("portable-review-status").textContent = "World display unavailable: " + errorText(error)
+        + ". The reconstructed tick is available below.";
+    }
+  }
+
   function render() {
+    renderPackageControls();
     renderCheckpointLab(panel, controller);
     renderLive();
     renderReplay();
@@ -590,6 +614,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
       stopLive("Native watching cancelled before its first publication. Open Lab and choose Watch again.");
     }
     if (!isVisible()) fileRead?.abort();
+    if (!isVisible() || !frameReady || client?.state !== "connected") packageRead?.abort();
     if (!isVisible() && pendingConnection !== null) {
       disconnect("Connection preparation cancelled. Open this panel and connect explicitly to continue.");
       return;
@@ -618,6 +643,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
 
   function disconnect(message = "Native host disconnected. The local world and saved comparisons remain available.") {
     generation += 1;
+    packageRead?.abort();
     stopLive("Native watching ended because the connected owner was disconnected.");
     pendingConnection = null;
     clearConnectionTimer();
@@ -909,6 +935,50 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     const preview = controller.canvasPreview;
     if (isVisible() && controller.enabled && preview?.observationFile) {
       saveDownload(preview.observationFile, "scriptbots-replay-" + preview.sourceSessionId + "-tick-" + preview.frame.identity.tick + ".json");
+    }
+  });
+  const packageFile = byId("portable-review-file");
+  const packageStatus = byId("portable-review-status");
+  const packageField = byId("portable-review-field"), packageCaption = byId("portable-review-caption");
+  packageFile.addEventListener("change", () => {
+    packageRead?.abort();
+    acceptedPackage = null;
+    paintReplay(null, packageField, packageCaption);
+    const file = packageFile.files?.[0];
+    packageStatus.textContent = file && (!file.size || file.size > MAX_REPLAY_PACKAGE_BYTES)
+      ? "Choose a replay package between 1 byte and 32 MiB." : "";
+    byId("portable-review-tick").value = "";
+    renderPackageControls();
+  });
+  byId("portable-review-tick").addEventListener("input", () => packageRead?.abort());
+  byId("portable-review-open").addEventListener("click", openAcceptedPackage);
+  byId("portable-review-submit").addEventListener("click", async () => {
+    const file = packageFile.files?.[0], helper = client;
+    if (byId("portable-review-submit").disabled || !isVisible() || !file || !helper || packageRead) return;
+    const sessionId = helper.tracker.sessionId;
+    const targetTick = byId("portable-review-tick").value.trim();
+    const read = new AbortController();
+    packageRead = read;
+    packageStatus.textContent = "Reconstructing the recording with " + helper.url + "…";
+    renderPackageControls();
+    try {
+      const result = await helper.reviewReplayPackage(file, { sessionId, targetTick, signal: read.signal });
+      if (read.signal.aborted || client !== helper || !isVisible() || packageFile.files?.[0] !== file) return;
+      const { preview, packageSha256, verifiedThroughTick, capturedCurrentDigest } = result;
+      acceptedPackage = { preview, context: { endpoint: helper.url, helperSessionId: sessionId,
+        packageSha256, verifiedThroughTick, capturedCurrentDigest } };
+      paintReplay(preview, packageField, packageCaption);
+      packageStatus.textContent = "Recorded session " + preview.sourceSessionId + " · ticks " + preview.checkpoint.tick
+        + "–" + verifiedThroughTick + " · verified endpoint digest " + capturedCurrentDigest + ".";
+      openAcceptedPackage();
+    } catch (error) {
+      if (!read.signal.aborted) packageStatus.textContent = "Package review failed: " + errorText(error);
+    } finally {
+      if (read.signal.aborted && packageStatus.textContent.startsWith("Reconstructing")) {
+        packageStatus.textContent = "Reconstruction cancelled.";
+      }
+      packageRead = null;
+      renderPackageControls();
     }
   });
   const fileInput = byId("lab-replay-file"), fileStatus = byId("lab-replay-file-status");

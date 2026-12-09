@@ -870,6 +870,20 @@
               <div id="lab-replay-field"></div>
               <p id="lab-replay-caption" class="subtle" role="status"></p>
             </section>
+            <section class="native-results" aria-labelledby="portable-review-title">
+              <h5 id="portable-review-title">Review a portable recording</h5>
+              <p class="subtle">Choose a .sbreplay file and connect to a native host. Each reconstruction sends the file to that host to replay its recorded commands and verify the captured endpoint. The original host can be offline.</p>
+              <label for="portable-review-file">Replay package (up to 32 MiB)</label>
+              <input id="portable-review-file" type="file" accept=".sbreplay">
+              <label for="portable-review-tick">Target tick (leave empty for the saved cut)</label>
+              <input id="portable-review-tick" type="text" inputmode="numeric" maxlength="20">
+              <p id="portable-review-helper" class="subtle"></p>
+              <button id="portable-review-submit" type="button" disabled>Send file and reconstruct</button>
+              <button id="portable-review-open" type="button" disabled>View reconstructed tick in World</button>
+              <p id="portable-review-status" class="subtle" role="status"></p>
+              <div id="portable-review-field"></div>
+              <p id="portable-review-caption" class="subtle"></p>
+            </section>
             <section class="native-results" aria-labelledby="native-replay-file-title">
               <h5 id="native-replay-file-title">Open a saved observation</h5>
               <p class="subtle">Inspect a recorded scene and the evidence its host reported, even after disconnecting.</p>
