@@ -1239,8 +1239,8 @@ fn main() -> Result<()> {
         storage_pipeline,
         Some(resolved_sense.policy),
     );
-    teardown.finish(runtime_result)?;
-    size_guard.as_ref().map_or(Ok(()), RecordingSizeGuard::measurement_result)
+    let measurement = size_guard.as_ref().map_or(Ok(()), RecordingSizeGuard::measurement_result);
+    teardown.finish(prefer_storage_failure(runtime_result, measurement, "recording runtime"))
 }
 
 /// Records full owner replay sources when each interval is reached. The journal cut,

@@ -185,13 +185,88 @@ fn footprint_counts_only_present_engine_files_without_opening_the_database() -> 
     std::fs::write(path.join(DATABASE), [0; 7])?;
     std::fs::write(path.join("study.sqlite-wal"), [0; 19])?;
     std::fs::write(path.join("study.sqlite-wal-fec"), [0; 3])?;
-    std::fs::write(path.join("study.sqlite.unrelated"), [0; 13])?;
+    for (suffix, size) in [
+        (".fsqlite-shm", 5),
+        ("-wal-cert", 1),
+        ("-wal-cert-head", 8),
+        ("-wal-fec.lock", 2),
+        (".fsqlite-migration-state", 4),
+        (".fsqlite-migration-state.tmp", 3),
+        ("-fsqlite-ns-use", 1),
+        ("-fsqlite-ns-gate", 1),
+        ("-wal-seg-000000000000000a", 13),
+        ("-wal-seg-ffffffffffffffff", 17),
+        ("-wal-fec.tmp.300.0", 23),
+        ("-wal-fec.tmp.301.12", 29),
+    ] {
+        std::fs::write(path.join(format!("{DATABASE}{suffix}")), vec![0; size])?;
+    }
+    for neighbor in [
+        "study.sqlite.unrelated",
+        "study.wal-fec.tmp",
+        "study.other-wal-fec.tmp.300.0",
+        "study.sqlite-wal-seg-not-an-epoch",
+        "study.sqlite-wal-seg-000A",
+        "study.sqlite-wal-seg-000000000000000B",
+        "study.sqlite-wal-fec.tmp.03.1",
+        "study.sqlite-wal-fec.tmp.300.1.bak",
+        "study.sqlite2-wal-seg-0000000000000000",
+    ] {
+        std::fs::write(path.join(neighbor), [0; 99])?;
+    }
     let report = success(invoke(path, &["runs", "footprint", DATABASE]));
     assert_eq!(report["database_bytes"], 7);
-    assert_eq!(report["total_bytes"], 29);
-    assert_eq!(report["sidecars"], serde_json::json!({"-wal": 19, "-wal-fec": 3}));
-    assert!(!invoke(path, &["runs", "footprint", "missing"]).status.success());
+    assert_eq!(report["total_bytes"], 136);
+    assert_eq!(
+        report["sidecars"],
+        serde_json::json!({
+            "-wal": 19, "-wal-fec": 3, ".fsqlite-shm": 5, "-wal-cert": 1, "-wal-cert-head": 8,
+            "-wal-fec.lock": 2, ".fsqlite-migration-state": 4, ".fsqlite-migration-state.tmp": 3,
+            "-fsqlite-ns-use": 1, "-fsqlite-ns-gate": 1, "-wal-seg-*": 30, "-wal-fec.tmp.*": 52
+        })
+    );
+    assert!(
+        !invoke(path, &["runs", "footprint", "missing"])
+            .status
+            .success()
+    );
     std::fs::create_dir(path.join("study.sqlite-shm"))?;
-    assert!(!invoke(path, &["runs", "footprint", DATABASE]).status.success());
+    assert!(
+        !invoke(path, &["runs", "footprint", DATABASE])
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn footprint_counts_linked_files_once_and_refuses_ambiguous_engine_segment_names()
+-> anyhow::Result<()> {
+    use scriptbots_storage::footprint::measure;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let db = path.join(DATABASE);
+    std::fs::write(&db, [0; 7])?;
+    std::fs::hard_link(&db, path.join(format!("{DATABASE}.fsqlite-shm")))?;
+    let segment = path.join(format!("{DATABASE}-wal-seg-0000000000000001"));
+    std::fs::write(&segment, [0; 13])?;
+    std::fs::hard_link(
+        &segment,
+        path.join(format!("{DATABASE}-wal-seg-0000000000000002")),
+    )?;
+    assert_eq!(measure(&db)?.total_bytes, 20);
+    let invalid = path.join(OsString::from_vec(vec![b'x', 0xfe]));
+    std::fs::write(&invalid, [0; 2])?;
+    std::fs::write(path.join("x�-wal-seg-0000000000000001"), [0; 5])?;
+    assert_eq!(measure(&invalid)?.total_bytes, 7);
+    std::fs::write(path.join(OsString::from_vec(vec![b'x', 0xff])), [0; 8])?;
+    assert_eq!(
+        measure(&invalid).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
     Ok(())
 }

@@ -342,6 +342,11 @@ samples and the final storage drain. The process prints the file path, observed
 tick and measured bytes when the limit triggers. If this prevents an explicitly
 requested bootstrap or terminal tick from completing, the command exits nonzero
 and retains the recorded prefix. `SCRIPTBOTS_STORAGE_STOP_BYTES` also sets the limit.
+Use `runs footprint DATABASE` to inspect the same byte count. The JSON groups
+parallel WAL segments under `-wal-seg-*` and active WAL-FEC staging files under
+`-wal-fec.tmp.*`. Fixed engine sidecars appear under their exact suffix. The
+measurement covers the active recording and its engine files, excluding archived
+migration backups and the ambiguous legacy `stem.wal-fec.tmp` filename.
 It does not change the in-memory storage scaling described above.
 
 
