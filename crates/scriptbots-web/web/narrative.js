@@ -1,3 +1,4 @@
+import { readStudyJson } from "./study-report.js";
 import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
   NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
   NARRATIVE_POPULATION_PAGE_SIZE, MAX_NARRATIVE_POPULATION_PAGE_SIZE, validateNarrativePopulation } from "./remote.js";
@@ -5,6 +6,9 @@ import { RemoteFrameTracker, NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalo
 // Narrative reads consume the same canonical pages as the remote stream. They
 // never submit controls, drive the owner clock, or reconstruct detector prose.
 export const NARRATIVE_ROW_LIMIT = 48;
+const POPULATION_EVIDENCE_SCHEMA = "scriptbots.recorded-population-comparison.v1";
+// Two 128 KiB wire windows and the enclosing record.
+const MAX_POPULATION_EVIDENCE_BYTES = 264 * 1024;
 const REFRESH_MS = 250;
 const INVESTIGATION_TIMEOUT_MS = 15_000;
 const IDENTITY_FIELDS = ["sessionId", "publicationRevision", "scientificRevision",
@@ -192,6 +196,171 @@ export class NarrativeController {
 
 function setText(element, text) { if (element && element.textContent !== text) element.textContent = text; }
 
+function showPopulationComparison(document, output, status, baseline, current, metric, includeUnpaired = false) {
+  output.replaceChildren();
+  if (!baseline) {
+    status.textContent = "No baseline pinned.";
+    return;
+  }
+  const identify = (p) => `run ${p.run_id} · island ${p.island_id}`;
+  const firstTick = baseline.ticks[0].tick, lastTick = baseline.ticks.at(-1).tick;
+  const origin = `Pinned ${identify(baseline)}, ${baseline.ticks.length} recorded at ticks ${firstTick}–${lastTick}.`;
+  if (!current) {
+    status.textContent = `${origin} Load another recorded run or island to compare.`;
+    return;
+  }
+  const baselineByTick = new Map(baseline.ticks.map((row) => [row.tick, row]));
+  const pairs = current.ticks.filter((row) => baselineByTick.has(row.tick));
+  status.textContent = `${origin} Selected ${identify(current)}. Shared ticks: ${pairs.length}. `
+    + `${baseline.ticks.length - pairs.length} ticks appear only in the baseline window and ${current.ticks.length - pairs.length} only in the selected window.`;
+  const selectedByTick = new Map(current.ticks.map((row) => [row.tick, row]));
+  const ticks = includeUnpaired ? [...new Set([...baselineByTick.keys(), ...selectedByTick.keys()])]
+    .sort((left, right) => BigInt(left) < BigInt(right) ? -1 : left === right ? 0 : 1) : pairs.map((row) => row.tick);
+  if (!ticks.length) return;
+  const table = document.createElement("table"), caption = document.createElement("caption");
+  caption.textContent = `${POPULATION_METRICS[metric]} at ${includeUnpaired ? "all" : "shared"} recorded ticks`;
+  table.append(caption);
+  const head = document.createElement("thead"), header = document.createElement("tr");
+  for (const label of ["Tick", "Baseline", "Selected", "Selected − baseline"]) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = label;
+    header.append(th);
+  }
+  head.append(header);
+  table.append(head);
+  const body = document.createElement("tbody");
+  for (const tick of ticks) {
+    const left = baselineByTick.get(tick)?.[metric], right = selectedByTick.get(tick)?.[metric];
+    let delta = "—";
+    if (left !== undefined && right !== undefined) {
+      const difference = typeof left === "string" ? BigInt(right) - BigInt(left) : right - left;
+      delta = typeof difference === "number" && !Number.isFinite(difference) ? "Outside numeric range"
+        : (difference > 0 ? "+" : "") + String(difference);
+    }
+    const tr = document.createElement("tr");
+    for (const text of [tick, left ?? "No row", right ?? "No row", delta]) {
+      const cell = document.createElement("td");
+      cell.textContent = String(text);
+      tr.append(cell);
+    }
+    body.append(tr);
+  }
+  table.append(body);
+  output.append(table);
+}
+
+/** Imported windows describe the file's source. They never seed a live owner or its comparison baseline. */
+export function parsePopulationEvidence(text) {
+  if (typeof text !== "string" || text.length > MAX_POPULATION_EVIDENCE_BYTES
+      || encoder.encode(text).length > MAX_POPULATION_EVIDENCE_BYTES) throw new Error("Population evidence exceeds its file-size bound.");
+  const record = readStudyJson(text, (raw, key) => {
+    if ((key === "island_id" || key === "row_limit") && !/^(0|[1-9][0-9]*)$/.test(raw)) {
+      throw new Error("Population evidence requires exact numeric island and page-size fields.");
+    }
+    return Number(raw);
+  });
+  const keys = ["schema", "session_id", "baseline", "selected"];
+  if (record?.schema !== POPULATION_EVIDENCE_SCHEMA || Object.keys(record).length !== keys.length
+      || !keys.every((key) => Object.hasOwn(record, key))) throw new Error("Unrecognized population comparison file.");
+  decimal(record.session_id, 128);
+  const window = (page) => validateNarrativePopulation(page, { runId: page?.run_id, islandId: String(page?.island_id),
+    throughTick: page?.through_tick, limit: page?.row_limit });
+  const baseline = window(record.baseline), selected = window(record.selected);
+  if (!baseline.ticks.length || (baseline.run_id === selected.run_id && baseline.island_id === selected.island_id)) {
+    throw new Error("The file requires a populated baseline and two distinct run/island selections.");
+  }
+  return { sessionId: record.session_id, baseline, selected };
+}
+
+export function bindOfflinePopulationEvidence(document, {
+  createReader = () => new FileReader(), scheduleTimeout = setTimeout, cancelTimeout = clearTimeout,
+} = {}) {
+  const field = (id) => document.getElementById?.("population-evidence" + id);
+  const panel = field("");
+  if (!panel) return;
+  const fileInput = field("-file"), status = field("-status"), summary = field("-summary");
+  const output = field("-results"), select = field("-metric"), clear = field("-clear"), unpaired = field("-unpaired");
+  let active = null, evidence = null;
+  function stop() {
+    const operation = active;
+    active = null;
+    if (operation) {
+      cancelTimeout(operation.timer);
+      operation.reader.abort();
+    }
+  }
+  function reset() {
+    stop();
+    evidence = null;
+    clear.disabled = true;
+    fileInput.value = "";
+    select.disabled = true;
+    unpaired.disabled = true;
+    unpaired.checked = false;
+    output.replaceChildren();
+    summary.textContent = "";
+    status.textContent = "";
+  }
+  function draw() {
+    if (!evidence) return;
+    const metric = Object.hasOwn(POPULATION_METRICS, select.value) ? select.value : "agent_count";
+    showPopulationComparison(document, output, summary, evidence.baseline, evidence.selected, metric, unpaired.checked);
+    const window = (page) => `${page.through_tick === null ? "newest window" : "through tick " + page.through_tick}, `
+      + `${page.ticks.length} of up to ${page.row_limit} rows. `
+      + (page.truncated ? `Older summaries were omitted through tick ${page.next_through_tick}.` : "No older summary was observed.");
+    summary.textContent += ` Baseline ${window(evidence.baseline)} Selected ${window(evidence.selected)}`;
+  }
+  function read(file) {
+    reset();
+    if (!file || !panel.open) return;
+    if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_POPULATION_EVIDENCE_BYTES) {
+      status.textContent = `Choose a nonempty comparison file of at most ${MAX_POPULATION_EVIDENCE_BYTES} bytes.`;
+      return;
+    }
+    try {
+      const reader = createReader(), operation = { reader, timer: null };
+      active = operation;
+      clear.disabled = false;
+      status.textContent = "Reading comparison file…";
+      operation.timer = scheduleTimeout(() => {
+        if (active !== operation) return;
+        reset();
+        status.textContent = "The file read timed out. Choose the file again to retry.";
+      }, INVESTIGATION_TIMEOUT_MS);
+      reader.onloadend = () => {
+        if (active !== operation) return;
+        active = null;
+        cancelTimeout(operation.timer);
+        try {
+          if (reader.error) throw reader.error;
+          if (!(reader.result instanceof ArrayBuffer) || reader.result.byteLength !== file.size) {
+            throw new Error("The file size changed while reading.");
+          }
+          evidence = parsePopulationEvidence(new TextDecoder("utf-8", { fatal: true }).decode(reader.result));
+          select.disabled = false;
+          unpaired.disabled = false;
+          status.textContent = `File-declared owner session ${evidence.sessionId}. Both windows come from the selected file.`;
+          draw();
+        } catch (error) {
+          reset();
+          status.textContent = String(error?.message || error).slice(0, 512);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    } catch (error) {
+      reset();
+      status.textContent = String(error?.message || error).slice(0, 512);
+    }
+  }
+  fileInput.addEventListener("change", () => read(fileInput.files?.[0]));
+  select.addEventListener("change", draw);
+  unpaired.addEventListener("change", draw);
+  clear.addEventListener("click", reset);
+  panel.addEventListener("toggle", () => { if (!panel.open) reset(); });
+  reset();
+}
+
 /** Search server history independently of live stream ordinals and checkpoint replay. */
 export function bindNarrativeInvestigation(panel, {
   scheduleTimeout = setTimeout, cancelTimeout = clearTimeout,
@@ -200,6 +369,12 @@ export function bindNarrativeInvestigation(panel, {
   const field = (id) => panel.querySelector(`#narrative-${id}`);
   const value = (id) => field(id).value.trim();
   const document = panel.ownerDocument;
+  bindOfflinePopulationEvidence(document);
+  let downloadUrl = null;
+  function releaseDownload() {
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = null;
+  }
   if (!value("population-limit")) field("population-limit").value = String(NARRATIVE_POPULATION_PAGE_SIZE);
   let client = null, sessionId = null;
   const search = { status: field("search-status"), list: field("search-results"), generation: 0,
@@ -241,54 +416,13 @@ export function bindNarrativeInvestigation(panel, {
     const selectedMetric = value("comparison-metric");
     const metric = Object.hasOwn(POPULATION_METRICS, selectedMetric) ? selectedMetric : "agent_count";
     const current = target && populationMatchesScope(scope, page) ? page : null;
+    field("comparison-export").disabled = !ready() || !!population.request || !current;
     if (comparisonView?.baseline === baseline && comparisonView.page === current && comparisonView.metric === metric) return;
+    releaseDownload();
+    field("comparison-export-status").textContent = "";
     comparisonView = { baseline, page: current, metric };
     const output = field("comparison-results"), status = field("comparison-status");
-    output.replaceChildren();
-    if (!baseline) {
-      status.textContent = "No baseline pinned.";
-      return;
-    }
-    const identify = (p) => `run ${p.run_id} · island ${p.island_id}`;
-    const firstTick = baseline.ticks[0].tick, lastTick = baseline.ticks.at(-1).tick;
-    const origin = `Pinned ${identify(baseline)}, ${baseline.ticks.length} recorded at ticks ${firstTick}–${lastTick}.`;
-    if (!current) {
-      status.textContent = `${origin} Load another recorded run or island to compare.`;
-      return;
-    }
-    const baselineByTick = new Map(baseline.ticks.map((row) => [row.tick, row]));
-    const pairs = current.ticks.filter((row) => baselineByTick.has(row.tick));
-    status.textContent = `${origin} Selected ${identify(current)}. Shared ticks: ${pairs.length}. `
-      + `${baseline.ticks.length - pairs.length} ticks appear only in the baseline window and ${current.ticks.length - pairs.length} only in the selected window.`;
-    if (!pairs.length) return;
-    const table = document.createElement("table"), caption = document.createElement("caption");
-    caption.textContent = `${POPULATION_METRICS[metric]} at shared recorded ticks`;
-    table.append(caption);
-    const head = document.createElement("thead"), header = document.createElement("tr");
-    for (const label of ["Tick", "Baseline", "Selected", "Selected − baseline"]) {
-      const th = document.createElement("th");
-      th.scope = "col";
-      th.textContent = label;
-      header.append(th);
-    }
-    head.append(header);
-    table.append(head);
-    const body = document.createElement("tbody");
-    for (const row of pairs) {
-      const left = baselineByTick.get(row.tick)[metric], right = row[metric];
-      const difference = typeof left === "string" ? BigInt(right) - BigInt(left) : right - left;
-      const delta = typeof difference === "number" && !Number.isFinite(difference) ? "Outside numeric range"
-        : (difference > 0 ? "+" : "") + String(difference);
-      const tr = document.createElement("tr");
-      for (const text of [row.tick, left, right, delta]) {
-        const cell = document.createElement("td");
-        cell.textContent = String(text);
-        tr.append(cell);
-      }
-      body.append(tr);
-    }
-    table.append(body);
-    output.append(table);
+    showPopulationComparison(document, output, status, baseline, current, metric);
   }
   function renderPopulation() {
     const scope = populationScope(), query = populationSelection(), page = population.page;
@@ -768,6 +902,25 @@ export function bindNarrativeInvestigation(panel, {
     islands.chosen = { runId: islands.page.run_id, island };
     resetPopulation();
     renderScope();
+  });
+  field("comparison-export").addEventListener("click", () => {
+    const scope = populationScope(), page = population.page;
+    if (!ready() || population.request || !comparisonTarget(scope) || !populationMatchesScope(scope, page)) return;
+    const status = field("comparison-export-status");
+    try {
+      const text = JSON.stringify({ schema: POPULATION_EVIDENCE_SCHEMA, session_id: sessionId, baseline, selected: page });
+      const blob = new Blob([text], { type: "application/json" });
+      if (blob.size > MAX_POPULATION_EVIDENCE_BYTES) throw new Error("Evidence exceeds the file-size bound.");
+      releaseDownload();
+      downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = `scriptbots-populations-${baseline.run_id}-${baseline.island_id}-vs-${page.run_id}-${page.island_id}.json`;
+      link.click();
+      status.textContent = "Comparison file ready to save. It contains both observed windows and their retention bounds.";
+    } catch (error) {
+      status.textContent = String(error?.message || error).slice(0, 512);
+    }
   });
   field("comparison-pin").addEventListener("click", () => {
     if (!ready() || population.request || !population.page?.ticks.length) return;

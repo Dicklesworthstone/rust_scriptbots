@@ -65,7 +65,7 @@ class JsonNumber {
   constructor(raw) { this.raw = raw; this.value = Number(raw); }
 }
 
-function readJson(text) {
+export function readStudyJson(text, decodeNumber = (raw) => new JsonNumber(raw)) {
   let position = 0, nodes = 0;
   const number = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
   const whitespace = () => {
@@ -83,7 +83,7 @@ function readJson(text) {
     }
     refuse("unterminated JSON string");
   };
-  const read = (depth) => {
+  const read = (depth, field) => {
     whitespace();
     if (depth > MAX_REPORT_DEPTH || ++nodes > MAX_REPORT_NODES) refuse("JSON structure exceeds its bound");
     const next = text[position];
@@ -100,7 +100,7 @@ function readJson(text) {
         if (Object.hasOwn(result, key)) refuse("duplicate JSON field " + key.slice(0, 128));
         whitespace();
         if (text[position++] !== ":") refuse("missing JSON colon");
-        result[key] = read(depth + 1);
+        result[key] = read(depth + 1, key);
         whitespace();
         const separator = text[position++];
         if (separator === "}") return result;
@@ -127,7 +127,7 @@ function readJson(text) {
     const matched = number.exec(text);
     if (!matched) refuse("invalid JSON value");
     position = number.lastIndex;
-    return new JsonNumber(matched[0]);
+    return decodeNumber(matched[0], field);
   };
   const result = read(0);
   whitespace();
@@ -293,7 +293,7 @@ export async function parseSavedStudyReport(blob, context) {
   let decoded;
   try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
   catch (_) { refuse("report is not valid UTF-8"); }
-  const report = readJson(decoded);
+  const report = readStudyJson(decoded);
   shape(report, ["study_id", "schema_version", "base_seed", "source", "checkpoint_tick", "horizon_ticks",
     "pre_intervention_digest", "pre_intervention_digest_verified_for_all_branches", "control_branch_id",
     "branch_reports", "summary_markdown"], [], "report");

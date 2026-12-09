@@ -1020,6 +1020,25 @@
                 <fieldset id="narrative-event-actions" aria-label="Scientific events" disabled>
                     <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
                 </fieldset>
+                <details id="population-evidence">
+                    <summary>Open a population comparison file</summary>
+                    <label>Saved comparison <input id="population-evidence-file" type="file" accept=".json,application/json"></label>
+                    <label>Comparison metric
+                        <select id="population-evidence-metric" disabled>
+                            <option value="agent_count">Population</option>
+                            <option value="births">Births</option>
+                            <option value="deaths">Deaths</option>
+                            <option value="total_energy">Total energy</option>
+                            <option value="average_energy">Mean energy</option>
+                            <option value="average_health">Mean health</option>
+                        </select>
+                    </label>
+                    <label><input id="population-evidence-unpaired" type="checkbox" disabled> Include ticks recorded in only one window</label>
+                    <button id="population-evidence-clear" type="button" disabled>Clear file</button>
+                    <p id="population-evidence-status" role="status" aria-live="polite"></p>
+                    <p id="population-evidence-summary" role="status" aria-live="polite"></p>
+                    <div id="population-evidence-results" class="population-history-table" role="region" aria-label="Population comparison from file" tabindex="0"></div>
+                </details>
                 <details id="narrative-investigation" hidden>
                     <summary>Investigate recorded populations and events</summary>
                     <fieldset id="narrative-query-controls" class="controls">
@@ -1092,6 +1111,8 @@
                         </label>
                         <p id="narrative-comparison-status" role="status" aria-live="polite"></p>
                         <div id="narrative-comparison-results" class="population-history-table" role="region" aria-label="Recorded population comparison" tabindex="0"></div>
+                        <button id="narrative-comparison-export" type="button" disabled>Download comparison evidence</button>
+                        <p id="narrative-comparison-export-status" role="status"></p>
                         <h4>Narrative events</h4>
                         <form id="narrative-search-form" class="controls">
                             <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>

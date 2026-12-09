@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NarrativeController, NARRATIVE_ROW_LIMIT, bindNarrativeInvestigation, renderNarrative, validateNarrativePage } from "../narrative.js";
+import { NarrativeController, NARRATIVE_ROW_LIMIT, bindNarrativeInvestigation, bindOfflinePopulationEvidence, parsePopulationEvidence, renderNarrative, validateNarrativePage } from "../narrative.js";
 import { NARRATIVE_RUN_PAGE_SIZE, NARRATIVE_ISLAND_PAGE_SIZE } from "../remote.js";
 
 const SESSION = "340282366920938463463374607431768211450";
@@ -1211,4 +1211,69 @@ test("disjoint recorded windows yield no pairs, and closing or changing the owne
   h.view.open = false;
   h.view.fire("toggle");
   assert.equal(field("comparison-clear").disabled, true);
+});
+
+function comparisonEvidence() {
+  const baseline = storedPopulation(["10", "9007199254740993"]);
+  const selected = storedPopulation(["9007199254740993"], { island_id: 1, through_tick: "9007199254740993" });
+  selected.ticks[0].agent_count = "18446744073709551615";
+  return { schema: "scriptbots.recorded-population-comparison.v1", session_id: SESSION, baseline, selected };
+}
+
+test("portable population evidence validates both complete windows and refuses ambiguity or fabricated comparisons", () => {
+  const sample = comparisonEvidence();
+  sample.selected.ticks[0].total_energy = Number.MAX_VALUE;
+  const text = JSON.stringify(sample);
+  const result = parsePopulationEvidence(text);
+  assert.equal(result.sessionId, SESSION);
+  assert.deepEqual(result.baseline, sample.baseline);
+  assert.deepEqual(result.selected, sample.selected);
+  for (const invalid of [
+    text.replace('"session_id":', '"session_id":"1","session_id":'),
+    text.replace('"island_id":1', '"island_id":1.00000000000000001'),
+    text.replace('"row_limit":64', '"row_limit":"64"'),
+    text.replace('"tick":"10"', '"tick":10'),
+    text.replace('"truncated":false', '"truncated":true'),
+    text.replace('"schema":', '"control":true,"schema":'),
+    text.replace(SESSION, "0" + SESSION),
+    JSON.stringify({ ...sample, selected: sample.baseline }),
+    JSON.stringify({ ...sample, baseline: { ...sample.baseline, ticks: [] } }),
+    text + " ".repeat(265 * 1024),
+  ]) assert.throws(() => parsePopulationEvidence(invalid));
+});
+
+test("offline population review cancels a stalled file and ignores late completions after replacement and closure", () => {
+  const h = investigationHarness(), readers = [], timers = new Map();
+  const field = h.field, document = { ...h.view.ownerDocument, getElementById: field };
+  const element = (suffix) => field("population-evidence" + suffix);
+  element("").open = true;
+  bindOfflinePopulationEvidence(document, {
+    createReader() {
+      const reader = { abort() { this.aborted = true; }, readAsArrayBuffer() {} };
+      readers.push(reader);
+      return reader;
+    },
+    scheduleTimeout(callback) { const id = readers.length; timers.set(id, callback); return id; },
+    cancelTimeout(id) { timers.delete(id); },
+  });
+  const bytes = new TextEncoder().encode(JSON.stringify(comparisonEvidence())).buffer;
+  const select = () => { element("-file").files = [{ size: bytes.byteLength }]; element("-file").fire("change"); };
+  const complete = (reader) => { reader.result = bytes; reader.onloadend(); };
+  select(); select();
+  assert.ok(readers[0].aborted);
+  complete(readers[0]);
+  assert.equal(element("-results").children.length, 0);
+  timers.get(2)();
+  assert.match(element("-status").textContent, /timed out/);
+  complete(readers[1]);
+  assert.equal(element("-results").children.length, 0);
+  select(); complete(readers[2]);
+  assert.match(element("-status").textContent, new RegExp(SESSION));
+  const cells = element("-results").children[0].children[2].children[0].children.map((cell) => cell.textContent);
+  assert.deepEqual(cells, ["9007199254740993", "9007199254740993", "18446744073709551615", "+18437736874454810622"]);
+  select();
+  element("").open = false; element("").fire("toggle");
+  complete(readers[3]);
+  assert.equal(element("-results").children.length, 0);
+  assert.equal(element("-status").textContent, "");
 });

@@ -7834,3 +7834,55 @@ test("hiding a pending native connection cancels experiment plan reads and block
   h.assertLocalUnchanged();
   h.api.disconnect();
 });
+
+test("public native population evidence downloads and reopens both windows while disconnected", async () => {
+  const h = await createNativeLabHarness();
+  h.route(({ url }) => {
+    if (url.pathname !== "/lab/api/narrative/population") return;
+    const page = historyPopulation(url.searchParams.get("through_tick"));
+    page.island_id = Number(url.searchParams.get("island_id"));
+    if (page.island_id === 8) page.ticks.at(-1).agent_count = "9007199254740994";
+    return h.json(page);
+  });
+  await h.connect();
+  h.openInvestigation();
+  chooseHistoryScope(h);
+  h.element("narrative-population-load").emit("click");
+  await waitFor(() => !h.element("narrative-comparison-pin").disabled, "The baseline must be available");
+  h.element("narrative-comparison-pin").emit("click");
+  h.element("narrative-island").value = "8";
+  h.element("narrative-island").emit("input");
+  h.element("narrative-comparison-load").emit("click");
+  await waitFor(() => !h.element("narrative-comparison-export").disabled, "Both validated windows must be available");
+  h.element("narrative-comparison-export").emit("click");
+  assert.equal(h.downloads.length, 1);
+  const [{ file }] = h.downloads;
+  const evidence = JSON.parse(await file.text());
+  assert.equal(evidence.session_id, NATIVE_SESSION);
+  assert.deepEqual(evidence.baseline, historyPopulation());
+  assert.equal(evidence.selected.island_id, 8);
+  assert.equal(evidence.selected.ticks.at(-1).agent_count, "9007199254740994");
+  h.api.disconnect();
+  const sockets = h.sockets.length, requests = h.requests.length;
+  h.context.FileReader = class {
+    async readAsArrayBuffer(blob) {
+      this.result = await blob.arrayBuffer();
+      this.onloadend();
+    }
+    abort() {}
+  };
+  h.element("population-evidence").open = true;
+  h.element("population-evidence-file").files = [file];
+  h.element("population-evidence-file").emit("change");
+  await waitFor(() => h.element("population-evidence-results").children.length === 1, "The offline file must render");
+  assert.match(nativeText(h.element("population-evidence-results")), /\+1/);
+  assert.match(h.element("population-evidence-summary").textContent, /Older summaries were omitted/);
+  h.element("population-evidence-unpaired").checked = true;
+  h.element("population-evidence-unpaired").emit("change");
+  assert.match(nativeText(h.element("population-evidence-results")), /No row/);
+  assert.match(h.element("population-evidence-status").textContent, /File-declared owner session/);
+  assert.equal(h.requests.length, requests);
+  assert.equal(h.sockets.length, sockets);
+  assert.equal(h.element("narrative-investigation").hidden, true);
+  h.assertLocalUnchanged();
+});
