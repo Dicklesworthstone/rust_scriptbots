@@ -334,7 +334,14 @@ commands, then uses the normal ordered shutdown to retain the final partial
 persistence batch and await its required receipt. Storage or shutdown failures,
 and a server stopped before the requested tick, return a nonzero exit status.
 REST/MCP controls can remain enabled; pausing still pauses the run until resumed.
-The limit bounds science ticks, not elapsed time, population, or database size.
+For a disk budget, add `--storage-stop-bytes 4294967296` to a file-backed server
+run. This requests an orderly stop once the database and its engine sidecars
+reach 4 GiB combined. The server checks before starting live controls, during
+bootstrap, and every 250 ms in the live loop. Allow headroom for writes between
+samples and the final storage drain. The process prints the file path, observed
+tick and measured bytes when the limit triggers. If this prevents an explicitly
+requested bootstrap or terminal tick from completing, the command exits nonzero
+and retains the recorded prefix. `SCRIPTBOTS_STORAGE_STOP_BYTES` also sets the limit.
 It does not change the in-memory storage scaling described above.
 
 

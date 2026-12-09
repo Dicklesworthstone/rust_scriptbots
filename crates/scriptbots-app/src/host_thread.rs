@@ -25,6 +25,8 @@ use scriptbots_runtime::{
     HostCore, HostCoreOptions, HostFault, HostPort, HostSessionId, JournalPort, JournalState,
     ManualHostDriver, ManualInstant, ScheduledConfigPatch, ShutdownCommitRequirement,
 };
+use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,11 +50,54 @@ pub struct HostThread {
     handle: JoinHandle<Result<HostThreadReceipt>>,
 }
 
+/// File recording controls shared by bootstrap and the server loop.
+#[derive(Clone)]
+pub struct RecordingSizeGuard {
+    database: PathBuf,
+    stop_bytes: NonZeroU64,
+    last_check: Option<Instant>,
+}
+
+impl RecordingSizeGuard {
+    pub fn new(database: PathBuf, stop_bytes: NonZeroU64) -> Self {
+        Self { database, stop_bytes, last_check: None }
+    }
+
+    /// Return a report when this recording has reached its configured size.
+    /// Sample at startup and at most four times per second thereafter.
+    pub fn reached(&mut self, tick: u64) -> Result<Option<String>> {
+        let now = Instant::now();
+        if self.last_check.is_some_and(|previous| now.duration_since(previous) < Duration::from_millis(250)) {
+            return Ok(None);
+        }
+        self.last_check = Some(now);
+        let usage = scriptbots_storage::footprint::measure(&self.database)
+            .with_context(|| format!("check --storage-stop-bytes for {}", self.database.display()))?;
+        Ok((usage.total_bytes >= self.stop_bytes.get()).then(|| format!(
+            "recording {} reached --storage-stop-bytes {} at observed tick {tick} ({} bytes including sidecars)",
+            self.database.display(), self.stop_bytes, usage.total_bytes
+        )))
+    }
+}
+
+/// Options for a newly recorded host. An optional checkpoint writer alone is also accepted.
+#[derive(Default)]
+pub struct HostRecordingOptions {
+    pub origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
+    pub size_guard: Option<RecordingSizeGuard>,
+}
+
+impl From<Option<scriptbots_storage::StorageCheckpointWriter>> for HostRecordingOptions {
+    fn from(origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>) -> Self {
+        Self { origin_writer, size_guard: None }
+    }
+}
+
 enum HostStart {
     Fresh {
         options: HostCoreOptions,
         bootstrap: HostBootstrap,
-        origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
+        recording: HostRecordingOptions,
     },
     Continued {
         checkpoint: Box<HostCheckpointV1>,
@@ -140,7 +185,7 @@ impl HostThread {
         core_options: HostCoreOptions,
         channel_options: ChannelHostOptions,
         bootstrap: HostBootstrap,
-        origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
+        recording: impl Into<HostRecordingOptions>,
     ) -> Result<Self> {
         Self::spawn_owned(
             session_id,
@@ -151,7 +196,7 @@ impl HostThread {
             HostStart::Fresh {
                 options: core_options,
                 bootstrap,
-                origin_writer,
+                recording: recording.into(),
             },
         )
     }
@@ -243,8 +288,8 @@ impl HostThread {
     ) -> Result<HostThreadReceipt> {
         let build = (|| -> Result<(ChannelHostDriver, ChannelHostPort)> {
             let requirement = journal.shutdown_commit_requirement();
-            let (mut core, ticks, observe, origin_writer) = match start {
-                HostStart::Fresh { options, bootstrap, origin_writer } => {
+            let (mut core, ticks, observe, mut recording) = match start {
+                HostStart::Fresh { options, bootstrap, recording } => {
                     let mut core = HostCore::with_journal_and_persistence(
                         session_id,
                         world,
@@ -258,7 +303,7 @@ impl HostThread {
                         crate::resolve_scheduled_config_patch,
                     )
                     .context("invalid owner scenario schedule")?;
-                    (core, bootstrap.ticks, bootstrap.on_completed, origin_writer)
+                    (core, bootstrap.ticks, bootstrap.on_completed, recording)
                 }
                 HostStart::Continued { checkpoint, ticks } => {
                     let resolver = checkpoint.has_schedule().then_some(
@@ -274,18 +319,18 @@ impl HostThread {
                         ManualInstant::from_nanos(0),
                     )
                     .context("HostCore checkpoint continuation refused")?;
-                    (core, ticks, None, None)
+                    (core, ticks, None, HostRecordingOptions::default())
                 }
             };
             let completed = (|| -> Result<()> {
-                if let Some(writer) = origin_writer {
+                if let Some(writer) = recording.origin_writer {
                     let checkpoint = core.capture_host_checkpoint_v1()
                         .context("capture requested initial owner checkpoint")?;
                     anyhow::ensure!(checkpoint.tick().0 == 0, "initial checkpoint requires tick zero");
                     writer.record_host("genesis-t0", &checkpoint, &serde_json::json!({"source": "genesis"}))
                         .context("commit requested genesis-t0 checkpoint before bootstrap")?;
                 }
-                drive_bootstrap(&mut core, ticks, requirement)?;
+                drive_bootstrap(&mut core, ticks, requirement, recording.size_guard.as_mut())?;
                 match observe {
                     Some(observe) => core.with_world(observe),
                     None => Ok(()),
@@ -433,10 +478,16 @@ fn drive_bootstrap(
     core: &mut HostCore,
     ticks: u64,
     requirement: ShutdownCommitRequirement,
+    mut size_guard: Option<&mut RecordingSizeGuard>,
 ) -> Result<()> {
     let mut port = core.local_port();
     for step in 1..=ticks {
         let before_tick = core.world().tick().0;
+        if let Some(guard) = size_guard.as_deref_mut()
+            && let Some(reason) = guard.reached(before_tick)?
+        {
+            anyhow::bail!("{reason}; stopped before completing the requested bootstrap");
+        }
         let sequence = before_tick
             .checked_add(1)
             .context("owner bootstrap or continuation tick sequence overflowed")?;

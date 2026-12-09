@@ -563,6 +563,36 @@ fn real_process_finite_server_run_retains_exact_tail_and_manifest() -> Result<()
     Ok(())
 }
 
+/// A limit below the initial database size drains at tick zero. Explicit science
+/// budgets still report that their requested ticks were not reached.
+#[test]
+#[serial]
+fn recording_size_limit_drains_and_preserves_the_requested_tick_contract() -> Result<()> {
+    let directory = tempdir()?;
+    for (label, args, should_succeed) in [
+        ("initial", vec![], true),
+        ("bootstrap", vec!["--bootstrap-ticks", "4"], false),
+        ("finite", vec!["--run-ticks", "4"], false),
+    ] {
+        let run = directory.path().join(label);
+        std::fs::create_dir(&run)?;
+        let database = run.join("recording.sqlite");
+        let mut command = finite_run_cli_command(&run, &database);
+        command.args(["--mode", "server", "--storage-stop-bytes", "1"]).args(args);
+        let output = retained_experiment_cli(&run, "size-stop", &mut command)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), should_succeed, "{label}: {stderr}");
+        assert!(stderr.contains("reached --storage-stop-bytes 1 at observed tick 0"), "{stderr}");
+        if label == "finite" {
+            assert!(stderr.contains("before --run-ticks 4"), "{stderr}");
+        }
+        let reader = scriptbots_storage::StorageReader::open_finished(&database.to_string_lossy())?;
+        assert_eq!(reader.max_tick()?.unwrap_or(0), 0);
+        reader.close()?;
+    }
+    Ok(())
+}
+
 /// Invalid finite budgets must fail before creating a run or reserving its output.
 #[test]
 #[serial]
