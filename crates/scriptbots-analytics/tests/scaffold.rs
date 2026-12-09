@@ -2620,6 +2620,47 @@ fn resource_episodes_use_observed_food_samples_and_keep_unrecovered_droughts() {
 }
 
 #[test]
+fn resource_episode_cli_requires_a_population_and_distinguishes_drought_from_a_quiet_control() {
+    use scriptbots_runtime::IslandId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("islands.sqlite");
+    let mut storage = Storage::create_unattributed_file(path.to_str().unwrap()).unwrap();
+    for (tick, food) in [(1, 100.0), (5, 25.0), (10, 40.0), (20, 90.0)] {
+        let mut treatment = batch(tick, 2, 2.0);
+        treatment.metrics.push(MetricSample::new("food.total", food));
+        let mut control = batch(tick, 2, 2.0);
+        control.metrics.push(MetricSample::new("food.total", 120.0));
+        storage.persist_barrier(&[(IslandId(0), &control), (IslandId(7), &treatment)]).unwrap();
+    }
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sb-analyze"));
+        cmd.arg(&path).args(["run", "resource-episodes"]);
+        cmd
+    };
+    let refused = command().output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("island_scope"));
+    for (island, expected) in [(0, 0_u64), (7, 1_u64)] {
+        let json = dir.path().join(format!("island-{island}.json"));
+        let output = command().arg("--params").arg(format!("island_id={island}")).arg("--json").arg(&json).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+        assert_eq!(report["report"], "resource-episodes");
+        assert_eq!(report["row_count"], expected);
+        assert_eq!(report["machine"]["island_id"], island);
+        assert_eq!(report["machine"]["sample_count"], 4);
+        assert_eq!(report["machine"]["status"], "assessed");
+        if island == 7 {
+            assert_eq!(report["machine"]["episodes"][0]["confirmed_at"]["tick"], 10);
+            assert_eq!(report["machine"]["episodes"][0]["recovered_at"]["tick"], 20);
+        }
+    }
+}
+
+#[test]
 fn receiver_response_joins_only_same_receiver_and_boundary_and_refuses_censored_series() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("responses.sqlite").display().to_string();

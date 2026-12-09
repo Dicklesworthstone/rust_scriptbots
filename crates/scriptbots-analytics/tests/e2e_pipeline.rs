@@ -525,7 +525,11 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
             "report '{name}' markdown must not be empty"
         );
         if *name == "narrative-validate" {
-            assert_eq!(output.schema_version, 2, "canonical evidence report schema");
+            assert_eq!(
+                output.schema_version,
+                scriptbots_analytics::NARRATIVE_VALIDATE_SCHEMA_VERSION,
+                "canonical evidence report schema"
+            );
         }
         if *name == "compare-runs" {
             assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
@@ -1169,7 +1173,11 @@ fn report_suite_on_a_real_seeded_simulation_matches_the_simulation_ground_truth(
         assert_eq!(cli_json["report"], name);
         assert_eq!(cli_json["schema_version"], output.schema_version);
         if name == "narrative-validate" {
-            assert_eq!(output.schema_version, 2, "canonical evidence report schema");
+            assert_eq!(
+                output.schema_version,
+                scriptbots_analytics::NARRATIVE_VALIDATE_SCHEMA_VERSION,
+                "canonical evidence report schema"
+            );
         }
         if name == "compare-runs" {
             assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
