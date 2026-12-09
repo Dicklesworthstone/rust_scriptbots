@@ -1167,6 +1167,12 @@ fn main() -> Result<()> {
                 anyhow::anyhow!("control listeners were not reserved before runtime startup")
             })?
             .with_checkpoint_writer(storage_pipeline.checkpoint_writer());
+        // Stopped and joined when this closure returns, before storage teardown.
+        let _checkpoints = CheckpointRecorder::spawn(
+            host_port.clone(),
+            storage_pipeline.checkpoint_writer(),
+            cli.checkpoint_interval,
+        );
         let (control_runtime, command_submit) =
             control_reservation.launch(host_port.clone(), renderer.name() != "terminal")?;
         // Retain teardown ownership even if renderer startup fails.
@@ -1176,12 +1182,6 @@ fn main() -> Result<()> {
             active_mode = active_mode.as_str(),
             renderer = renderer.name(),
             "Starting ScriptBots simulation shell"
-        );
-        // Stopped and joined when this closure returns, before storage teardown.
-        let _checkpoints = CheckpointRecorder::spawn(
-            host_port.clone(),
-            storage_pipeline.checkpoint_writer(),
-            cli.checkpoint_interval,
         );
         let context = RendererContext {
             host: host_port.clone(),
@@ -1211,8 +1211,8 @@ fn main() -> Result<()> {
     teardown.finish(runtime_result)
 }
 
-/// Records a core science checkpoint into the run database every `interval` ticks, so an
-/// ordinary run can later be continued with `--replay-db FILE --checkpoint-start`.
+/// Records full owner replay sources when each interval is reached. The journal cut,
+/// schedule and raw persistence state allow later reconstruction of intervening frames.
 ///
 /// Capture happens on the world owner at a quiescent boundary and the row is written by
 /// the storage worker. A refused capture (for example while a persistence batch is in
@@ -1236,18 +1236,25 @@ impl CheckpointRecorder {
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        // A bootstrap can finish past the first interval. Capture that stable cut
+        // before the frontend can resume; publication still runs on the worker.
+        let initial = if host.snapshot_hub().latest().world.tick >= interval {
+            host.capture_host_checkpoint_v1().ok()
+        } else {
+            None
+        };
         let spawned = std::thread::Builder::new()
             .name("scriptbots-checkpoints".to_owned())
             .spawn(move || {
                 let mut last_recorded: Option<u64> = None;
-                let mut pending = None;
+                let mut pending = initial;
                 while !thread_stop.load(Ordering::Acquire) {
                     let tick = host.snapshot_hub().latest().world.tick;
                     let due = last_recorded.map_or(tick >= interval, |last| {
                         tick >= (last / interval).saturating_add(1).saturating_mul(interval)
                     });
                     if due && pending.is_none() {
-                        match host.capture_checkpoint_v1() {
+                        match host.capture_host_checkpoint_v1() {
                             Ok(checkpoint) => {
                                 let captured = checkpoint.tick().0;
                                 if last_recorded.is_none_or(|last| captured > last) {
@@ -1261,9 +1268,7 @@ impl CheckpointRecorder {
                     }
                     if let Some(checkpoint) = &pending {
                         let captured = checkpoint.tick().0;
-                        let metadata =
-                            serde_json::json!({"source": "interval", "interval": interval});
-                        match writer.record(&format!("auto-t{captured}"), checkpoint, &metadata) {
+                        match writer.record_interval(checkpoint, interval) {
                             Ok(ordinal) => {
                                 info!(tick = captured, ordinal, "recorded interval checkpoint");
                                 last_recorded = Some(captured);
@@ -5253,9 +5258,8 @@ struct AppCli {
     /// provenance, not one flag with two spellings.
     #[arg(long = "rng-seed", value_name = "SEED")]
     rng_seed: Option<u64>,
-    /// Record a core science checkpoint into the run database every TICKS ticks of an
-    /// interactive run, so `--replay-db FILE --checkpoint-start` can continue from it
-    /// (0 disables).
+    /// Record a full owner replay source every TICKS ticks for checkpoint-start
+    /// verification and historical reel export (0 disables).
     #[arg(
         long = "checkpoint-interval",
         value_name = "TICKS",

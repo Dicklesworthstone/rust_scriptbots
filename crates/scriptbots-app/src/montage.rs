@@ -422,8 +422,8 @@ impl<'a> PersistedReplaySeeker<'a> {
             "montage target exceeds the recorded run"
         );
         let record = storage
-            .load_latest_checkpoint_before(first_frame.saturating_add(1))?
-            .ok_or_else(|| anyhow::anyhow!("no checkpoint can reach the first montage frame"))?;
+            .load_replay_source_at_or_before(first_frame)?
+            .ok_or_else(|| anyhow::anyhow!("no full owner checkpoint can reach the first montage frame"))?;
         // A raw checkpoint has no exact host cursor or schedule authority. Its
         // explicitly intervention-free fixture API remains separate below.
         let checkpoint = record.host_checkpoint()?;

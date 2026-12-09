@@ -14717,6 +14717,26 @@ impl StorageReader {
         self.load_selected_checkpoint(&rows)
     }
 
+    /// Select the newest full owner checkpoint at or before a historical frame.
+    /// Science-only rows can coexist with these artifacts but lack their command cursor.
+    pub fn load_replay_source_at_or_before(
+        &self,
+        tick: u64,
+    ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
+        let format = format!("{}+postcard_hex", scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA);
+        let rows = self.connection()?.query_with_params(
+            "SELECT checkpoint_id, tick, checkpoint_ordinal FROM checkpoints
+             WHERE run_id = ?1 AND tick <= ?2 AND format = ?3
+             ORDER BY tick DESC, checkpoint_ordinal DESC LIMIT 1",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::try_from(tick).unwrap_or(i64::MAX).into(),
+                format.into(),
+            ],
+        )?;
+        self.load_selected_checkpoint(&rows)
+    }
+
     fn load_selected_checkpoint(
         &self,
         rows: &[Row],
@@ -18363,6 +18383,63 @@ impl Storage {
                 reason: error.to_string(),
             })?,
         );
+        let retained = self.store_host_checkpoint_row(checkpoint_id, checkpoint, &Value::Object(metadata))?;
+        Ok(HostCheckpointReceipt {
+            run_id: self.run_id,
+            record: retained,
+            watermarks,
+            journal_cut: checkpoint.journal_cut(),
+        })
+    }
+
+    // An interval recorder can deliver a genuine quiescent cut after the owner has
+    // advanced. Bind it to this run's committed history without granting handoff authority.
+    fn record_interval_checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        interval: u64,
+    ) -> Result<u64, StorageError> {
+        let cut = checkpoint.journal_cut();
+        let (stage, requirement) = if self.file_backed() {
+            (HostJournalState::Durable, ShutdownCommitRequirement::Durable)
+        } else {
+            (HostJournalState::CommittedVolatile, ShutdownCommitRequirement::CommittedVolatile)
+        };
+        let progress = Self::load_host_journal_progress(self.connection()?, self.run_id, cut.session_id)?;
+        if !progress.is_some_and(|progress| {
+            let (sequence, events) = progress.prefixes(stage);
+            sequence >= cut.last_journal_sequence && events >= cut.last_scientific_event_sequence
+        }) || cut.commitment_requirement != requirement
+        {
+            return Err(StorageError::InvalidData {
+                context: "checkpoints.interval_source",
+                reason: "the selected run has not committed the captured owner journal prefix".to_owned(),
+            });
+        }
+        if let Some(tick) = checkpoint.persistence_last_admitted_tick() {
+            let rows = self.connection()?.query_with_params(
+                "SELECT 1 FROM storage_batch_ledger WHERE run_id = ?1 AND tick = ?2 LIMIT 1",
+                &[sqlite_run_id(self.run_id), encode_u64("checkpoints.interval_tick", tick.0)?.into()],
+            )?;
+            if rows.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "checkpoints.interval_source",
+                    reason: "the selected run has no admitted science batch at the captured cursor".to_owned(),
+                });
+            }
+        }
+        let metadata = serde_json::json!({"source": "interval", "interval": interval});
+        let record = self.store_host_checkpoint_row(checkpoint_id, checkpoint, &metadata)?;
+        Ok(record.checkpoint_ordinal)
+    }
+
+    fn store_host_checkpoint_row(
+        &mut self,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        metadata: &Value,
+    ) -> Result<PersistedCheckpointRecord, StorageError> {
         let ordinal = match self.retained_checkpoint(checkpoint_id)? {
             Some(record) => record.checkpoint_ordinal,
             None => {
@@ -18392,7 +18469,7 @@ impl Storage {
             ),
             payload: journal::encode_lower_hex(&encoded),
             payload_digest: format!("blake3:{}", blake3::hash(&encoded).to_hex()),
-            metadata_json: Value::Object(metadata).to_string(),
+            metadata_json: metadata.to_string(),
         };
         record.host_checkpoint()?;
         self.insert_checkpoint_record(&record)?;
@@ -18409,12 +18486,7 @@ impl Storage {
             });
         }
         retained.host_checkpoint()?;
-        Ok(HostCheckpointReceipt {
-            run_id: self.run_id,
-            record: retained,
-            watermarks,
-            journal_cut: checkpoint.journal_cut(),
-        })
+        Ok(retained)
     }
 
     fn validate_host_checkpoint_continuation(
@@ -26402,6 +26474,12 @@ pub struct PredatorStats {
 }
 
 #[derive(Debug)]
+enum CheckpointCapture {
+    Science(Box<scriptbots_core::WorldCheckpointV1>, Value),
+    Interval(Box<scriptbots_runtime::HostCheckpointV1>, u64),
+}
+
+#[derive(Debug)]
 enum StorageCommand {
     Persist {
         batch: Box<PreparedPersistenceBatch>,
@@ -26434,8 +26512,7 @@ enum StorageCommand {
     DrainBudgetPressure(BudgetPressureDrain),
     RecordCheckpoint {
         checkpoint_id: String,
-        checkpoint: Box<scriptbots_core::WorldCheckpointV1>,
-        metadata: Value,
+        capture: CheckpointCapture,
         reply: xchan::Sender<Result<u64, StorageError>>,
     },
     RecordHostCheckpoint {
@@ -26782,11 +26859,35 @@ impl StorageCheckpointWriter {
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         metadata: &Value,
     ) -> Result<u64, StorageError> {
+        self.record_capture(
+            checkpoint_id,
+            CheckpointCapture::Science(Box::new(checkpoint.clone()), metadata.clone()),
+        )
+    }
+
+    /// Store an automatic historical replay source, even if the owner has advanced
+    /// since capture. Only a separately acknowledged handoff can continue its session.
+    pub fn record_interval(
+        &self,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        interval: u64,
+    ) -> Result<u64, StorageError> {
+        let checkpoint_id = format!("auto-t{}", checkpoint.tick().0);
+        self.record_capture(
+            &checkpoint_id,
+            CheckpointCapture::Interval(Box::new(checkpoint.clone()), interval),
+        )
+    }
+
+    fn record_capture(
+        &self,
+        checkpoint_id: &str,
+        capture: CheckpointCapture,
+    ) -> Result<u64, StorageError> {
         let (reply_tx, reply_rx) = xchan::bounded(1);
         let command = StorageCommand::RecordCheckpoint {
             checkpoint_id: checkpoint_id.to_owned(),
-            checkpoint: Box::new(checkpoint.clone()),
-            metadata: metadata.clone(),
+            capture,
             reply: reply_tx,
         };
         match self.tx.send_timeout(command, self.enqueue) {
@@ -29863,13 +29964,18 @@ fn storage_worker(
             }
             StorageCommand::RecordCheckpoint {
                 checkpoint_id,
-                checkpoint,
-                metadata,
+                capture,
                 reply,
             } => {
-                // A single-row insert: a refusal is reported to the requester and
-                // does not poison the scientific persistence lane.
-                let result = storage.record_next_checkpoint(&checkpoint_id, &checkpoint, &metadata);
+                // Optional recordings report their own refusal without stopping live science.
+                let result = match capture {
+                    CheckpointCapture::Science(checkpoint, metadata) => {
+                        storage.record_next_checkpoint(&checkpoint_id, &checkpoint, &metadata)
+                    }
+                    CheckpointCapture::Interval(checkpoint, interval) => {
+                        storage.record_interval_checkpoint(&checkpoint_id, &checkpoint, interval)
+                    }
+                };
                 if let Err(error) = &result {
                     warn!(checkpoint_id = %checkpoint_id, %error, "checkpoint record refused");
                 }
@@ -47804,6 +47910,50 @@ mod tests {
     }
 
     #[test]
+    fn interval_replay_source_survives_a_later_owner_boundary_without_authorizing_handoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("interval-replay-historical-cut");
+        let path = path.to_string_lossy();
+        let session = HostSessionId::new(0xc039);
+        let (mut pipeline, mut owner, mut frontend) = host_checkpoint_file_owner(&path, session, 42);
+        let run = pipeline.run_id();
+        let mut clock = 0;
+        let step = |seq| CommandEnvelope::new(
+            CommandId::from_client_sequence(session.get(), seq),
+            HostCommand::Step,
+        );
+        apply_host_checkpoint_command(&mut frontend, &mut owner, &step(1), &mut clock);
+        let first = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        apply_host_checkpoint_command(&mut frontend, &mut owner, &step(2), &mut clock);
+        let second = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        let writer = pipeline.checkpoint_writer();
+        assert!(writer.record_host("stale-handoff", &first, &json!({})).is_err());
+        let ordinal = writer.record_interval(&first, 1)?;
+        assert_eq!(writer.record_interval(&first, 1)?, ordinal);
+        // A newer science-only row must not hide the eligible full replay source.
+        writer.record("raw-t2", second.world_checkpoint(), &json!({}))?;
+        assert_eq!(writer.retention_usage()?.count, 2);
+        drop(frontend);
+        drop(owner);
+        pipeline.shutdown()?;
+        let reader = StorageReader::open_finished_for_run(&path, run)?;
+        assert!(reader.load_replay_source_at_or_before(0)?.is_none());
+        let record = reader.load_replay_source_at_or_before(2)?.unwrap();
+        assert_eq!(record.checkpoint_id, "auto-t1");
+        assert_eq!(record.host_checkpoint()?.encode()?, first.encode()?);
+        assert_eq!(reader.load_latest_checkpoint()?.unwrap().checkpoint_id, "raw-t2");
+        reader.close()?;
+
+        let mut recovered = StoragePipeline::recover_existing_run(&path, run)?;
+        assert!(matches!(
+            recovered.continue_journal_port(&record, Default::default()),
+            Err(StorageError::InvalidData { context: "checkpoints.host_continuation", .. })
+        ));
+        recovered.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
     fn host_checkpoint_same_identity_rejects_a_different_valid_owner_payload()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_db_path("host-checkpoint-payload-identity");
@@ -48485,8 +48635,10 @@ mod tests {
         drop(receiver);
         writer.tx.send(StorageCommand::RecordCheckpoint {
             checkpoint_id: "lost-ack".to_owned(),
-            checkpoint: Box::new(checkpoint.clone()),
-            metadata: json!({"source": "lost-receipt-fixture"}),
+            capture: CheckpointCapture::Science(
+                Box::new(checkpoint.clone()),
+                json!({"source": "lost-receipt-fixture"}),
+            ),
             reply,
         })?;
         let committed = writer.retention_usage()?;

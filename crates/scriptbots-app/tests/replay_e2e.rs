@@ -1566,9 +1566,12 @@ fn interval_checkpoints_recorded_by_a_real_run_support_checkpoint_start_replay()
             record.checkpoint_id,
             record.tick
         );
-        record
-            .world_checkpoint()
-            .expect("stored checkpoint decodes");
+        let owner = record.host_checkpoint().expect("interval retains the full owner");
+        assert_eq!(owner.tick().0, record.tick);
+        let meta: serde_json::Value = serde_json::from_str(&record.metadata_json).unwrap();
+        assert_eq!(meta["source"], "interval");
+        assert!(meta.get("host_storage_cut").is_none());
+
     }
 
     let verify = || {
@@ -1607,6 +1610,30 @@ fn interval_checkpoints_recorded_by_a_real_run_support_checkpoint_start_replay()
     .expect("append empty sibling run");
     sibling.shutdown().expect("settle sibling");
     drop(sibling);
+
+    // Replay exact frames from the ordinary recorder in a multi-run file with no
+    // separately planted checkpoint or narrative. The other run has no source.
+    let from = checkpoints.first().unwrap().tick;
+    let reel_path = temp_dir.path().join("interval.cast");
+    let render = |id: scriptbots_runtime::RunId| {
+        let mut reel = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
+        reel.arg("reel")
+            .arg("--db").arg(&database)
+            .arg("--run-id").arg(id.to_string())
+            .arg("--from").arg(from.to_string())
+            .arg("--to").arg((from + 2).to_string())
+            .args(["--stride", "1", "--out"]).arg(&reel_path);
+        reel.output().expect("run the real reel CLI")
+    };
+    assert!(!render(sibling_id).status.success());
+    assert!(!reel_path.exists());
+    let output = render(run_id);
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let cast = fs::read_to_string(reel_path).unwrap();
+    assert_eq!(cast.lines().count(), 3);
+    for tick in [from, from + 1] {
+        assert!(cast.contains(&format!("[t={tick} rank=1] Recorded interval")));
+    }
 
     let ambiguous = verify().output().unwrap();
     assert!(!ambiguous.status.success());
