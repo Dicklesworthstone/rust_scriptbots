@@ -476,6 +476,11 @@ RUST_LOG=info cargo run -p scriptbots-app
   for MLP, DWRAON, Assembly, Mixed, and the optional Frankentorch and configured
   NeuroFlow presets. Custom registries and the existing restrictions on raw
   scientific checkpoints still apply.
+- To record from the first frame, add `--checkpoint-at-start` to a fresh file-backed
+  launch. The owner commits `genesis-t0` after founders and scheduled interventions
+  are initialized and before the first bootstrap step. This works with
+  `--checkpoint-interval 0` for short finite runs. A refused initial checkpoint
+  stops startup before science advances.
 - Export a chosen interval from a finished single-world recording with
   `scriptbots-app reel --db runs/history.sqlite --run-id "$RUN_ID" --from 100 --to 140 --stride 1 --format gif --out ticks-100-139.gif`.
   This renders ticks 100 through 139 even when the narrative detector found no events.

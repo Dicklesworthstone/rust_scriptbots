@@ -1510,6 +1510,54 @@ fn mock_free_terminal_to_sqlite_export_and_replay_e2e() {
     );
 }
 
+#[test]
+fn tick_zero_recording_replays_the_first_frames_of_a_finite_run() {
+    let directory = tempdir().unwrap();
+    let run = |name: &str, capacity: u64| {
+        let database = directory.path().join(name);
+        let output = base_command(env!("CARGO_BIN_EXE_scriptbots-app"))
+            .env("SCRIPTBOTS_STORAGE_PATH", &database)
+            .args([
+                "--mode", "server", "--storage", "file", "--threads", "1",
+                "--checkpoint-at-start", "--checkpoint-interval", "0",
+                "--run-ticks", "3", "--bootstrap-ticks", "3",
+                "--set", "rng_seed=42", "--set", "persistence_interval=1",
+                "--set", "replay_event_tick_cap=65536", "--checkpoint-max-count",
+            ])
+            .arg(capacity.to_string())
+            .output().unwrap();
+        (database, output)
+    };
+    let (database, produced) = run("origin.sqlite", 1);
+    assert!(produced.status.success(), "{}", stderr_text(&produced));
+    let reader = StorageReader::open_finished(database.to_str().unwrap()).unwrap();
+    let origin = reader.load_checkpoint("genesis-t0").unwrap().unwrap();
+    let checkpoint = origin.host_checkpoint().unwrap();
+    assert_eq!(checkpoint.tick().0, 0);
+    assert_eq!(reader.max_tick().unwrap(), Some(3));
+    reader.close().unwrap();
+
+    let destination = directory.path().join("start.cast");
+    let output = base_command(env!("CARGO_BIN_EXE_scriptbots-app"))
+        .args(["reel", "--db"]).arg(database)
+        .args(["--from", "0", "--to", "3", "--stride", "1", "--out"]).arg(&destination)
+        .output().unwrap();
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let cast = fs::read_to_string(destination).unwrap();
+    assert_eq!(cast.lines().count(), 4);
+    for tick in 0..3 {
+        assert!(cast.contains(&format!("[t={tick} rank=1] Recorded interval")));
+    }
+
+    let (refused_db, refused) = run("zero-capacity.sqlite", 0);
+    assert!(!refused.status.success());
+    assert!(stderr_text(&refused).contains("genesis-t0"));
+    let reader = StorageReader::open(refused_db.to_str().unwrap()).unwrap();
+    assert!(reader.load_checkpoints().unwrap().is_empty());
+    assert!(reader.summary_ticks().unwrap().into_iter().all(|tick| tick == 0));
+    reader.close().unwrap();
+}
+
 /// The production interval recorder (not a planted row) supplies the checkpoint and the
 /// canonical digest that `--checkpoint-start` replay verifies against.
 #[test]

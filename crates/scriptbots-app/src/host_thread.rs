@@ -52,6 +52,7 @@ enum HostStart {
     Fresh {
         options: HostCoreOptions,
         bootstrap: HostBootstrap,
+        origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
     },
     Continued {
         checkpoint: Box<HostCheckpointV1>,
@@ -123,6 +124,24 @@ impl HostThread {
         channel_options: ChannelHostOptions,
         bootstrap: HostBootstrap,
     ) -> Result<Self> {
+        Self::spawn_recorded(
+            session_id, world, persistence, journal, core_options, channel_options, bootstrap, None,
+        )
+    }
+
+    /// Start a fresh owner, optionally committing its exact tick-zero state before
+    /// the first bootstrap step or publication to an external client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_recorded(
+        session_id: HostSessionId,
+        world: WorldState,
+        persistence: PersistenceAdmissionSession,
+        journal: Box<dyn JournalPort + Send>,
+        core_options: HostCoreOptions,
+        channel_options: ChannelHostOptions,
+        bootstrap: HostBootstrap,
+        origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
+    ) -> Result<Self> {
         Self::spawn_owned(
             session_id,
             world,
@@ -132,6 +151,7 @@ impl HostThread {
             HostStart::Fresh {
                 options: core_options,
                 bootstrap,
+                origin_writer,
             },
         )
     }
@@ -223,8 +243,8 @@ impl HostThread {
     ) -> Result<HostThreadReceipt> {
         let build = (|| -> Result<(ChannelHostDriver, ChannelHostPort)> {
             let requirement = journal.shutdown_commit_requirement();
-            let (mut core, ticks, observe) = match start {
-                HostStart::Fresh { options, bootstrap } => {
+            let (mut core, ticks, observe, origin_writer) = match start {
+                HostStart::Fresh { options, bootstrap, origin_writer } => {
                     let mut core = HostCore::with_journal_and_persistence(
                         session_id,
                         world,
@@ -238,7 +258,7 @@ impl HostThread {
                         crate::resolve_scheduled_config_patch,
                     )
                     .context("invalid owner scenario schedule")?;
-                    (core, bootstrap.ticks, bootstrap.on_completed)
+                    (core, bootstrap.ticks, bootstrap.on_completed, origin_writer)
                 }
                 HostStart::Continued { checkpoint, ticks } => {
                     let resolver = checkpoint.has_schedule().then_some(
@@ -254,14 +274,23 @@ impl HostThread {
                         ManualInstant::from_nanos(0),
                     )
                     .context("HostCore checkpoint continuation refused")?;
-                    (core, ticks, None)
+                    (core, ticks, None, None)
                 }
             };
-            let completed =
-                drive_bootstrap(&mut core, ticks, requirement).and_then(|()| match observe {
+            let completed = (|| -> Result<()> {
+                if let Some(writer) = origin_writer {
+                    let checkpoint = core.capture_host_checkpoint_v1()
+                        .context("capture requested initial owner checkpoint")?;
+                    anyhow::ensure!(checkpoint.tick().0 == 0, "initial checkpoint requires tick zero");
+                    writer.record_host("genesis-t0", &checkpoint, &serde_json::json!({"source": "genesis"}))
+                        .context("commit requested genesis-t0 checkpoint before bootstrap")?;
+                }
+                drive_bootstrap(&mut core, ticks, requirement)?;
+                match observe {
                     Some(observe) => core.with_world(observe),
                     None => Ok(()),
-                });
+                }
+            })();
             if let Err(error) = completed {
                 // Preserve the original failure; ordered shutdown attempts to retain the
                 // completed persistence tail before the storage controller closes.

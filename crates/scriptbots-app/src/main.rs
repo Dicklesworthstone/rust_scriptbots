@@ -515,6 +515,14 @@ fn main() -> Result<()> {
     };
     init_tracing();
 
+    if cli.checkpoint_at_start {
+        anyhow::ensure!(cli.storage == StorageMode::File, "--checkpoint-at-start requires file storage");
+        anyhow::ensure!(
+            cli.subcommand.is_none() && storage_owning_startup_requested(&cli),
+            "--checkpoint-at-start requires a fresh simulation launch"
+        );
+    }
+
     if let Some(AppSubcommand::Runs(command)) = &cli.subcommand {
         println!(
             "{}",
@@ -1058,7 +1066,7 @@ fn main() -> Result<()> {
             Ok(())
         })),
     };
-    let host = match HostThread::spawn_with_bootstrap(
+    let host = match HostThread::spawn_recorded(
         session_id,
         bootstrapped_world,
         persistence,
@@ -1079,6 +1087,7 @@ fn main() -> Result<()> {
         },
         native_channel_options(&cli),
         bootstrap,
+        cli.checkpoint_at_start.then(|| storage_pipeline.checkpoint_writer()),
     ) {
         Ok(host) => host,
         Err(error) => {
@@ -1248,7 +1257,10 @@ impl CheckpointRecorder {
             .spawn(move || {
                 let mut last_recorded: Option<u64> = None;
                 let mut pending = initial;
-                while !thread_stop.load(Ordering::Acquire) {
+                loop {
+                    // A short run can close the frontend before this worker's first
+                    // timeslice. Give a due/pending capture one last bounded attempt.
+                    let stopping = thread_stop.load(Ordering::Acquire);
                     let tick = host.snapshot_hub().latest().world.tick;
                     let due = last_recorded.map_or(tick >= interval, |last| {
                         tick >= (last / interval).saturating_add(1).saturating_mul(interval)
@@ -1290,6 +1302,9 @@ impl CheckpointRecorder {
                                 warn!(tick = captured, %error, "interval checkpoint receipt is unconfirmed; retaining exact payload for retry");
                             }
                         }
+                    }
+                    if stopping {
+                        break;
                     }
                     std::thread::park_timeout(Self::POLL);
                 }
@@ -5258,6 +5273,13 @@ struct AppCli {
     /// provenance, not one flag with two spellings.
     #[arg(long = "rng-seed", value_name = "SEED")]
     rng_seed: Option<u64>,
+    /// Commit the full tick-zero owner checkpoint before bootstrap or playback.
+    /// Enables review from the first frame even with periodic checkpoints disabled.
+    #[arg(long, conflicts_with_all = [
+        "recover_storage", "report_archipelago", "create_bundle", "verify_bundle",
+        "lab_goal", "characterize_v0", "continue_host_db", "compare_host_db"
+    ])]
+    checkpoint_at_start: bool,
     /// Record a full owner replay source every TICKS ticks for checkpoint-start
     /// verification and historical reel export (0 disables).
     #[arg(
