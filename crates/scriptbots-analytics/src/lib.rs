@@ -85,6 +85,7 @@ pub mod changepoint;
 pub mod distribution;
 
 mod receiver_response;
+mod resource_episodes;
 
 /// Run-scoped lineage fitness, uncertainty, and evolutionary explanations (bd-2z0.11.10).
 pub mod lineage;
@@ -1667,6 +1668,7 @@ impl Registry {
                 Box::new(graphs::InteractionCentrality),
                 Box::new(narrative_validate::NarrativeValidate),
                 Box::new(receiver_response::ReceiverHearingResponse),
+                Box::new(resource_episodes::ResourceEpisodes),
             ],
         }
     }

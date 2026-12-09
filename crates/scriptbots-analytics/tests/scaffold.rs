@@ -2544,9 +2544,79 @@ fn registry_lists_builtin_reports_with_descriptions() {
             "interaction-centrality",
             "narrative-validate",
             "receiver-hearing-response",
+            "resource-episodes",
         ]
     );
     assert!(listed.iter().all(|(_, d)| !d.is_empty()));
+}
+
+#[test]
+fn resource_episodes_use_observed_food_samples_and_keep_unrecovered_droughts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("droughts.sqlite").display().to_string();
+    let mut storage = Storage::create_unattributed_file(&path).unwrap();
+    for (tick, food) in [
+        (1, Some(100.0)),
+        (2, Some(30.0)),
+        (3, Some(70.0)),
+        (4, Some(45.0)),
+        (6, None),
+        (10, Some(35.0)),
+        (14, Some(20.0)),
+        (17, Some(80.0)),
+        (18, Some(40.0)),
+        (22, Some(25.0)),
+    ] {
+        let mut saved = batch(tick, 2, 2.0);
+        if let Some(value) = food {
+            saved.metrics.push(MetricSample::new("food.total", value));
+        }
+        storage.persist(&saved).unwrap();
+    }
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let cx = ReaderCtx::open(&path).unwrap();
+    let registry = Registry::builtin();
+    let output = registry
+        .run("resource-episodes", &cx, &ReportParams::default())
+        .unwrap();
+    assert_eq!(output.row_count, 2);
+    let data = &output.machine;
+    assert_eq!(data["status"], "assessed");
+    assert_eq!(data["sample_count"], 8);
+    assert_eq!(data["max_observed_gap_ticks"], 6);
+    assert_eq!(data["episodes"][0]["peak"]["tick"], 1);
+    assert_eq!(data["episodes"][0]["last_before_low"]["tick"], 3);
+    assert_eq!(data["episodes"][0]["first_low"]["tick"], 4);
+    assert_eq!(data["episodes"][0]["confirmed_at"]["tick"], 10);
+    assert_eq!(data["episodes"][0]["trough"]["tick"], 14);
+    assert_eq!(data["episodes"][0]["recovered_at"]["tick"], 17);
+    assert_eq!(data["episodes"][1]["peak"]["value"], 80.0);
+    assert!(data["episodes"][1]["recovered_at"].is_null());
+    let view = cx
+        .reader
+        .select_finished_run(Some(cx.reader.run_id()))
+        .unwrap();
+    let recent = view.named_metric_history("food.total", None, 2).unwrap();
+    assert!(recent.truncated);
+    assert_eq!(
+        recent
+            .readings
+            .iter()
+            .map(|row| row.tick)
+            .collect::<Vec<_>>(),
+        [18, 22]
+    );
+    let absent = view.named_metric_history("missing", None, 2).unwrap();
+    assert!(!absent.truncated && absent.readings.is_empty());
+    let unknown = ReportParams::from_pairs(["island_id=9".to_owned()]).unwrap();
+    assert!(registry.run("resource-episodes", &cx, &unknown).is_err());
+    let contradictory = ReportParams::from_pairs(["low_fraction=0.9".to_owned()]).unwrap();
+    assert!(
+        registry
+            .run("resource-episodes", &cx, &contradictory)
+            .is_err()
+    );
 }
 
 #[test]

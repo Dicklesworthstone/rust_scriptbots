@@ -1848,6 +1848,15 @@ JSON replay payloads are validated by ScriptBots and stored as ordinary `TEXT`. 
 
 ### Investigate metrics for one island
 
+Use `sb-analyze runs/islands.sqlite run resource-episodes --params island_id=0`
+to find food shortages and recoveries in a finished run. By default, two consecutive
+recorded `food.total` observations at or below half the preceding peak establish a
+collapse. The first observation reaching 80% of that peak records recovery. Set
+`low_fraction`, `recovery_fraction`, and `low_samples` with `--params` to change
+those thresholds. Each episode includes the measured peak, first low observation,
+confirmation, trough and any observed recovery. The output includes the maximum
+gap between samples and identifies older observations beyond the 4,096-sample window.
+
 `metric-summary`, `metric-distribution` and `metric-changepoints` accept
 `--params island_id=N` to analyze one recorded island in the selected run:
 

@@ -11619,6 +11619,64 @@ impl FinishedRunView<'_> {
         load_run_manifest(self.connection, self.run_id)
     }
 
+    /// Newest samples of one named metric in one population, returned chronologically.
+    /// Filtering precedes the sample limit. A lookahead row identifies older retained samples.
+    pub fn named_metric_history(
+        &self,
+        name: &str,
+        island: Option<IslandId>,
+        limit: usize,
+    ) -> Result<RecentMetricPage, StorageError> {
+        let bound = checked_query_limit("metric_history.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "metric_history.limit",
+                reason: "a history requires a positive sample limit".to_owned(),
+            });
+        }
+        let island_id = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_history.island_scope",
+        )?;
+        let rows = self.connection.query_with_params(
+            "SELECT tick, value FROM metrics WHERE run_id = ?1 AND island_id = ?2 AND name = ?3
+             ORDER BY tick DESC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                name.into(),
+                (bound + 1).into(),
+            ],
+        )?;
+        let truncated = rows.len() > limit;
+        let mut readings = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.into_iter().take(limit) {
+            let tick = checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?;
+            let value: f64 = decode(&row, 1, "metrics.value")?;
+            if !value.is_finite() {
+                return Err(StorageError::InvalidData {
+                    context: "metrics.value",
+                    reason: format!("metric {name:?} at tick {tick} is not finite"),
+                });
+            }
+            readings.push(PersistedMetric {
+                tick,
+                name: name.to_owned(),
+                value,
+            });
+        }
+        readings.reverse();
+        Ok(RecentMetricPage {
+            run_id: self.run_id,
+            island_id,
+            row_limit: limit,
+            truncated,
+            readings,
+        })
+    }
+
     /// Return the maximum durable tick in this run.
     pub fn max_tick(&self) -> Result<Option<u64>, StorageError> {
         max_tick_for_run(self.connection, self.run_id)

@@ -50,6 +50,7 @@ const REQUIRED_REPORT_NAMES: &[&str] = &[
     "interaction-centrality",
     "narrative-validate",
     "receiver-hearing-response",
+    "resource-episodes",
 ];
 
 fn response_params() -> ReportParams {
