@@ -1601,6 +1601,10 @@ pub struct ReportArchipelagoArgs {
     #[arg(value_name = "DB")]
     pub db: PathBuf,
 
+    /// Choose one run explicitly when a database contains several.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<RunId>,
+
     /// Optional path to write report JSON.
     #[arg(long, value_name = "JSON_PATH")]
     pub json: Option<PathBuf>,
@@ -1614,14 +1618,23 @@ pub struct ReportArchipelagoArgs {
 pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
     let destination = if let Some(path) = &args.json {
         scriptbots_storage::evidence_output::destinations(
-            &[path.as_path()], std::slice::from_ref(&args.db), None,
-        )?.pop()
+            &[path.as_path()],
+            std::slice::from_ref(&args.db),
+            None,
+        )?
+        .pop()
     } else {
         None
     };
-    let path_str = args.db.to_string_lossy().to_string();
-    let reader = StorageReader::open(&path_str)
-        .with_context(|| format!("failed to open run database at {}", args.db.display()))?;
+    let path = args
+        .db
+        .to_str()
+        .context("report database path is not UTF-8")?;
+    let reader = match args.run_id {
+        Some(id) => StorageReader::open_for_run(path, id),
+        None => StorageReader::open(path),
+    }
+    .with_context(|| format!("failed to open run database at {}", args.db.display()))?;
     let report = reader
         .archipelago_report()
         .context("failed to reconstruct archipelago report from database")?;
@@ -1663,7 +1676,10 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
 
     println!("--- POPULATION CONSERVATION AUDIT ---");
     println!("  Passed:          {}", report.conservation_audit.passed);
-    println!("  Local injections (checked intervals): {}", report.conservation_audit.local_injections);
+    println!(
+        "  Local injections (checked intervals): {}",
+        report.conservation_audit.local_injections
+    );
     println!(
         "  Islands Checked: {}",
         report.conservation_audit.total_islands_checked
@@ -1676,6 +1692,22 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
         "  Breaches:        {}",
         report.conservation_audit.breaches.len()
     );
+
+    if report.conservation_audit.total_ticks_checked == 0 {
+        println!("  No population interval has two retained summaries.");
+    }
+    for island in &report.conservation_audit.coverage {
+        if !island.gaps.is_empty() {
+            println!(
+                "  Island {} has incomplete coverage: {} summaries, first {:?}, last {:?}, gaps {:?}",
+                island.island_id,
+                island.summary_count,
+                island.first_tick,
+                island.last_tick,
+                island.gaps
+            );
+        }
+    }
 
     if !report.conservation_audit.breaches.is_empty() {
         eprintln!();
@@ -1697,7 +1729,9 @@ pub fn run_archipelago_report(args: &ReportArchipelagoArgs) -> Result<bool> {
     }
 
     if let Some((json_path, existed)) = destination {
-        let parent = json_path.parent().context("resolved report path has no parent")?;
+        let parent = json_path
+            .parent()
+            .context("resolved report path has no parent")?;
         fs::create_dir_all(parent)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(temporary.as_file_mut(), &report)?;

@@ -194,6 +194,92 @@ fn trace_archipelago_follows_a_terminal_migrant_to_its_original_pedigree()
     Ok(())
 }
 
+#[test]
+fn conservation_cli_binds_the_run_and_distinguishes_sparse_history_from_missing_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let (db, _) = recorded_replay_fixture(directory.path())?;
+    let path = db.to_str().unwrap();
+    let reader = StorageReader::open(path)?;
+    let recorded = reader.run_id();
+    reader.close()?;
+    let sparse = RunId::new(u128::MAX - 3);
+    assert_ne!(recorded, sparse);
+    let mut writer = Storage::append_run(path, RunManifestRecord::unattributed(sparse))?;
+    writer.close()?;
+    let json = directory.path().join("audit.json");
+    let run = |selected: Option<RunId>| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut cmd = recorded_cli();
+        cmd.arg("report-archipelago")
+            .arg(&db)
+            .arg("--verify-conservation")
+            .arg("--json")
+            .arg(&json);
+        if let Some(id) = selected {
+            cmd.arg("--run-id").arg(id.to_string());
+        }
+        Ok(cmd.output()?.status.success())
+    };
+    let read = || -> Result<ArchipelagoReport, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&std::fs::read(&json)?)?)
+    };
+    assert!(!run(None)?);
+    assert!(!json.exists());
+    assert!(run(Some(recorded))?);
+    assert_eq!(read()?.run_id, recorded);
+    assert!(!run(Some(sparse))?);
+    let empty = read()?;
+    assert_eq!(empty.run_id, sparse);
+    assert!(empty.conservation_audit.coverage.is_empty());
+    assert!(!empty.conservation_audit.passed);
+
+    let conn = Connection::open(path)?;
+    for tick in [20_i64, 200] {
+        conn.execute_with_params(
+            "INSERT INTO tick_summaries
+             (run_id, tick, epoch, closed, agent_count, births, deaths, total_energy, average_energy, average_health, island_id)
+             VALUES (?1, ?2, 0, 1, 0, 0, 0, 0.0, 0.0, 0.0, 9)",
+            &[sparse.to_string().into(), tick.into()],
+        )?;
+    }
+    conn.close()?;
+    assert!(
+        run(Some(sparse))?,
+        "two sparse endpoints define one valid interval"
+    );
+    let sparse_audit = read()?.conservation_audit;
+    assert_eq!(sparse_audit.required_terminal_tick, None);
+    assert_eq!(sparse_audit.total_ticks_checked, 1);
+    assert_eq!(sparse_audit.coverage[0].first_tick, Some(20));
+    assert_eq!(sparse_audit.coverage[0].last_tick, Some(200));
+
+    let conn = Connection::open(path)?;
+    conn.execute_with_params(
+        "DELETE FROM tick_summaries WHERE run_id = ?1 AND
+         (island_id = 0 OR (island_id = 1 AND tick = 2))",
+        &[recorded.to_string().into()],
+    )?;
+    conn.close()?;
+    assert!(!run(Some(recorded))?);
+    let damaged = read()?.conservation_audit;
+    assert_eq!(damaged.required_terminal_tick, Some(4));
+    assert_eq!(damaged.total_islands_checked, 2);
+    assert_eq!(damaged.coverage[0].summary_count, 0);
+    assert!(
+        damaged.coverage[0]
+            .gaps
+            .contains(&scriptbots_storage::ConservationCoverageGap::NoInterval)
+    );
+    assert!(
+        damaged.coverage[1]
+            .gaps
+            .contains(&scriptbots_storage::ConservationCoverageGap::IncompleteRecordedTicks)
+    );
+    assert!(damaged.coverage[2].gaps.is_empty());
+    assert!(run(Some(sparse))?, "another run's damage is isolated");
+    Ok(())
+}
+
 fn replay_args(database: &Path, threads: usize) -> ReplayArchipelagoArgs {
     ReplayArchipelagoArgs {
         db: database.to_owned(),
@@ -890,7 +976,10 @@ fn recorded_archipelago_cli_executes_the_declared_spread_or_grid_founders()
             manifest["scenario"]["population_recipe"],
             format!("{};brain=mlp", recipe.id())
         );
-        assert!(reader.archipelago_report()?.conservation_audit.passed);
+        let audit = reader.archipelago_report()?.conservation_audit;
+        assert!(!audit.passed, "a single barrier provides a baseline only");
+        assert_eq!(audit.total_ticks_checked, 0);
+        assert!(audit.breaches.is_empty());
         reader.close()?;
 
         // Birth positions are the original tick-zero observations, before motion
@@ -1694,6 +1783,7 @@ fn exercise_archipelago_report(with_injections: bool) -> Result<(), Box<dyn std:
     // =======================================================================
     let args = ReportArchipelagoArgs {
         db: db_path.clone(),
+        run_id: None,
         json: Some(json_path.clone()),
         verify_conservation: true,
     };

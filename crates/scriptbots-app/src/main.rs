@@ -630,6 +630,7 @@ fn main() -> Result<()> {
     if let Some(ref db_path) = cli.report_archipelago {
         let report_args = ReportArchipelagoArgs {
             db: db_path.clone(),
+            run_id: None,
             json: None,
             verify_conservation: false,
         };

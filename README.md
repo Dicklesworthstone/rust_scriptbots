@@ -860,6 +860,14 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
      --barriers 100 --brain mlp --threads 2 --output runs/islands-t200.checkpoint
    ```
 
+   Add `--run-id ID` to `report-archipelago` when a database contains several runs.
+   Its conservation audit reports the observed summary range and any coverage gaps
+   for each island. Verification requires two summaries per island. Recordings made
+   with `--run-archipelago` must also contain every promised tick for every configured
+   island. Other archives can have sparse summaries, with each consecutive pair
+   defining one measured interval. Inspect `coverage` for missing evidence and
+   `breaches` for measured population discrepancies.
+
    To trace an organism across migration barriers, select the island and UID shown
    in the report. For example, `trace-archipelago runs/islands.sqlite --island-id 1
    --agent-uid 4` writes its pedigree as JSON. Add `--run-id ID` for a multi-run database.

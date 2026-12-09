@@ -7980,13 +7980,63 @@ pub struct IslandConservationBreach {
     pub emigrations: i64,
 }
 
+/// Retained summary coverage for one island. An interval needs two observed endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IslandConservationCoverage {
+    /// Stable island identity within the selected run.
+    pub island_id: u32,
+    /// Number of retained population summaries.
+    pub summary_count: usize,
+    /// Earliest and latest observed summaries, absent on an empty island.
+    pub first_tick: Option<u64>,
+    /// Last observed summary tick.
+    pub last_tick: Option<u64>,
+    /// Reasons this island cannot contribute a complete verification.
+    pub gaps: Vec<ConservationCoverageGap>,
+}
+
+/// Missing evidence is distinct from a measured population discrepancy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConservationCoverageGap {
+    /// Fewer than two summaries establish no measurable interval.
+    NoInterval,
+    /// This island lacks a retained configuration from a configured archipelago.
+    MissingConfiguration,
+    /// Evidence claims an island absent from the recorder's declared roster.
+    UndeclaredIsland,
+    /// A per-tick recorder failed to retain its promised 1..=terminal sequence.
+    IncompleteRecordedTicks,
+}
+
+#[derive(Deserialize)]
+struct ConservationRecording {
+    schema: String,
+    barrier_interval: u64,
+    ticks: u64,
+    science_storage: String,
+    island_count: usize,
+    islands: Vec<ConservationRecordingIsland>,
+}
+
+#[derive(Deserialize)]
+struct ConservationRecordingIsland {
+    id: IslandId,
+}
+
 /// Result of auditing population conservation across every island and barrier (bd-16g.5.5.5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchipelagoConservationAudit {
-    /// True if conservation held for all islands across all checked ticks.
+    /// True when every expected island has sufficient coverage and every measured interval closes.
     pub passed: bool,
-    /// Total distinct islands verified.
+    /// Distinct islands with at least one measured interval.
     pub total_islands_checked: usize,
+    /// Required per-tick horizon only when the original recorder declared this contract.
+    #[serde(default)]
+    pub required_terminal_tick: Option<u64>,
+    /// Per-island coverage, including configured islands with no recorded summaries.
+    #[serde(default)]
+    pub coverage: Vec<IslandConservationCoverage>,
     /// Total barrier / summary steps verified.
     pub total_ticks_checked: usize,
     /// Local injections counted across all audited intervals (baseline excluded).
@@ -16344,21 +16394,78 @@ impl StorageReader {
         self.read_consistent(Self::archipelago_conservation_in_snapshot)
     }
 
-    fn archipelago_conservation_in_snapshot(&self) -> Result<ArchipelagoConservationAudit, StorageError> {
+    fn recorded_conservation_contract(&self) -> Result<Option<(u64, BTreeSet<u32>)>, StorageError> {
+        let manifest = self.run_manifest()?;
+        let invalid = |reason: String| StorageError::InvalidData {
+            context: "conservation.recording_contract",
+            reason,
+        };
+        let mut document: serde_json::Value = serde_json::from_str(&manifest.manifest_json)
+            .map_err(|error| invalid(error.to_string()))?;
+        let Some(recording) = document
+            .as_object_mut()
+            .and_then(|object| object.remove("archipelago"))
+        else {
+            return Ok(None);
+        };
+        let recording: ConservationRecording =
+            serde_json::from_value(recording).map_err(|error| invalid(error.to_string()))?;
+        let island_ids: BTreeSet<_> = recording.islands.iter().map(|island| island.id.0).collect();
+        if recording.schema != "scriptbots.recorded-archipelago.v1"
+            || recording.science_storage != "complete_barriers"
+            || recording.barrier_interval != 1
+            || recording.ticks == 0
+            || island_ids.is_empty()
+            || island_ids.len() != recording.island_count
+            || island_ids.len() != recording.islands.len()
+        {
+            return Err(invalid(
+                "unsupported or inconsistent archipelago recording contract".to_owned(),
+            ));
+        }
+        Ok(Some((recording.ticks, island_ids)))
+    }
+
+    fn archipelago_conservation_in_snapshot(
+        &self,
+    ) -> Result<ArchipelagoConservationAudit, StorageError> {
         let connection = self.connection()?;
-        let island_rows = connection.query_with_params(
-            "SELECT DISTINCT island_id FROM tick_summaries WHERE run_id = ?1 ORDER BY island_id ASC",
+        let recording = self.recorded_conservation_contract()?;
+        let required_terminal_tick = recording.as_ref().map(|(tick, _)| *tick);
+        let configured: BTreeSet<_> = connection
+            .query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1",
+                &[sqlite_run_id(self.run_id)],
+            )?
+            .iter()
+            .map(|row| checked_u32("islands.island_id", decode(row, 0, "islands.island_id")?))
+            .collect::<Result<_, StorageError>>()?;
+        let mut island_ids = configured.clone();
+        if let Some((_, declared)) = &recording {
+            island_ids.extend(declared);
+        }
+        let observed = connection.query_with_params(
+            "SELECT island_id FROM tick_summaries WHERE run_id = ?1
+             UNION SELECT island_id FROM births WHERE run_id = ?1
+             UNION SELECT island_id FROM deaths WHERE run_id = ?1
+             UNION SELECT island_id_from FROM migrations WHERE run_id = ?1
+             UNION SELECT island_id_to FROM migrations WHERE run_id = ?1",
             &[sqlite_run_id(self.run_id)],
         )?;
+        for row in observed {
+            island_ids.insert(checked_u32(
+                "conservation.island_id",
+                decode(&row, 0, "conservation.island_id")?,
+            )?);
+        }
         let mut breaches = Vec::new();
         let mut total_ticks_checked = 0usize;
-        let total_islands_checked = island_rows.len();
+        let mut total_islands_checked = 0usize;
         let mut audited_injections = 0_i64;
+        let mut coverage = Vec::with_capacity(island_ids.len());
 
-        for i_row in island_rows {
-            let island_id_raw: i64 = decode(&i_row, 0, "tick_summaries.island_id")?;
-            let island_id = checked_u32("tick_summaries.island_id", island_id_raw)?;
-
+        for island_id in island_ids {
+            let island_id_raw = i64::from(island_id);
             let summary_rows = connection.query_with_params(
                 "SELECT tick, agent_count FROM tick_summaries
                  WHERE run_id = ?1 AND island_id = ?2
@@ -16367,9 +16474,44 @@ impl StorageReader {
             )?;
             let mut populations = BTreeMap::new();
             for row in &summary_rows {
-                let tick = checked_u64("tick_summaries.tick", decode(row, 0, "tick_summaries.tick")?)?;
+                let tick = checked_u64(
+                    "tick_summaries.tick",
+                    decode(row, 0, "tick_summaries.tick")?,
+                )?;
                 populations.insert(tick, decode(row, 1, "tick_summaries.agent_count")?);
             }
+            let first_tick = populations.keys().next().copied();
+            let last_tick = populations.keys().next_back().copied();
+            let mut gaps = Vec::new();
+            if populations.len() < 2 {
+                gaps.push(ConservationCoverageGap::NoInterval);
+            }
+            if (!configured.is_empty() || recording.is_some()) && !configured.contains(&island_id) {
+                gaps.push(ConservationCoverageGap::MissingConfiguration);
+            }
+            if let Some((terminal, declared)) = &recording {
+                if !declared.contains(&island_id) {
+                    gaps.push(ConservationCoverageGap::UndeclaredIsland);
+                }
+                // Unique integer ticks and both endpoints prove complete coverage.
+                if first_tick != Some(1)
+                    || last_tick != Some(*terminal)
+                    || u64::try_from(populations.len()).ok() != Some(*terminal)
+                {
+                    gaps.push(ConservationCoverageGap::IncompleteRecordedTicks);
+                }
+            }
+            coverage.push(IslandConservationCoverage {
+                island_id,
+                summary_count: populations.len(),
+                first_tick,
+                last_tick,
+                gaps,
+            });
+            if populations.len() < 2 {
+                continue;
+            }
+            total_islands_checked += 1;
             let injections = self.local_injections_by_tick(island_id, &populations)?;
             let mut intervals = populations.into_iter();
             let Some((mut prev_tick, mut expected_pop)) = intervals.next() else {
@@ -16430,12 +16572,16 @@ impl StorageReader {
                     )?
                     .get_typed(0)?;
 
-                let local_injections: i64 = injections.range((prev_tick + 1)..=cur_tick)
-                    .map(|(_, count)| *count).sum();
+                let local_injections: i64 = injections
+                    .range((prev_tick + 1)..=cur_tick)
+                    .map(|(_, count)| *count)
+                    .sum();
                 audited_injections += local_injections;
-                let reconstructed = i128::from(expected_pop) + i128::from(births)
-                    + i128::from(local_injections) - i128::from(deaths)
-                    + i128::from(immigrations) - i128::from(emigrations);
+                let reconstructed =
+                    i128::from(expected_pop) + i128::from(births) + i128::from(local_injections)
+                        - i128::from(deaths)
+                        + i128::from(immigrations)
+                        - i128::from(emigrations);
                 expected_pop = i64::try_from(reconstructed).map_err(|_| StorageError::InvalidData {
                     context: "conservation.expected_population",
                     reason: format!("island {island_id} tick {cur_tick} reconstructed population exceeds the storage integer range"),
@@ -16459,7 +16605,11 @@ impl StorageReader {
         }
 
         Ok(ArchipelagoConservationAudit {
-            passed: breaches.is_empty(),
+            passed: total_ticks_checked > 0
+                && breaches.is_empty()
+                && coverage.iter().all(|island| island.gaps.is_empty()),
+            coverage,
+            required_terminal_tick,
             local_injections: audited_injections,
             total_islands_checked,
             total_ticks_checked,
