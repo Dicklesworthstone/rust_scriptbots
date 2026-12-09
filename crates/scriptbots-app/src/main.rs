@@ -2209,16 +2209,17 @@ fn run_det_check(
     Ok(())
 }
 
-/// Four evenly spaced migrations when possible, with a barrier width that lands
-/// exactly on both the migration cadence and the requested final tick.
-fn archipelago_check_intervals(ticks: u64) -> Option<(std::num::NonZeroU64, u64)> {
-    let migration_interval = (ticks / 4).max(1);
-    let mut divisor = std::num::NonZeroU64::new(ticks)?.get();
+/// Largest barrier width that lands on the migration cadence and the terminal tick.
+fn archipelago_check_barrier(
+    ticks: std::num::NonZeroU64,
+    migration_interval: u64,
+) -> std::num::NonZeroU64 {
+    let mut divisor = ticks.get();
     let mut remainder = migration_interval;
     while remainder != 0 {
         (divisor, remainder) = (remainder, divisor % remainder);
     }
-    Some((std::num::NonZeroU64::new(divisor)?, migration_interval))
+    std::num::NonZeroU64::new(divisor).expect("gcd with positive ticks is positive")
 }
 
 fn compare_archipelago_migrations(
@@ -2256,16 +2257,22 @@ fn run_archipelago_det_check(
     options: &archipelago_report::RecordedArchipelagoOptions,
     ticks: u64,
 ) -> Result<()> {
-    use scriptbots_runtime::archipelago::{ArchipelagoConfig, ArchipelagoMigration, IslandId};
-    use scriptbots_runtime::migrator::EmigrantSelectionRule;
+    use scriptbots_runtime::archipelago::{ArchipelagoConfig, IslandId};
 
     const ISLANDS: u32 = 8;
-    let (barrier_interval, migration_interval) = archipelago_check_intervals(ticks)
+    let horizon = std::num::NonZeroU64::new(ticks)
         .context("--det-check-archipelago requires a positive tick count")?;
+    let (topology, migration) = options.check_migration_policy(ISLANDS, horizon)?;
+    let barrier_interval = archipelago_check_barrier(horizon, migration.interval_ticks);
     ensure_recorded_archipelago_scenario(scenario)?;
     let founders = founder_recipe_of(scenario)?;
     let master_seed = base_config.rng_seed.take().unwrap_or(987_654_321);
     let specs = options.island_specs(&base_config, ISLANDS)?;
+    println!(
+        "migration_policy={}",
+        serde_json::json!({"topology": topology, "interval_ticks": migration.interval_ticks,
+            "selection_rule": migration.selection_rule, "emigrants_per_directed_edge": migration.emigrants_per_edge})
+    );
     println!(
         "{} Starting archipelago determinism self-check for {ticks} ticks: scenario={}, seed={master_seed}, brain={}, founders={}.",
         "ℹ".blue().bold(),
@@ -2280,15 +2287,11 @@ fn run_archipelago_det_check(
         let mut arch = archipelago_report::build_seeded_archipelago(
             ArchipelagoConfig {
                 islands: order.iter().map(|&id| specs[id as usize].clone()).collect(),
-                topology: scriptbots_runtime::Topology::Ring,
+                topology: topology.clone(),
                 barrier_interval,
                 master_seed,
                 host_options: scriptbots_runtime::HostCoreOptions::default(),
-                migration: Some(ArchipelagoMigration {
-                    interval_ticks: migration_interval,
-                    emigrants_per_edge: 1,
-                    selection_rule: EmigrantSelectionRule::Fittest,
-                }),
+                migration: Some(migration.clone()),
             },
             preset,
             founders,
@@ -5255,6 +5258,7 @@ const RECORDING_LIMIT_CONFLICTS: [&str; 19] = [
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
+#[command(group(clap::ArgGroup::new("archipelago_launch").args(["run_archipelago", "det_check_archipelago"])))]
 struct AppCli {
     #[command(subcommand)]
     subcommand: Option<AppSubcommand>,
@@ -8896,13 +8900,14 @@ mod tests {
     }
 
     #[test]
-    fn archipelago_check_intervals_land_on_the_requested_tick() {
-        assert_eq!(archipelago_check_intervals(0), None);
+    fn archipelago_check_barriers_land_on_the_requested_tick_and_migration_cadence() {
         for ticks in (1..=1_000).chain([10_000, 10_001, u64::MAX]) {
-            let (barrier, migration) = archipelago_check_intervals(ticks).unwrap();
-            assert_eq!(ticks % barrier, 0);
-            assert_eq!(migration % barrier, 0);
-            assert_eq!(migration, (ticks / 4).max(1));
+            let horizon = std::num::NonZeroU64::new(ticks).unwrap();
+            for migration in [1, (ticks / 4).max(1), 3, 11, ticks] {
+                let barrier = archipelago_check_barrier(horizon, migration);
+                assert_eq!(ticks % barrier, 0);
+                assert_eq!(migration % barrier, 0);
+            }
         }
     }
 

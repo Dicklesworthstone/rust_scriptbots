@@ -117,7 +117,7 @@ pub struct RecordedArchipelagoOptions {
     #[arg(long = "island-overlay", value_name = "ID:SPEC", action = clap::ArgAction::Append)]
     island_overlays: Vec<String>,
     /// Migrate every N recorded ticks (positive; requires at least two islands).
-    #[arg(long, value_name = "N", requires = "run_archipelago")]
+    #[arg(long, value_name = "N", requires = "archipelago_launch")]
     migration_interval: Option<NonZeroU64>,
     /// Emigrants per directed edge per migration (default: 1).
     #[arg(long, value_name = "N", requires = "migration_interval")]
@@ -183,6 +183,35 @@ impl RecordedArchipelagoOptions {
             );
             return Ok((Topology::Custom(Vec::new()), None));
         };
+        let (topology, migration) = self.enabled_migration_policy(island_count, interval)?;
+        Ok((topology, Some(migration)))
+    }
+
+    /// Resolve the same graph, cadence, selection rule and cohort size as the recorder.
+    /// With no explicit cadence the check exercises four migration barriers when possible.
+    ///
+    /// # Errors
+    /// Refuses invalid graphs and checks too short to observe a migration.
+    pub fn check_migration_policy(
+        &self,
+        island_count: u32,
+        ticks: NonZeroU64,
+    ) -> Result<(Topology, ArchipelagoMigration)> {
+        let interval = self
+            .migration_interval
+            .unwrap_or_else(|| NonZeroU64::new(ticks.get() / 4).unwrap_or(NonZeroU64::MIN));
+        ensure!(
+            interval <= ticks,
+            "migration interval {interval} exceeds the requested {ticks} ticks"
+        );
+        self.enabled_migration_policy(island_count, interval)
+    }
+
+    fn enabled_migration_policy(
+        &self,
+        island_count: u32,
+        interval: NonZeroU64,
+    ) -> Result<(Topology, ArchipelagoMigration)> {
         ensure!(island_count >= 2, "migration requires at least two islands");
         let topology = match self
             .migration_topology
@@ -214,13 +243,13 @@ impl RecordedArchipelagoOptions {
         };
         Ok((
             topology,
-            Some(ArchipelagoMigration {
+            ArchipelagoMigration {
                 interval_ticks: interval.get(),
                 emigrants_per_edge: usize::try_from(
                     self.migration_emigrants.map_or(1, NonZeroU32::get),
                 )?,
                 selection_rule,
-            }),
+            },
         ))
     }
 }

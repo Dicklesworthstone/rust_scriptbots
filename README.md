@@ -820,6 +820,10 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
  - `--profile-sweep N`: run a sweep of configurations for profiling and print a summary.
  - `--auto-tune N`: quick sweep to pick threads/thresholds for the chosen storage, then continue.
  - `--det-check N`: run determinism self-check (1-thread vs N-threads summaries comparison).
+ - `--det-check-archipelago TICKS` checks eight islands across four thread counts and a
+   reversed island order. Pass the recorder's migration interval, selection, emigrant count,
+   topology and edge flags to check the same treatment. The checker prints the resolved
+   policy and compares each island's terminal digest and every realized migration.
  - `--run-archipelago N --archipelago-db FILE --archipelago-ticks TICKS`: record bounded
    populations through sole-owner hosts in one new database. Requires an explicit
    `rng_seed` and `persistence_interval=1`. Islands step in ascending order with separate
