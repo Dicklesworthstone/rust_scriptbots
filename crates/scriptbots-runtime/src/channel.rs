@@ -1306,6 +1306,7 @@ pub struct ChannelHostDriver {
     journal_stall_timeout_nanos: Option<u64>,
     journal_retry_at: Option<ManualInstant>,
     controller_disconnected: bool,
+    monitor_requested_shutdown: bool,
     shutdown_requested: bool,
     /// Bounded, expiring science captures waiting for deferred persistence output
     /// to settle; each successful reply names the eventual quiescent boundary.
@@ -1403,6 +1404,7 @@ impl ChannelHostDriver {
                 .map(|timeout| u64::try_from(timeout.as_nanos()).expect("validated journal timeout")),
             journal_retry_at: None,
             controller_disconnected: false,
+            monitor_requested_shutdown: false,
             shutdown_requested: false,
             parked_captures: Vec::with_capacity(options.ingress_capacity),
             capture_flush: CaptureFlush::Idle,
@@ -2011,12 +2013,7 @@ impl ChannelHostDriver {
         Ok(remaining.map_or(wait, |remaining| wait.min(Duration::from_nanos(remaining))))
     }
 
-    fn wait_for_timed_ingress(
-        &mut self,
-        interest: HostDriveInterest,
-        now: &mut impl FnMut() -> ManualInstant,
-    ) -> Result<(), HostAccessError> {
-        let wait = self.timed_ingress_wait(interest, now)?;
+    fn wait_for_ingress_for(&mut self, wait: Duration) -> Result<(), HostAccessError> {
         if self.controller_disconnected {
             // A disconnected receiver returns immediately even for a positive
             // timeout. No producers remain, so park through maintenance instead
@@ -2163,10 +2160,11 @@ impl ChannelHostDriver {
         if self.handoff == HandoffState::Retired {
             self.refuse_retired_requests();
         }
-        if self.controller_disconnected
+        let needs_shutdown = self.controller_disconnected || self.monitor_requested_shutdown;
+        if needs_shutdown
             && !self.shutdown_requested
             && self.handoff != HandoffState::Retired
-            && self.host.drive_interest() != HostDriveInterest::Faulted
+            && !matches!(self.host.drive_interest(), HostDriveInterest::Faulted | HostDriveInterest::Terminated)
         {
             match self.host.request_shutdown() {
                 Ok(_) => self.shutdown_requested = true,
@@ -2198,7 +2196,7 @@ impl ChannelHostDriver {
         } else {
             self.host.drive_interest()
         };
-        let retrying_submission = (self.controller_disconnected && !self.shutdown_requested)
+        let retrying_submission = (needs_shutdown && !self.shutdown_requested)
             || self.capture_flush == CaptureFlush::Submitting
             || !self.parked_captures.is_empty()
             || !self.parked_host_captures.is_empty();
@@ -2246,12 +2244,51 @@ impl ChannelHostDriver {
     /// Returns [`ChannelDriveError`] when a boundary cannot advance.
     pub fn run(
         &mut self,
-        mut now: impl FnMut() -> ManualInstant,
+        now: impl FnMut() -> ManualInstant,
     ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        self.run_loop(now, None, |_| false)
+    }
+
+    /// Poll an external recording limit while running or paused. A true result
+    /// requests the owner's ordinary journaled shutdown and latches the request
+    /// across temporary command-authority backpressure. Clients may stay attached.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero polling interval or an owner drive failure.
+    pub fn run_with_shutdown_monitor(
+        &mut self,
+        now: impl FnMut() -> ManualInstant,
+        interval: Duration,
+        monitor: impl FnMut(u64) -> bool,
+    ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        if interval.is_zero() {
+            return Err(ChannelHostPort::protocol_violation("zero shutdown monitor interval").into());
+        }
+        self.run_loop(now, Some(interval), monitor)
+    }
+
+    fn run_loop(
+        &mut self,
+        mut now: impl FnMut() -> ManualInstant,
+        interval: Option<Duration>,
+        mut monitor: impl FnMut(u64) -> bool,
+    ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        let mut checked_at = None::<Instant>;
         let mut drives = 0_u64;
         let mut commands_admitted = 0_u64;
         loop {
+            if let Some(period) = interval
+                && !self.monitor_requested_shutdown
+                && checked_at.is_none_or(|previous| previous.elapsed() >= period)
+            {
+                checked_at = Some(Instant::now());
+                self.monitor_requested_shutdown = monitor(self.host.core().world().tick().0);
+            }
             let report = self.step(now())?;
+            let monitor_wait = interval.zip(checked_at)
+                .filter(|_| !self.monitor_requested_shutdown)
+                .map(|(period, previous)| period.saturating_sub(previous.elapsed()));
             commands_admitted = commands_admitted.saturating_add(report.admitted as u64);
             drives = drives.saturating_add(u64::from(report.drove));
             match report.interest {
@@ -2276,16 +2313,21 @@ impl ChannelHostDriver {
                     });
                 }
                 HostDriveInterest::WakeOnly => {
-                    // Quiescent: park until a client wakes us; no periodic timer.
-                    match self.receiver.recv() {
-                        Ok(message) => self.retain_waited_ingress(message)?,
-                        Err(_) => self.controller_disconnected = true,
+                    if let Some(remaining) = monitor_wait {
+                        self.wait_for_ingress_for(remaining)?;
+                    } else {
+                        // An unmonitored quiescent owner parks until ingress arrives.
+                        match self.receiver.recv() {
+                            Ok(message) => self.retain_waited_ingress(message)?,
+                            Err(_) => self.controller_disconnected = true,
+                        }
                     }
                 }
                 HostDriveInterest::Draining
                 | HostDriveInterest::ReadyNow
                 | HostDriveInterest::Deadline => {
-                    self.wait_for_timed_ingress(report.interest, &mut now)?;
+                    let wait = self.timed_ingress_wait(report.interest, &mut now)?;
+                    self.wait_for_ingress_for(monitor_wait.map_or(wait, |remaining| remaining.min(wait)))?;
                 }
             }
         }
@@ -2390,6 +2432,25 @@ mod tests {
             ChannelHostDriver::new(FixedDeadlineHost::new(core), fast_options()).unwrap();
         driver.step(ManualInstant::from_nanos(0)).unwrap();
         (driver, port)
+    }
+
+    #[test]
+    fn monitored_paused_owner_stops_with_its_frontend_still_attached() {
+        let (mut driver, port) = paused_query_driver_with_agent();
+        let mut samples = 0;
+        let receipt = driver.run_with_shutdown_monitor(
+            || ManualInstant::from_nanos(0),
+            Duration::from_millis(2),
+            |tick| {
+                assert_eq!(tick, 0);
+                samples += 1;
+                samples == 2
+            },
+        ).expect("monitor wakes the paused owner and drains shutdown");
+        assert_eq!(samples, 2);
+        assert_eq!(receipt.outcome, ChannelRunOutcome::Stopped);
+        assert_eq!(port.snapshot_hub().latest().lifecycle, HostLifecycle::Stopped);
+        assert!(driver.host().core().shutdown_command_status().is_some());
     }
 
     #[test]

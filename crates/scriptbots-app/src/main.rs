@@ -518,8 +518,8 @@ fn main() -> Result<()> {
 
     if cli.storage_stop_bytes.is_some() {
         ensure!(
-            cli.mode == RendererMode::Server && cli.storage == StorageMode::File && cli.subcommand.is_none(),
-            "--storage-stop-bytes requires a fresh --mode server --storage file recording"
+            cli.storage == StorageMode::File && cli.subcommand.is_none(),
+            "--storage-stop-bytes requires a fresh --storage file recording"
         );
     }
     if cli.checkpoint_at_start {
@@ -1218,12 +1218,10 @@ fn main() -> Result<()> {
             command_submit,
             scenario: Arc::clone(&launch_scenario_shared),
         };
-        if let Some(guard) = &mut size_guard {
-            let health = context.control_runtime.health_probe();
-            ServerRenderer::run_with_health(context, health, Some(guard))
-        } else {
-            renderer.run(context)
+        if let Some(guard) = &size_guard {
+            guard.enable_live();
         }
+        renderer.run(context)
     })();
     let runtime_result = runtime_result.and_then(|()| {
         if let Some(limit) = cli.run_ticks {
@@ -1241,7 +1239,8 @@ fn main() -> Result<()> {
         storage_pipeline,
         Some(resolved_sense.policy),
     );
-    teardown.finish(runtime_result)
+    teardown.finish(runtime_result)?;
+    size_guard.as_ref().map_or(Ok(()), RecordingSizeGuard::measurement_result)
 }
 
 /// Records full owner replay sources when each interval is reached. The journal cut,
@@ -5457,7 +5456,7 @@ struct AppCli {
         arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"])
     )]
     run_ticks: Option<u64>,
-    /// Drain a file-backed server recording when its database and sidecars reach this many bytes.
+    /// Drain a file-backed recording when its database and sidecars reach this many bytes.
     #[arg(
         long,
         value_name = "BYTES",
@@ -6197,7 +6196,7 @@ impl Renderer for ServerRenderer {
 
     fn run(&self, ctx: RendererContext<'_>) -> Result<()> {
         let control_health = ctx.control_runtime.health_probe();
-        Self::run_with_health(ctx, control_health, None)
+        Self::run_with_health(ctx, control_health)
     }
 }
 
@@ -6205,7 +6204,6 @@ impl ServerRenderer {
     fn run_with_health(
         ctx: RendererContext<'_>,
         control_health: impl Fn() -> std::result::Result<(), String>,
-        mut size_guard: Option<&mut RecordingSizeGuard>,
     ) -> Result<()> {
         info!("ScriptBots server mode starting (headless background simulation with REST/MCP API)");
         loop {
@@ -6217,12 +6215,6 @@ impl ServerRenderer {
                 bail!("server simulation host failed: {fault:?}");
             }
             if snapshot.lifecycle == scriptbots_runtime::HostLifecycle::Stopped {
-                return Ok(());
-            }
-            if let Some(guard) = size_guard.as_deref_mut()
-                && let Some(reason) = guard.reached(snapshot.world.tick)?
-            {
-                eprintln!("{reason}; draining recording");
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -8490,26 +8482,6 @@ mod tests {
     }
 
     #[test]
-    fn server_loop_drains_when_new_sidecar_growth_reaches_the_budget_while_paused() -> Result<()> {
-        let fixture = ServerLoopFixture::new()?;
-        let directory = tempfile::tempdir()?;
-        let database = directory.path().join("live.sqlite");
-        std::fs::write(&database, [0; 12])?;
-        let mut guard = RecordingSizeGuard::new(database, std::num::NonZeroU64::new(20).unwrap());
-        assert!(guard.reached(0)?.is_none());
-        std::fs::write(directory.path().join("live.sqlite-wal"), [0; 8])?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        ServerRenderer::run_with_health(fixture.context(), || {
-            if std::time::Instant::now() >= deadline {
-                return Err("size guard did not observe sidecar growth".to_owned());
-            }
-            Ok(())
-        }, Some(&mut guard))?;
-        assert_eq!(fixture.finish()?.snapshot.world.tick, 0);
-        Ok(())
-    }
-
-    #[test]
     fn server_loop_and_owner_join_report_a_real_closed_storage_journal() -> Result<()> {
         let mut pipeline = StoragePipeline::unattributed_memory()?;
         let journal = pipeline.journal_port(HostSessionId::new(0x513c), Default::default())?;
@@ -8607,7 +8579,7 @@ mod tests {
         // REST/MCP service; servers.rs separately tests the actual runtime watch channel.
         let error = ServerRenderer::run_with_health(fixture.context(), || {
             Err("observed control worker failure".to_owned())
-        }, None)
+        })
         .expect_err("failed health must fail the run");
         assert_eq!(
             error.root_cause().to_string(),
