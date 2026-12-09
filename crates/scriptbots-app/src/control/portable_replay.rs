@@ -234,25 +234,32 @@ impl ReplayPackage {
 /// Open a package and seek without a live host, journal, database or checkpoint directory.
 /// The package checksum detects file changes; the reconstructed endpoint is independently checked.
 pub fn seek_portable_replay(bytes: &[u8], target_tick: u64) -> Result<PortableReplayReview, ControlError> {
-    if bytes.is_empty() || bytes.len() > MAX_PORTABLE_REPLAY_BYTES {
-        return Err(ControlError::PayloadTooLarge("portable replay file exceeds its byte limit or is empty".into()));
+    PortableReplayReview::from_package(bytes, Some(target_tick))
+}
+
+impl PortableReplayReview {
+    /// Verify the entire captured interval and project the requested tick, or the saved cut.
+    pub(crate) fn from_package(bytes: &[u8], target_tick: Option<u64>) -> Result<Self, ControlError> {
+        if bytes.is_empty() || bytes.len() > MAX_PORTABLE_REPLAY_BYTES {
+            return Err(ControlError::PayloadTooLarge("portable replay file exceeds its byte limit or is empty".into()));
+        }
+        let envelope: Envelope<'_> = serde_json::from_slice(bytes).map_err(invalid)?;
+        if envelope.schema != PORTABLE_REPLAY_SCHEMA
+            || envelope.checksum_blake3 != compute_blake3(envelope.payload.get().as_bytes())
+        {
+            return Err(invalid("schema or payload checksum differs"));
+        }
+        let package: ReplayPackage = serde_json::from_str(envelope.payload.get()).map_err(invalid)?;
+        let checkpoint = package.checkpoint()?;
+        let target = package.reconstruct(&checkpoint, target_tick.unwrap_or(package.checkpoint.tick))?;
+        Ok(PortableReplayReview {
+            snapshot: ControlHandle::project_canvas_for_session(package.source_session_id, target)?,
+            checkpoint: package.checkpoint,
+            session_id: package.source_session_id,
+            verified_through_tick: package.endpoint.tick.0,
+            captured_current_digest: package.endpoint.overall,
+        })
     }
-    let envelope: Envelope<'_> = serde_json::from_slice(bytes).map_err(invalid)?;
-    if envelope.schema != PORTABLE_REPLAY_SCHEMA
-        || envelope.checksum_blake3 != compute_blake3(envelope.payload.get().as_bytes())
-    {
-        return Err(invalid("schema or payload checksum differs"));
-    }
-    let package: ReplayPackage = serde_json::from_str(envelope.payload.get()).map_err(invalid)?;
-    let checkpoint = package.checkpoint()?;
-    let target = package.reconstruct(&checkpoint, target_tick)?;
-    Ok(PortableReplayReview {
-        snapshot: ControlHandle::project_canvas_for_session(package.source_session_id, target)?,
-        checkpoint: package.checkpoint,
-        session_id: package.source_session_id,
-        verified_through_tick: package.endpoint.tick.0,
-        captured_current_digest: package.endpoint.overall,
-    })
 }
 
 impl ControlHandle {

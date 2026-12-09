@@ -1780,6 +1780,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_checkpoint_canvas,
         get_v1_checkpoint_replay,
         get_v1_checkpoint_replay_package,
+        post_v1_replay_package,
         get_v1_replay_source,
         post_v1_checkpoint_branches,
         get_v1_checkpoint_branches,
@@ -5541,12 +5542,22 @@ fn replay_observation(
 /// in the same bounded observation format that the browser Lab already opens.
 pub fn portable_replay_observation(package: &[u8], target_tick: u64) -> anyhow::Result<Vec<u8>> {
     let review = crate::control::seek_portable_replay(package, target_tick)?;
-    anyhow::ensure!(
-        review.snapshot.session_id == review.session_id
-            && review.snapshot.world.tick == target_tick,
-        "reconstructed snapshot differs from the portable replay source or target"
-    );
-    let verification = if target_tick == review.checkpoint.tick {
+    let observation = portable_observation(review, Some(target_tick))
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    checkpoint_json_bytes(&observation).map_err(|error| anyhow::anyhow!(error.message))
+}
+
+fn portable_observation(
+    review: crate::control::PortableReplayReview,
+    target_tick: Option<u64>,
+) -> Result<CheckpointReplayResponse, AppError> {
+    let tick = target_tick.unwrap_or(review.checkpoint.tick);
+    if review.snapshot.session_id != review.session_id || review.snapshot.world.tick != tick {
+        return Err(AppError::conflict(
+            "reconstructed snapshot differs from the portable replay source or target",
+        ));
+    }
+    let verification = if tick == review.checkpoint.tick {
         CheckpointReplayVerification::SavedCut
     } else {
         CheckpointReplayVerification::CapturedInterval {
@@ -5554,9 +5565,63 @@ pub fn portable_replay_observation(package: &[u8], target_tick: u64) -> anyhow::
             captured_current_digest: review.captured_current_digest,
         }
     };
-    let observation = replay_observation(review.checkpoint, &review.snapshot, verification)
-        .map_err(|error| anyhow::anyhow!(error.message))?;
-    checkpoint_json_bytes(&observation).map_err(|error| anyhow::anyhow!(error.message))
+    replay_observation(review.checkpoint, &review.snapshot, verification)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableReplayQuery {
+    target_tick: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachedReplayResponse {
+    schema: &'static str,
+    package_sha256: String,
+    verified_through_tick: String,
+    captured_current_digest: String,
+    observation: CheckpointReplayResponse,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/replay/package",
+    tag = "checkpoints",
+    params(("target_tick" = Option<String>, Query, description = "Canonical decimal target, defaulting to the saved cut")),
+    request_body(content = String, content_type = "application/json", description = "Original portable replay package, at most 32 MiB"),
+    responses(
+        (status = 200, description = "Detached world observation, package checksum and verified interval endpoint"),
+        (status = 400, description = "Invalid recording or target"),
+        (status = 413, description = "Upload or reconstructed frame exceeds its bound"),
+        (status = 503, description = "Reconstruction slot busy or deadline exceeded")
+    )
+)]
+async fn post_v1_replay_package(
+    axum::extract::Query(query): axum::extract::Query<PortableReplayQuery>,
+    request: Request,
+) -> Result<Response, AppError> {
+    let tick = query.target_tick.as_deref()
+        .map(|value| checkpoint_query_decimal(value, "portable replay target_tick"))
+        .transpose()?;
+    // Reserve capacity before buffering the upload. Slow senders and cancelled
+    // callers share the existing reconstruction lane with catalog-backed reads.
+    let permit = checkpoint_reconstruction_slot()?;
+    let bytes = tokio::time::timeout(
+        CHECKPOINT_CANVAS_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), crate::control::MAX_PORTABLE_REPLAY_BYTES),
+    ).await.map_err(|_| AppError::service_unavailable("portable replay upload timed out"))?
+        .map_err(|_| AppError::payload_too_large("could not read portable replay within the 32 MiB bound"))?;
+    reconstruct_with_slot(permit, move || {
+        let review = crate::control::PortableReplayReview::from_package(&bytes, tick)?;
+        checkpoint_json_bytes(&DetachedReplayResponse {
+            schema: "scriptbots.detached-replay.v1",
+            package_sha256: crate::control::compute_sha256(&bytes),
+            verified_through_tick: review.verified_through_tick.to_string(),
+            captured_current_digest: review.captured_current_digest.clone(),
+            observation: portable_observation(review, tick)?,
+        })
+    }).await
 }
 
 #[utoipa::path(
@@ -5695,11 +5760,21 @@ async fn reconstruct_checkpoint_bytes(
 ) -> Result<Response, AppError> {
     // Reject overload before queueing a blocking task. A cancelled request must
     // not release capacity while its non-cancellable reconstruction still runs.
-    let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+    reconstruct_with_slot(checkpoint_reconstruction_slot()?, reconstruct).await
+}
+
+fn checkpoint_reconstruction_slot() -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
+    CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
         AppError::service_unavailable(
             "a checkpoint canvas is still being reconstructed; retry when it completes",
         )
-    })?;
+    })
+}
+
+async fn reconstruct_with_slot(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    reconstruct: impl FnOnce() -> Result<Vec<u8>, AppError> + Send + 'static,
+) -> Result<Response, AppError> {
     let mut reconstruction = AbortOnDrop(tokio::task::spawn_blocking(move || {
         let _permit = permit;
         reconstruct()
@@ -6026,6 +6101,7 @@ fn prepare_rest_server(
             get(get_v1_checkpoint_replay_package),
         )
         .route("/api/v1/replay/source", get(get_v1_replay_source))
+        .route("/api/v1/replay/package", post(post_v1_replay_package))
         .route(
             "/api/v1/checkpoints/branches",
             post(post_v1_checkpoint_branches)
@@ -10090,6 +10166,38 @@ mod tests {
         assert_eq!(offline.target_tick, response.target_tick);
         assert_eq!(offline.source_session_id, response.source_session_id);
         assert_eq!(offline.verification, response.verification);
+        // This handler receives no live host handle. A different helper can review
+        // these bytes even after the original owner and catalog have disappeared.
+        for requested in [None, Some(target.world.tick)] {
+            let result = post_v1_replay_package(
+                axum::extract::Query(PortableReplayQuery {
+                    target_tick: requested.map(|tick| tick.to_string()),
+                }),
+                Request::new(axum::body::Body::from(package.clone())),
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(result.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
+                .await
+                .unwrap();
+            let detached: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(detached["packageSha256"], crate::control::compute_sha256(&package));
+            assert_eq!(detached["capturedCurrentDigest"], live_digest.overall);
+            assert_eq!(detached["verifiedThroughTick"], live_digest.tick.0.to_string());
+            let observation: CheckpointReplayResponse =
+                serde_json::from_value(detached["observation"].clone()).unwrap();
+            assert_eq!(observation.target_tick, requested.unwrap_or(saved.tick).to_string());
+            assert_eq!(observation.checkpoint, saved);
+            assert_eq!(observation.source_session_id, offline.source_session_id);
+            if requested.is_some() {
+                assert_eq!(observation.frame_base64, offline.frame_base64);
+            }
+        }
+        let invalid = post_v1_replay_package(
+            axum::extract::Query(PortableReplayQuery { target_tick: Some("01".into()) }),
+            Request::new(axum::body::Body::from(package.clone())),
+        ).await.unwrap_err();
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(offline.frame_base64)
             .unwrap();
