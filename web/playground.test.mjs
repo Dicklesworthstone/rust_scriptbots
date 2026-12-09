@@ -3924,6 +3924,63 @@ test("the public pause editor preserves a native draft until the operator reload
   assert.deepEqual({ ...calls[0][1] }, { ...rules, auto_pause_age_above: null, auto_pause_population_below: 0 });
 });
 
+test("World fences Lab commands and an earlier Watch until the original application is visible", async () => {
+  let h;
+  h = await createNativeLabHarness({ onLive(frame, source) {
+    if (frame && source.activate) h.api.enable(false, source.sourceId);
+  } });
+  installNativeCanvasFixture(h);
+  const rules = { auto_pause_on_spike_hit: false, auto_pause_age_above: null, auto_pause_population_below: 4 };
+  h.route(async (request) => {
+    if (!request.url.pathname.endsWith("/owner/status")) return;
+    const status = await h.defaultResponse(request).json();
+    return h.json({ ...status, pauseRules: rules, autoPauseReason: null });
+  });
+  const owner = await h.connect();
+  const initial = nativeLivePublication({ paused: true, speed: 1 });
+  owner.frame(initial);
+  h.openControls();
+  await waitFor(() => !h.element("native-owner-step").disabled, "Lab must see writable native playback");
+  h.element("native-owner-step").emit("click");
+  const [step] = nativeControlMutations(owner);
+  assert.equal(step.command, "step");
+
+  const observer = await openNativeWatch(h);
+  observer.frame(initial);
+  await waitFor(() => h.api.livePlayback()?.ruleSource, "World must see the same owner's rules");
+  const first = h.api.livePlayback();
+  assert.equal(first.enabled, false, "Lab's unresolved Step blocks World even before World has sent a command");
+  assert.match(first.message, /Open Lab to recover/);
+  h.api.controlLivePlayback("step");
+  assert.throws(() => h.api.applyLivePauseRules(first.ruleSource, rules), /changed or the owner/);
+  assert.equal(nativeControlMutations(owner).length, 1);
+
+  nativeControlReceipt(owner, step.request_id, { journal_state: "pending", control_revision: 1 });
+  assert.equal(h.api.livePlayback().enabled, false, "The displayed frame still predates application");
+  const afterStep = nativeLivePublication({ tick: 13, controlRevision: "1", paused: true, speed: 1 });
+  observer.frame(afterStep);
+  assert.equal(h.api.livePlayback().enabled, true, "A pending journal does not hold an observed application");
+  const changedRules = { ...rules, auto_pause_population_below: 0 };
+  h.api.applyLivePauseRules(h.api.livePlayback().ruleSource, changedRules);
+  const config = nativeControlMutations(owner)[1];
+  assert.equal(config.command, "pause_rules");
+  h.api.enable(true);
+  assert.equal(h.api.stopLive(first.ruleSource.sourceId), true);
+
+  const reopened = await openNativeWatch(h);
+  reopened.frame(afterStep);
+  await waitFor(() => h.api.livePlayback()?.ruleSource, "The replacement Watch acquired a current source");
+  const again = h.api.livePlayback();
+  assert.notEqual(again.ruleSource.sourceId, first.ruleSource.sourceId);
+  assert.equal(again.enabled, false, "Replacing Watch cannot discard its unconfirmed rule replacement");
+  h.api.controlLivePlayback("toggle");
+  assert.throws(() => h.api.applyLivePauseRules(again.ruleSource, changedRules), /changed or the owner/);
+  assert.equal(nativeControlMutations(owner).length, 2);
+  assert.equal(nativeControlMutations(observer).length + nativeControlMutations(reopened).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
 test("native World pause rules bind edits and latched reasons to the displayed owner", async () => {
   let h;
   h = await createNativeLabHarness({ onLive(frame, source) {

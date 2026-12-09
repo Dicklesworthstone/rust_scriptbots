@@ -38,6 +38,29 @@ export function validateRemotePauseRules(value) {
   return Object.freeze(Object.fromEntries(fields.map((field) => [field, value[field]])));
 }
 
+// A command is usable for follow-up work once its application boundary is visible.
+// Journal settlement remains independently available through the original receipt.
+export function remoteControlApplicationPending(receipt, observedControlRevision) {
+  if (!receipt || receipt.application_state === "admitted") return true;
+  if (receipt.application_state !== "applied") return false;
+  const boundary = receipt.control_revision;
+  const exact = (Number.isSafeInteger(boundary) && boundary >= 0)
+    || (typeof boundary === "string" && /^(0|[1-9][0-9]{0,19})$/.test(boundary));
+  return !exact || observedControlRevision == null || BigInt(observedControlRevision) < BigInt(boundary);
+}
+
+export function remotePauseDockState(observation, requests, sessionId) {
+  const paused = observation ? observation.playback.paused || observation.playback.speedMultiplier === 0 : null;
+  let rulesPending = false, playbackPending = false;
+  for (const request of requests) {
+    if (request.sessionId !== sessionId
+        || !remoteControlApplicationPending(request.receipt, observation?.identity.controlRevision)) continue;
+    if (request.command === "pause_rules") rulesPending = true;
+    else if (["step", "pause", "resume", "speed"].includes(request.command)) playbackPending = true;
+  }
+  return { paused, rulesPending, playbackPending };
+}
+
 /** Validate one canonical health observation, independently of socket connectivity. */
 export function validateRemoteOwnerStatus(value, sessionId, previous = null) {
   if (value?.schema !== "scriptbots.remote-owner-status.v1" || !value.identity

@@ -2,7 +2,7 @@ import initWasm, * as wasm from "./pkg/scriptbots_web.js";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { WebGpuRenderer } from "./renderers/webgpu.js";
 import { environmentDescription } from "./renderers/environment.js";
-import { RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
+import { RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, remotePauseDockState, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
 import { BrowserContinuationStore, BrowserRecoveryController, RemoteCommandRecoveryStore, pauseStoredContinuation } from "./continuation-store.js";
 import { InspectionController, pickAgent, renderInspector, renderInspectorSource,
   validateBrainInspection, renderBrainInspector, renderBrainSource } from "./inspector.js";
@@ -18,7 +18,7 @@ import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initial
   experimentObservationExport } from "./experiment-view.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
-import { bindPauseRules, remotePauseDockState } from "./pause-rules.js";
+import { bindPauseRules } from "./pause-rules.js";
 
 const {
   init_sim,

@@ -1,4 +1,5 @@
-import { RemoteStreamClient, describeRemoteOwnerFault, readReplayObservation, MAX_CHECKPOINT_CANVAS_BYTES } from "./remote.js";
+import { RemoteStreamClient, describeRemoteOwnerFault, readReplayObservation, MAX_CHECKPOINT_CANVAS_BYTES,
+  remoteControlApplicationPending, remotePauseDockState } from "./remote.js";
 import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment,
   validateLabIntervention } from "./checkpoint-lab.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
@@ -148,8 +149,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
   function livePlayback() {
     const watch = playbackWatch();
     if (!watch) return null;
-    const { paused, speedMultiplier } = watch.frame.playback;
-    const stopped = paused || speedMultiplier === 0;
+    const { paused } = watch.frame.playback;
+    // Watch is disposable. The control connection retains original mutations from every view.
+    const dock = remotePauseDockState(watch.frame, watch.owner.controlRequests(), watch.sessionId);
     const attempt = watch.playbackAttempt;
     let message = attempt?.message ?? "";
     let pending = false;
@@ -157,11 +159,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
       const request = playbackRequest(watch);
       const receipt = request?.receipt;
       if (receipt?.application_state === "applied") {
-        const revision = receipt.control_revision;
-        // The receipt's JSON number must be exact before comparing it with the
-        // displayed publication's decimal-string revision.
-        pending = !Number.isSafeInteger(revision) || revision < 0
-          || BigInt(watch.frame.identity.controlRevision) < BigInt(revision);
+        pending = remoteControlApplicationPending(receipt, watch.frame.identity.controlRevision);
         message = pending ? "Waiting for the native frame that reflects the command."
           : receipt.journal_state === "failed" ? "Native playback applied. See its journal error in Lab." : "";
         if (!pending) watch.playbackAttempt = message ? { message } : null;
@@ -174,6 +172,10 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
           ? "Native command unconfirmed. Open Lab to recover its outcome."
           : "Waiting for the native playback command.";
       }
+    }
+    if (!pending && (dock.playbackPending || dock.rulesPending)) {
+      pending = true;
+      message = "A retained native command is awaiting its application boundary. Open Lab to recover its outcome.";
     }
     const current = watch.owner.ownerAllowsMutation
       && BigInt(watch.owner.ownerStatus.identity.controlRevision) <= BigInt(watch.frame.identity.controlRevision);
@@ -192,7 +194,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     const pauseReason = paused && status?.playback.paused
       && status.identity.controlRevision === frame.identity.controlRevision
       && status.identity.tick === frame.identity.tick ? status.autoPauseReason ?? null : null;
-    return { stopped, enabled: current && !pending, message, ruleSource, pauseReason };
+    return { stopped: dock.paused, enabled: current && !pending, message, ruleSource, pauseReason };
   }
 
   function applyLivePauseRules(draft, rules) {

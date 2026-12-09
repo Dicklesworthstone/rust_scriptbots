@@ -1,26 +1,5 @@
 import { validateRemotePauseRules } from "./remote.js";
 
-// Journal retention continues independently after an application result. The dock
-// can accept another click as soon as the observed owner reaches that result.
-export function remotePauseDockState(status, requests, sessionId) {
-  const paused = status ? status.playback.paused || status.playback.speedMultiplier === 0 : null;
-  let rulesPending = false, playbackPending = false;
-  for (const request of requests) {
-    if (request.sessionId !== sessionId) continue;
-    const receipt = request.receipt;
-    const boundary = receipt?.control_revision;
-    const exactBoundary = (Number.isSafeInteger(boundary) && boundary >= 0)
-      || (typeof boundary === "string" && /^(0|[1-9][0-9]{0,19})$/.test(boundary));
-    const pending = !receipt || receipt.application_state === "admitted"
-      || (receipt.application_state === "applied" && (!exactBoundary || !status
-        || BigInt(status.identity.controlRevision) < BigInt(boundary)));
-    if (!pending) continue;
-    if (request.command === "pause_rules") rulesPending = true;
-    else if (["step", "pause", "resume", "speed"].includes(request.command)) playbackPending = true;
-  }
-  return { paused, rulesPending, playbackPending };
-}
-
 // A draft belongs to the owner and config revision that supplied its three fields.
 // Publication/tick changes alone must never reset a partially edited threshold.
 export function bindPauseRules(panel, { read, apply, playback }) {

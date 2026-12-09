@@ -5,12 +5,12 @@ import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, RemoteOwnerHttpError, STEP_BATCH_LIMITS,
   REMOTE_CONTROL_RECOVERY_LIMITS, parseRemoteControlRecovery, consumeRemoteFrame, validateRemoteOwnerStatus,
-  validateRemotePauseRules,
+  validateRemotePauseRules, remotePauseDockState,
   validateRemoteStepBatch, remoteCommandHistoryView, describeRemoteCommandReceipt, describeRemoteOwnerFault,
   NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
   NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
   NARRATIVE_POPULATION_PAGE_SIZE, MAX_NARRATIVE_POPULATION_PAGE_SIZE, validateNarrativePopulation } from "../remote.js";
-import { bindPauseRules, remotePauseDockState } from "../pause-rules.js";
+import { bindPauseRules } from "../pause-rules.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest } from "../experiment-protocol.js";
 import { EnvironmentRaster, environmentDescription } from "../renderers/environment.js";
 
