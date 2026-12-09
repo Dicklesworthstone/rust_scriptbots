@@ -182,7 +182,33 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
         ? "Native playback controls are unavailable. See owner status in Lab."
         : "Waiting for current native playback state.";
     }
-    return { stopped, enabled: current && !pending, message };
+    const status = watch.owner.ownerStatusAvailable ? watch.owner.ownerStatus : null;
+    const frame = watch.frame;
+    const sameConfig = status?.identity.configRevision === frame.identity.configRevision;
+    const ruleSource = sameConfig && status.pauseRules ? {
+      sourceId: watch.sourceId, sessionId: watch.sessionId,
+      configRevision: status.identity.configRevision, rules: status.pauseRules,
+    } : null;
+    const pauseReason = paused && status?.playback.paused
+      && status.identity.controlRevision === frame.identity.controlRevision
+      && status.identity.tick === frame.identity.tick ? status.autoPauseReason ?? null : null;
+    return { stopped, enabled: current && !pending, message, ruleSource, pauseReason };
+  }
+
+  function applyLivePauseRules(draft, rules) {
+    const watch = playbackWatch();
+    const state = livePlayback();
+    const current = state?.ruleSource;
+    if (!state?.enabled || !current || !draft || current.sourceId !== draft.sourceId
+        || current.sessionId !== draft.sessionId || current.configRevision !== draft.configRevision) {
+      throw new Error("Native pause rules changed or the owner is unavailable. Review the current values before applying.");
+    }
+    const attempt = controls.sendToOwner(watch.owner, "pause_rules", {
+      sessionId: draft.sessionId, expectedConfigRevision: draft.configRevision, rules,
+    });
+    if (liveWatch === watch && attempt) watch.playbackAttempt = { ...attempt, startedAt: performance.now() };
+    onPlaybackChange?.();
+    return Boolean(attempt?.requestId);
   }
 
   function controlLivePlayback(action) {
@@ -1002,6 +1028,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     },
     livePlayback,
     controlLivePlayback,
+    applyLivePauseRules,
     returnToLive,
     closeReview() { controller.returnToLive(); },
     stopLive(sourceId) { return stopLive(undefined, sourceId); },

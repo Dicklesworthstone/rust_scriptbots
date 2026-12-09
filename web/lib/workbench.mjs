@@ -894,6 +894,7 @@ export function workbench({ request, studyWorker, reviewCheckpoint, onNativeRevi
     },
     livePlayback: () => native.livePlayback(),
     controlLivePlayback: (action) => native.controlLivePlayback(action),
+    applyLivePauseRules: (draft, rules) => native.applyLivePauseRules(draft, rules),
     returnNativeToLive: () => native.returnToLive(),
     closeNativeReview: () => native.closeReview(),
     stopNativeLive: (sourceId) => native.stopLive(sourceId),

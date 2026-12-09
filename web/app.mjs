@@ -399,7 +399,9 @@ function resized() {
 }
 
 let pauseRulesRevision;
-let pauseRulesWorld;
+let pauseRulesSource;
+let nativeRuleDraft = null;
+let nativeRulesEdited = false;
 let pendingPauseRules = null;
 
 function syncPlaybackControls() {
@@ -422,26 +424,36 @@ function syncPlaybackControls() {
   byId("reset").disabled = disabled;
   speed.disabled = disabled || fastForward;
   fastForwardButton.disabled = disabled || requestedFastForward !== null;
-  const notice = native ? nativeControls?.message : latest?.autoPauseReason;
+  const notice = native ? [nativeControls?.pauseReason, nativeControls?.message].filter(Boolean).join(" ")
+    : latest?.autoPauseReason;
   const pauseReason = byId("pause-reason");
   if (pauseReason.textContent !== (notice ?? "")) pauseReason.textContent = notice ?? "";
   pauseReason.hidden = !notice;
-  for (const id of ["pause-spike", "pause-age", "pause-population"]) {
-    byId(id).disabled = disabled || !latest?.pauseRules;
+  const source = native ? "native:" + (native.sourceId ?? "review") : "local:" + latest?.world.id;
+  const draft = nativeControls?.ruleSource;
+  const rules = native ? draft?.rules : latest?.pauseRules;
+  const revision = native ? draft?.configRevision : latest?.identity.configRevision;
+  const staleDraft = source === pauseRulesSource && nativeRulesEdited && draft && revision !== pauseRulesRevision;
+  if (source !== pauseRulesSource || (rules && revision !== pauseRulesRevision && !staleDraft)) {
+    nativeRulesEdited = false;
+    pauseRulesSource = source;
+    pauseRulesRevision = revision;
+    nativeRuleDraft = draft ?? null;
+    byId("pause-spike").checked = rules?.auto_pause_on_spike_hit ?? false;
+    byId("pause-age").value = rules?.auto_pause_age_above ?? "";
+    byId("pause-population").value = rules?.auto_pause_population_below ?? "";
+    byId("pause-rules-result").textContent = "";
   }
-  byId("apply-pause-rules").disabled = disabled || !latest?.pauseRules || pendingPauseRules === latest?.world.id;
+  byId("reload-native-pause-rules").hidden = !staleDraft;
+  if (staleDraft) byId("pause-rules-result").textContent = "The native configuration changed while you were editing. Reload its current rules to continue.";
+  const canEdit = available && Boolean(rules) && !staleDraft
+    && (native ? nativeControls?.enabled : pendingPauseRules !== latest.world.id);
+  for (const id of ["pause-spike", "pause-age", "pause-population", "apply-pause-rules"]) {
+    byId(id).disabled = !canEdit;
+  }
 }
 
-function reportChanges({ identity, snapshot, playback, world, pauseRules }) {
-  const revision = world.id + ":" + identity.configRevision;
-  if (pauseRules && revision !== pauseRulesRevision) {
-    pauseRulesRevision = revision;
-    byId("pause-spike").checked = pauseRules.auto_pause_on_spike_hit;
-    byId("pause-age").value = pauseRules.auto_pause_age_above ?? "";
-    byId("pause-population").value = pauseRules.auto_pause_population_below ?? "";
-    if (pauseRulesWorld !== world.id) byId("pause-rules-result").textContent = "";
-    pauseRulesWorld = world.id;
-  }
+function reportChanges({ identity, snapshot, playback, world }) {
   const native = replay.native;
   const liveNative = native?.mode === "live";
   const shown = native?.frame ?? { identity, snapshot };
@@ -946,23 +958,44 @@ function bindControls() {
     replay.exit();
     command("step");
   });
+  byId("pause-rules").addEventListener("input", () => {
+    if (replay.native?.mode === "live" && nativeRuleDraft) nativeRulesEdited = true;
+  });
+  byId("reload-native-pause-rules").addEventListener("click", () => {
+    if (replay.native?.mode !== "live" || !desk.livePlayback()?.ruleSource) return;
+    nativeRulesEdited = false;
+    pauseRulesRevision = undefined;
+    syncPlaybackControls();
+  });
   byId("pause-rules").addEventListener("submit", async (event) => {
     event.preventDefault();
     const worldId = latest?.world.id;
-    if (!ready || replay.native || !latest?.pauseRules || pendingPauseRules === worldId) return;
+    if (!ready || failed || byId("apply-pause-rules").disabled) return;
     const threshold = (id) => byId(id).value === "" ? null : byId(id).valueAsNumber;
+    const rules = {
+      auto_pause_on_spike_hit: byId("pause-spike").checked,
+      auto_pause_age_above: threshold("pause-age"),
+      auto_pause_population_below: threshold("pause-population"),
+    };
+    if (replay.native) {
+      if (replay.native.mode !== "live" || !nativeRuleDraft) return;
+      try {
+        byId("pause-rules-result").textContent = "";
+        if (desk.applyLivePauseRules(nativeRuleDraft, rules)) nativeRulesEdited = false;
+      } catch (error) {
+        byId("pause-rules-result").textContent = error.message;
+      }
+      return;
+    }
+    if (!latest?.pauseRules || pendingPauseRules === worldId) return;
     pendingPauseRules = worldId;
     byId("apply-pause-rules").disabled = true;
     const result = byId("pause-rules-result");
     try {
-      await request("pauseRules", { rules: {
-        auto_pause_on_spike_hit: byId("pause-spike").checked,
-        auto_pause_age_above: threshold("pause-age"),
-        auto_pause_population_below: threshold("pause-population"),
-      } }, [], worldId);
-      if (latest.world.id === worldId) result.textContent = "Pause rules applied.";
+      await request("pauseRules", { rules }, [], worldId);
+      if (!replay.native && latest.world.id === worldId) result.textContent = "Pause rules applied.";
     } catch (error) {
-      if (latest.world.id === worldId) result.textContent = error.message;
+      if (!replay.native && latest.world.id === worldId) result.textContent = error.message;
     } finally {
       if (pendingPauseRules === worldId) pendingPauseRules = null;
       syncPlaybackControls();

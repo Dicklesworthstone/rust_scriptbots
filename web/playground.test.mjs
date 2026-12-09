@@ -3878,6 +3878,97 @@ test("native World playback uses the matching owner and waits for an observed re
   h.api.disconnect();
 });
 
+test("the public pause editor preserves a native draft until the operator reloads changed rules", async () => {
+  const app = await readFile(new URL("web/app.mjs", root), "utf8");
+  const from = app.indexOf("let pauseRulesRevision;"), to = app.indexOf("function reportChanges(", from);
+  const handlers = app.indexOf('  byId("pause-rules").addEventListener("input"');
+  const end = app.indexOf('  speed.addEventListener("change"', handlers);
+  assert.ok(from >= 0 && to > from && handlers > to && end > handlers);
+  const fields = new Map();
+  function byId(id) {
+    if (!fields.has(id)) fields.set(id, { value: "", textContent: "", checked: false,
+      addEventListener(event, handler) { this[event] = handler; }, get valueAsNumber() { return Number(this.value); } });
+    return fields.get(id);
+  }
+  const calls = [];
+  const rules = { auto_pause_on_spike_hit: true, auto_pause_age_above: 31, auto_pause_population_below: null };
+  const state = { enabled: true, message: "", pauseReason: "Paused at tick 12",
+    ruleSource: { sourceId: "watch", sessionId: "8", configRevision: "1", rules } };
+  const replay = { native: { mode: "live", sourceId: "watch", frame: { playback: { paused: true, speedMultiplier: 1 } } } };
+  const context = environment({ replay, byId, run: byId("run"), speed: byId("speed"), fastForwardButton: byId("ff"),
+    fastForward: false, requestedFastForward: null, ready: true, failed: false, latest: { world: { id: 3 } },
+    desk: { livePlayback: () => state, applyLivePauseRules: (draft, replacement) => {
+      calls.push([draft, replacement]); return true;
+    } } });
+  runInContext(app.slice(from, to) + app.slice(handlers, end), context);
+  context.syncPlaybackControls();
+  const form = byId("pause-rules"), age = byId("pause-age");
+  assert.equal(byId("pause-reason").textContent, state.pauseReason);
+  age.value = "70";
+  form.input();
+  state.ruleSource = { ...state.ruleSource, configRevision: "2", rules: { ...rules, auto_pause_age_above: 52 } };
+  context.syncPlaybackControls();
+  assert.equal(age.value, "70");
+  assert.equal(byId("reload-native-pause-rules").hidden, false);
+  await form.submit({ preventDefault() {} });
+  assert.equal(calls.length, 0);
+  byId("reload-native-pause-rules").click();
+  assert.equal(Number(age.value), 52);
+  assert.equal(byId("reload-native-pause-rules").hidden, true);
+  age.value = "";
+  byId("pause-population").value = "0";
+  form.input();
+  await form.submit({ preventDefault() {} });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0].configRevision, "2");
+  assert.deepEqual({ ...calls[0][1] }, { ...rules, auto_pause_age_above: null, auto_pause_population_below: 0 });
+});
+
+test("native World pause rules bind edits and latched reasons to the displayed owner", async () => {
+  let h;
+  h = await createNativeLabHarness({ onLive(frame, source) {
+    if (frame && source.activate) h.api.enable(false, source.sourceId);
+  } });
+  const original = { auto_pause_on_spike_hit: false, auto_pause_age_above: 64, auto_pause_population_below: 0 };
+  const replacement = { auto_pause_on_spike_hit: true, auto_pause_age_above: null, auto_pause_population_below: 0 };
+  h.route(async (request) => {
+    if (!request.url.pathname.endsWith("/owner/status")) return;
+    const status = await h.defaultResponse(request).json();
+    return h.json({ ...status, pauseRules: original, autoPauseReason: "Maximum age reached at tick 12" });
+  });
+  const owner = await h.connect();
+  const observer = await openNativeWatch(h);
+  observer.frame(nativeLivePublication({ paused: true, speed: 1 }));
+  await waitFor(() => h.api.livePlayback()?.ruleSource, "Current pause rules must come from native owner status");
+  const { ruleSource, pauseReason } = h.api.livePlayback();
+  assert.deepEqual({ ...ruleSource.rules }, original);
+  assert.equal(pauseReason, "Maximum age reached at tick 12");
+  for (const stale of [{ sourceId: "previous-watch" }, { sessionId: "42" }, { configRevision: "1" }]) {
+    assert.throws(() => h.api.applyLivePauseRules({ ...ruleSource, ...stale }, replacement), /changed or the owner/);
+  }
+  assert.equal(nativeControlMutations(owner).length, 0);
+  h.api.applyLivePauseRules(ruleSource, replacement);
+  const [command] = nativeControlMutations(owner);
+  assert.equal(command.command, "pause_rules");
+  assert.equal(command.session_id, NATIVE_SESSION);
+  assert.equal(command.expected_config_revision, "0");
+  assert.deepEqual(command.rules, replacement);
+  assert.throws(() => h.api.applyLivePauseRules(ruleSource, replacement), /changed or the owner/);
+  assert.equal(nativeControlMutations(owner).length, 1);
+  const saved = JSON.parse(h.tabStorage.getItem(NATIVE_CONTROL_RECOVERY)).commands[0];
+  assert.deepEqual(saved.rules, replacement);
+  assert.equal(saved.requestId, command.request_id);
+  nativeControlReceipt(owner, command.request_id, { control_revision: 1, config_revision: 1 });
+  const next = nativeLivePublication({ tick: 13, controlRevision: "1", paused: true, speed: 1 });
+  next.identity.configRevision = "1";
+  observer.frame(next);
+  assert.equal(h.api.livePlayback().pauseReason, null, "A previous tick's latch cannot describe the displayed frame");
+  assert.equal(h.api.livePlayback().ruleSource, null, "Obsolete settings cannot start another edit");
+  assert.equal(nativeControlMutations(observer).length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
 test("entering native World pauses a pending batch and returning to Lab resumes only its retained original", async () => {
   const view = await createReplayHarness();
   let h;
@@ -5103,7 +5194,7 @@ test("public history cancels searches on abrupt transport loss before reconnecti
 
 const NATIVE_CONTROL_RECOVERY = "scriptbots.remote-command-recovery.v1";
 const nativeControlMutations = (socket) => socket.sent.filter((row) =>
-  ["pause", "resume", "step", "speed"].includes(row.command));
+  ["pause", "resume", "step", "speed", "pause_rules"].includes(row.command));
 const nativeControlLookups = (socket) => socket.sent.filter((row) =>
   ["status", "status_by_key"].includes(row.command));
 
