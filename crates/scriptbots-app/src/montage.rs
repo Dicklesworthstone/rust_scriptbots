@@ -1020,7 +1020,7 @@ pub fn encode_montage_clips_with_seeker<R: ReplayProvider>(
                 let caption = clip
                     .events
                     .first()
-                    .map_or("Event", |e| e.human_text.as_str());
+                    .map_or("Recorded interval", |e| e.human_text.as_str());
 
                 let mut tick = clip.start;
                 while tick <= clip.end {
@@ -1109,7 +1109,7 @@ pub fn encode_montage_clips_with_seeker<R: ReplayProvider>(
                 let caption = clip
                     .events
                     .first()
-                    .map_or("Event", |e| e.human_text.as_str());
+                    .map_or("Recorded interval", |e| e.human_text.as_str());
 
                 let mut tick = clip.start;
                 while tick <= clip.end {
@@ -1261,6 +1261,37 @@ fn recent_montage_events(
         }
     }
     Ok(retained.into_iter().collect())
+}
+
+/// Render one half-open tick interval from a selected, finished single-world recording.
+///
+/// Uses the same full-owner checkpoint, journal and covering digest checks as highlight
+/// selection. A recording can be reviewed even when no narrative event was detected.
+///
+/// # Errors
+/// Returns an error for an empty interval, incomplete replay evidence or encoder failure.
+pub fn encode_recorded_interval(
+    storage: &scriptbots_storage::StorageReader,
+    ticks: std::ops::Range<u64>,
+    options: &MontageOptions,
+) -> Result<MontageSummary, ReelReplayError> {
+    if ticks.is_empty() {
+        return Err(ReelReplayError::InvalidOptions(format!(
+            "recorded interval [{}, {}) must contain at least one tick",
+            ticks.start, ticks.end
+        )));
+    }
+    let clip = Clip {
+        rank: 1,
+        start: ticks.start,
+        end: ticks.end - 1,
+        events: Vec::new(),
+        score: 0.0,
+        merged_from: 1,
+    };
+    let mut seeker = PersistedReplaySeeker::from_storage(storage, clip.start, clip.end)
+        .map_err(replay_storage_error)?;
+    encode_montage_clips_with_seeker(&mut seeker, &[clip], options)
 }
 
 /// Encode a montage reel from a finished, single-world run with full owner checkpoints.
@@ -1694,6 +1725,50 @@ mod tests {
         let error = recorded_montage_anchors(&reader, 1, 4, 2)
             .expect_err("an over-budget proof interval must refuse rather than truncate");
         assert!(error.to_string().contains("digest-anchor budget"));
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn selected_recorded_interval_exports_without_narrative_and_refuses_missing_evidence()
+    -> anyhow::Result<()> {
+        use scriptbots_runtime::RunId;
+        use scriptbots_storage::{RunManifestRecord, StoragePipeline, StorageReader};
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("history.sqlite");
+        recorded_montage_fixture(&database, true, 1)?;
+        let path = database.to_str().unwrap();
+        let reader = StorageReader::open_finished(path)?;
+        let run = reader.run_id();
+        reader.close()?;
+        let sibling = RunId::new(run.get() ^ 1);
+        let mut pipeline = StoragePipeline::append_run(path, RunManifestRecord::unattributed(sibling))?;
+        pipeline.shutdown()?;
+        drop(pipeline);
+        assert!(StorageReader::open_finished(path).is_err());
+
+        let options = MontageOptions {
+            output_path: directory.path().join("manual.cast"),
+            stride: 2,
+            ..MontageOptions::default()
+        };
+        let empty = StorageReader::open_finished_for_run(path, sibling)?;
+        assert!(encode_recorded_interval(&empty, 1..4, &options).is_err());
+        empty.close()?;
+        let reader = StorageReader::open_finished_for_run(path, run)?;
+        assert!(encode_recorded_interval(&reader, 2..2, &options).is_err());
+        assert!(encode_recorded_interval(&reader, 1..6, &options).is_err());
+        assert!(!options.output_path.exists());
+        let summary = encode_recorded_interval(&reader, 1..4, &options)?;
+        assert_eq!((summary.clips_count, summary.total_frames), (1, 2));
+        let cast = std::fs::read_to_string(&options.output_path)?;
+        let captions: Vec<_> = cast.lines().skip(1).map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(captions.len(), 2);
+        for (frame, tick) in captions.iter().zip([1, 3]) {
+            assert!(frame[2].as_str().unwrap().starts_with(&format!("[t={tick} rank=1] Recorded interval\n")));
+        }
         reader.close()?;
         Ok(())
     }

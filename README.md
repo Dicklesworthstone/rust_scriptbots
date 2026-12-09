@@ -476,6 +476,11 @@ RUST_LOG=info cargo run -p scriptbots-app
   for MLP, DWRAON, Assembly, Mixed, and the optional Frankentorch and configured
   NeuroFlow presets. Custom registries and the existing restrictions on raw
   scientific checkpoints still apply.
+- Export a chosen interval from a finished single-world recording with
+  `scriptbots-app reel --db runs/history.sqlite --run-id "$RUN_ID" --from 100 --to 140 --stride 1 --format gif --out ticks-100-139.gif`.
+  This renders ticks 100 through 139 even when the narrative detector found no events.
+  Omit the two tick bounds to export ranked highlights. A full owner checkpoint
+  must cover the start and a recorded digest must cover the last selected tick.
 - Auto selection: `SCRIPTBOTS_MODE=auto` (default) chooses only a renderer compiled into the binary—GPUI first, then Bevy—and only in a real native graphical session; otherwise it uses the terminal. Linux/Unix sessions require a display environment; local macOS sessions use the native window system without X11 variables, while SSH sessions choose the terminal.
 - Auto-mode policy overrides:
   - `SCRIPTBOTS_FORCE_TERMINAL=1` → choose terminal in Auto mode even when a display server is present.

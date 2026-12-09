@@ -4758,6 +4758,15 @@ pub struct ReelArgs {
     /// Path to the FrankenSQLite run database.
     #[arg(long)]
     pub db: PathBuf,
+    /// Select a finished run from a database containing several runs.
+    #[arg(long)]
+    pub run_id: Option<RunId>,
+    /// First tick of a manual clip, inclusive. Omit both bounds to select narrative highlights.
+    #[arg(long, requires = "to", conflicts_with_all = ["top", "max_per_kind", "pre_window", "post_window"])]
+    pub from: Option<u64>,
+    /// End of the manual clip, exclusive.
+    #[arg(long, requires = "from")]
+    pub to: Option<u64>,
     /// Export format (ascii, gif, mp4).
     #[arg(long, default_value = "ascii")]
     pub format: String,
@@ -4946,9 +4955,17 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("reel.{default_ext}")));
 
-    let storage =
-        StorageReader::open_finished(args.db.to_str().context("invalid utf-8 in db path")?)
-            .context("reel export requires an immutable finished run")?;
+    scriptbots_storage::evidence_output::destinations(
+        &[output_path.as_path()],
+        std::slice::from_ref(&args.db),
+        None,
+    )?;
+    let database = args.db.to_str().context("invalid utf-8 in db path")?;
+    let storage = match args.run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(database, run_id),
+        None => StorageReader::open_finished(database),
+    }
+    .context("reel export requires an immutable finished run")?;
 
     let options = scriptbots_app::montage::MontageOptions {
         format,
@@ -4964,11 +4981,20 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
         ..Default::default()
     };
 
-    let summary = scriptbots_app::montage::encode_montage_from_storage(&storage, &options)
-        .map_err(|e| anyhow!("{e}"))?;
-
+    let summary = match (args.from, args.to) {
+        (Some(from), Some(to)) => {
+            scriptbots_app::montage::encode_recorded_interval(&storage, from..to, &options)
+        }
+        (None, None) => scriptbots_app::montage::encode_montage_from_storage(&storage, &options),
+        _ => bail!("a manual reel requires both --from and --to"),
+    }?;
+    if summary.clips_count == 0 {
+        println!("No narrative highlights selected in run {}.", storage.run_id());
+        return Ok(());
+    }
     println!(
-        "Reel export complete: {} clips, {} frames, {} bytes written to {}",
+        "Reel export complete for run {}: {} clips, {} frames, {} bytes written to {}",
+        storage.run_id(),
         summary.clips_count,
         summary.total_frames,
         summary.bytes_written,
@@ -8801,6 +8827,27 @@ mod tests {
         let mut candidate = baseline.clone();
         candidate[0].census_after.clear();
         assert!(compare_archipelago_migrations(&baseline, &candidate, "census").is_err());
+    }
+
+    #[test]
+    fn reel_cli_pairs_interval_bounds_and_preserves_highlight_mode() {
+        let parse = |extra: &[&str]| {
+            AppCli::try_parse_from(
+                ["scriptbots-app", "reel", "--db", "runs.sqlite"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&["--top", "3"]).is_ok());
+        assert!(parse(&["--from", "10"]).is_err());
+        assert!(parse(&["--to", "15"]).is_err());
+        assert!(parse(&["--from", "10", "--to", "15", "--top", "3"]).is_err());
+        let run = RunId::new(29);
+        let cli = parse(&["--run-id", &run.to_string(), "--from", "10", "--to", "15"]).unwrap();
+        let Some(AppSubcommand::Reel(args)) = cli.subcommand else {
+            panic!("expected reel subcommand");
+        };
+        assert_eq!((args.run_id, args.from, args.to), (Some(run), Some(10), Some(15)));
     }
 
     #[test]
