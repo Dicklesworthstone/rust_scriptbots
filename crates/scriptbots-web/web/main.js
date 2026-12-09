@@ -2,7 +2,7 @@ import initWasm, * as wasm from "./pkg/scriptbots_web.js";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { WebGpuRenderer } from "./renderers/webgpu.js";
 import { environmentDescription } from "./renderers/environment.js";
-import { RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, remotePauseDockState, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
+import { MAX_REPLAY_PACKAGE_BYTES, RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, remotePauseDockState, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
 import { BrowserContinuationStore, BrowserRecoveryController, RemoteCommandRecoveryStore, pauseStoredContinuation } from "./continuation-store.js";
 import { InspectionController, pickAgent, renderInspector, renderInspectorSource,
   validateBrainInspection, renderBrainInspector, renderBrainSource } from "./inspector.js";
@@ -359,6 +359,7 @@ const checkpointLab = new CheckpointLabController({
   replay: (request, signal) => remoteClient.checkpointReplay(request.checkpoint.checkpoint_id, {
     sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal,
   }),
+  packageReplay: ({ file, sessionId, targetTick }, signal) => remoteClient.reviewReplayPackage(file, { sessionId, targetTick, signal }),
   eventReplay: (request, signal) => remoteClient.eventReplay(request.targetTick, { sessionId: request.sessionId, signal }),
   launch: (request, signal) => remoteClient.launchCheckpointBranch(request, { signal }),
   status: (request, signal) => remoteClient.checkpointBranchStatus(request.branchId, { sessionId: request.sessionId, signal }),
@@ -372,11 +373,24 @@ const checkpointLab = new CheckpointLabController({
     const eventActions = document.getElementById("narrative-event-actions");
     if (eventActions) eventActions.disabled = !canReviewNarrativeEvent(controller);
     updateLocalTransferControl(controller);
+    renderPackageControls(controller);
     renderStudyReport(labReportPanel, controller.reportModel);
     renderStudyTrajectories(labTrajectoryPanel, controller.trajectoryModel);
     synchronizeCheckpointView(controller);
   },
 });
+
+function renderPackageControls(controller) {
+  const file = document.getElementById("lab-package-file")?.files?.[0];
+  const submit = document.getElementById("lab-package-submit");
+  if (submit) submit.disabled = !controller.canOperate || !file || file.size < 1 || file.size > MAX_REPLAY_PACKAGE_BYTES;
+  const download = document.getElementById("lab-package-download");
+  if (download) download.disabled = !controller.canOperate || !controller.selected || !!controller.canvasPreview?.recording;
+  const helper = document.getElementById("lab-package-helper");
+  if (helper) helper.textContent = controller.enabled && controller.source
+    ? "Reconstruction host: " + controller.source.token + " · session " + controller.source.sessionId
+    : "Connect to a native host and open the checkpoint Lab to reconstruct a file.";
+}
 
 function updateLocalTransferControl(controller = checkpointLab) {
   const button = document.getElementById("lab-checkpoint-local");
@@ -416,8 +430,10 @@ function checkpointProvenance(preview) {
   return { checkpointId: checkpoint?.checkpoint_id ?? "", sourceTick: checkpoint ? String(checkpoint.tick) : "",
     targetTick: preview?.targetTick ?? (checkpoint ? String(checkpoint.tick) : ""),
     sourceSessionId: preview?.sourceSessionId ?? "", sourceWorldDigestV1: checkpoint?.world_digest_v1 ?? "",
-    verificationKind: verification?.kind ?? "", verifiedThroughTick: verification?.verifiedThroughTick ?? "",
-    capturedCurrentDigest: verification?.capturedCurrentDigest ?? "",
+    verificationKind: verification?.kind ?? "",
+    verifiedThroughTick: preview?.recording?.verifiedThroughTick ?? verification?.verifiedThroughTick ?? "",
+    capturedCurrentDigest: preview?.recording?.capturedCurrentDigest ?? verification?.capturedCurrentDigest ?? "",
+    packageSha256: preview?.recording?.packageSha256 ?? "", helperSessionId: preview?.recording?.helperSessionId ?? "",
     // Only a saved-cut view has its own recorded world digest. Interval evidence
     // authenticates the source and captured endpoint, not a separate target hash.
     worldDigestV1: verification?.kind === "saved_cut" ? checkpoint.world_digest_v1 : "" };
@@ -434,8 +450,10 @@ function renderCheckpointView() {
   const description = provenance.verificationKind === "captured_interval"
     ? `historical tick ${provenance.targetTick} from checkpoint ${provenance.checkpointId}, saved at tick ${provenance.sourceTick}; source world digest ${provenance.sourceWorldDigestV1}. The complete interval was verified through captured current tick ${provenance.verifiedThroughTick}, digest ${provenance.capturedCurrentDigest}. No separate target digest is asserted`
     : `saved checkpoint ${checkpoint?.checkpoint_id} at tick ${checkpoint?.tick}; world digest ${checkpoint?.world_digest_v1}`;
+  const recording = reviewedCheckpoint?.recording;
+  const origin = recording ? ` Package ${recording.packageSha256}, recorded session ${reviewedCheckpoint.sourceSessionId}. Reconstruction host ${recording.endpoint}, session ${recording.helperSessionId}. File verified through tick ${recording.verifiedThroughTick}, endpoint digest ${recording.capturedCurrentDigest}.` : "";
   const message = checkpoint
-    ? `${painted ? "Reviewing" : "Preparing"} ${description}. This is a reconstructed scientific state. Live controls and creature inspection are unavailable here. ${remoteConnected ? "The server and its event timeline continue independently." : "The server is disconnected; this historical view is retained."}`
+    ? `${painted ? "Reviewing" : "Preparing"} ${description}.${origin} This is a reconstructed scientific state. Live controls and creature inspection are unavailable here. ${remoteConnected ? "The server and its event timeline continue independently." : "The server is disconnected; this historical view is retained."}`
     : "Reconstructing the selected historical world. The current canvas stays visible until the requested state is ready.";
   if (checkpointViewStatus.textContent !== message) checkpointViewStatus.textContent = message;
   Object.assign(checkpointViewStatus.dataset, provenance,
@@ -534,6 +552,36 @@ async function offerLabDownload(operation) {
   }
 }
 
+const packageFile = document.getElementById("lab-package-file");
+const packageTick = document.getElementById("lab-package-tick");
+function editPackageTarget() {
+  if (checkpointLab.packageReviewPending) {
+    checkpointLab.invalidate();
+    checkpointLab.notice = "The selected file or target changed. Send the file again to reconstruct it.";
+    checkpointLab.emit();
+  }
+  renderPackageControls(checkpointLab);
+}
+packageFile?.addEventListener("change", () => {
+  packageTick.value = "";
+  editPackageTarget();
+  const file = packageFile.files?.[0];
+  if (file && (!file.size || file.size > MAX_REPLAY_PACKAGE_BYTES)) {
+    checkpointLab.notice = "Choose a replay package between 1 byte and 32 MiB.";
+    checkpointLab.emit();
+  }
+});
+packageTick?.addEventListener("input", editPackageTarget);
+document.getElementById("lab-package-submit")?.addEventListener("click", () => {
+  void checkpointLab.reviewPackage(packageFile.files?.[0], packageTick.value.trim());
+});
+document.getElementById("lab-package-download")?.addEventListener("click", () => {
+  if (!checkpointLab.canOperate || !checkpointLab.selected || checkpointLab.canvasPreview?.recording) return;
+  const checkpoint = checkpointLab.selected, sessionId = checkpointLab.source.sessionId;
+  void offerLabDownload(() => checkpointLab.run("Download replay package",
+    (signal) => remoteClient.downloadReplayPackage(checkpoint, { sessionId, signal }),
+    (blob) => ({ blob, filename: "scriptbots-" + checkpoint.checkpoint_id + ".sbreplay" })));
+});
 checkpointReturnLive?.addEventListener("click", () => checkpointLab.returnToLive());
 document.getElementById("lab-checkpoint-local")?.addEventListener("click", async () => {
   if (!remoteMode || !remoteConnected || !checkpointLab.canImportLocally
@@ -1505,7 +1553,7 @@ function receiveRemoteFrame(frame) {
     const browserFrame = { schema: "scriptbots.browser-frame.v1", identity: frame.identity,
       snapshot: frame.payload, environment: frame.environment, playback: frame.playback };
     validateFrameIdentity(browserFrame);
-    if (reviewedCheckpoint && reviewedCheckpoint.sourceSessionId !== frame.identity.sessionId) {
+    if (reviewedCheckpoint && (reviewedCheckpoint.recording?.helperSessionId ?? reviewedCheckpoint.sourceSessionId) !== frame.identity.sessionId) {
       checkpointLab.reset("The connected host changed; choose a checkpoint from the new session.");
     }
     remoteFrame = browserFrame;

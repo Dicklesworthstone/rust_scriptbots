@@ -584,10 +584,10 @@ class CheckpointAdmissions {
 
 /** One bounded request slot, with explicit retries for potentially admitted mutations. */
 export class CheckpointLabController {
-  constructor({ list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download, onChange = () => {},
+  constructor({ list, listStudies, save, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download, onChange = () => {},
     id = interventionRequestId, now = () => performance.now(), parseReport = parseSavedStudyReport,
     parseTrajectories = parseSavedStudyTrajectories, tabStorage }) {
-    this.services = { list, listStudies, save, review, replay, eventReplay, launch, status, cancel, artifacts, download };
+    this.services = { list, listStudies, save, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
@@ -647,8 +647,9 @@ export class CheckpointLabController {
       : store.warning).filter(Boolean).join(" ");
   }
   get canReview() { return this.canOperate && this.selected !== null && typeof this.services.review === "function"; }
-  get canImportLocally() { return this.canOperate && this.selected?.schema === WORLD_CHECKPOINT_SCHEMA; }
-  get reviewPending() { return ["Saved-world review unavailable", "Historical replay unavailable"].includes(this.operation?.kind); }
+  get canImportLocally() { return this.canOperate && !this.canvasPreview?.recording && this.selected?.schema === WORLD_CHECKPOINT_SCHEMA; }
+  get packageReviewPending() { return this.operation?.kind === "Package replay unavailable"; }
+  get reviewPending() { return this.packageReviewPending || ["Saved-world review unavailable", "Historical replay unavailable"].includes(this.operation?.kind); }
   get canEditReplay() { return this.enabled && this.source !== null && this.selected !== null && (!this.busy || this.reviewPending); }
   get replayTarget() {
     try {
@@ -916,6 +917,25 @@ export class CheckpointLabController {
       this.notice = value.verification.kind === "saved_cut"
         ? `Saved cut verified at tick ${value.targetTick}. The live owner is unchanged.`
         : `Historical tick ${value.targetTick} ready; the complete interval was checked through captured current tick ${value.verification.verifiedThroughTick}, digest ${value.verification.capturedCurrentDigest}. This is not a separate target digest.`;
+      return this.canvasPreview;
+    });
+  }
+
+  /** Review the recording's own session through the currently negotiated helper. */
+  reviewPackage(file, targetTick = "") {
+    if (!this.canOperate || !this.services.packageReplay || !file) return Promise.resolve(null);
+    const { sessionId, token } = this.source;
+    this.notice = "Reconstructing the file on " + token + "…";
+    return this.run("Package replay unavailable", (signal) => this.services.packageReplay({
+      file, sessionId, targetTick,
+    }, signal), ({ preview, packageSha256, verifiedThroughTick, capturedCurrentDigest }) => {
+      validateCheckpointReplay(preview, { sessionId: preview.sourceSessionId, checkpoint: preview.checkpoint,
+        targetTick: targetTick || String(preview.checkpoint.tick) });
+      // A recording is never promoted to a catalog selection on the helper.
+      this.canvasPreview = freeze({ ...preview, recording: { packageSha256, verifiedThroughTick,
+        capturedCurrentDigest, helperSessionId: sessionId, endpoint: token } });
+      this.notice = "Reviewing recorded session " + preview.sourceSessionId + ", tick " + preview.targetTick
+        + ". Available interval " + preview.checkpoint.tick + "–" + verifiedThroughTick + ".";
       return this.canvasPreview;
     });
   }

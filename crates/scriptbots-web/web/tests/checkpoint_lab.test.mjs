@@ -99,7 +99,7 @@ function artifactPage(items = [artifact()], changes = {}) {
 async function harness({ listStudies, parseReport, parseTrajectories, sessionId = SESSION,
   sourceToken = SOURCE, tabStorage } = {}) {
   let time = 0, nextId = 0;
-  const queues = Object.fromEntries(["save", "review", "replay", "eventReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
+  const queues = Object.fromEntries(["save", "review", "replay", "eventReplay", "packageReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
   const services = Object.fromEntries(Object.keys(queues).map((kind) => [kind, (request, signal) => new Promise((resolve, reject) => {
     queues[kind].push({ request, signal, resolve, reject });
   })]));
@@ -483,6 +483,40 @@ test("edits, return to live, navigation and source changes reject late replay wi
     assert.equal(h.controller.busy, false);
     assert.equal(h.queues.replay.length, 1);
   }
+});
+
+test("a detached package occupies the review slot and keeps its source separate from the helper catalog", async () => {
+  const h = await harness({ sessionId: "88" });
+  const file = new Blob(["recorded package"]);
+  const source = checkpoint({ checkpoint_id: "original-owner-t100" });
+  const selected = h.controller.selected;
+  const opening = h.controller.reviewPackage(file, "112");
+  assert.equal(h.controller.reviewPending, true);
+  assert.equal(h.queues.packageReplay[0].request.file, file);
+  assert.equal(h.queues.packageReplay[0].request.sessionId, "88");
+  assert.equal(h.queues.packageReplay[0].request.targetTick, "112");
+  const result = { preview: replayCanvas(source), packageSha256: DIGEST,
+    verifiedThroughTick: "120", capturedCurrentDigest: "e".repeat(16) };
+  h.queues.packageReplay[0].resolve(result);
+  const display = await opening;
+  assert.equal(display.sourceSessionId, SESSION);
+  assert.equal(display.recording.helperSessionId, "88");
+  assert.equal(display.recording.endpoint, SOURCE);
+  assert.equal(display.frame.identity.tick, "112");
+  assert.equal(h.controller.selected, selected);
+  assert.equal(h.controller.canSave, false);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(h.controller.canImportLocally, false);
+  h.controller.observe(frame("88"), SOURCE);
+  assert.equal(h.controller.canvasPreview, display);
+  const later = h.controller.reviewPackage(file, "113");
+  h.controller.returnToLive();
+  assert.equal(h.queues.packageReplay[1].signal.aborted, true);
+  h.queues.packageReplay[1].resolve({ ...result, preview: replayCanvas(source, "113") });
+  assert.equal(await later, null);
+  assert.equal(h.controller.canvasPreview, null);
+  assert.equal(h.controller.canLaunch, true);
+  assert.equal(h.identities(), 0);
 });
 
 test("a failed or edited replay preserves the previously verified historical canvas", async () => {
