@@ -561,6 +561,10 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(AppSubcommand::TraceArchipelago(args)) = &cli.subcommand {
+        return archipelago_report::trace_archipelago(args);
+    }
+
     if let Some(AppSubcommand::ReplayArchipelago(args)) = &cli.subcommand {
         let report = archipelago_report::replay_archipelago(args)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -4062,6 +4066,8 @@ enum AppSubcommand {
     EconomyAudit(EconomyAuditArgs),
     /// Offline archipelago reconstruction report and population conservation audit (bd-16g.5.5.5)
     ReportArchipelago(ReportArchipelagoArgs),
+    /// Trace a recorded agent's pedigree and root shares across island migrations.
+    TraceArchipelago(archipelago_report::TraceArchipelagoArgs),
     /// Re-execute a recorded multi-island run and compare its science and migrations.
     ReplayArchipelago(archipelago_report::ReplayArchipelagoArgs),
     /// Continue a complete saved multi-island checkpoint for additional barriers.

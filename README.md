@@ -855,6 +855,17 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
      --barriers 100 --brain mlp --threads 2 --output runs/islands-t200.checkpoint
    ```
 
+   To trace an organism across migration barriers, select the island and UID shown
+   in the report. For example, `trace-archipelago runs/islands.sqlite --island-id 1
+   --agent-uid 4` writes its pedigree as JSON. Add `--run-id ID` for a multi-run database.
+   Each migration node links the new local identity to the same organism on its source
+   island. Each arrival lists its recorded parents. The root table distinguishes seeded
+   and injected ancestors and reports their expected pedigree shares. Two parents
+   receive half the weight each, a single parent receives all of it, and migration
+   preserves it. These are ancestry expectations rather than measurements of inherited
+   loci. The reader refuses incomplete links and pedigrees exceeding `--max-agents`
+   (default 4,096 distinct island/UID identities).
+
    `replay-archipelago` reconstructs the original seeded owners, heterogeneous island
    configurations, founder recipe and migration policy, then re-executes the complete
    recorded horizon. It compares every retained tick-summary field, canonical typed

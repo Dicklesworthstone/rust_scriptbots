@@ -1,5 +1,9 @@
 //! Recorded island runs, optional deterministic migration and offline reports.
 
+mod pedigree;
+
+pub use pedigree::{TraceArchipelagoArgs, trace_archipelago};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};

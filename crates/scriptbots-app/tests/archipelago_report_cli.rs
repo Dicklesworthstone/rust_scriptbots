@@ -136,6 +136,64 @@ fn recorded_replay_fixture(
     Ok((database, result))
 }
 
+#[test]
+fn trace_archipelago_follows_a_terminal_migrant_to_its_original_pedigree()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let (db, _) = recorded_replay_fixture(directory.path())?;
+    let reader = StorageReader::open_finished(db.to_str().unwrap())?;
+    let run_id = reader.run_id();
+    let movement = reader.migrations()?.pop().expect("terminal migration");
+    reader.close()?;
+
+    let command = |island: u32, uid: u64| {
+        let mut command = recorded_cli();
+        command
+            .arg("trace-archipelago")
+            .arg(&db)
+            .arg("--run-id")
+            .arg(run_id.to_string())
+            .arg("--island-id")
+            .arg(island.to_string())
+            .arg("--agent-uid")
+            .arg(uid.to_string());
+        command
+    };
+    let read_json =
+        |output: std::process::Output| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+    let old = read_json(command(movement.island_id_from, movement.agent_uid).output()?)?;
+    let new = read_json(command(movement.island_id_to, movement.agent_uid_to).output()?)?;
+    assert_eq!(new["schema"], "scriptbots.archipelago-pedigree.v1");
+    assert_eq!(new["roots"], old["roots"]);
+    assert!(!new["roots"].as_array().unwrap().is_empty());
+    assert_eq!(new["manifest_digest"], old["manifest_digest"]);
+    let last = new["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["identity"], new["selected"]);
+    assert_eq!(last["entry"]["kind"], "migration");
+    assert_eq!(last["entry"]["source"], old["selected"]);
+    assert_eq!(last["entry"]["sequence"], movement.seq);
+    assert_eq!(last["tick"], new["recorded_through_tick"]);
+
+    let refused = command(movement.island_id_to, movement.agent_uid_to)
+        .args(["--max-agents", "1"])
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("1-identity limit"));
+    assert!(
+        !command(movement.island_id_to, i64::MAX as u64)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
 fn replay_args(database: &Path, threads: usize) -> ReplayArchipelagoArgs {
     ReplayArchipelagoArgs {
         db: database.to_owned(),

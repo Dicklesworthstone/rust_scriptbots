@@ -14786,48 +14786,35 @@ impl StorageReader {
              ORDER BY tick ASC, agent_uid ASC",
             &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
-        let mut births = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tick = checked_u64("births.tick", decode::<i64>(&row, 0, "births.tick")?)?;
-            let agent_uid = checked_u64(
-                "births.agent_uid",
-                decode::<i64>(&row, 1, "births.agent_uid")?,
-            )?;
-            let spawn_ordinal: i64 = decode(&row, 2, "births.spawn_ordinal")?;
-            let birth_ordinal: Option<i64> = decode(&row, 3, "births.birth_ordinal")?;
-            let parent_a: Option<i64> = decode(&row, 4, "births.parent_a")?;
-            let parent_b: Option<i64> = decode(&row, 5, "births.parent_b")?;
-            let generation: i64 = decode(&row, 6, "births.generation")?;
-            let brain_key: Option<i64> = decode(&row, 7, "births.brain_key")?;
-            let is_hybrid: i64 = decode(&row, 8, "births.is_hybrid")?;
-            let origin: String = decode(&row, 9, "births.origin")?;
-            let birth_ordinal = birth_ordinal
-                .map(|raw| checked_u64("births.birth_ordinal", raw))
-                .transpose()?;
-            let origin = decode_birth_origin(&origin)?;
-            validate_birth_origin_ordinal(origin, birth_ordinal)?;
-            validate_birth_origin_tick(origin, tick, agent_uid)?;
+        rows.iter().map(persisted_ancestry_birth).collect()
+    }
 
-            births.push(PersistedAncestryBirth {
-                tick: Tick(tick),
-                agent_uid: AgentUid(agent_uid),
-                spawn_ordinal: checked_u64("births.spawn_ordinal", spawn_ordinal)?,
-                birth_ordinal,
-                parent_a: parent_a
-                    .map(|raw| checked_u64("births.parent_a", raw).map(AgentUid))
-                    .transpose()?,
-                parent_b: parent_b
-                    .map(|raw| checked_u64("births.parent_b", raw).map(AgentUid))
-                    .transpose()?,
-                generation: Generation(checked_u32("births.generation", generation)?),
-                brain_key: brain_key
-                    .map(|raw| checked_u64("births.brain_key", raw))
-                    .transpose()?,
-                is_hybrid: is_hybrid != 0,
-                origin,
-            });
+    /// Look up one recorded arrival by its island-qualified identity in a finished run.
+    /// A final-barrier migrant may have only a movement record and no flushed arrival.
+    /// The caller must join movement evidence before interpreting any local parent links.
+    pub fn recorded_arrival(
+        &self,
+        island: IslandId,
+        uid: AgentUid,
+    ) -> Result<Option<PersistedAncestryBirth>, StorageError> {
+        let rows = self.finished_connection()?.query_with_params(
+            "SELECT tick, agent_uid, spawn_ordinal, birth_ordinal,
+                    parent_a, parent_b, generation, brain_key, is_hybrid, origin
+             FROM births WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3 LIMIT 2",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island.0).into(),
+                encode_u64("births.agent_uid", uid.0)?.into(),
+            ],
+        )?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => persisted_ancestry_birth(row).map(Some),
+            _ => Err(StorageError::InvalidData {
+                context: "births.agent_uid",
+                reason: format!("duplicate arrival for island {} uid {}", island.0, uid.0),
+            }),
         }
-        Ok(births)
     }
 
     /// Load every death recorded in this run, ordered to match the arrival replay.
@@ -31238,6 +31225,47 @@ fn replay_event_row_from_query_row(row: &Row) -> Result<ReplayEventRow, StorageE
         // observed. The column is part of `replay_event_columns!()` so every reader widens at
         // once.
         island_id: decode(row, 11, "replay_events.island_id")?,
+    })
+}
+
+fn persisted_ancestry_birth(row: &Row) -> Result<PersistedAncestryBirth, StorageError> {
+    let tick = checked_u64("births.tick", decode::<i64>(row, 0, "births.tick")?)?;
+    let agent_uid = checked_u64(
+        "births.agent_uid",
+        decode::<i64>(row, 1, "births.agent_uid")?,
+    )?;
+    let spawn_ordinal: i64 = decode(row, 2, "births.spawn_ordinal")?;
+    let birth_ordinal: Option<i64> = decode(row, 3, "births.birth_ordinal")?;
+    let parent_a: Option<i64> = decode(row, 4, "births.parent_a")?;
+    let parent_b: Option<i64> = decode(row, 5, "births.parent_b")?;
+    let generation: i64 = decode(row, 6, "births.generation")?;
+    let brain_key: Option<i64> = decode(row, 7, "births.brain_key")?;
+    let is_hybrid: i64 = decode(row, 8, "births.is_hybrid")?;
+    let origin: String = decode(row, 9, "births.origin")?;
+    let birth_ordinal = birth_ordinal
+        .map(|raw| checked_u64("births.birth_ordinal", raw))
+        .transpose()?;
+    let origin = decode_birth_origin(&origin)?;
+    validate_birth_origin_ordinal(origin, birth_ordinal)?;
+    validate_birth_origin_tick(origin, tick, agent_uid)?;
+
+    Ok(PersistedAncestryBirth {
+        tick: Tick(tick),
+        agent_uid: AgentUid(agent_uid),
+        spawn_ordinal: checked_u64("births.spawn_ordinal", spawn_ordinal)?,
+        birth_ordinal,
+        parent_a: parent_a
+            .map(|raw| checked_u64("births.parent_a", raw).map(AgentUid))
+            .transpose()?,
+        parent_b: parent_b
+            .map(|raw| checked_u64("births.parent_b", raw).map(AgentUid))
+            .transpose()?,
+        generation: Generation(checked_u32("births.generation", generation)?),
+        brain_key: brain_key
+            .map(|raw| checked_u64("births.brain_key", raw))
+            .transpose()?,
+        is_hybrid: is_hybrid != 0,
+        origin,
     })
 }
 
