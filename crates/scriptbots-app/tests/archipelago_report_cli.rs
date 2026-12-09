@@ -84,6 +84,13 @@ fn retain_cli(
 fn recorded_replay_fixture(
     directory: &Path,
 ) -> Result<(PathBuf, serde_json::Value), Box<dyn std::error::Error>> {
+    recorded_replay_with_topology(directory, &["--migration-topology", "ring"])
+}
+
+fn recorded_replay_with_topology(
+    directory: &Path,
+    topology: &[&str],
+) -> Result<(PathBuf, serde_json::Value), Box<dyn std::error::Error>> {
     let database = directory.join("recorded.sqlite");
     let output = retain_cli(
         directory,
@@ -101,8 +108,9 @@ fn recorded_replay_fixture(
                 "2",
                 "--migration-selection",
                 "random",
-                "--migration-topology",
-                "ring",
+            ])
+            .args(topology)
+            .args([
                 "--island-overlay",
                 "1:{\"food_growth_rate\":0.04}",
                 "--set",
@@ -134,6 +142,42 @@ fn recorded_replay_fixture(
         "empty worlds cannot prove organism or migration replay"
     );
     Ok((database, result))
+}
+
+#[test]
+fn custom_migration_corridor_preserves_an_isolated_control_and_replays_both_directions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-custom-corridor-")?;
+    let (database, recorded) =
+        recorded_replay_with_topology(&directory, &["--migration-edge", "2:1"])?;
+    let topology = serde_json::json!({"Custom": [[1, 2]]});
+    assert_eq!(recorded["migration_policy"]["topology"], topology);
+    let reader = StorageReader::open_finished(database.to_str().unwrap())?;
+    let manifest: serde_json::Value = serde_json::from_str(&reader.run_manifest()?.manifest_json)?;
+    assert_eq!(
+        manifest["archipelago"]["migration_policy"]["topology"],
+        topology
+    );
+    let mut moves: Vec<_> = reader
+        .migrations()?
+        .into_iter()
+        .map(|m| (m.tick, m.island_id_from, m.island_id_to))
+        .collect();
+    moves.sort_unstable();
+    assert_eq!(moves, [(2, 1, 2), (2, 2, 1), (4, 1, 2), (4, 2, 1)]);
+    reader.close()?;
+    let replay = replay_archipelago(&replay_args(&database, 3))?;
+    assert!(replay.matched);
+    assert_eq!(replay.checked_summaries, 12);
+    assert_eq!(replay.checked_migrations, 4);
+
+    rewrite_recorded_manifest(&database, |doc| {
+        doc["archipelago"]["migration_policy"]["topology"] =
+            serde_json::json!({"Custom": [[1, 3]]});
+    })?;
+    let error = replay_archipelago(&replay_args(&database, 1)).unwrap_err();
+    assert!(format!("{error:#}").contains("outside the configured islands"));
+    Ok(())
 }
 
 #[test]
@@ -1578,6 +1622,55 @@ fn recorded_archipelago_cli_migration_rejects_invalid_policy_without_creating_st
             "2",
             vec!["--island-overlay", "2:{}"],
             "outside the configured islands",
+        ),
+        (
+            "custom-without-edges",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-topology",
+                "custom",
+            ],
+            "at least one --migration-edge",
+        ),
+        (
+            "custom-self-edge",
+            "3",
+            vec!["--migration-interval", "1", "--migration-edge", "1:1"],
+            "two distinct islands",
+        ),
+        (
+            "custom-unknown-endpoint",
+            "3",
+            vec!["--migration-interval", "1", "--migration-edge", "0:3"],
+            "outside the configured islands",
+        ),
+        (
+            "custom-duplicate-corridor",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-edge",
+                "0:2",
+                "--migration-edge",
+                "2:0",
+            ],
+            "unique and sorted",
+        ),
+        (
+            "conflicting-topology",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-topology",
+                "ring",
+                "--migration-edge",
+                "0:2",
+            ],
+            "requires a custom migration topology",
         ),
         (
             "duplicate-overlay",

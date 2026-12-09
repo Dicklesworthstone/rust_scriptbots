@@ -60,6 +60,47 @@ enum MigrationSelection {
 enum MigrationConnections {
     Ring,
     FullyConnected,
+    Custom,
+}
+
+fn parse_migration_edge(value: &str) -> Result<(IslandId, IslandId), String> {
+    let (a, b) = value
+        .split_once(':')
+        .ok_or("expected two island IDs as A:B")?;
+    let parse = |id: &str| {
+        id.parse::<u32>()
+            .map(IslandId)
+            .map_err(|_| format!("invalid island ID {id:?}"))
+    };
+    let (a, b) = (parse(a)?, parse(b)?);
+    Ok((a.min(b), a.max(b)))
+}
+
+/// The manifest uses one sorted representation of each bidirectional corridor.
+/// Islands absent from this list participate in every barrier but remain isolated.
+fn validate_custom_edges(edges: &[(IslandId, IslandId)], island_count: usize) -> Result<()> {
+    ensure!(
+        !edges.is_empty(),
+        "custom migration requires at least one --migration-edge A:B"
+    );
+    for &(low, high) in edges {
+        ensure!(
+            low < high,
+            "migration edge {}:{} requires two distinct islands in ascending order",
+            low.0,
+            high.0
+        );
+        ensure!(
+            (high.0 as usize) < island_count,
+            "migration edge endpoint {} is outside the configured islands",
+            high.0
+        );
+    }
+    ensure!(
+        edges.windows(2).all(|pair| pair[0] < pair[1]),
+        "custom migration edges must be unique and sorted"
+    );
+    Ok(())
 }
 
 /// Optional policies for recorded islands; migration is disabled unless requested.
@@ -84,9 +125,13 @@ pub struct RecordedArchipelagoOptions {
     /// Emigrant selection (default: fittest).
     #[arg(long, value_enum, requires = "migration_interval")]
     migration_selection: Option<MigrationSelection>,
-    /// Bidirectional island connectivity (default: ring).
+    /// Bidirectional island connectivity (default: ring, or custom with --migration-edge).
     #[arg(long, value_enum, requires = "migration_interval")]
     migration_topology: Option<MigrationConnections>,
+    /// Connect two island IDs in both directions; repeat for each custom corridor.
+    /// Islands with no incident corridor remain isolated.
+    #[arg(long = "migration-edge", value_name = "A:B", requires = "migration_interval", value_parser = parse_migration_edge)]
+    migration_edges: Vec<(IslandId, IslandId)>,
 }
 
 impl RecordedArchipelagoOptions {
@@ -132,7 +177,8 @@ impl RecordedArchipelagoOptions {
             ensure!(
                 self.migration_emigrants.is_none()
                     && self.migration_selection.is_none()
-                    && self.migration_topology.is_none(),
+                    && self.migration_topology.is_none()
+                    && self.migration_edges.is_empty(),
                 "migration settings require --migration-interval"
             );
             return Ok((Topology::Custom(Vec::new()), None));
@@ -140,8 +186,20 @@ impl RecordedArchipelagoOptions {
         ensure!(island_count >= 2, "migration requires at least two islands");
         let topology = match self
             .migration_topology
-            .unwrap_or(MigrationConnections::Ring)
-        {
+            .unwrap_or(if self.migration_edges.is_empty() {
+                MigrationConnections::Ring
+            } else {
+                MigrationConnections::Custom
+            }) {
+            MigrationConnections::Custom => {
+                let mut edges = self.migration_edges.clone();
+                edges.sort_unstable();
+                validate_custom_edges(&edges, usize::try_from(island_count)?)?;
+                Topology::Custom(edges)
+            }
+            _ if !self.migration_edges.is_empty() => {
+                bail!("--migration-edge requires a custom migration topology")
+            }
             MigrationConnections::Ring => Topology::Ring,
             MigrationConnections::FullyConnected => Topology::FullyConnected,
         };
@@ -922,10 +980,12 @@ fn prepare_archipelago_replay(
                 metadata.island_count >= 2
                     && policy.interval_ticks > 0
                     && policy.emigrants_per_directed_edge > 0
-                    && policy.edge_direction == "bidirectional"
-                    && matches!(policy.topology, Topology::Ring | Topology::FullyConnected),
+                    && policy.edge_direction == "bidirectional",
                 "unsupported recorded migration policy"
             );
+            if let Topology::Custom(edges) = &policy.topology {
+                validate_custom_edges(edges, metadata.island_count)?;
+            }
             (
                 policy.topology.clone(),
                 Some(ArchipelagoMigration {

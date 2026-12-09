@@ -828,9 +828,11 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    Migration is disabled by default. `--migration-interval N` enables it every N ticks
    for two or more islands. Optional `--migration-emigrants N` (default 1),
    `--migration-selection random|fittest|youngest|wanderer` (default `fittest`) and
-   `--migration-topology ring|fully-connected` (default `ring`) use the existing
-   deterministic runtime policy. Connectivity is **bidirectional**: each ring connection
-   permits movement in both directions. Actual moves and all island science are persisted
+   `--migration-topology ring|fully-connected|custom` select the deterministic migration
+   policy. The default is a ring. Repeat `--migration-edge A:B` to define a custom
+   graph of bidirectional connections. For four islands, `--migration-edge 0:1
+   --migration-edge 1:2` permits migration along a chain while island 3 remains isolated.
+   Actual moves and all island science are persisted
    in the same complete-barrier transaction; the manifest records the exact policy.
    Persisted tick summaries and replay digest anchors describe the tick before migration;
    final membership and world digests in the launcher result describe the state after
