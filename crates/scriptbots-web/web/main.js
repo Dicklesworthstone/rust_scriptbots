@@ -18,6 +18,7 @@ import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initial
   experimentObservationExport } from "./experiment-view.js";
 import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
+import { bindPauseRules, remotePauseDockState } from "./pause-rules.js";
 
 const {
   init_sim,
@@ -730,7 +731,67 @@ for (const [id, kind, direction] of [["locus-prev", "locus", -1], ["locus-next",
 const interventionPanel = document.getElementById("intervention-toolbox");
 const interventionField = (id) => document.getElementById(`intervention-${id}`);
 let interventionRegionContext = null;
-let interventionResumeSpeed = 1;
+let resumeSpeed = speedMultiplier || 1;
+const renderPauseRules = bindPauseRules(document.getElementById("owner-pause-rules"), {
+  read: pauseRuleObservation,
+  apply: ({ owner, sessionId, configRevision, rules }) => {
+    const now = pauseRuleObservation();
+    if (!now.writable || now.owner !== owner || now.sessionId !== sessionId || now.configRevision !== configRevision) {
+      throw new Error("The live owner or its configuration changed. Load the current rules.");
+    }
+    if (remoteMode) {
+      const requestId = sendRemoteControl("pause_rules", { sessionId, expectedConfigRevision: configRevision, rules });
+      if (!requestId) throw new Error(remoteCommandNotice?.message ?? "Could not submit pause rules.");
+      return "Pause rules submitted. The retained command shows the server outcome.";
+    }
+    simHandle.setPauseRules(rules);
+    observeLocalOwner();
+    return "Pause rules applied.";
+  },
+  playback: (action) => {
+    if (remoteMode) sendRemoteControl(action === "run" ? "resume" : action);
+    else controlLocalPlayback(action);
+  },
+});
+
+function pauseRuleObservation() {
+  const native = remoteMode;
+  const owner = native ? remoteClient : simHandle;
+  const status = native ? remoteClient?.ownerStatus : localOwnerStatus;
+  const sessionId = native ? remoteClient?.tracker.sessionId : status?.identity.sessionId;
+  const current = !native || remoteConnected && remoteClient?.ownerStatusAvailable
+    && remoteClient.ownerStatusEnabled && sessionId === status?.identity.sessionId;
+  const live = current && !reviewedCheckpoint;
+  const nativePlayback = native
+    ? remotePauseDockState(status, remoteClient?.controlRequests() ?? [], sessionId) : null;
+  return {
+    owner, sessionId, configRevision: live ? status?.identity.configRevision : null,
+    rules: live ? status?.pauseRules : null, reason: live ? status?.autoPauseReason : null,
+    paused: live ? (native ? nativePlayback.paused : status?.paused) : null,
+    playbackPending: nativePlayback?.playbackPending,
+    writable: live && !document.hidden && (native ? remoteOwnerAllowsMutation() : localOwnerAllowsCommands()
+      && !checkpointLoadPending && typeof simHandle.setPauseRules === "function"),
+    pending: nativePlayback?.rulesPending,
+  };
+}
+
+function controlLocalPlayback(action) {
+  if (remoteMode || document.hidden || !localOwnerAllowsCommands()) throw new Error("Wait for the live browser owner.");
+  if (action === "step") {
+    if (localOwnerStatus?.paused !== true && simHandle.frame().playback?.paused !== true) {
+      throw new Error("Pause the local owner before stepping.");
+    }
+    simHandle.tick(1);
+    observeLocalOwner();
+  } else {
+    if (speedMultiplier > 0) resumeSpeed = speedMultiplier;
+    speedMultiplier = action === "pause" ? 0 : resumeSpeed;
+    stepsSlider.value = String(speedMultiplier);
+    // Only an explicit Run action may override a latched owner condition.
+    applyPlaybackSpeed(action === "run");
+  }
+  lastPaintedFrame = null;
+}
 let interventions;
 function createInterventionController(remote) {
   return new InterventionController({
@@ -857,17 +918,7 @@ for (const action of ["pause", "step", "resume"]) {
     interventionField("form-error").textContent = "";
     if (remoteMode) { sendRemoteControl(action); return; }
     try {
-      if (!simHandle) throw new Error("Wait for the local owner to start");
-      if (action === "step") {
-        if (simHandle.frame().playback?.paused !== true) throw new Error("Pause the local owner before stepping this experiment");
-        simHandle.tick(1);
-      } else {
-        if (action === "pause" && speedMultiplier > 0) interventionResumeSpeed = speedMultiplier;
-        speedMultiplier = action === "pause" ? 0 : interventionResumeSpeed;
-        stepsSlider.value = String(speedMultiplier);
-        applyPlaybackSpeed();
-      }
-      lastPaintedFrame = null;
+      controlLocalPlayback(action === "resume" ? "run" : action);
     } catch (error) { interventionField("form-error").textContent = `Playback request failed: ${error.message || error}`; }
   });
 }
@@ -1052,10 +1103,13 @@ document.addEventListener("keydown", (event) => {
 
 stepsSlider.addEventListener("input", () => {
   if (remoteMode || !localOwnerAllowsCommands()) return;
+  if (speedMultiplier > 0) resumeSpeed = speedMultiplier;
   speedMultiplier = Number(stepsSlider.value);
   try {
     applyPlaybackSpeed();
-    if (localOwnerAllowsCommands()) appendLog(`Simulation speed set to ${speedMultiplier}×`);
+    if (localOwnerAllowsCommands()) appendLog(localOwnerStatus.autoPauseReason && speedMultiplier > 0
+      ? `Selected ${speedMultiplier}× for the next Run. ${localOwnerStatus.autoPauseReason}`
+      : `Simulation speed set to ${speedMultiplier}×`);
   } catch (error) { appendLog(`Simulation speed change stopped: ${error.message || error}`); }
 });
 
@@ -1142,6 +1196,7 @@ function localOwnerNeedsDrive() {
 }
 
 function renderLocalOwnerStatus() {
+  renderPauseRules();
   if (!localOwnerState) return;
   const status = localOwnerStatus;
   const fault = status?.fault;
@@ -1319,7 +1374,7 @@ function renderRemoteCommandRecovery() {
   remoteCommandRecoveryStatus.dataset.endpoint = state.endpoint ?? "";
   let message = state.count > 0
     ? `${state.status === "saved" ? "Saved in this tab" : "Last observed saved reference"}: ${state.count} unresolved command${state.count === 1 ? "" : "s"} for ${state.endpoint}. Reloading does not reconnect or repeat commands. Reconnect explicitly, then select a command and recover its outcome.`
-    : "Unresolved Pause, Resume, Step and Speed references are saved in this tab before sending. Reload restores lookup keys only; server outcomes must be read again. Closing the tab or clearing browser storage can remove these references.";
+    : "Unresolved playback and pause-rule command references are saved in this tab before sending. Reload restores lookup keys only; server outcomes must be read again. Closing the tab or clearing browser storage can remove these references.";
   if (state.warning) message += ` ${state.warning}`;
   if (unresolved && state.status !== "saved") message += ` ${unresolved} unresolved reference${unresolved === 1 ? " remains" : "s remain"} in this page.`;
   if (remoteCommandRecoveryStatus.textContent !== message) remoteCommandRecoveryStatus.textContent = message;
@@ -1671,12 +1726,14 @@ remoteCommandRecoveryClear.addEventListener("click", () => {
   updateRemoteControls();
 });
 
-function sendRemoteControl(command) {
+function sendRemoteControl(command, options = {}) {
+  let requestId = null;
   try {
     if (!remoteOwnerAllowsMutation()) throw new Error("Wait for a current running owner before sending live-world commands");
     if (reviewedCheckpoint) throw new Error("Return to live before controlling the server");
     remoteCommandNotice = null;
-    selectedRemoteRequestId = remoteClient.sendControl(command);
+    requestId = remoteClient.sendControl(command, options);
+    selectedRemoteRequestId = requestId;
   } catch (error) {
     if (error.requestId) selectedRemoteRequestId = error.requestId;
     remoteCommandNotice = { requestId: selectedRemoteRequestId, message: error.requestId
@@ -1684,6 +1741,7 @@ function sendRemoteControl(command) {
       : `Command was not sent: ${error.message}` };
   }
   updateRemoteControls();
+  return requestId;
 }
 
 remotePause.addEventListener("click", () => sendRemoteControl("pause"));
@@ -2143,12 +2201,14 @@ function driveSimulation() {
   }
 }
 
-function applyPlaybackSpeed() {
+function applyPlaybackSpeed(overridePause = false) {
   if (remoteMode || !localOwnerAllowsCommands()) return;
   // Settle the prior speed up to this input boundary before applying the new
   // canonical command. Resuming never accrues science for a hidden interval.
   driveSimulation();
   if (!localOwnerAllowsCommands()) return;
+  // Visibility, returning to the local view and a slider change must preserve the owner latch.
+  if (!overridePause && !document.hidden && speedMultiplier > 0 && localOwnerStatus.autoPauseReason) return;
   try {
     simHandle.setSpeed(document.hidden ? 0 : speedMultiplier);
     observeLocalOwner();

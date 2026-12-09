@@ -10,6 +10,7 @@ import { RemoteFrameTracker, RemoteStreamClient, RemoteStepBatchController, Remo
   NARRATIVE_RUN_PAGE_SIZE, validateNarrativeRunCatalog,
   NARRATIVE_ISLAND_PAGE_SIZE, validateNarrativeIslandCatalog,
   NARRATIVE_POPULATION_PAGE_SIZE, MAX_NARRATIVE_POPULATION_PAGE_SIZE, validateNarrativePopulation } from "../remote.js";
+import { bindPauseRules, remotePauseDockState } from "../pause-rules.js";
 import { EXPERIMENT_LIMITS, prepareExperimentRequest } from "../experiment-protocol.js";
 import { EnvironmentRaster, environmentDescription } from "../renderers/environment.js";
 
@@ -379,6 +380,104 @@ function pauseRulesFixture(overrides = {}) {
   return { auto_pause_on_spike_hit: true, auto_pause_age_above: 0,
     auto_pause_population_below: 0xffff_ffff, ...overrides };
 }
+
+test("zero native speed enables Run and uncertain playback waits for application, independently of journal durability", () => {
+  const status = { identity: { controlRevision: "9007199254740993" }, playback: { paused: false, speedMultiplier: 0 } };
+  const request = { sessionId: CONTROL_SESSION, command: "step", settled: false, receipt: null };
+  const state = (requests) => remotePauseDockState(status, requests, CONTROL_SESSION);
+  assert.deepEqual(state([]), { paused: true, playbackPending: false, rulesPending: false });
+  assert.equal(state([request]).playbackPending, true);
+  request.receipt = { application_state: "admitted", journal_state: "pending" };
+  assert.equal(state([request]).playbackPending, true);
+  request.receipt = { application_state: "applied", journal_state: "pending", control_revision: "9007199254740994" };
+  assert.equal(state([request]).playbackPending, true);
+  status.identity.controlRevision = "9007199254740994";
+  assert.equal(state([request]).playbackPending, false);
+  for (const boundary of [undefined, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    request.receipt.control_revision = boundary;
+    assert.equal(state([request]).playbackPending, true);
+    assert.equal(state([{ ...request, command: "pause_rules" }]).rulesPending, true);
+  }
+  request.receipt.control_revision = "9007199254740994";
+  assert.equal(remotePauseDockState(null, [request], CONTROL_SESSION).playbackPending, true);
+  request.command = "pause_rules";
+  assert.equal(state([request]).rulesPending, false);
+  request.receipt = null;
+  assert.equal(state([request]).rulesPending, true);
+  status.playback.speedMultiplier = 1;
+  assert.deepEqual(state([{ ...request, sessionId: "another" }]), { paused: false, playbackPending: false, rulesPending: false });
+});
+
+test("pause-rule dock retains edits across ticks, refuses another revision and never replays an uncertain submission", () => {
+  const elements = new Map();
+  const panel = { querySelector(id) {
+    if (!elements.has(id)) {
+      const listeners = new Map();
+      elements.set(id, { value: "", checked: false, textContent: "", disabled: false,
+        get valueAsNumber() { return Number(this.value); },
+        addEventListener(kind, handler) { listeners.set(kind, handler); },
+        fire(kind) { listeners.get(kind)?.({ preventDefault() {} }); } });
+    }
+    return elements.get(id);
+  } };
+  const field = (name) => panel.querySelector(`#pause-rule-${name}`);
+  const { value: client, sent } = connectedControlClient();
+  const sessionId = CONTROL_SESSION;
+  let status = { owner: client, sessionId, configRevision: "9007199254740993", rules: pauseRulesFixture(),
+    reason: "Tick 99: maximum age 0 reached 0", paused: true, writable: true, pending: false };
+  const playback = [];
+  const refresh = bindPauseRules(panel, { read: () => status, playback: (action) => playback.push(action),
+    apply: ({ rules, configRevision, sessionId }) => {
+      client.sendControl("pause_rules", { rules, sessionId, expectedConfigRevision: configRevision });
+      status.pending = true;
+      return "Awaiting the retained receipt.";
+    } });
+  refresh();
+  assert.equal(field("reason").textContent, status.reason);
+  status.playbackPending = true;
+  refresh();
+  field("run").fire("click");
+  field("step").fire("click");
+  assert.deepEqual(playback, []);
+  status.playbackPending = false;
+  field("run").fire("click");
+  assert.deepEqual(playback, ["run"]);
+  field("population").value = "12";
+  field("form").fire("input");
+  refresh();
+  assert.equal(field("population").value, "12");
+  status = { ...status, configRevision: "9007199254740994", rules: pauseRulesFixture({ auto_pause_age_above: 7 }) };
+  refresh();
+  assert.equal(field("apply").disabled, true);
+  assert.equal(field("population").value, "12");
+  field("form").fire("submit");
+  assert.equal(sent.length, 0);
+  field("reload").fire("click");
+  assert.equal(Number(field("age").value), 7);
+  field("age").value = "";
+  field("population").value = "0";
+  field("form").fire("input");
+  field("form").fire("submit");
+  field("form").fire("submit");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].session_id, sessionId);
+  assert.equal(sent[0].expected_config_revision, status.configRevision);
+  assert.deepEqual(sent[0].rules, { auto_pause_on_spike_hit: true, auto_pause_age_above: null, auto_pause_population_below: 0 });
+  assert.equal(field("apply").disabled, true);
+  // Replacing the handle while retaining the session ID (checkpoint restore) invalidates the draft.
+  status.pending = false;
+  field("age").value = "321";
+  field("form").fire("input");
+  status = { ...status, owner: {}, rules: pauseRulesFixture({ auto_pause_age_above: 5 }), reason: null };
+  refresh();
+  assert.equal(Number(field("age").value), 5);
+  assert.equal(field("feedback").textContent, "");
+  status = { ...status, writable: false, paused: null, rules: null };
+  refresh();
+  field("run").fire("click");
+  assert.deepEqual(playback, ["run"]);
+  assert.equal(field("apply").disabled, true);
+});
 
 test("native pause rules send a complete replacement guarded by exact owner and configuration identities", () => {
   const { value, sent } = connectedControlClient();

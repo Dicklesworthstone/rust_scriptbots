@@ -496,6 +496,8 @@ struct BrowserOwnerStatus<'a> {
     schema: &'static str,
     identity: BrowserFrameIdentity,
     paused: bool,
+    pause_rules: &'a scriptbots_core::ControlSettings,
+    auto_pause_reason: Option<String>,
     lifecycle: HostLifecycle,
     drive_interest: HostDriveInterest,
     health: &'static str,
@@ -524,7 +526,11 @@ enum BrowserOwnerFault<'a> {
 }
 
 impl<'a> BrowserOwnerStatus<'a> {
-    fn new(publication: &'a RenderSnapshot, drive_interest: HostDriveInterest) -> Self {
+    fn new(
+        publication: &'a RenderSnapshot,
+        drive_interest: HostDriveInterest,
+        auto_pause_reason: Option<String>,
+    ) -> Self {
         let health = match &publication.health {
             HostHealth::Healthy => "healthy",
             HostHealth::Blocked(_) => "blocked",
@@ -553,6 +559,8 @@ impl<'a> BrowserOwnerStatus<'a> {
             identity: RemoteFrameIdentity::from(publication).into(),
             lifecycle: publication.lifecycle,
             paused: publication.playback.paused,
+            pause_rules: &publication.config.control,
+            auto_pause_reason,
             drive_interest,
             health,
             blocker: publication
@@ -1673,9 +1681,13 @@ impl SimHandle {
     pub fn owner_status_js(&self) -> Result<JsValue, JsValue> {
         let simulation = self.inner.borrow();
         let publication = simulation.core.latest_snapshot();
-        BrowserOwnerStatus::new(&publication, simulation.core.drive_interest())
-            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-            .map_err(js_error)
+        BrowserOwnerStatus::new(
+            &publication,
+            simulation.core.drive_interest(),
+            simulation.core.auto_pause_reason(),
+        )
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_error)
     }
 
     /// Replace the live owner's three automatic pause settings at its current boundary.
@@ -4308,6 +4320,17 @@ mod tests {
         assert_eq!(original.drive(1000.0).unwrap().scientific_steps, 1);
         let count = original.snapshot().agents.len();
         let reason = format!("Tick 1: population {count} at or below 100");
+        let publication = original.core.latest_snapshot();
+        let status = serde_json::to_value(BrowserOwnerStatus::new(
+            &publication,
+            original.core.drive_interest(),
+            original.core.auto_pause_reason(),
+        ))
+        .unwrap();
+        assert_eq!(status["identity"]["tick"], "1");
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["autoPauseReason"], reason);
+        assert_eq!(status["pauseRules"]["auto_pause_population_below"], 100);
         assert_eq!(
             original.core.auto_pause_reason().as_deref(),
             Some(reason.as_str())
@@ -4668,6 +4691,7 @@ mod tests {
             let observed = serde_json::to_value(BrowserOwnerStatus::new(
                 &publication,
                 simulation.core.drive_interest(),
+                simulation.core.auto_pause_reason(),
             ))
             .unwrap();
             assert_eq!(observed["health"], "faulted");
@@ -4746,6 +4770,7 @@ mod tests {
         let status = serde_json::to_value(BrowserOwnerStatus::new(
             &publication,
             simulation.core.drive_interest(),
+            simulation.core.auto_pause_reason(),
         ))
         .unwrap();
         assert_eq!(status["schema"], "scriptbots.browser-owner-status.v1");
@@ -4771,7 +4796,7 @@ mod tests {
             },
         });
         let journal =
-            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted))
+            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted, None))
                 .unwrap();
         assert_eq!(journal["fault"]["session_id"], u64::MAX.to_string());
         assert_eq!(journal["fault"]["batch_sequence"], u64::MAX.to_string());
@@ -4782,7 +4807,7 @@ mod tests {
             message: "scientific diagnostic".to_owned(),
         });
         let scientific =
-            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted))
+            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted, None))
                 .unwrap();
         assert_eq!(scientific["fault"]["tick"], u64::MAX.to_string());
         assert_eq!(scientific["fault"]["message"], "scientific diagnostic");

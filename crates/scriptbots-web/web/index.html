@@ -592,6 +592,28 @@
                     Simulation speed (0 pauses)
                     <input id="steps-per-frame" type="range" min="0" max="8" step="1" value="2" />
                 </label>
+                <section id="owner-pause-rules" aria-labelledby="pause-rules-title">
+                    <h3 id="pause-rules-title">Playback and automatic pause</h3>
+                    <p id="pause-rule-reason" role="status" aria-live="polite">Waiting for the owner.</p>
+                    <div class="inspector-actions">
+                        <button id="pause-rule-run" type="button" disabled>Run</button>
+                        <button id="pause-rule-pause" type="button" disabled>Pause</button>
+                        <button id="pause-rule-step" type="button" disabled>Step once</button>
+                    </div>
+                    <form id="pause-rule-form">
+                        <label><input id="pause-rule-spike" type="checkbox" disabled /> Pause on a spike hit</label>
+                        <label>Maximum age at or above
+                            <input id="pause-rule-age" type="number" min="0" max="4294967295" step="1" placeholder="Off" disabled />
+                        </label>
+                        <label>Population at or below
+                            <input id="pause-rule-population" type="number" min="0" max="4294967295" step="1" placeholder="Off" disabled />
+                        </label>
+                        <p>Leave a threshold empty to disable it. Run continues past the current trigger.</p>
+                        <button id="pause-rule-apply" type="submit" disabled>Apply pause rules</button>
+                        <button id="pause-rule-reload" type="button" disabled>Load current rules</button>
+                        <p id="pause-rule-feedback" role="status" aria-live="polite"></p>
+                    </form>
+                </section>
                 <label>
                     Population
                     <input id="population" type="range" min="32" max="1024" step="32" value="256" />

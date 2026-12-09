@@ -198,7 +198,7 @@ function createServer(packageInfo) {
     } else if (url.pathname === "/main.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, "main.js")));
-    } else if (["/remote.js", "/local-study.js", "/local-study-view.js", "/local-study-worker.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/study-trajectories.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
+    } else if (["/remote.js", "/local-study.js", "/local-study-view.js", "/local-study-worker.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/study-trajectories.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/pause-rules.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, url.pathname.slice(1))));
     } else if (url.pathname.startsWith("/pkg/")
@@ -2802,6 +2802,45 @@ async function runTests() {
       if (pageErrors.length !== 0 || consoleLogs.some((entry) => entry.text.includes("Failed to initialise wasm module"))) {
         throw new Error(`Real packaged demo failed: ${JSON.stringify({ pageErrors, consoleLogs })}`);
       }
+      // A threshold above the live population must stop the actual owner at a completed tick.
+      await page.locator("#pause-rule-population").fill("4294967295");
+      await page.locator("#pause-rule-apply").click();
+      await page.waitForFunction(() => /^Tick \d+: population \d+ at or below 4294967295$/.test(
+        document.getElementById("pause-rule-reason").textContent));
+      const populationTrigger = await page.textContent("#pause-rule-reason");
+      await page.locator("#checkpoint-browser-save").click();
+      await page.waitForFunction(() => document.getElementById("checkpoint-browser-status").textContent
+        .startsWith("Saved continuation in this browser:"));
+      await page.evaluate(() => {
+        for (const hidden of [true, false]) {
+          Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      });
+      if (await page.textContent("#pause-rule-reason") !== populationTrigger) {
+        throw new Error("Changing tab visibility cleared the automatic pause before Run");
+      }
+      await page.locator("#pause-rule-run").click();
+      const triggerTick = Number(/^Tick (\d+)/.exec(populationTrigger)[1]);
+      await page.waitForFunction((tick) =>
+        document.getElementById("pause-rule-reason").textContent === "Running."
+        && Number(document.getElementById("metric-tick").textContent.replaceAll(",", "")) > tick + 1, triggerTick);
+      await page.locator("#pause-rule-pause").click();
+      // The metric table can lag the owner. Read the exact status tick for the Step assertion.
+      const pausedAt = Number(await page.locator("#local-owner-state").getAttribute("data-tick"));
+      await page.locator("#pause-rule-step").click();
+      const steppedTo = Number(await page.locator("#local-owner-state").getAttribute("data-tick"));
+      if (steppedTo !== pausedAt + 1 || await page.textContent("#pause-rule-reason") !== "Paused.") {
+        throw new Error(`Manual Step did not preserve a paused owner at exactly the next tick: ${pausedAt} → ${steppedTo}`);
+      }
+      await page.locator("#checkpoint-browser-restore").click();
+      await page.waitForFunction((tick) => document.getElementById("checkpoint-browser-status").textContent
+        === `Restored browser continuation at tick ${tick}; paused.`, triggerTick);
+      const restoredReason = await page.textContent("#pause-rule-reason");
+      if (restoredReason !== populationTrigger || await page.locator("#pause-rule-population").inputValue() !== "4294967295"
+          || !await page.locator("#pause-rule-run").isEnabled()) {
+        throw new Error("Restoring the paused continuation lost its trigger boundary, threshold or Run override");
+      }
       await context.close();
 
       // Real package and production main.js, with RAF held by the browser test.
@@ -2937,6 +2976,7 @@ async function runTests() {
         loadedFiles,
         window1, window2, api, pageErrors, consoleLogs,
         checkpointContinuation,
+        pauseRules: { populationTrigger, triggerTick, manuallyPausedTick: pausedAt, steppedTo, restoredReason },
         independentClock: {
           passed: true, clockBefore, firstPresentedTps, clockAfter, pausedTick, hiddenTick, resumedTick,
           heldRaf: true, extraPresentations: 120, clockErrors,
