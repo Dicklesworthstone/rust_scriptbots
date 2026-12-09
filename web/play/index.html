@@ -789,8 +789,25 @@
                   <button id="narrative-population-cancel" type="button" disabled>Cancel read</button>
                 </div>
                 <p id="narrative-population-status" class="subtle" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
-                <div id="narrative-population-results" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                <div id="narrative-population-results" class="population-history-table" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
                 <p class="subtle">History reflects the evidence currently retained by the host. Use Events at tick to investigate a population change, or Population at tick in an event result to inspect its recorded context.</p>
+                <h5>Compare recorded populations</h5>
+                <p>Pin the displayed window as a baseline, then choose a second run or island. Compare at baseline ticks loads the second population through the last pinned tick.</p>
+                <button id="narrative-comparison-pin" type="button" disabled>Pin displayed baseline</button>
+                <button id="narrative-comparison-load" type="button" disabled>Compare at baseline ticks</button>
+                <button id="narrative-comparison-clear" type="button" disabled>Clear baseline</button>
+                <label>Comparison metric
+                    <select id="narrative-comparison-metric">
+                        <option value="agent_count">Population</option>
+                        <option value="births">Births</option>
+                        <option value="deaths">Deaths</option>
+                        <option value="total_energy">Total energy</option>
+                        <option value="average_energy">Mean energy</option>
+                        <option value="average_health">Mean health</option>
+                    </select>
+                </label>
+                <p id="narrative-comparison-status" role="status" aria-live="polite"></p>
+                <div id="narrative-comparison-results" class="population-history-table" role="region" aria-label="Recorded population comparison" tabindex="0"></div>
                 <h5>Narrative events</h5>
                 <form id="narrative-search-form" class="native-study-form">
                   <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>

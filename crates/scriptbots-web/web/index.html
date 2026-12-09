@@ -339,13 +339,13 @@
         #remote-events li, #narrative-investigation li { margin: 0.5rem 0; overflow-wrap: anywhere; }
         #narrative-investigation li button { margin-left: 0.4rem; }
         #narrative-query-controls { min-width: 0; margin-top: 0.5rem; }
-        #narrative-population-results { max-height: 24rem; max-width: 100%; overflow: auto; }
-        #narrative-population-results table { border-collapse: collapse; font-size: 0.75rem; width: 100%; }
-        #narrative-population-results caption { text-align: left; overflow-wrap: anywhere; padding: 0.5rem 0; }
-        #narrative-population-results th, #narrative-population-results td {
+        .population-history-table { max-height: 24rem; max-width: 100%; overflow: auto; }
+        .population-history-table table { border-collapse: collapse; font-size: 0.75rem; width: 100%; }
+        .population-history-table caption { text-align: left; overflow-wrap: anywhere; padding: 0.5rem 0; }
+        .population-history-table th, .population-history-table td {
             border-bottom: 1px solid #334155; padding: 0.4rem; text-align: right; white-space: nowrap;
         }
-        #narrative-population-results th { position: sticky; top: 0; background: #0f172a; }
+        .population-history-table th { position: sticky; top: 0; background: #0f172a; }
         #narrative-event-actions { border: 0; padding: 0; margin: 0; min-width: 0; }
         #remote-events button { text-align: left; width: 100%; }
         #narrative-timeline:not([data-mode="remote"]) #narrative-replay-help { display: none; }
@@ -1073,8 +1073,25 @@
                         <button id="narrative-population-cancel" type="button" disabled>Cancel population read</button>
                         <p>Enter a tick to inspect summaries at or before it. Older summaries continues from the oldest displayed observation; Back revisits recent window selections. Search results can open population history at an event’s exact tick.</p>
                         <p id="narrative-population-status" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
-                        <div id="narrative-population-results" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                        <div id="narrative-population-results" class="population-history-table" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
                         <p>This view reads retained evidence and does not confirm a complete history, a finished run or durable storage. Use “Events at tick” to investigate an observed change in the same population.</p>
+                        <h4>Compare recorded populations</h4>
+                        <p>Pin the displayed window as a baseline, then choose a second run or island. Compare at baseline ticks loads the second population through the last pinned tick.</p>
+                        <button id="narrative-comparison-pin" type="button" disabled>Pin displayed baseline</button>
+                        <button id="narrative-comparison-load" type="button" disabled>Compare at baseline ticks</button>
+                        <button id="narrative-comparison-clear" type="button" disabled>Clear baseline</button>
+                        <label>Comparison metric
+                            <select id="narrative-comparison-metric">
+                                <option value="agent_count">Population</option>
+                                <option value="births">Births</option>
+                                <option value="deaths">Deaths</option>
+                                <option value="total_energy">Total energy</option>
+                                <option value="average_energy">Mean energy</option>
+                                <option value="average_health">Mean health</option>
+                            </select>
+                        </label>
+                        <p id="narrative-comparison-status" role="status" aria-live="polite"></p>
+                        <div id="narrative-comparison-results" class="population-history-table" role="region" aria-label="Recorded population comparison" tabindex="0"></div>
                         <h4>Narrative events</h4>
                         <form id="narrative-search-form" class="controls">
                             <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>

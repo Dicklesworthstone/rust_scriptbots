@@ -10,6 +10,8 @@ const INVESTIGATION_TIMEOUT_MS = 15_000;
 const IDENTITY_FIELDS = ["sessionId", "publicationRevision", "scientificRevision",
   "controlRevision", "configRevision", "tick"];
 const encoder = new TextEncoder();
+const POPULATION_METRICS = { agent_count: "Population", births: "Births", deaths: "Deaths",
+  total_energy: "Total energy", average_energy: "Mean energy", average_health: "Mean health" };
 
 function decimal(value, bits = 64) {
   if (typeof value !== "string" || value.length > (bits === 128 ? 39 : 20)
@@ -208,6 +210,7 @@ export function bindNarrativeInvestigation(panel, {
   const islands = { page: null, cursor: null, request: null, generation: 0, error: null, chosen: null };
   // Keep bounded cursor metadata for Back, never a growing cache of historical rows.
   const populationHistoryLimit = 64;
+  let baseline = null, comparisonView = null;
   const population = { page: null, request: null, generation: 0, error: null, back: [] };
   const ready = () => client && sessionId !== null && panel.open && !panel.hidden;
   function populationScope() {
@@ -227,8 +230,69 @@ export function bindNarrativeInvestigation(panel, {
     return scope && page && scope.runId === page.run_id
       && Number(scope.islandId) === page.island_id && scope.limit === page.row_limit;
   }
+  function comparisonTarget(scope) {
+    return scope && baseline && (scope.runId !== baseline.run_id || Number(scope.islandId) !== baseline.island_id);
+  }
+  function renderComparison(scope, page) {
+    const target = comparisonTarget(scope);
+    field("comparison-pin").disabled = !ready() || !!population.request || !page?.ticks.length || page === baseline;
+    field("comparison-load").disabled = !ready() || !!population.request || !target;
+    field("comparison-clear").disabled = !baseline;
+    const selectedMetric = value("comparison-metric");
+    const metric = Object.hasOwn(POPULATION_METRICS, selectedMetric) ? selectedMetric : "agent_count";
+    const current = target && populationMatchesScope(scope, page) ? page : null;
+    if (comparisonView?.baseline === baseline && comparisonView.page === current && comparisonView.metric === metric) return;
+    comparisonView = { baseline, page: current, metric };
+    const output = field("comparison-results"), status = field("comparison-status");
+    output.replaceChildren();
+    if (!baseline) {
+      status.textContent = "No baseline pinned.";
+      return;
+    }
+    const identify = (p) => `run ${p.run_id} · island ${p.island_id}`;
+    const firstTick = baseline.ticks[0].tick, lastTick = baseline.ticks.at(-1).tick;
+    const origin = `Pinned ${identify(baseline)}, ${baseline.ticks.length} recorded at ticks ${firstTick}–${lastTick}.`;
+    if (!current) {
+      status.textContent = `${origin} Load another recorded run or island to compare.`;
+      return;
+    }
+    const baselineByTick = new Map(baseline.ticks.map((row) => [row.tick, row]));
+    const pairs = current.ticks.filter((row) => baselineByTick.has(row.tick));
+    status.textContent = `${origin} Selected ${identify(current)}. Shared ticks: ${pairs.length}. `
+      + `${baseline.ticks.length - pairs.length} ticks appear only in the baseline window and ${current.ticks.length - pairs.length} only in the selected window.`;
+    if (!pairs.length) return;
+    const table = document.createElement("table"), caption = document.createElement("caption");
+    caption.textContent = `${POPULATION_METRICS[metric]} at shared recorded ticks`;
+    table.append(caption);
+    const head = document.createElement("thead"), header = document.createElement("tr");
+    for (const label of ["Tick", "Baseline", "Selected", "Selected − baseline"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = label;
+      header.append(th);
+    }
+    head.append(header);
+    table.append(head);
+    const body = document.createElement("tbody");
+    for (const row of pairs) {
+      const left = baselineByTick.get(row.tick)[metric], right = row[metric];
+      const difference = typeof left === "string" ? BigInt(right) - BigInt(left) : right - left;
+      const delta = typeof difference === "number" && !Number.isFinite(difference) ? "Outside numeric range"
+        : (difference > 0 ? "+" : "") + String(difference);
+      const tr = document.createElement("tr");
+      for (const text of [row.tick, left, right, delta]) {
+        const cell = document.createElement("td");
+        cell.textContent = String(text);
+        tr.append(cell);
+      }
+      body.append(tr);
+    }
+    table.append(body);
+    output.append(table);
+  }
   function renderPopulation() {
     const scope = populationScope(), query = populationSelection(), page = population.page;
+    renderComparison(scope, page);
     const canNavigate = ready() && !population.request && populationMatchesScope(scope, page);
     field("population-load").disabled = !ready() || !query || !!population.request;
     field("population-older").disabled = !canNavigate || page.next_through_tick === null;
@@ -705,6 +769,24 @@ export function bindNarrativeInvestigation(panel, {
     resetPopulation();
     renderScope();
   });
+  field("comparison-pin").addEventListener("click", () => {
+    if (!ready() || population.request || !population.page?.ticks.length) return;
+    baseline = population.page;
+    renderPopulation();
+  });
+  field("comparison-clear").addEventListener("click", () => {
+    baseline = null;
+    renderPopulation();
+  });
+  field("comparison-load").addEventListener("click", () => {
+    if (!ready() || population.request || !comparisonTarget(populationScope())) return;
+    if (Number(value("population-limit")) !== baseline.row_limit) {
+      field("population-limit").value = String(baseline.row_limit);
+      resetPopulation(true);
+    }
+    void loadPopulation({ throughTick: baseline.ticks.at(-1).tick });
+  });
+  field("comparison-metric").addEventListener("change", renderPopulation);
   field("population-load").addEventListener("click", () => { void loadPopulation(); });
   field("population-older").addEventListener("click", () => {
     if (population.page?.next_through_tick != null && populationMatchesScope(populationScope(), population.page)) {
@@ -733,7 +815,7 @@ export function bindNarrativeInvestigation(panel, {
     renderPopulation();
   });
   panel.addEventListener("toggle", () => {
-    if (!panel.open) { invalidate(); resetCatalog(); resetIslands(); resetPopulation(); }
+    if (!panel.open) { baseline = null; invalidate(); resetCatalog(); resetIslands(); resetPopulation(); }
     else { renderCatalog(); renderIslands(); renderPopulation(); }
     renderReadState(search);
     renderReadState(context);
@@ -741,6 +823,7 @@ export function bindNarrativeInvestigation(panel, {
   return { setSource(nextClient, nextSession) {
     if (client === nextClient && sessionId === nextSession) return;
     invalidate();
+    baseline = null;
     client = nextClient;
     sessionId = nextSession;
     panel.hidden = !client || sessionId === null;

@@ -1134,3 +1134,81 @@ test("identical event ordinals from a replacement session never reuse old-owner 
   assert.match(view.querySelector("#remote-events").lastElementChild.textContent, /different world's/);
   assert.equal(view.dataset.sessionId, "2");
 });
+
+test("recorded populations compare exact shared ticks and preserve full-width count deltas across stored runs", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  const shared = "9007199254740993", end = "18446744073709551615";
+  choosePopulation(h);
+  field("population-load").fire("click");
+  const base = storedPopulation(["10", shared, end]);
+  calls[0].resolve(base);
+  await flush();
+  field("comparison-pin").fire("click");
+  assert.equal(field("comparison-load").disabled, true);
+  field("run").value = storedRun(1).run_id;
+  field("run").fire("input");
+  field("island").value = "1";
+  field("island").fire("input");
+  field("population-limit").value = "256";
+  field("population-limit").fire("change");
+  assert.equal(field("comparison-load").disabled, false);
+  field("comparison-load").fire("click");
+  assert.equal(calls.length, 2);
+  assert.deepEqual({ ...calls[1].args, signal: undefined }, {
+    sessionId: SESSION, runId: storedRun(1).run_id, islandId: "1", limit: 64, throughTick: end, signal: undefined,
+  });
+  const target = storedPopulation(["9007199254740992", shared], {
+    run_id: storedRun(1).run_id, island_id: 1, through_tick: end,
+  });
+  Object.assign(target.ticks[1], { agent_count: "9007199254740994", births: "0", average_health: 0.5 });
+  calls[1].resolve(target);
+  await flush();
+  const status = field("comparison-status").textContent;
+  assert.ok(status.includes(storedRun().run_id) && status.includes(storedRun(1).run_id));
+  assert.match(status, /Shared ticks: 1. 2 ticks appear only in the baseline window and 1 only in the selected window/);
+  const cells = () => field("comparison-results").children[0].children[2].children.map(
+    (tr) => tr.children.map((td) => td.textContent));
+  assert.deepEqual(cells(), [[shared, "9007199254740993", "9007199254740994", "+1"]]);
+  field("comparison-metric").value = "births";
+  field("comparison-metric").fire("change");
+  assert.deepEqual(cells(), [[shared, "2", "0", "-2"]]);
+  field("comparison-metric").value = "average_health";
+  field("comparison-metric").fire("change");
+  assert.deepEqual(cells(), [[shared, "0.75", "0.5", "-0.25"]]);
+  assert.equal(calls.length, 2, "changing metrics reuses the two validated windows");
+  field("comparison-clear").fire("click");
+  assert.equal(field("comparison-results").children.length, 0);
+  assert.equal(field("population-results").children.length, 1);
+});
+
+test("disjoint recorded windows yield no pairs, and closing or changing the owner discards the baseline", async () => {
+  const h = investigationHarness(), { field, calls } = h;
+  choosePopulation(h);
+  field("population-load").fire("click");
+  calls[0].resolve(storedPopulation(["10", "30"]));
+  await flush();
+  field("comparison-pin").fire("click");
+  field("island").value = "1";
+  field("island").fire("input");
+  field("comparison-load").fire("click");
+  calls[1].resolve(storedPopulation(["11", "29"], { island_id: 1, through_tick: "30" }));
+  await flush();
+  assert.match(field("comparison-status").textContent, /Shared ticks: 0. 2 ticks appear only in the baseline window and 2 only in the selected window/);
+  assert.equal(field("comparison-results").children.length, 0);
+
+  field("comparison-load").fire("click");
+  h.investigation.setSource(h.client, "9");
+  assert.equal(calls[2].args.signal.aborted, true);
+  calls[2].resolve(storedPopulation(["10"], { island_id: 1, through_tick: "30" }));
+  await flush();
+  assert.equal(field("comparison-clear").disabled, true);
+  assert.equal(field("comparison-results").children.length, 0);
+  field("population-load").fire("click");
+  calls[3].resolve(storedPopulation(["10"], { island_id: 1 }));
+  await flush();
+  field("comparison-pin").fire("click");
+  assert.equal(field("comparison-clear").disabled, false);
+  h.view.open = false;
+  h.view.fire("toggle");
+  assert.equal(field("comparison-clear").disabled, true);
+});
