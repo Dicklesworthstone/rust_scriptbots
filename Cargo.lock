@@ -11367,6 +11367,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "postcard",
  "rmp-serde",
+ "same-file",
  "scriptbots-brain",
  "scriptbots-core",
  "scriptbots-runtime",

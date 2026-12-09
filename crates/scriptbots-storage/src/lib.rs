@@ -6396,13 +6396,19 @@ pub struct IslandLedgerSummary {
     pub emigration_records: u64,
 }
 
+mod audio_timeline;
+pub mod evidence_output;
+
 /// Versioned canonical audio timeline record for deterministic soundtrack rendering (`bd-16g.14.2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioTimeline {
-    /// Schema version (1).
+    /// Schema version (1 for legacy data, 2 for explicit island scope).
     pub schema_version: u32,
     /// Associated run identifier.
     pub run_id: RunId,
+    /// Explicit island in schema 2. Legacy schema 1 identifies an unambiguous island-zero run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_id: Option<u32>,
     /// Run seed for deterministic PRNG mixing.
     pub run_seed: u64,
     /// Configured simulation tick rate in ticks per second.
@@ -16902,189 +16908,6 @@ impl StorageReader {
         result
     }
 
-    /// Load a versioned, gap-checked canonical audio input timeline for the half-open tick range `[from_tick, to_tick)`.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::InvalidData`] if:
-    /// - `from_tick > to_tick` (invalid range),
-    /// - any tick in `[from_tick, to_tick)` is absent, gapped, or cadence-aggregated without exact per-tick data.
-    pub fn load_audio_timeline(
-        &self,
-        from_tick: u64,
-        to_tick: u64,
-    ) -> Result<AudioTimeline, StorageError> {
-        if from_tick > to_tick {
-            return Err(StorageError::InvalidData {
-                context: "audio_timeline.range",
-                reason: format!("from_tick {from_tick} > to_tick {to_tick}"),
-            });
-        }
-
-        let connection = self.connection()?;
-        let run_row = connection.query_row_with_params(
-            "SELECT root_seed_hex, normalized_config_json, config_digest FROM runs WHERE run_id = ?1",
-            &[sqlite_run_id(self.run_id)],
-        )?;
-        let root_seed_hex: String = decode(&run_row, 0, "runs.root_seed_hex")?;
-        let normalized_config_json: String = decode(&run_row, 1, "runs.normalized_config_json")?;
-        let config_digest: String = decode(&run_row, 2, "runs.config_digest")?;
-
-        let run_seed = u64::from_str_radix(root_seed_hex.trim_start_matches("0x"), 16).unwrap_or(0);
-
-        let tick_rate = serde_json::from_str::<serde_json::Value>(&normalized_config_json)
-            .ok()
-            .and_then(|v| {
-                v.get("simulation")
-                    .and_then(|s| s.get("target_ticks_per_second"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .unwrap_or(60);
-
-        if from_tick == to_tick {
-            return Ok(AudioTimeline {
-                schema_version: 1,
-                run_id: self.run_id,
-                run_seed,
-                tick_rate,
-                mapper_version: 1,
-                audio_config_digest: config_digest,
-                from_tick,
-                to_tick,
-                frames: Vec::new(),
-            });
-        }
-
-        // Check if a pre-persisted audio timeline artifact exists
-        let artifact_id = format!("audio_timeline:{from_tick}:{to_tick}");
-        let artifact_rows = connection.query_with_params(
-            "SELECT metadata_json FROM artifacts WHERE run_id = ?1 AND artifact_id = ?2",
-            &[sqlite_run_id(self.run_id), artifact_id.as_str().into()],
-        )?;
-        if let Some(art_row) = artifact_rows.first() {
-            let metadata_json: String = decode(art_row, 0, "artifacts.metadata_json")?;
-            if let Ok(timeline) = serde_json::from_str::<AudioTimeline>(&metadata_json) {
-                return Ok(timeline);
-            }
-        }
-
-        let total_count = (to_tick - from_tick) as usize;
-        let mut frames = Vec::with_capacity(total_count);
-        let mut current_tick = from_tick;
-        const CHUNK_SIZE: u64 = 1024;
-
-        while current_tick < to_tick {
-            let chunk_end = (current_tick + CHUNK_SIZE).min(to_tick);
-            let chunk_from_i64 =
-                i64::try_from(current_tick).map_err(|e| StorageError::InvalidData {
-                    context: "audio_timeline.from_tick",
-                    reason: e.to_string(),
-                })?;
-            let chunk_to_i64 = i64::try_from(chunk_end).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.to_tick",
-                reason: e.to_string(),
-            })?;
-
-            let summary_rows = connection.query_with_params(
-                "SELECT tick, sum(agent_count), sum(births), sum(deaths), avg(average_energy), avg(average_health)
-                 FROM tick_summaries
-                 WHERE run_id = ?1 AND tick >= ?2 AND tick < ?3
-                 GROUP BY tick
-                 ORDER BY tick ASC",
-                &[sqlite_run_id(self.run_id), chunk_from_i64.into(), chunk_to_i64.into()],
-            )?;
-
-            let expected_chunk_count = (chunk_end - current_tick) as usize;
-            if summary_rows.len() != expected_chunk_count {
-                let mut expected = current_tick;
-                for row in &summary_rows {
-                    let tick_val = checked_u64(
-                        "tick_summaries.tick",
-                        decode(row, 0, "tick_summaries.tick")?,
-                    )?;
-                    if tick_val != expected {
-                        return Err(StorageError::InvalidData {
-                            context: "audio_timeline.gap",
-                            reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
-                        });
-                    }
-                    expected += 1;
-                }
-                return Err(StorageError::InvalidData {
-                    context: "audio_timeline.gap",
-                    reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
-                });
-            }
-
-            // Query spike hit counts in chunk
-            let event_rows = connection.query_with_params(
-                "SELECT tick, sum(count) FROM events
-                 WHERE run_id = ?1 AND tick >= ?2 AND tick < ?3 AND kind IN ('spike_hit', 'combat')
-                 GROUP BY tick",
-                &[
-                    sqlite_run_id(self.run_id),
-                    chunk_from_i64.into(),
-                    chunk_to_i64.into(),
-                ],
-            )?;
-            let mut spike_hits_map: std::collections::HashMap<u64, u32> =
-                std::collections::HashMap::new();
-            for row in event_rows {
-                let tick_val = checked_u64("events.tick", decode(&row, 0, "events.tick")?)?;
-                let count_val: i64 = decode(&row, 1, "events.count")?;
-                spike_hits_map.insert(tick_val, u32::try_from(count_val).unwrap_or(u32::MAX));
-            }
-
-            for (expected, row) in (current_tick..chunk_end).zip(summary_rows) {
-                let tick_val = checked_u64(
-                    "tick_summaries.tick",
-                    decode(&row, 0, "tick_summaries.tick")?,
-                )?;
-                if tick_val != expected {
-                    return Err(StorageError::InvalidData {
-                        context: "audio_timeline.gap",
-                        reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
-                    });
-                }
-
-                let pop: i64 = decode(&row, 1, "tick_summaries.agent_count")?;
-                let births: i64 = decode(&row, 2, "tick_summaries.births")?;
-                let deaths: i64 = decode(&row, 3, "tick_summaries.deaths")?;
-                let avg_energy: f64 = decode(&row, 4, "tick_summaries.average_energy")?;
-                let avg_health: f64 = decode(&row, 5, "tick_summaries.average_health")?;
-                let spike_hits = spike_hits_map.get(&tick_val).copied().unwrap_or(0);
-
-                frames.push(scriptbots_core::audio::AudioFrame {
-                    tick: tick_val,
-                    population: u32::try_from(pop.max(0)).unwrap_or(u32::MAX),
-                    births: u32::try_from(births.max(0)).unwrap_or(u32::MAX),
-                    deaths: u32::try_from(deaths.max(0)).unwrap_or(u32::MAX),
-                    spike_hits,
-                    herbivore_share: 0.5,
-                    mean_energy: avg_energy as f32,
-                    mean_health: avg_health as f32,
-                    crowding: 0.0,
-                    spike_positions: [scriptbots_core::audio::SpatialPosition::default();
-                        scriptbots_core::audio::MAX_SPATIAL_EVENTS],
-                    spike_position_count: 0,
-                });
-            }
-
-            current_tick = chunk_end;
-        }
-
-        Ok(AudioTimeline {
-            schema_version: 1,
-            run_id: self.run_id,
-            run_seed,
-            tick_rate,
-            mapper_version: 1,
-            audio_config_digest: config_digest,
-            from_tick,
-            to_tick,
-            frames,
-        })
-    }
-
     /// Summarize the durable tick and lifecycle ledgers for a completed run.
     pub fn run_ledger_summary(&self) -> Result<RunLedgerSummary, StorageError> {
         let mut tx = self.connection()?.transaction()?;
@@ -18695,45 +18518,6 @@ impl Storage {
     /// Set limits applied to subsequent checkpoint retention checks.
     pub fn set_checkpoint_retention_limits(&mut self, limits: CheckpointRetentionLimits) {
         self.checkpoint_limits = limits;
-    }
-
-    /// Persist a canonical audio timeline as an artifact in the database.
-    pub fn record_audio_timeline(&mut self, timeline: &AudioTimeline) -> Result<(), StorageError> {
-        let artifact_id = format!("audio_timeline:{}:{}", timeline.from_tick, timeline.to_tick);
-        let metadata_json =
-            serde_json::to_string(timeline).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.serialize",
-                reason: e.to_string(),
-            })?;
-        let size_bytes = metadata_json.len() as i64;
-        let content_digest = format!("blake3:{}", blake3::hash(metadata_json.as_bytes()).to_hex());
-        let from_i64 =
-            i64::try_from(timeline.from_tick).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.from_tick",
-                reason: e.to_string(),
-            })?;
-        let path = format!(
-            "artifacts/audio_timeline_{}_{}.json",
-            timeline.from_tick, timeline.to_tick
-        );
-
-        self.connection()?.execute_with_params(
-            "INSERT OR REPLACE INTO artifacts (
-                run_id, artifact_id, tick, kind, path, media_type, size_bytes, content_digest, metadata_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            &[
-                sqlite_run_id(self.run_id),
-                artifact_id.as_str().into(),
-                from_i64.into(),
-                "audio_timeline".into(),
-                path.as_str().into(),
-                "application/json".into(),
-                size_bytes.into(),
-                content_digest.as_str().into(),
-                metadata_json.as_str().into(),
-            ],
-        )?;
-        Ok(())
     }
 
     /// Persist MAP-Elites behavioral archive space and cells to the database.
@@ -53015,6 +52799,199 @@ mod tests {
         assert_eq!(cached.frames[0].population, 999);
         drop(reader);
         drop(storage);
+    }
+
+    #[test]
+    fn audio_islands_keep_separate_ticks_combat_and_cached_artifacts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("audio-island-scope");
+        let db = path.to_str().expect("UTF-8 test path");
+        let mut storage = Storage::create_unattributed_file_with_thresholds(db, 1, 1, 1, 1)?;
+        let run = storage.run_id();
+        let reader = StorageReader::open(db)?;
+        let batch = |tick, population, hits| {
+            let mut batch = sample_batch(tick, 1.0);
+            batch.summary.agent_count = population;
+            batch.events = vec![PersistenceEvent::new(
+                PersistenceEventKind::Custom("spike_hits".into()),
+                hits,
+            )];
+            batch
+        };
+        storage.persist_for_island(&batch(1, 3, 4), IslandId(0))?;
+        let mut legacy = reader.load_audio_timeline(1, 2)?;
+        legacy.frames[0].population = 47;
+        storage.record_audio_timeline(&legacy)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        let as_explicit = reader.load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?;
+        assert_eq!(as_explicit.frames, legacy.frames);
+        assert_eq!(as_explicit.island_id, Some(0));
+        storage.record_audio_timeline(&as_explicit)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        legacy.frames[0].population += 1;
+        storage.record_audio_timeline(&legacy)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        assert_eq!(
+            reader
+                .load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?
+                .frames,
+            legacy.frames
+        );
+
+        storage.persist_barrier(&[
+            (IslandId(0), &batch(2, 5, 2)),
+            (IslandId(13), &batch(2, 9, 7)),
+        ])?;
+        storage.persist_for_island(&batch(3, 6, 1), IslandId(0))?;
+        assert_invalid_data_context(
+            reader.load_audio_timeline(1, 2),
+            "audio_timeline.island_scope",
+        );
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&legacy),
+            "audio_timeline.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline_for_island(2, 4, Some(IslandId(13))),
+            "audio_timeline.gap",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline_for_island(1, 1, Some(IslandId(12))),
+            "audio_timeline.island_scope",
+        );
+        // A legacy run-wide cache cannot authenticate its island once this run is mixed.
+        assert_eq!(
+            reader
+                .load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?
+                .frames[0]
+                .population,
+            3
+        );
+        let zero = reader.load_audio_timeline_for_island(2, 3, Some(IslandId(0)))?;
+        // Legacy combat aliases can coexist with the authoritative core spike counter.
+        storage.connection()?.execute_with_params(
+            "INSERT INTO events (run_id,tick,kind,count,island_id) VALUES (?1,2,'combat',7,13)",
+            &[sqlite_run_id(run)],
+        )?;
+        let mut other = reader.load_audio_timeline_for_island(2, 3, Some(IslandId(13)))?;
+        assert_eq!(
+            (zero.run_id, zero.island_id, zero.schema_version),
+            (run, Some(0), 2)
+        );
+        assert_eq!(
+            (zero.frames[0].population, zero.frames[0].spike_hits),
+            (5, 2)
+        );
+        assert_eq!(
+            (other.frames[0].population, other.frames[0].spike_hits),
+            (9, 7)
+        );
+        other.frames[0].population = 37;
+        storage.record_audio_timeline(&other)?;
+        storage.record_audio_timeline(&zero)?;
+        assert_eq!(
+            reader.load_audio_timeline_for_island(2, 3, Some(IslandId(13)))?,
+            other
+        );
+        assert_eq!(
+            reader.load_audio_timeline_for_island(2, 3, Some(IslandId(0)))?,
+            zero
+        );
+        assert!(!reader.connection()?.in_transaction());
+        Ok(())
+    }
+
+    #[test]
+    fn audio_artifact_refuses_wrong_provenance_payload_and_spatial_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("audio-cache-integrity");
+        let db = path.to_str().expect("UTF-8 test path");
+        let mut storage = Storage::create_unattributed_file_with_thresholds(db, 1, 1, 1, 1)?;
+        storage.persist(&sample_batch(1, 1.0))?;
+        let reader = StorageReader::open(db)?;
+        let timeline = reader.load_audio_timeline(1, 2)?;
+        storage.record_audio_timeline(&timeline)?;
+        let mut invalid = timeline.clone();
+        invalid.frames[0].spike_position_count = scriptbots_core::audio::MAX_SPATIAL_EVENTS + 1;
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&invalid),
+            "audio_timeline.frames",
+        );
+        invalid = timeline.clone();
+        invalid.frames[0].mean_energy = f32::NAN;
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&invalid),
+            "audio_timeline.frames",
+        );
+        assert_eq!(reader.load_audio_timeline(1, 2)?, timeline);
+
+        let mutate = |value: serde_json::Value| -> Result<(), Box<dyn std::error::Error>> {
+            let json = serde_json::to_string(&value)?;
+            let digest = format!("blake3:{}", blake3::hash(json.as_bytes()).to_hex());
+            storage.connection()?.execute_with_params(
+                "UPDATE artifacts SET metadata_json = ?1, size_bytes = ?2, content_digest = ?3
+                 WHERE run_id = ?4 AND artifact_id = 'audio_timeline:1:2'",
+                &[
+                    json.as_str().into(),
+                    i64::try_from(json.len())?.into(),
+                    digest.as_str().into(),
+                    sqlite_run_id(timeline.run_id),
+                ],
+            )?;
+            Ok(())
+        };
+        let canonical = serde_json::to_value(&timeline)?;
+        for (field, replacement) in [
+            (
+                "run_id",
+                serde_json::to_value(RunId::new(timeline.run_id.get() ^ 1))?,
+            ),
+            ("island_id", serde_json::json!(0)),
+            ("from_tick", serde_json::json!(0)),
+            ("to_tick", serde_json::json!(3)),
+            ("run_seed", serde_json::json!(99)),
+            ("tick_rate", serde_json::json!(30)),
+            ("mapper_version", serde_json::json!(99)),
+            ("schema_version", serde_json::json!(99)),
+            ("audio_config_digest", serde_json::json!("wrong")),
+        ] {
+            let mut wrong = canonical.clone();
+            wrong[field] = replacement;
+            mutate(wrong)?;
+            assert_invalid_data_context(
+                reader.load_audio_timeline(1, 2),
+                "audio_timeline.provenance",
+            );
+        }
+        let mut order = canonical.clone();
+        order["frames"][0]["tick"] = serde_json::json!(2);
+        mutate(order)?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.frames");
+        let mut missing = canonical.clone();
+        missing["frames"] = serde_json::json!([]);
+        mutate(missing)?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.frames");
+        mutate(serde_json::json!({}))?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        mutate(canonical)?;
+        storage
+            .connection()?
+            .execute("UPDATE artifacts SET content_digest = 'bad' WHERE kind = 'audio_timeline'")?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        assert!(!reader.connection()?.in_transaction());
+        assert_invalid_data_context(
+            reader.load_audio_timeline(0, u64::MAX),
+            "audio_timeline.to_tick",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline(0, u64::try_from(i64::MAX)?),
+            "audio_timeline.gap",
+        );
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        Ok(())
     }
 
     #[test]

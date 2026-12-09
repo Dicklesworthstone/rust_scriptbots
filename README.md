@@ -1693,6 +1693,18 @@ DSR dependency checks and repeated workspace outages blocked executable qualific
 No physical-device, native-journey or performance pass is claimed. The browser frontend
 does not enable this native audio feature.
 
+### Render a soundtrack from a recorded island
+
+Choose a recorded run and island, then export a half-open tick interval. For example, this renders ticks 100 through 399 to WAV and writes per-second telemetry to a companion CSV.
+
+```bash
+control_cli narrative islands --db runs/islands.sqlite --run-id "$RUN_ID"
+cargo run -p scriptbots-app -- render-audio --run runs/islands.sqlite --run-id "$RUN_ID" \
+  --island-id 7 --from 100 --to 400 --out island-7.wav --stats island-7.csv
+```
+
+A missing tick in the selected island stops the render. An overlapping tick in another population cannot fill the gap. Reconstructed cues use the counts in the recorded summaries and events. If the recorder aggregated an interval, its counts belong to that interval. Cached audio timelines are checked against the requested scope and recording metadata before playback. A single-run, island-zero database can omit both selectors.
+
 ### Terminal mode
 The interactive frontend runs FrankenTUI's `Program` and retains Ratatui widgets; headless mode uses its buffer adapter. Automatic selection chooses terminal mode only before launch; an explicit GPUI/Bevy request or a native window launch failure is surfaced rather than silently changing products.
 
