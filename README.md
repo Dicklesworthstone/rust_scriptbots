@@ -1785,9 +1785,12 @@ keep their fixed evidence palette independently of the invoking terminal.
 Use the offline run catalog to find the exact ID before recovering a multi-run database.
 
 ```sh
+scriptbots-app runs footprint runs/study.sqlite
 scriptbots-app runs list runs/study.sqlite --offset 0 --limit 25
 scriptbots-app runs recover runs/study.sqlite 00000000000000000000000000000007
 ```
+
+`runs footprint` reports the database length, each present FrankenSQLite sidecar by suffix, and their combined logical bytes. It reads filesystem metadata without opening the database, so it can be used during recording. A live writer may change these sizes between observations.
 
 `runs list` reads one validation-backed page, newest launch first. The default page size is 50 and the maximum is 4096. Each JSON row includes the canonical 32-character hexadecimal run ID, launch time, scenario and manifest versions, experiment and variant IDs when recorded, and the run’s reproducibility flag. Increase the offset by the number of rows returned to read another page. An empty page marks the end.
 

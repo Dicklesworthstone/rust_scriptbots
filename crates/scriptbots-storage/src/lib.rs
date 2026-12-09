@@ -3,6 +3,7 @@
 //! `FrankenSQLite`-backed persistence layer for `ScriptBots`.
 
 mod journal;
+pub mod footprint;
 
 pub mod async_lane;
 pub mod bundle;

@@ -2492,6 +2492,16 @@ fn recover_database(path: &str, run: Option<RunId>) -> Result<(RunId, ShutdownRe
 
 fn run_storage_command(command: &RunsCommand) -> Result<serde_json::Value> {
     match command {
+        RunsCommand::Footprint { database } => {
+            let usage = scriptbots_storage::footprint::measure(database)?;
+            Ok(serde_json::json!({
+                "schema": "scriptbots.recording-footprint.v1",
+                "database": database,
+                "database_bytes": usage.database_bytes,
+                "sidecars": usage.sidecars,
+                "total_bytes": usage.total_bytes,
+            }))
+        }
         RunsCommand::List {
             database,
             offset,
@@ -4119,6 +4129,8 @@ enum AppSubcommand {
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 enum RunsCommand {
+    /// Measure database and sidecar file lengths as JSON, including during a recording.
+    Footprint { database: PathBuf },
     /// List a bounded page of recorded runs as JSON, newest launch first.
     List {
         database: PathBuf,

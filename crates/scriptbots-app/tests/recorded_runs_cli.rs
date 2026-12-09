@@ -177,3 +177,21 @@ fn list_and_recover_one_interrupted_run() -> anyhow::Result<()> {
     assert_eq!(StorageReader::catalog_page(path, 0, 10)?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn footprint_counts_only_present_engine_files_without_opening_the_database() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    std::fs::write(path.join(DATABASE), [0; 7])?;
+    std::fs::write(path.join("study.sqlite-wal"), [0; 19])?;
+    std::fs::write(path.join("study.sqlite-wal-fec"), [0; 3])?;
+    std::fs::write(path.join("study.sqlite.unrelated"), [0; 13])?;
+    let report = success(invoke(path, &["runs", "footprint", DATABASE]));
+    assert_eq!(report["database_bytes"], 7);
+    assert_eq!(report["total_bytes"], 29);
+    assert_eq!(report["sidecars"], serde_json::json!({"-wal": 19, "-wal-fec": 3}));
+    assert!(!invoke(path, &["runs", "footprint", "missing"]).status.success());
+    std::fs::create_dir(path.join("study.sqlite-shm"))?;
+    assert!(!invoke(path, &["runs", "footprint", DATABASE]).status.success());
+    Ok(())
+}
