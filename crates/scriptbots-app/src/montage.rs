@@ -421,9 +421,17 @@ impl<'a> PersistedReplaySeeker<'a> {
             last_frame <= terminal_tick,
             "montage target exceeds the recorded run"
         );
+        // A checkpoint captured at the terminal tick has no subsequent recorded
+        // boundary with which to verify its suffix. For that single-frame cut,
+        // reproduce the completed final step from an earlier full source.
+        let source_limit = if first_frame == terminal_tick && first_frame > 0 {
+            first_frame - 1
+        } else {
+            first_frame
+        };
         let record = storage
-            .load_replay_source_at_or_before(first_frame)?
-            .ok_or_else(|| anyhow::anyhow!("no full owner checkpoint can reach the first montage frame"))?;
+            .load_replay_source_at_or_before(source_limit)?
+            .ok_or_else(|| anyhow::anyhow!("no full owner checkpoint can reach the first montage frame with a covering digest"))?;
         // A raw checkpoint has no exact host cursor or schedule authority. Its
         // explicitly intervention-free fixture API remains separate below.
         let checkpoint = record.host_checkpoint()?;
@@ -1446,6 +1454,7 @@ mod tests {
         path: &Path,
         record_digests: bool,
         persistence_interval: u32,
+        include_terminal_source: bool,
     ) -> anyhow::Result<Vec<scriptbots_core::WorldDigestV1>> {
         use crate::host_thread::{HostBootstrap, HostThread};
         use scriptbots_runtime::{
@@ -1615,6 +1624,10 @@ mod tests {
                 next_id += 1;
             }
         }
+        if include_terminal_source {
+            let terminal_checkpoint = port.capture_host_checkpoint_v1()?;
+            pipeline.checkpoint_writer().record_interval(&terminal_checkpoint, 4)?;
+        }
         submit_durable(&mut port, next_id, HostCommand::Shutdown)?;
         drop(port);
         let receipt = host.join()?;
@@ -1652,7 +1665,7 @@ mod tests {
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("entrypoint.sqlite");
-        recorded_montage_fixture(&database, true, 1)?;
+        recorded_montage_fixture(&database, true, 1, false)?;
         let empty_options = MontageOptions {
             output_path: directory.path().join("empty.cast"),
             ..MontageOptions::default()
@@ -1737,7 +1750,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("history.sqlite");
-        recorded_montage_fixture(&database, true, 1)?;
+        recorded_montage_fixture(&database, true, 1, true)?;
         let path = database.to_str().unwrap();
         let reader = StorageReader::open_finished(path)?;
         let run = reader.run_id();
@@ -1769,6 +1782,18 @@ mod tests {
         for (frame, tick) in captions.iter().zip([1, 3]) {
             assert!(frame[2].as_str().unwrap().starts_with(&format!("[t={tick} rank=1] Recorded interval\n")));
         }
+        let terminal_options = MontageOptions {
+            output_path: directory.path().join("terminal.cast"),
+            ..options
+        };
+        assert_eq!(
+            reader.load_replay_source_at_or_before(4)?.unwrap().tick, 4,
+            "the newest checkpoint has no subsequent digest"
+        );
+        let terminal = encode_recorded_interval(&reader, 4..5, &terminal_options)?;
+        assert_eq!(terminal.total_frames, 1);
+        let cast = std::fs::read_to_string(&terminal_options.output_path)?;
+        assert!(cast.contains("[t=4 rank=1] Recorded interval"));
         reader.close()?;
         Ok(())
     }
@@ -1779,7 +1804,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         for fault in ["missing-anchor", "tail-payload", "tail-island"] {
             let database = directory.path().join(format!("{fault}.sqlite"));
-            recorded_montage_fixture(&database, fault != "missing-anchor", 1)?;
+            recorded_montage_fixture(&database, fault != "missing-anchor", 1, false)?;
             seed_montage_narrative_candidates(&database, 1)?;
             if fault != "missing-anchor" {
                 let connection = scriptbots_storage::Connection::open_existing(
@@ -1846,7 +1871,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("montage.sqlite");
-        let expected = recorded_montage_fixture(&database, true, 1)?;
+        let expected = recorded_montage_fixture(&database, true, 1, false)?;
         let live_reader = StorageReader::open(database.to_str().unwrap())?;
         assert!(PersistedReplaySeeker::from_storage(&live_reader, 1, 3).is_err());
         live_reader.close()?;
@@ -1947,7 +1972,7 @@ mod tests {
     fn persisted_montage_refuses_missing_covering_digest() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("unanchored.sqlite");
-        recorded_montage_fixture(&database, false, 1)?;
+        recorded_montage_fixture(&database, false, 1, false)?;
         let reader = scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap())?;
         let error = match PersistedReplaySeeker::from_storage(&reader, 1, 3) {
             Ok(_) => anyhow::bail!("unverified frames must be refused"),
@@ -1967,7 +1992,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("cadence-three.sqlite");
-        let observed = recorded_montage_fixture(&database, true, 3)?;
+        let observed = recorded_montage_fixture(&database, true, 3, false)?;
         let reader = StorageReader::open_finished(database.to_str().unwrap())?;
         let record = reader.load_checkpoint("montage-source")?.unwrap();
         let owner = record.host_checkpoint()?;

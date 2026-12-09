@@ -6457,14 +6457,21 @@ fn run_replay_cli(
     // Validate the complete source above, then compare only the requested
     // prefix. A valid future suffix is not evidence about this replay window.
     persisted_events.retain(|event| event.tick <= tick_limit);
-    // Interval recording usually leaves a cut at the final tick, which would leave
-    // nothing to verify. Select the newest earlier cut in SQL, fetching only its
-    // payload. Retain the latest-cut fallback so an unreachable target still gets
-    // the existing precise refusal below. Tick-zero replay needs no checkpoint.
+    // A full owner cut preserves the order of later commands even when they share
+    // its tick. Prefer that evidence over a newer science-only row. Legacy runs
+    // with no eligible owner cut retain their science-checkpoint replay path.
     let latest_checkpoint = if cli.checkpoint_start {
-        match storage.load_latest_checkpoint_before(tick_limit.min(recorded_end))? {
-            Some(checkpoint) => Some(checkpoint),
-            None => storage.load_latest_checkpoint()?,
+        let end = tick_limit.min(recorded_end);
+        if let Some(last_source_tick) = end.checked_sub(1)
+            && let Some(owner) = storage.load_replay_source_at_or_before(last_source_tick)?
+        {
+            Some(owner)
+        } else if let Some(checkpoint) = storage.load_latest_checkpoint_before(end)? {
+            Some(checkpoint)
+        } else {
+            // Preserve the explicit refusal below when all saved cuts are at or
+            // beyond the target and there would be no interval left to verify.
+            storage.load_latest_checkpoint()?
         }
     } else {
         None
@@ -12116,6 +12123,13 @@ activation = "Sigmoid"
             &checkpoint,
             &serde_json::json!({"source": "same_tick_replay_regression"}),
         )?;
+        // Higher ordinal at the same tick. Its science bytes predate the later
+        // operator commands but cannot identify their shared journal boundary.
+        pipeline.checkpoint_writer().record(
+            "same-tick-science-only",
+            checkpoint.world_checkpoint(),
+            &serde_json::json!({}),
+        )?;
         let cli = AppCli::try_parse_from([
             "scriptbots-app",
             "--replay-db",
@@ -12159,6 +12173,10 @@ activation = "Sigmoid"
         pipeline.shutdown()?;
 
         let reader = StorageReader::open_finished(path)?;
+        assert_eq!(
+            reader.load_latest_checkpoint_before(2)?.expect("later science row").checkpoint_id,
+            "same-tick-science-only",
+        );
         let history = recorded_input_history(&reader, None)?;
         assert!(history.has_host_journal);
         let all_commands = history.operator_commands;
