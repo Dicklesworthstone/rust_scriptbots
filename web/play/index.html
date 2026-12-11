@@ -910,13 +910,19 @@
             </section>
             <section class="native-results" aria-labelledby="portable-review-title">
               <h5 id="portable-review-title">Review a portable recording</h5>
-              <p class="subtle">Choose a .sbreplay file and connect to a native host. Each reconstruction sends the file to that host to replay its recorded commands and verify the captured endpoint. The original host can be offline.</p>
+              <p class="subtle">Open a .sbreplay recording to replay its native commands and verify the captured endpoint in a separate browser worker. The original host can be offline. Browser replay supports its installed brain families; unsupported sources can be reviewed by explicitly choosing a compatible native host.</p>
               <label for="portable-review-file">Replay package (up to 32 MiB)</label>
               <input id="portable-review-file" type="file" accept=".sbreplay">
+              <label for="portable-review-engine">Reconstruct with</label>
+              <select id="portable-review-engine">
+                <option value="browser" selected>This browser — keep the file on this device</option>
+                <option value="native">Connected native host — send it the file</option>
+              </select>
               <label for="portable-review-tick">Target tick (leave empty for the saved cut)</label>
               <input id="portable-review-tick" type="text" inputmode="numeric" maxlength="20">
               <p id="portable-review-helper" class="subtle"></p>
-              <button id="portable-review-submit" type="button" disabled>Send file and reconstruct</button>
+              <button id="portable-review-submit" type="button" disabled>Reconstruct in browser</button>
+              <button id="portable-review-cancel" type="button" disabled>Cancel reconstruction</button>
               <button id="portable-review-open" type="button" disabled>View reconstructed tick in World</button>
               <p id="portable-review-status" class="subtle" role="status"></p>
               <div id="portable-review-field"></div>

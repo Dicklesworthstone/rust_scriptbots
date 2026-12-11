@@ -165,9 +165,11 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
     nativeStrip.dataset.session = frame.identity.sessionId;
     nativeStrip.dataset.tick = frame.identity.tick;
     nativeStrip.dataset.publication = frame.identity.publicationRevision;
+    const browser = native.reconstruction === "browser";
     const host = native.mode === "package"
-      ? "Package SHA-256 " + native.packageSha256 + ". Reconstruction host " + native.endpoint + " (session "
-        + native.helperSessionId + "). Recorded session " + frame.identity.sessionId + ". "
+      ? "Package SHA-256 " + native.packageSha256 + ". " + (browser ? "Reconstructed in this browser. "
+        : "Reconstruction host " + native.endpoint + " (session " + native.helperSessionId + "). ")
+        + "Recorded session " + frame.identity.sessionId + ". "
       : (native.endpoint ? "Host " + native.endpoint + ". " : "") + "Host session " + frame.identity.sessionId + ". ";
     if (live) {
       nativeSource.textContent = host + "Live publication " + frame.identity.publicationRevision
@@ -181,11 +183,14 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
       nativeSource.textContent = host + "Checkpoint " + source.checkpoint_id
         + " at tick " + source.tick + "; source world digest " + source.world_digest_v1 + ". Target tick "
         + frame.identity.tick + ". " + (verification.kind === "saved_cut"
-        ? (native.mode === "package" ? "The helper verified the recording through tick " + native.verifiedThroughTick
+        ? (native.mode === "package" ? (browser ? "The browser" : "The helper") + " verified the recording through tick " + native.verifiedThroughTick
           + ", endpoint digest " + native.capturedCurrentDigest + "." : "This is the saved cut itself.")
         : "Recorded inputs were replayed through captured tick " + verification.verifiedThroughTick
           + " and verified against captured world digest " + verification.capturedCurrentDigest
-          + ". The host does not provide a separate digest for the target tick.");
+          + (browser ? "." : ". The host does not provide a separate digest for the target tick."));
+      if (browser) nativeSource.textContent += native.targetDigestStatus === "computed"
+        ? " Target world digest " + native.targetDigest + "."
+        : " The selected tick retains queued recorded inputs and has no separate quiescent world digest.";
     }
     nativeSource.textContent += " Terrain overview " + frame.environment.width + " × " + frame.environment.height
       + " from " + frame.environment.sourceWidth + " × " + frame.environment.sourceHeight + " source cells.";
@@ -314,14 +319,16 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
       onChange(true);
       savedStrip.focus({ preventScroll: true });
     },
-    openNativeReview(preview, { endpoint = null, helperSessionId, packageSha256, verifiedThroughTick, capturedCurrentDigest } = {}) {
+    openNativeReview(preview, { endpoint = null, helperSessionId, packageSha256, verifiedThroughTick, capturedCurrentDigest,
+      reconstruction = "native", targetDigest, targetDigestStatus } = {}) {
       // Refuse malformed data before disturbing the last accepted display source.
       const frame = nativeReviewFrame(preview);
       hide();
       clearSaved();
       if (native?.mode === "live") clearNative(true);
       native = { mode: packageSha256 ? "package" : "checkpoint", preview, frame, endpoint,
-        helperSessionId, packageSha256, verifiedThroughTick, capturedCurrentDigest };
+        helperSessionId, packageSha256, verifiedThroughTick, capturedCurrentDigest,
+        reconstruction, targetDigest, targetDigestStatus };
       trigger.disabled = true;
       nativeStrip.hidden = false;
       renderNative();

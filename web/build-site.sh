@@ -46,7 +46,7 @@ ENGINE
 
 release="$output/releases/$site_revision"
 mkdir -p "$release/assets/wasm" "$release/assets/native" "$release/assets/fonts" "$release/lib" "$release/media" "$output/licenses" "$output/play" "$output/privacy" "$output/research/data"
-cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs "$release/"
+cp web/style.css web/site.css web/site.mjs web/app.mjs web/simulation.worker.mjs web/study.worker.mjs web/replay.worker.mjs "$release/"
 cp web/media/*.webp web/media/*.jpg "$release/media/"
 cp web/brand/* "$output/"
 cp web/robots.txt web/sitemap.xml "$output/"

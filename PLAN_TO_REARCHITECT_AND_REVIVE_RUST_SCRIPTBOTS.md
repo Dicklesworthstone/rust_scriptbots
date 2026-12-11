@@ -9991,6 +9991,21 @@ packaged WASM/browser acceptance remain unverified; neither parent bead is close
 
 #### 5.3 browser live renderer
 
+**[Currently In Progress — Codex, 2026-12-10; `bd-2z0.12.3.3.4`; qualification open]**
+Portable native recordings now have a shared Rust decoder and reconstruction
+kernel in `scriptbots-runtime`, used by the native service and the browser WASM
+interface. Every seek verifies the entire captured endpoint before projecting
+the requested tick; original saved cuts, ordered configuration edits and
+scientific inputs retain their existing semantics. Browser review runs in a
+disposable worker with cancellation and preserves the live owner. The public
+Lab offers local file reconstruction without a native connection, plus an
+explicit connected-host option for unsupported browser registries. Original
+bytes, exact source IDs, endpoint evidence and pending-input target states stay
+distinct in the displayed provenance. Native, WASM and browser-module regression cases
+are authored, but DSR execution is blocked by the missing `yq` dependency and a
+usable Rust toolchain is unavailable here. Compilation, packaged-browser
+execution and the bead's original acceptance evidence remain open.
+
 **[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`; qualification open]**
 The public World view follows the selected native owner's live canvas stream,
 preserving native command, intervention and step-batch recovery on the existing

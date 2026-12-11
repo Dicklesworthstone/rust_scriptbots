@@ -8,6 +8,7 @@ import { nativeControls } from "./native-controls.mjs";
 import { nativeInspector } from "./native-inspector.mjs";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { bindNarrativeInvestigation } from "./narrative.js";
+import { reviewPortableReplay } from "./portable-replay.mjs";
 
 const CONNECTION_DEADLINE_MS = 20000;
 const PLAYBACK_RECEIPT_TIMEOUT_MS = 20000;
@@ -41,7 +42,7 @@ function endpoint(value) {
 }
 
 /** Native saved studies have their own source and never borrow the local world's owner. */
-export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlaybackChange } = {}) {
+export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview, onLive, onPlaybackChange } = {}) {
   const byId = (id) => document.getElementById(id);
   const panel = byId("native-lab");
   const address = byId("native-host-url");
@@ -467,14 +468,15 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     paintReplay(preview, byId("lab-replay-field"), byId("lab-replay-caption"));
   }
 
-  function paintReplay(preview, field, caption, fromFile = false) {
+  function paintReplay(preview, field, caption, fromFile = false, reconstruction = "native") {
     field.replaceChildren();
     caption.textContent = "";
     if (!preview) return;
     const { frame, checkpoint, verification = { kind: "saved_cut" } } = preview;
     const source = "Host session " + preview.sourceSessionId + ". Checkpoint " + checkpoint.checkpoint_id
       + " at tick " + checkpoint.tick + ", digest " + checkpoint.world_digest_v1 + ". ";
-    const evidence = fromFile ? "File reports host verification" : "Host verified";
+    const evidence = fromFile ? "File reports host verification"
+      : reconstruction === "browser" ? "Browser verified" : "Host verified";
     const proof = verification.kind === "captured_interval"
       ? evidence + " through tick " + verification.verifiedThroughTick + ", endpoint digest "
         + verification.capturedCurrentDigest + ". This is not a separate target-tick digest."
@@ -519,12 +521,26 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
 
   function renderPackageControls() {
     const file = byId("portable-review-file").files?.[0];
+    const mode = byId("portable-review-engine").value;
     const helper = isVisible() && frameReady && client?.state === "connected";
-    byId("portable-review-helper").textContent = helper
-      ? "Reconstruction host: " + client.url + " · session " + client.tracker.sessionId
-      : "Connect to a native host to reconstruct a package.";
-    byId("portable-review-submit").disabled = !helper || !file || !file.size || file.size > MAX_REPLAY_PACKAGE_BYTES || !!packageRead;
+    const browser = typeof createReplayWorker === "function" || typeof globalThis.Worker === "function";
+    byId("portable-review-helper").textContent = mode === "browser"
+      ? browser ? "Reconstruction runs in a separate browser worker. The file stays on this device; live playback stays independent."
+        : "This browser cannot start a reconstruction worker. Choose a connected native host."
+      : helper ? "Reconstruction host: " + client.url + " · session " + client.tracker.sessionId
+        : "Connect to a native host to send it this package for reconstruction.";
+    const submit = byId("portable-review-submit");
+    submit.textContent = mode === "browser" ? "Reconstruct in browser" : "Send file and reconstruct";
+    submit.disabled = !isVisible() || !(mode === "browser" ? browser : mode === "native" && helper)
+      || !file || !file.size || file.size > MAX_REPLAY_PACKAGE_BYTES || !!packageRead;
+    byId("portable-review-cancel").disabled = !packageRead;
     byId("portable-review-open").disabled = !acceptedPackage || typeof onReview !== "function";
+  }
+
+  function cancelPackageReview(message) {
+    if (!packageRead) return;
+    packageRead.cancellation.abort();
+    if (message) byId("portable-review-status").textContent = message;
   }
 
   function openAcceptedPackage() {
@@ -614,7 +630,9 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
       stopLive("Native watching cancelled before its first publication. Open Lab and choose Watch again.");
     }
     if (!isVisible()) fileRead?.abort();
-    if (!isVisible() || !frameReady || client?.state !== "connected") packageRead?.abort();
+    if (!isVisible() || (packageRead?.mode === "native" && (!frameReady || client?.state !== "connected"))) {
+      cancelPackageReview();
+    }
     if (!isVisible() && pendingConnection !== null) {
       disconnect("Connection preparation cancelled. Open this panel and connect explicitly to continue.");
       return;
@@ -643,7 +661,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
 
   function disconnect(message = "Native host disconnected. The local world and saved comparisons remain available.") {
     generation += 1;
-    packageRead?.abort();
+    if (packageRead?.mode === "native") cancelPackageReview();
     stopLive("Native watching ended because the connected owner was disconnected.");
     pendingConnection = null;
     clearConnectionTimer();
@@ -928,7 +946,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
       if (controller.selected?.checkpoint_id !== checkpoint.checkpoint_id
           || controller.selected.checksum_blake3 !== checkpoint.checksum_blake3) return;
       saveDownload(blob, "scriptbots-" + checkpoint.checkpoint_id + ".sbreplay");
-      controller.notice = "Replay package ready to save. Use scriptbots-app replay --package with --target-tick to reconstruct another tick offline.";
+      controller.notice = "Replay package ready to save. Open it below to reconstruct recorded ticks in this browser, or use scriptbots-app replay --package with --target-tick offline.";
     });
   });
   byId("lab-replay-save").addEventListener("click", () => {
@@ -938,10 +956,11 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     }
   });
   const packageFile = byId("portable-review-file");
+  const packageEngine = byId("portable-review-engine");
   const packageStatus = byId("portable-review-status");
   const packageField = byId("portable-review-field"), packageCaption = byId("portable-review-caption");
   packageFile.addEventListener("change", () => {
-    packageRead?.abort();
+    cancelPackageReview();
     acceptedPackage = null;
     paintReplay(null, packageField, packageCaption);
     const file = packageFile.files?.[0];
@@ -950,34 +969,52 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
     byId("portable-review-tick").value = "";
     renderPackageControls();
   });
-  byId("portable-review-tick").addEventListener("input", () => packageRead?.abort());
+  packageEngine.addEventListener("change", () => {
+    cancelPackageReview("Cancelling reconstruction because its destination changed…");
+    renderPackageControls();
+  });
+  byId("portable-review-tick").addEventListener("input", () => cancelPackageReview());
+  byId("portable-review-cancel").addEventListener("click", () => cancelPackageReview("Cancelling reconstruction…"));
   byId("portable-review-open").addEventListener("click", openAcceptedPackage);
   byId("portable-review-submit").addEventListener("click", async () => {
-    const file = packageFile.files?.[0], helper = client;
-    if (byId("portable-review-submit").disabled || !isVisible() || !file || !helper || packageRead) return;
-    const sessionId = helper.tracker.sessionId;
+    const file = packageFile.files?.[0], mode = packageEngine.value, helper = client;
+    if (byId("portable-review-submit").disabled || !isVisible() || !file || packageRead) return;
+    if (mode !== "browser" && (mode !== "native" || !helper)) return;
+    const sessionId = mode === "native" ? helper.tracker.sessionId : null;
     const targetTick = byId("portable-review-tick").value.trim();
-    const read = new AbortController();
+    const read = { mode, cancellation: new AbortController() };
+    const { signal } = read.cancellation;
     packageRead = read;
-    packageStatus.textContent = "Reconstructing the recording with " + helper.url + "…";
+    packageStatus.textContent = mode === "browser" ? "Reconstructing and verifying the recording in this browser…"
+      : "Reconstructing the recording with " + helper.url + "…";
     renderPackageControls();
     try {
-      const result = await helper.reviewReplayPackage(file, { sessionId, targetTick, signal: read.signal });
-      if (read.signal.aborted || client !== helper || !isVisible() || packageFile.files?.[0] !== file) return;
+      const result = mode === "browser"
+        ? await reviewPortableReplay(file, { targetTick, signal, createWorker: createReplayWorker })
+        : await helper.reviewReplayPackage(file, { sessionId, targetTick, signal });
+      if (signal.aborted || packageRead !== read || !isVisible() || packageFile.files?.[0] !== file
+          || packageEngine.value !== mode || (mode === "native" && client !== helper)) return;
       const { preview, packageSha256, verifiedThroughTick, capturedCurrentDigest } = result;
-      acceptedPackage = { preview, context: { endpoint: helper.url, helperSessionId: sessionId,
-        packageSha256, verifiedThroughTick, capturedCurrentDigest } };
-      paintReplay(preview, packageField, packageCaption);
+      acceptedPackage = { preview, context: { endpoint: mode === "native" ? helper.url : null,
+        helperSessionId: sessionId, reconstruction: mode, packageSha256, verifiedThroughTick, capturedCurrentDigest,
+        targetDigest: result.targetDigest, targetDigestStatus: result.targetDigestStatus } };
+      paintReplay(preview, packageField, packageCaption, false, mode);
       packageStatus.textContent = "Recorded session " + preview.sourceSessionId + " · ticks " + preview.checkpoint.tick
-        + "–" + verifiedThroughTick + " · verified endpoint digest " + capturedCurrentDigest + ".";
+        + "–" + verifiedThroughTick + " · " + (mode === "browser" ? "browser-verified" : "host-verified")
+        + " endpoint digest " + capturedCurrentDigest + "."
+        + (result.targetDigestStatus === "computed" ? " Target world digest " + result.targetDigest + "."
+          : result.targetDigestStatus === "pending_inputs"
+            ? " The selected tick retains queued recorded inputs; it has no separate quiescent world digest." : "");
       openAcceptedPackage();
     } catch (error) {
-      if (!read.signal.aborted) packageStatus.textContent = "Package review failed: " + errorText(error);
+      if (!signal.aborted && packageRead === read) packageStatus.textContent = "Package review failed: " + errorText(error);
     } finally {
-      if (read.signal.aborted && packageStatus.textContent.startsWith("Reconstructing")) {
-        packageStatus.textContent = "Reconstruction cancelled.";
+      if (packageRead === read) {
+        if (signal.aborted && /^(Reconstructing|Cancelling)/.test(packageStatus.textContent)) {
+          packageStatus.textContent = "Reconstruction cancelled.";
+        }
+        packageRead = null;
       }
-      packageRead = null;
       renderPackageControls();
     }
   });
@@ -1086,7 +1123,7 @@ export function nativeLab({ loadWasm = loadDecoder, onReview, onLive, onPlayback
   });
   panel.addEventListener("toggle", updateEnabled);
   document.addEventListener("visibilitychange", updateEnabled);
-  window.addEventListener("pagehide", () => disconnect());
+  window.addEventListener("pagehide", () => { cancelPackageReview(); disconnect(); });
   updateTreatmentFields();
   render();
 

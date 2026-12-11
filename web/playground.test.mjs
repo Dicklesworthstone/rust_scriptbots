@@ -2782,7 +2782,8 @@ function nativeTabStorage() {
   };
 }
 
-async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview, onLive, withCanvas = false } = {}) {
+async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage(), onReview, onLive,
+  createReplayWorker, withCanvas = false } = {}) {
   const simulation = await createSimulationHarness();
   const context = simulation.context;
   // Node's injected structuredClone creates outer-realm plain objects. Browser
@@ -2866,6 +2867,10 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
   panel.querySelector = document.querySelector;
   panel.open = false;
   element("native-host-url").value = NATIVE_ENDPOINT;
+  const replayEngine = html.match(/<select\b[^>]*\bid="portable-review-engine"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+  const selectedEngine = replayEngine?.match(/<option\b[^>]*\bvalue="([^"]+)"[^>]*\bselected\b/);
+  assert.ok(selectedEngine, "The recording engine fixture must use the public selector's actual default");
+  element("portable-review-engine").value = selectedEngine[1];
   for (const id of ["native-creature-inspector", "native-agent-inspector", "native-brain-inspector", "native-genome-inspector"]) {
     if (elements.has(id)) element(id).querySelector = document.querySelector;
   }
@@ -3029,7 +3034,7 @@ async function createNativeLabHarness({ wasmReady, tabStorage = nativeTabStorage
     constructor(data, width, height) { Object.assign(this, { data, width, height }); }
   };
   const { nativeLab } = await loadModule("web/lib/native-lab.mjs", context);
-  const api = nativeLab({ onReview(preview, source) {
+  const api = nativeLab({ createReplayWorker, onReview(preview, source) {
     reviews.push({ preview, source });
     onReview?.(preview, source);
   }, onLive(frame, source) {
@@ -3143,6 +3148,75 @@ function nativePreview(checkpoint = nativeStudyFixture().checkpoint, { targetTic
       ? { kind: "captured_interval", verifiedThroughTick: "50", capturedCurrentDigest: "e".repeat(16) }
       : { kind: "saved_cut" } });
   return value;
+}
+
+// Protocol observations only: scientific reconstruction belongs to the real
+// shared Rust/WASM regressions. The controller must carry these exact file bytes
+// without parsing their integers or regenerating their whitespace.
+const portablePackageBytes = () => new TextEncoder().encode(
+  '{\n "source_session_id":"18446744073709551615", "recorded_command":18446744073709551615\n}\n');
+
+function portableReview(targetTick = "10", { pending = false, checkpoint = nativeStudyFixture().checkpoint } = {}) {
+  assert.ok(!pending || (BigInt(targetTick) > BigInt(checkpoint.tick) && BigInt(targetTick) < 50n));
+  const preview = nativePreview(checkpoint, { targetTick });
+  preview.frame.snapshot.agents[0].uid = NATIVE_SESSION;
+  return { schema: "scriptbots.portable-replay-review.v1", sourceSessionId: NATIVE_SESSION,
+    checkpoint, targetTick, verifiedThroughTick: "50", capturedCurrentDigest: "e".repeat(16),
+    maxVerificationTicks: "1024", worldDigestStatus: pending ? "pending_inputs" : "computed",
+    worldDigest: pending ? null : targetTick === String(checkpoint.tick) ? checkpoint.world_digest_v1
+      : (targetTick === "50" ? "e" : "c").repeat(16), frame: preview.frame };
+}
+
+function portableReplayWorkers() {
+  const workers = [];
+  return { workers, createWorker() {
+    const worker = {
+      terminationCount: 0, message: null, onmessage: null, onerror: null, onmessageerror: null,
+      postMessage(message, transfer) {
+        assert.equal(this.message, null, "Each disposable worker receives exactly one scientific request");
+        assert.equal(transfer.length, 1);
+        assert.equal(transfer[0], message.bytes, "Transfer the original package buffer");
+        this.message = structuredClone(message, { transfer });
+        assert.equal(message.bytes.byteLength, 0, "Successful worker transfer must detach the page's buffer");
+        // Retain callbacks so tests can deliver a stale event after termination.
+        this.deliver = this.onmessage;
+        this.fail = this.onerror;
+        this.unreadable = this.onmessageerror;
+      },
+      terminate() { this.terminationCount++; },
+      reply(value) { this.deliver({ data: { type: "review", value: structuredClone(value) } }); },
+      refuse(message) { this.deliver({ data: { type: "error", message } }); },
+    };
+    workers.push(worker);
+    return worker;
+  } };
+}
+
+async function createPortableReplayWorkerHarness({ initialize = async () => {}, failure, byteLimit = 1024 } = {}) {
+  const messages = [], calls = { init: 0, imports: [], seeks: [], free: 0 };
+  const context = environment({ postMessage: (message) => messages.push(structuredClone(message)) });
+  await loadModule("web/replay.worker.mjs", context, {
+    [new URL("web/assets/wasm/scriptbots_web.js", root).href]: {
+      default: async () => { calls.init++; await initialize(); },
+      portable_replay_byte_limit: () => byteLimit,
+      import_portable_replay(bytes) {
+        calls.imports.push([...bytes]);
+        if (failure === "import") throw new Error("unsupported recorded registry");
+        return {
+          seek(targetTick) {
+            calls.seeks.push(targetTick);
+            if (failure === "seek") throw new Error("endpoint mismatch " + "x".repeat(3000));
+            return portableReview(targetTick || "10");
+          },
+          free() {
+            calls.free++;
+            if (failure === "free") throw new Error("replay release failed");
+          },
+        };
+      },
+    },
+  });
+  return { messages, calls, send: (data) => context.onmessage({ data }) };
 }
 
 function nativePreviewResponse(h, preview) {
@@ -6864,6 +6938,341 @@ test("native catalog metadata and artifact bytes must pass their independent val
   h.api.disconnect();
 });
 
+test("portable replay worker protocol imports exact bytes once, seeks once and releases its detached handle", async () => {
+  let initialized;
+  const ready = new Promise((resolve) => { initialized = resolve; });
+  const h = await createPortableReplayWorkerHarness({ initialize: () => ready });
+  const bytes = portablePackageBytes();
+  const first = h.send({ type: "review", bytes: bytes.slice().buffer, targetTick: "42" });
+  await waitFor(() => h.calls.init === 1, "The real worker must initialize its WASM interface");
+  await h.send({ type: "review", bytes: bytes.slice().buffer, targetTick: "50" });
+  assert.equal(h.calls.imports.length, 0, "A second message cannot start science during initialization");
+  initialized();
+  await first;
+  assert.deepEqual(h.calls.imports, [[...bytes]]);
+  assert.deepEqual(h.calls.seeks, ["42"], "Metadata reads must not cause a second interval reconstruction");
+  assert.equal(h.calls.free, 1);
+  assert.equal(h.messages.length, 1);
+  assert.equal(h.messages[0].type, "review");
+  assert.equal(h.messages[0].value.sourceSessionId, NATIVE_SESSION);
+  await h.send({ type: "review", bytes: bytes.slice().buffer, targetTick: "10" });
+  assert.equal(h.calls.init, 1);
+  assert.equal(h.messages.length, 1, "Completed workers never serve another request");
+});
+
+test("portable replay worker protocol bounds requests and releases handles after refusal without double free", async () => {
+  for (const data of [
+    { type: "other", bytes: new ArrayBuffer(1), targetTick: "" },
+    { type: "review", bytes: new Uint8Array(1), targetTick: "" },
+    { type: "review", bytes: new ArrayBuffer(1), targetTick: 10 },
+    { type: "review", bytes: new ArrayBuffer(0), targetTick: "" },
+    { type: "review", bytes: new ArrayBuffer(17), targetTick: "" },
+  ]) {
+    const h = await createPortableReplayWorkerHarness({ byteLimit: 16 });
+    await h.send(data);
+    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages[0].type, "error");
+    assert.equal(h.calls.imports.length, 0);
+    assert.equal(h.calls.free, 0);
+  }
+  for (const failure of ["import", "seek", "free"]) {
+    const h = await createPortableReplayWorkerHarness({ failure });
+    await h.send({ type: "review", bytes: portablePackageBytes().buffer, targetTick: "" });
+    assert.equal(h.calls.imports.length, 1);
+    assert.deepEqual(h.calls.seeks, failure === "import" ? [] : [""]);
+    assert.equal(h.calls.free, failure === "import" ? 0 : 1);
+    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages[0].type, "error");
+    assert.ok(h.messages[0].message.length <= 2048);
+    assert.match(h.messages[0].message, /unsupported recorded registry|endpoint mismatch|replay release failed/);
+  }
+});
+
+test("browser portable review validates full interval and distinct saved, target and endpoint digest evidence", async () => {
+  const { validatePortableReplayReview } = await loadModule("web/lib/portable-replay.mjs", environment());
+  for (const target of ["10", "42", "50"]) {
+    const result = validatePortableReplayReview(portableReview(target), target === "10" ? "" : target);
+    assert.equal(result.preview.targetTick, target);
+    assert.equal(result.verifiedThroughTick, "50");
+    assert.equal(result.targetDigest, (target === "10" ? "b" : target === "50" ? "e" : "c").repeat(16));
+    assert.equal(result.targetDigestStatus, "computed");
+  }
+  const pending = validatePortableReplayReview(portableReview("42", { pending: true }), "42");
+  assert.equal(pending.targetDigest, null);
+  assert.equal(pending.targetDigestStatus, "pending_inputs");
+  const sameTick = portableReview("10");
+  sameTick.verifiedThroughTick = "10";
+  assert.equal(validatePortableReplayReview(sameTick).targetDigest, "b".repeat(16),
+    "Later same-tick inputs may change the endpoint while the saved cut keeps its original digest");
+  for (const mutate of [
+    (value) => { value.schema = "scriptbots.checkpoint-replay.v1"; },
+    (value) => { value.sourceSessionId = Number(NATIVE_SESSION); },
+    (value) => { value.frame.identity.sessionId = "7"; },
+    (value) => { value.targetTick = "41"; },
+    (value) => { value.verifiedThroughTick = "41"; },
+    (value) => { value.maxVerificationTicks = "0"; },
+    (value) => { value.maxVerificationTicks = "39"; },
+    (value) => { value.capturedCurrentDigest = "a".repeat(64); },
+    (value) => { value.worldDigest = null; },
+    (value) => { value.worldDigestStatus = "pending_inputs"; },
+    (value) => { value.checkpoint.tick = "10"; },
+    (value) => { value.frame.snapshot.tick = 41; },
+  ]) {
+    const value = portableReview("42");
+    mutate(value);
+    assert.throws(() => validatePortableReplayReview(value, "42"));
+  }
+  for (const target of ["10", "50"]) {
+    const value = portableReview(target);
+    value.worldDigest = "c".repeat(16);
+    assert.throws(() => validatePortableReplayReview(value, target), "Source and endpoint digests must match their evidence");
+    value.worldDigest = null;
+    value.worldDigestStatus = "pending_inputs";
+    assert.throws(() => validatePortableReplayReview(value, target), "Only intermediate targets may retain queued inputs");
+  }
+});
+
+test("portable recording review defaults to an isolated browser worker and reseeks offline without live commands", async () => {
+  const transport = portableReplayWorkers();
+  let h;
+  h = await createNativeLabHarness({ createReplayWorker: transport.createWorker, withCanvas: true,
+    onReview(preview) { if (preview) h.api.enable(false); } });
+  h.openPanel();
+  assert.equal(h.element("portable-review-engine").value, "browser");
+  const bytes = portablePackageBytes(), file = new Blob([bytes]);
+  const picker = h.element("portable-review-file"), submit = h.element("portable-review-submit");
+  picker.files = [file]; picker.emit("change");
+  assert.equal(transport.workers.length, 0, "Choosing a file never starts scientific reconstruction");
+  assert.equal(submit.disabled, false, "Offline review does not require a connected native helper");
+  assert.match(h.element("portable-review-helper").textContent, /file stays on this device/);
+  for (const [target, pending] of [["", false], ["42", true], ["50", false]]) {
+    h.api.enable(true);
+    const tick = h.element("portable-review-tick");
+    tick.value = target; tick.emit("input");
+    const index = transport.workers.length;
+    submit.emit("click");
+    await waitFor(() => transport.workers.length === index + 1, "Each seek must create one fresh worker");
+    const worker = transport.workers[index];
+    assert.equal(worker.message.type, "review");
+    assert.equal(worker.message.targetTick, target);
+    assert.deepEqual([...new Uint8Array(worker.message.bytes)], [...bytes]);
+    if (index) {
+      transport.workers[0].reply(portableReview("50"));
+      assert.equal(h.reviews.length, index, "A completed worker cannot publish a later replacement");
+    }
+    worker.reply(portableReview(target || "10", { pending }));
+    await waitFor(() => h.reviews.length === index + 1 && h.element("portable-review-cancel").disabled,
+      "Only the validated worker result should open the selected recorded tick");
+    const accepted = h.reviews.at(-1);
+    assert.equal(accepted.preview.sourceSessionId, NATIVE_SESSION);
+    assert.equal(accepted.preview.frame.snapshot.agents[0].uid, NATIVE_SESSION);
+    assert.equal(accepted.preview.targetTick, target || "10");
+    assert.equal(accepted.source.reconstruction, "browser");
+    assert.equal(accepted.source.endpoint, null);
+    assert.equal(accepted.source.helperSessionId, null);
+    assert.equal(accepted.source.packageSha256, nativeHash(bytes));
+    assert.equal(accepted.source.verifiedThroughTick, "50");
+    assert.equal(accepted.source.targetDigestStatus, pending ? "pending_inputs" : "computed");
+    assert.equal(worker.terminationCount, 1);
+    assert.equal(worker.onmessage, null);
+    assert.match(h.element("portable-review-status").textContent, /browser-verified endpoint digest/);
+    if (pending) assert.match(h.element("portable-review-status").textContent, /queued recorded inputs/);
+  }
+  assert.equal(h.requests.length, 0, "No file or metadata may be uploaded for browser review");
+  assert.equal(h.sockets.length, 0);
+  assert.equal(h.wasmLoads(), 0, "Offline reconstruction must not load a native-host decoder");
+  h.assertLocalUnchanged();
+});
+
+test("browser recording cancellation terminates exact work and fences late replies across view and input changes", async () => {
+  for (const reason of ["explicit", "visibility", "file", "tick", "engine"]) {
+    const transport = portableReplayWorkers();
+    const h = await createNativeLabHarness({ createReplayWorker: transport.createWorker });
+    h.openPanel();
+    const picker = h.element("portable-review-file"), tick = h.element("portable-review-tick");
+    const submit = h.element("portable-review-submit"), cancel = h.element("portable-review-cancel");
+    picker.files = [new Blob([portablePackageBytes()])]; picker.emit("change");
+    submit.emit("click");
+    await waitFor(() => transport.workers.length === 1, "Start the worker to cancel: " + reason);
+    const stale = transport.workers[0];
+    if (reason === "explicit") cancel.emit("click");
+    if (reason === "visibility") h.visibility(true);
+    if (reason === "file") { picker.files = [new Blob([portablePackageBytes()])]; picker.emit("change"); }
+    if (reason === "tick") { tick.value = "42"; tick.emit("input"); }
+    if (reason === "engine") h.select("portable-review-engine", "native");
+    assert.equal(stale.terminationCount, 1, reason);
+    await waitFor(() => cancel.disabled, "Cancellation must release the pending request slot: " + reason);
+    const cancelledStatus = h.element("portable-review-status").textContent;
+    stale.reply(portableReview("10"));
+    stale.refuse("late stale refusal");
+    assert.equal(h.reviews.length, 0, reason);
+    assert.equal(h.element("portable-review-status").textContent, cancelledStatus);
+    if (reason === "visibility") h.visibility(false);
+    if (reason === "engine") h.select("portable-review-engine", "browser");
+    assert.equal(submit.disabled, false, "A cancelled recording remains retryable: " + reason);
+    submit.emit("click");
+    await waitFor(() => transport.workers.length === 2, "Retry must own a new worker: " + reason);
+    transport.workers[1].reply(portableReview(tick.value || "10"));
+    await waitFor(() => h.reviews.length === 1, "Only the fresh retry may open a review: " + reason);
+    assert.equal(transport.workers[1].terminationCount, 1);
+    assert.equal(h.requests.length, 0);
+    h.assertLocalUnchanged();
+  }
+});
+
+test("browser recording cancellation during file read or hashing cannot start a stale worker", async () => {
+  for (const stage of ["read", "hash"]) {
+    const transport = portableReplayWorkers();
+    const h = await createNativeLabHarness({ createReplayWorker: transport.createWorker });
+    h.openPanel();
+    let finish, started = 0;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const bytes = portablePackageBytes(), file = new Blob([bytes]);
+    if (stage === "read") file.arrayBuffer = async () => { started++; await pending; return bytes.slice().buffer; };
+    else h.context.crypto = { subtle: { digest: async (...args) => {
+      started++; await pending; return webcrypto.subtle.digest(...args);
+    } } };
+    const picker = h.element("portable-review-file"), submit = h.element("portable-review-submit");
+    const cancel = h.element("portable-review-cancel");
+    picker.files = [file]; picker.emit("change");
+    submit.emit("click");
+    await waitFor(() => started === 1, "Hold the actual asynchronous preflight: " + stage);
+    cancel.emit("click");
+    assert.equal(submit.disabled, true, "A pending preflight keeps its slot until it settles");
+    submit.emit("click");
+    assert.equal(started, 1, "Cancellation must not admit an overlapping preflight");
+    finish();
+    await waitFor(() => cancel.disabled, "The cancelled preflight must settle: " + stage);
+    assert.equal(transport.workers.length, 0, "Late preflight completion cannot start science");
+    assert.equal(h.reviews.length, 0);
+    assert.match(h.element("portable-review-status").textContent, /cancelled/);
+    submit.emit("click");
+    await waitFor(() => transport.workers.length === 1, "A new request can reconstruct after cancellation");
+    transport.workers[0].reply(portableReview());
+    await waitFor(() => h.reviews.length === 1, "The explicit retry should complete");
+    assert.equal(h.requests.length, 0);
+    h.assertLocalUnchanged();
+  }
+});
+
+test("malformed browser recording results preserve the accepted preview and allow a fresh retry", async () => {
+  const transport = portableReplayWorkers();
+  const h = await createNativeLabHarness({ createReplayWorker: transport.createWorker, withCanvas: true });
+  h.openPanel();
+  const picker = h.element("portable-review-file"), submit = h.element("portable-review-submit");
+  picker.files = [new Blob([portablePackageBytes()])]; picker.emit("change");
+  submit.emit("click");
+  await waitFor(() => transport.workers.length === 1, "Start an initial valid review");
+  transport.workers[0].reply(portableReview());
+  await waitFor(() => h.reviews.length === 1 && !submit.disabled, "Retain an accepted original cut");
+  const accepted = h.reviews[0].preview, caption = h.element("portable-review-caption").textContent;
+  h.element("portable-review-tick").value = "42";
+  h.element("portable-review-tick").emit("input");
+  submit.emit("click");
+  await waitFor(() => transport.workers.length === 2, "Request a replacement tick");
+  const malformed = portableReview("42");
+  malformed.frame.identity.sessionId = "7";
+  transport.workers[1].reply(malformed);
+  await waitFor(() => !submit.disabled, "A malformed reply releases the retry slot");
+  assert.equal(transport.workers[1].terminationCount, 1);
+  assert.equal(h.reviews.length, 1);
+  assert.equal(h.element("portable-review-caption").textContent, caption);
+  assert.match(h.element("portable-review-status").textContent, /Package review failed/);
+  h.element("portable-review-open").emit("click");
+  assert.equal(h.reviews.at(-1).preview, accepted, "The last accepted cut remains available after refusal");
+  submit.emit("click");
+  await waitFor(() => transport.workers.length === 3, "Retry the selected tick in a fresh worker");
+  transport.workers[2].reply(portableReview("42", { pending: true }));
+  await waitFor(() => h.reviews.length === 3, "The valid replacement must install after the preserved source");
+  assert.equal(h.reviews.at(-1).preview.targetTick, "42");
+  assert.equal(h.reviews.at(-1).source.targetDigest, null);
+  assert.equal(h.requests.length, 0);
+  h.assertLocalUnchanged();
+});
+
+test("browser portable replay transport failures terminate their worker and clear pending deadlines", async () => {
+  for (const failure of ["error", "messageerror", "reported", "message", "post", "timeout"]) {
+    const timers = new Map();
+    let nextTimer = 0;
+    const context = environment({
+      setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
+      clearTimeout(id) { timers.delete(id); },
+    });
+    const { reviewPortableReplay, PORTABLE_REVIEW_TIMEOUT_MS } = await loadModule("web/lib/portable-replay.mjs", context);
+    const transport = portableReplayWorkers();
+    const pending = reviewPortableReplay(new Blob([portablePackageBytes()]), { createWorker() {
+      const worker = transport.createWorker();
+      if (failure === "post") worker.postMessage = () => { throw new Error("transfer failed"); };
+      return worker;
+    } });
+    const refused = assert.rejects(pending,
+      /worker failed|could not be read|unsupported recorded registry|invalid message|transfer failed|two-minute limit/);
+    await waitFor(() => transport.workers.length === 1, "Create the transport to refuse: " + failure);
+    const worker = transport.workers[0];
+    if (failure === "error") {
+      let prevented = false;
+      worker.fail({ preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+    }
+    if (failure === "messageerror") worker.unreadable({});
+    if (failure === "reported") worker.refuse("unsupported recorded registry");
+    if (failure === "message") worker.deliver({ data: { type: "ready" } });
+    if (failure === "timeout") {
+      assert.equal(timers.size, 1);
+      const deadline = [...timers.values()][0];
+      assert.equal(deadline.delay, PORTABLE_REVIEW_TIMEOUT_MS);
+      deadline.callback();
+    }
+    await refused;
+    assert.equal(worker.terminationCount, 1, failure);
+    assert.equal(worker.onmessage, null);
+    assert.equal(worker.onerror, null);
+    assert.equal(worker.onmessageerror, null);
+    assert.equal(timers.size, 0, "Every completion path must release the deadline: " + failure);
+    if (worker.deliver) worker.reply(portableReview());
+    assert.equal(worker.terminationCount, 1, "Late replies cannot settle or terminate twice");
+  }
+  const { reviewPortableReplay } = await loadModule("web/lib/portable-replay.mjs", environment());
+  const file = new Blob([portablePackageBytes()]);
+  await assert.rejects(reviewPortableReplay(file, { createWorker() { throw new Error("worker startup refused"); } }), /startup refused/);
+  const cancellation = new AbortController();
+  cancellation.abort();
+  await assert.rejects(reviewPortableReplay(file, { signal: cancellation.signal,
+    createWorker() { assert.fail("Already-cancelled work must never create a worker"); } }), { name: "AbortError" });
+});
+
+test("browser replay provenance distinguishes the full endpoint proof from computed and pending target digests", async () => {
+  const { validatePortableReplayReview } = await loadModule("web/lib/portable-replay.mjs", environment());
+  const h = await createReplayHarness();
+  const packageSha256 = nativeHash(portablePackageBytes());
+  for (const [target, pending] of [["10", false], ["42", false], ["42", true], ["50", false]]) {
+    const result = validatePortableReplayReview(portableReview(target, { pending }), target);
+    h.api.openNativeReview(result.preview, { ...result, reconstruction: "browser", packageSha256,
+      endpoint: null, helperSessionId: null });
+    const provenance = nativeText(h.nativeStrip);
+    for (const text of ["Reconstructed in this browser", packageSha256, NATIVE_SESSION,
+      "at tick 10", "source world digest " + "b".repeat(16), "Target tick " + target, "50", "e".repeat(16)]) {
+      assert.ok(provenance.includes(text), "Browser provenance must disclose " + text);
+    }
+    assert.doesNotMatch(provenance, /Reconstruction host|helper|host does not provide/);
+    if (pending) {
+      assert.match(provenance, /queued recorded inputs and has no separate quiescent world digest/);
+      assert.doesNotMatch(provenance, /Target world digest/);
+    } else assert.ok(provenance.includes("Target world digest " + result.targetDigest));
+    if (target === "10") {
+      assert.equal(result.preview.verification.kind, "saved_cut");
+      assert.match(provenance, /browser verified the recording through tick 50/);
+    } else assert.equal(result.preview.verification.kind, "captured_interval");
+    const frame = h.api.current;
+    h.api.presented(frame);
+    assert.equal(h.nativeStrip.attributes["aria-busy"], "false");
+  }
+  assert.equal(h.api.exit(), true);
+  assert.equal(h.api.current, undefined);
+  assert.deepEqual(h.localSeeks, []);
+  assert.deepEqual(h.localCloses, []);
+});
+
 test("a detached recording seeks through a different helper while retaining the recorded source", async () => {
   let h;
   h = await createNativeLabHarness({ withCanvas: true, onReview(preview) {
@@ -6871,6 +7280,7 @@ test("a detached recording seeks through a different helper while retaining the 
   } });
   const helper = "88";
   await h.connect(helper);
+  h.select("portable-review-engine", "native");
   const picker = h.element("portable-review-file"), tick = h.element("portable-review-tick");
   const submit = h.element("portable-review-submit"), status = h.element("portable-review-status");
   const file = new Blob(['{"recorded_command":18446744073709551615}']);
