@@ -58,6 +58,9 @@ use serde::{Deserialize, Serialize};
 use serde_wasm_bindgen::{from_value, to_value};
 use wasm_bindgen::prelude::*;
 
+use scriptbots_runtime::portable_replay::{
+    CheckpointDescriptor, MAX_EVENT_REVIEW_TICKS, PortableReplay, PortableReplayError,
+};
 use scriptbots_runtime::remote::{
     BrowserInterventionHistory, BrowserInterventionReceipt, BrowserInterventionRequest,
     RemoteEnvironmentCache, RemoteEnvironmentCell, RemoteEnvironmentSnapshot, RemoteEventPage,
@@ -80,6 +83,14 @@ pub const MAX_BROWSER_CHECKPOINT_BYTES: usize =
 
 /// Scientific interchange uses the core codec's independent byte bound.
 pub const MAX_BROWSER_WORLD_CHECKPOINT_BYTES: usize = scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES;
+
+/// Native replay packages share the canonical bounded transport with offline browser review.
+pub const MAX_BROWSER_PORTABLE_REPLAY_BYTES: usize =
+    scriptbots_runtime::portable_replay::MAX_PORTABLE_REPLAY_BYTES;
+
+// Snapshot ticks remain Numbers in the existing drawing protocol. Source/session identities
+// and interval endpoints are decimal strings, but a drawn tick must also fit that protocol.
+const MAX_EXACT_BROWSER_TICK: u64 = (1_u64 << f64::MANTISSA_DIGITS) - 1;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -137,6 +148,194 @@ pub struct DiffRow {
 /// A browser-owned simulation and its fixed-deadline host.
 pub struct SimHandle {
     inner: Rc<RefCell<Simulation>>,
+}
+
+/// An immutable native recording, reconstructed independently of every live browser owner.
+///
+/// Import and seeking are synchronous bounded scientific jobs. Browser clients run them in
+/// a dedicated worker and cancel by terminating that worker, never by touching a live owner.
+#[wasm_bindgen]
+pub struct PortableReplayHandle {
+    replay: PortableReplay,
+}
+
+struct BrowserPortableReplayCut {
+    publication: Arc<RenderSnapshot>,
+    environment: Arc<RemoteEnvironmentSnapshot>,
+    world_digest: Option<String>,
+    world_digest_status: PortableReplayTargetDigestStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PortableReplayTargetDigestStatus {
+    Computed,
+    PendingInputs,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPortableReplayMetadata<'a> {
+    source_session_id: String,
+    checkpoint: &'a CheckpointDescriptor,
+    captured_through_tick: String,
+    captured_current_digest: &'a str,
+    max_verification_ticks: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPortableReplayReview<'a> {
+    schema: &'static str,
+    source_session_id: String,
+    checkpoint: &'a CheckpointDescriptor,
+    verified_through_tick: String,
+    captured_current_digest: &'a str,
+    max_verification_ticks: String,
+    target_tick: String,
+    world_digest: &'a Option<String>,
+    world_digest_status: PortableReplayTargetDigestStatus,
+    frame: BrowserFrame<'a>,
+}
+
+impl PortableReplayHandle {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_BROWSER_PORTABLE_REPLAY_BYTES,
+            "portable replay must contain 1..={MAX_BROWSER_PORTABLE_REPLAY_BYTES} bytes"
+        );
+        let replay = PortableReplay::decode(bytes).context("invalid native replay package")?;
+        ensure!(
+            replay.metadata().tick <= MAX_EXACT_BROWSER_TICK,
+            "the saved tick exceeds the browser's exact snapshot range"
+        );
+        // Reject unsupported registries/configurations before a browser worker starts science.
+        // Import validates the recording; only a successful seek claims endpoint verification.
+        Simulation::checkpoint_registry(replay.checkpoint())?;
+        Ok(Self { replay })
+    }
+
+    fn source_metadata(&self) -> BrowserPortableReplayMetadata<'_> {
+        BrowserPortableReplayMetadata {
+            source_session_id: self.replay.source_session_id().get().to_string(),
+            checkpoint: self.replay.metadata(),
+            captured_through_tick: self.replay.endpoint().tick.0.to_string(),
+            captured_current_digest: &self.replay.endpoint().overall,
+            max_verification_ticks: MAX_EVENT_REVIEW_TICKS.to_string(),
+        }
+    }
+
+    fn seek_cut(&self, target_tick: &str) -> Result<BrowserPortableReplayCut> {
+        if target_tick.is_empty() {
+            return Self::reconstruct(&self.replay, self.replay.metadata().tick);
+        }
+        ensure!(
+            target_tick.len() <= 20,
+            "target tick must be a canonical decimal u64"
+        );
+        let tick = target_tick
+            .parse::<u64>()
+            .context("target tick must be a canonical decimal u64")?;
+        ensure!(
+            tick.to_string() == target_tick,
+            "target tick must be a canonical decimal u64"
+        );
+        ensure!(
+            tick <= MAX_EXACT_BROWSER_TICK,
+            "target tick exceeds the browser's exact snapshot range"
+        );
+        Self::reconstruct(&self.replay, tick)
+    }
+
+    fn reconstruct(replay: &PortableReplay, tick: u64) -> Result<BrowserPortableReplayCut> {
+        let world = replay.seek_with_policy(
+            tick,
+            |checkpoint| {
+                Simulation::checkpoint_registry(checkpoint)
+                    .map(|(registry, _)| registry)
+                    .map_err(|error| PortableReplayError::BadRequest(error.to_string()))
+            },
+            |config, population| {
+                launch::validate_config(config, population).map_err(PortableReplayError::BadRequest)
+            },
+        )?;
+        let (world_digest, world_digest_status) = match world.world_digest_v1() {
+            Ok(digest) => (
+                Some(digest.overall),
+                PortableReplayTargetDigestStatus::Computed,
+            ),
+            // Exact historical targets can contain admitted ecological inputs that take
+            // effect on the next tick. Preserve them instead of inventing a settled digest.
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands,
+            }) if simulation_commands > 0 => (None, PortableReplayTargetDigestStatus::PendingInputs),
+            Err(error) => return Err(error.into()),
+        };
+        let core = HostCore::new(
+            replay.source_session_id(),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                capture_agent_visuals: true,
+                ..Default::default()
+            },
+        )
+        .context("could not project the reconstructed native cut")?;
+        // This is a new, read-only presentation. Never drive it, retain its port, or make
+        // its projection revisions usable as command authority for the recorded owner.
+        let publication = core.latest_snapshot();
+        let environment = RemoteEnvironmentCache::default().snapshot(&publication)?;
+        Ok(BrowserPortableReplayCut {
+            publication,
+            environment,
+            world_digest,
+            world_digest_status,
+        })
+    }
+
+    fn review<'a>(&'a self, cut: &'a BrowserPortableReplayCut) -> BrowserPortableReplayReview<'a> {
+        let mut frame = BrowserFrame::new(&cut.publication);
+        frame.environment = Some(BrowserEnvironment::from(cut.environment.as_ref()));
+        BrowserPortableReplayReview {
+            schema: "scriptbots.portable-replay-review.v1",
+            source_session_id: self.replay.source_session_id().get().to_string(),
+            checkpoint: self.replay.metadata(),
+            verified_through_tick: self.replay.endpoint().tick.0.to_string(),
+            captured_current_digest: &self.replay.endpoint().overall,
+            max_verification_ticks: MAX_EVENT_REVIEW_TICKS.to_string(),
+            target_tick: cut.publication.world.tick.to_string(),
+            world_digest: &cut.world_digest,
+            world_digest_status: cut.world_digest_status,
+            frame,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl PortableReplayHandle {
+    /// Read checksum-validated source metadata without claiming scientific verification.
+    #[wasm_bindgen(js_name = metadata)]
+    pub fn metadata_js(&self) -> Result<JsValue, JsValue> {
+        self.source_metadata()
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+
+    /// Reconstruct one exact historical tick without changing any live simulation.
+    /// The empty string selects the saved cut; other targets must be canonical decimal u64s.
+    /// The complete captured endpoint is checked before any frame, including that cut, returns.
+    #[wasm_bindgen(js_name = seek)]
+    pub fn seek_js(&self, target_tick: &str) -> Result<JsValue, JsValue> {
+        let cut = self.seek_cut(target_tick).map_err(js_error)?;
+        self.review(&cut)
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
 }
 
 struct Simulation {
@@ -2330,6 +2529,26 @@ pub fn world_checkpoint_byte_limit() -> usize {
     MAX_BROWSER_WORLD_CHECKPOINT_BYTES
 }
 
+/// Maximum portable native recording size, for checking a file before reading its bytes.
+#[must_use]
+#[wasm_bindgen]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "wasm_bindgen rejects const exports; the bound itself is a canonical constant"
+)]
+pub fn portable_replay_byte_limit() -> usize {
+    MAX_BROWSER_PORTABLE_REPLAY_BYTES
+}
+
+/// Decode a bounded native replay package without replacing or driving any live owner.
+/// Scientific verification occurs on [`PortableReplayHandle::seek_js`], including when
+/// requesting the saved cut. Run import and seek in a disposable worker for cancellation.
+#[wasm_bindgen]
+pub fn import_portable_replay(bytes: &[u8]) -> Result<PortableReplayHandle, JsValue> {
+    ensure_panic_hook_installed();
+    PortableReplayHandle::from_bytes(bytes).map_err(js_error)
+}
+
 /// Import a native scientific checkpoint as a separate, paused browser owner.
 ///
 /// This is distinct from [`restore_checkpoint`]: the previous owner identity,
@@ -2848,10 +3067,14 @@ const fn clamp01(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     #[cfg(any(not(target_arch = "wasm32"), feature = "native-parity-fixture"))]
     use scriptbots_core::DYNAMIC_WORLD_SNAPSHOT_SCHEMA;
     use scriptbots_core::permalink::BuildLink;
     use scriptbots_core::{BirthOrigin, ScriptBotsConfig};
+    use scriptbots_runtime::portable_replay::{
+        PortableReplayPackage, ReplayScientificInput, compute_sha256,
+    };
     use std::sync::{Arc, Mutex};
     use wasm_bindgen_test::*;
 
@@ -2874,6 +3097,358 @@ mod tests {
             brain,
         ))
         .unwrap()
+    }
+
+    struct BrowserReplayFixture {
+        owner: Simulation,
+        package: PortableReplayPackage,
+        snapshots: BTreeMap<u64, serde_json::Value>,
+        digests: BTreeMap<u64, String>,
+    }
+
+    fn native_replay_owner(world: WorldState, spec: SimSpec) -> Simulation {
+        let mut core = HostCore::new(
+            HostSessionId::new(u64::MAX - 17),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                capture_agent_visuals: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let controls = NullFrontend::new(core.local_port(), 1);
+        Simulation {
+            core,
+            controls,
+            spec,
+            now_nanos: 0,
+            environment_cache: RemoteEnvironmentCache::default(),
+            environment_js: None,
+        }
+    }
+
+    fn native_replay_package(
+        owner: &Simulation,
+        saved: &scriptbots_runtime::HostCheckpointV1,
+    ) -> PortableReplayPackage {
+        let bytes = saved.encode().unwrap();
+        let source = saved.world_checkpoint();
+        let endpoint = owner.core.scientific_digest_cut().unwrap();
+        let audit = owner.core.world().config_audit();
+        let config_count =
+            usize::try_from(endpoint.config_revision.get() - saved.config_revision().get())
+                .unwrap();
+        PortableReplayPackage {
+            source_session_id: saved.session_id(),
+            checkpoint: CheckpointDescriptor {
+                checkpoint_id: format!(
+                    "ckpt-00000000000000000000000000000000-t{}",
+                    saved.tick().0
+                ),
+                tick: saved.tick().0,
+                agent_count: source.agent_count(),
+                world_digest_v1: source.source_digest().overall.clone(),
+                byte_size: u64::try_from(bytes.len()).unwrap(),
+                checksum_blake3: blake3::hash(&bytes).to_hex().to_string(),
+                checksum_sha256: compute_sha256(&bytes),
+                schema: scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA.to_owned(),
+                created_at_utc: "2026-12-10T12:00:00Z".to_owned(),
+                description: Some("Native owner with recorded configuration and ecology".to_owned()),
+            },
+            checkpoint_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            source_scientific_revision: saved.scientific_revision(),
+            source_config_revision: saved.config_revision(),
+            source_persistence_interval: saved.config().persistence_interval,
+            endpoint: endpoint.digest,
+            endpoint_scientific_revision: endpoint.scientific_revision,
+            endpoint_config_revision: endpoint.config_revision,
+            config_audit: audit[audit.len() - config_count..].to_vec(),
+            scientific_commands: endpoint
+                .scientific_commands
+                .iter()
+                .filter(|entry| entry.boundary().revisions.scientific > saved.scientific_revision())
+                .map(ReplayScientificInput::from)
+                .collect(),
+        }
+    }
+
+    fn record_replay_cut(fixture: &mut BrowserReplayFixture) {
+        let publication = fixture.owner.core.latest_snapshot();
+        fixture.snapshots.insert(
+            publication.world.tick,
+            serde_json::to_value(BrowserFrame::new(&publication)).unwrap()["snapshot"].clone(),
+        );
+        match fixture.owner.core.scientific_digest_v1() {
+            Ok(digest) => {
+                fixture.digests.insert(publication.world.tick, digest.overall);
+            }
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands,
+            }) if simulation_commands > 0 => {}
+            Err(error) => panic!("fixture has no reviewable scientific cut: {error}"),
+        }
+    }
+
+    fn browser_replay_fixture(brain: Option<BrainPreset>) -> BrowserReplayFixture {
+        let spec = checkpoint_world(brain, SeedStrategy::None).spec;
+        let mut world = WorldState::new(spec.config()).unwrap();
+        seed_agents(&mut world, 3, SeedStrategy::None, brain, &mut None).unwrap();
+        let mut owner = native_replay_owner(world, spec);
+        owner.tick(2).unwrap();
+        owner.checkpoint().unwrap();
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let mut fixture = BrowserReplayFixture {
+            package: native_replay_package(&owner, &saved),
+            owner,
+            snapshots: BTreeMap::new(),
+            digests: BTreeMap::new(),
+        };
+        record_replay_cut(&mut fixture);
+
+        // This edit arrives after the saved cut at the same tick. Seeking the
+        // source must preserve that original cut, while later ticks include it.
+        let mut config = fixture.owner.core.world().config().clone();
+        config.food_growth_rate = 0.075;
+        fixture
+            .owner
+            .apply_command(HostCommand::UpdateConfig(Box::new(config)))
+            .unwrap();
+        fixture.owner.tick(1).unwrap();
+        record_replay_cut(&mut fixture);
+        fixture.owner.tick(1).unwrap();
+
+        let request = web_intervention_request(&fixture.owner);
+        fixture.owner.intervene(&request).unwrap();
+        let mut second = web_intervention_request(&fixture.owner);
+        second.request_id = "portable-replay-bloom".to_owned();
+        second.intervention = scriptbots_core::Intervention::Bloom {
+            region: scriptbots_core::Region::All,
+            amount: 0.1,
+        };
+        fixture.owner.intervene(&second).unwrap();
+        assert!(matches!(
+            fixture.owner.core.scientific_digest_v1(),
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands: 2,
+            })
+        ));
+        record_replay_cut(&mut fixture);
+        for _ in 0..2 {
+            fixture.owner.tick(1).unwrap();
+            record_replay_cut(&mut fixture);
+        }
+        fixture.package = native_replay_package(&fixture.owner, &saved);
+        assert_eq!(fixture.package.config_audit.len(), 1);
+        assert_eq!(fixture.package.scientific_commands.len(), 2);
+        fixture
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_seeks_real_inputs_and_preserves_live_owner() {
+        for brain in [
+            None,
+            Some(BrainPreset::Mlp),
+            Some(BrainPreset::Dwraon),
+            Some(BrainPreset::Assembly),
+        ] {
+            let mut fixture = browser_replay_fixture(brain);
+            let bytes = fixture.package.encode().unwrap();
+            let live_checkpoint = fixture.owner.checkpoint().unwrap();
+            let live_clock = fixture.owner.now_nanos;
+            let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+            let metadata = serde_json::to_value(replay.source_metadata()).unwrap();
+            let session = (u64::MAX - 17).to_string();
+            assert_eq!(metadata["sourceSessionId"], session);
+            assert_eq!(metadata["checkpoint"]["tick"], 2);
+            assert_eq!(metadata["capturedThroughTick"], "6");
+            assert!(metadata.get("verifiedThroughTick").is_none());
+
+            for target in ["6", "3", "4", "", "5", "2"] {
+                let tick = if target.is_empty() {
+                    2
+                } else {
+                    target.parse().unwrap()
+                };
+                let cut = replay.seek_cut(target).unwrap();
+                let review = serde_json::to_value(replay.review(&cut)).unwrap();
+                assert_eq!(review["schema"], "scriptbots.portable-replay-review.v1");
+                assert_eq!(review["sourceSessionId"], session);
+                assert_eq!(review["frame"]["identity"]["sessionId"], session);
+                assert_eq!(review["targetTick"], tick.to_string());
+                assert_eq!(review["verifiedThroughTick"], "6");
+                assert_eq!(
+                    review["capturedCurrentDigest"],
+                    fixture.package.endpoint.overall
+                );
+                assert_eq!(review["frame"]["snapshot"], fixture.snapshots[&tick]);
+                assert_eq!(review["frame"]["playback"]["paused"], true);
+                assert_eq!(
+                    review["frame"]["environment"]["cells"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    16
+                );
+                assert!(cut.publication.last_applied_command.is_none());
+                if tick == 4 {
+                    assert!(review["worldDigest"].is_null());
+                    assert_eq!(review["worldDigestStatus"], "pending_inputs");
+                } else {
+                    assert_eq!(review["worldDigest"], fixture.digests[&tick]);
+                    assert_eq!(review["worldDigestStatus"], "computed");
+                }
+            }
+            assert_eq!(fixture.owner.now_nanos, live_clock);
+            assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+            assert_eq!(
+                fixture.owner.core.scientific_digest_v1().unwrap(),
+                fixture.package.endpoint
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_refuses_missing_reordered_and_false_endpoint_evidence() {
+        let mut fixture = browser_replay_fixture(Some(BrainPreset::Mlp));
+        let live_checkpoint = fixture.owner.checkpoint().unwrap();
+        let first = fixture.package.scientific_commands.remove(0);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.scientific_commands.insert(0, first);
+        fixture.package.scientific_commands.swap(0, 1);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.scientific_commands.swap(0, 1);
+        let edit = fixture.package.config_audit.remove(0);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.config_audit.push(edit);
+
+        // Recompute the transport checksum around a false endpoint. Import may
+        // describe that claim, but even the original source cut must not return.
+        assert_ne!(fixture.package.endpoint.overall, "0000000000000000");
+        fixture.package.endpoint.overall = "0000000000000000".to_owned();
+        let replay = PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).unwrap();
+        assert_eq!(replay.source_metadata().captured_through_tick, "6");
+        for target in ["", "2", "3", "4", "6"] {
+            let error = replay.seek_cut(target).err().unwrap();
+            assert!(format!("{error:#}").contains("captured current scientific digest"));
+        }
+        assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_rejects_invalid_targets_and_corrupt_files() {
+        let mut fixture = browser_replay_fixture(None);
+        let bytes = fixture.package.encode().unwrap();
+        let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+        let live_checkpoint = fixture.owner.checkpoint().unwrap();
+        for target in [
+            "0",
+            "1",
+            "7",
+            "01",
+            "+3",
+            " 3",
+            "3 ",
+            "3.0",
+            "3e0",
+            "-1",
+            "18446744073709551616",
+        ] {
+            assert!(replay.seek_cut(target).is_err(), "{target}");
+        }
+        let error = replay.seek_cut("9007199254740992").err().unwrap();
+        assert!(error.to_string().contains("browser's exact snapshot range"));
+        assert!(replay.seek_cut("").is_ok());
+        assert!(PortableReplayHandle::from_bytes(&[]).is_err());
+        assert!(PortableReplayHandle::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut corrupt = bytes.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 1;
+        assert!(PortableReplayHandle::from_bytes(&corrupt).is_err());
+        let error =
+            PortableReplayHandle::from_bytes(&vec![0; MAX_BROWSER_PORTABLE_REPLAY_BYTES + 1])
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("bytes"));
+        assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_enforces_browser_registry_and_future_config_limits() {
+        let spec = checkpoint_world(None, SeedStrategy::None).spec;
+        let mut world = WorldState::new(spec.config()).unwrap();
+        world
+            .brain_registry_mut()
+            .unwrap()
+            .register_family(
+                "not-compiled-for-browser",
+                Box::new(DwraonFamilyAdapter::default()),
+            )
+            .unwrap();
+        let owner = native_replay_owner(world, spec);
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let package = native_replay_package(&owner, &saved);
+        let error = PortableReplayHandle::from_bytes(&package.encode().unwrap())
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("brain registry unavailable"));
+
+        let spec = checkpoint_world(None, SeedStrategy::None).spec;
+        let world = WorldState::new(spec.config()).unwrap();
+        let mut owner = native_replay_owner(world, spec);
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let mut config = owner.core.world().config().clone();
+        config.population_spawn_count = u32::from(u16::MAX);
+        owner
+            .apply_command(HostCommand::UpdateConfig(Box::new(config)))
+            .unwrap();
+        let package = native_replay_package(&owner, &saved);
+        let live_digest = owner.core.scientific_digest_v1().unwrap();
+        // Native policy permits this bounded count; the browser's tighter policy
+        // must inspect the future edit even when returning the saved source cut.
+        let bytes = package.encode().unwrap();
+        PortableReplay::decode(&bytes)
+            .unwrap()
+            .seek(0, |checkpoint| {
+                Simulation::checkpoint_registry(checkpoint)
+                    .map(|(registry, _)| registry)
+                    .map_err(|error| PortableReplayError::BadRequest(error.to_string()))
+            })
+            .unwrap();
+        let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+        assert!(replay.seek_cut("").is_err());
+        assert_eq!(owner.core.scientific_digest_v1().unwrap(), live_digest);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn portable_native_replay_js_api_preserves_exact_strings_and_pending_inputs() {
+        let fixture = browser_replay_fixture(Some(BrainPreset::Dwraon));
+        let replay = import_portable_replay(&fixture.package.encode().unwrap()).unwrap();
+        let metadata: serde_json::Value = from_value(replay.metadata_js().unwrap()).unwrap();
+        assert_eq!(metadata["sourceSessionId"], (u64::MAX - 17).to_string());
+        assert_eq!(metadata["capturedThroughTick"], "6");
+        assert!(metadata.get("verifiedThroughTick").is_none());
+        let review: serde_json::Value = from_value(replay.seek_js("4").unwrap()).unwrap();
+        assert_eq!(review["sourceSessionId"], metadata["sourceSessionId"]);
+        assert_eq!(review["targetTick"], "4");
+        assert_eq!(review["verifiedThroughTick"], "6");
+        assert!(review["worldDigest"].is_null());
+        assert_eq!(review["worldDigestStatus"], "pending_inputs");
+        assert_eq!(review["frame"]["snapshot"], fixture.snapshots[&4]);
+        assert!(replay.seek_js("4.0").is_err());
     }
 
     /// A native build must evolve this world's whole science digest bit for bit as the browser does

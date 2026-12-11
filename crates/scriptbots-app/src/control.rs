@@ -24,7 +24,7 @@ use scriptbots_runtime::{
     ApplicationState, CommandEnvelope, CommandId, HostCommand, HostPort, JournalState,
     RenderSnapshot, ScientificRevision, channel::ChannelHostPort,
 };
-use smallvec::SmallVec;
+use scriptbots_runtime::portable_replay as replay_kernel;
 
 mod portable_replay;
 mod step_batches;
@@ -1613,162 +1613,7 @@ pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize =
     scriptbots_runtime::lab_workflows::LAB_MAX_ARTIFACT_BYTES;
 
 /// Standard FIPS 180-4 SHA-256 digest in pure Rust.
-#[allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation
-)]
-pub fn compute_sha256(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let k: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0x00);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, item) in w.iter_mut().take(16).enumerate() {
-            *item = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let mut a = h[0];
-        let mut b = h[1];
-        let mut c = h[2];
-        let mut d = h[3];
-        let mut e = h[4];
-        let mut f = h[5];
-        let mut g = h[6];
-        let mut h_val = h[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h_val
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h_val = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(h_val);
-    }
-
-    format!(
-        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
-    )
-}
+pub use replay_kernel::compute_sha256;
 
 /// Compute hex BLAKE3 hash of arbitrary bytes.
 pub fn compute_blake3(data: &[u8]) -> String {
@@ -3544,7 +3389,7 @@ const MAX_CHECKPOINT_DISCOVERY_BYTES: u64 = 256 * 1024 * 1024;
 
 // Admission limits for a saved remote canvas, not a total resident-memory guarantee.
 const MAX_CHECKPOINT_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CHECKPOINT_PREVIEW_GRID_CELLS: u64 = 262_144;
+#[cfg(test)]
 const MAX_CHECKPOINT_PREVIEW_HISTORY: usize = 10_000;
 
 /// A completed file catalog entry, published only after the original writer
@@ -3892,7 +3737,7 @@ fn write_checkpoint_catalog(
 }
 
 /// Hard bound on the complete checkpoint-to-current verification interval.
-pub(crate) const MAX_EVENT_REVIEW_TICKS: u64 = 1_024;
+pub(crate) const MAX_EVENT_REVIEW_TICKS: u64 = replay_kernel::MAX_EVENT_REVIEW_TICKS;
 
 pub(crate) struct EventCanvasReview {
     pub snapshot: Arc<RenderSnapshot>,
@@ -3908,27 +3753,18 @@ struct CanvasReplayLimits {
     max_agents: usize,
 }
 
-#[derive(Default)]
-struct CanvasReplayPendingInputs {
-    arrivals: usize,
-    // Archive selection happens again at the due boundary, after any intervening
-    // configuration edits. Retain the bounded selectors, not a stale count.
-    archive_spawns: Vec<(scriptbots_core::CellSelector, Option<u32>)>,
-    closed: Option<bool>,
-}
+#[cfg(test)]
+type CanvasReplayPendingInputs = replay_kernel::ReplayPendingInputs;
 
 impl CanvasReplayLimits {
     const REMOTE: Self = Self {
         max_agents: scriptbots_runtime::remote::REMOTE_MAX_AGENTS,
     };
 
-    fn validate_population(self, population: usize) -> Result<(), ControlError> {
-        if population > self.max_agents {
-            return Err(ControlError::PayloadTooLarge(
-                "checkpoint replay exceeds its agent admission bound".into(),
-            ));
+    fn shared(self) -> replay_kernel::ReplayLimits {
+        replay_kernel::ReplayLimits {
+            max_agents: self.max_agents,
         }
-        Ok(())
     }
 
     fn validate_config(
@@ -3936,188 +3772,40 @@ impl CanvasReplayLimits {
         config: &ScriptBotsConfig,
         population: usize,
     ) -> Result<(), ControlError> {
-        ControlHandle::validate_checkpoint_preview_config(config, population)?;
-        self.validate_population(population)?;
-        if !config.closed {
-            self.validate_population(config.population_minimum)?;
-            if config.population_spawn_interval != 0 {
-                self.validate_population(config.population_spawn_count as usize)?;
-            }
-        }
-        Ok(())
+        self.shared()
+            .validate_config(config, population)
+            .map_err(Into::into)
     }
 
-    fn validate_world(self, world: &WorldState) -> Result<(), ControlError> {
-        self.validate_config(world.config(), world.agent_count())
-    }
-
-    fn validate_arrivals(
-        self,
-        world: &WorldState,
-        pending: usize,
-        additional: usize,
-    ) -> Result<(), ControlError> {
-        let population = world
-            .agent_count()
-            .checked_add(pending)
-            .and_then(|population| population.checked_add(additional))
-            .ok_or_else(|| {
-                ControlError::PayloadTooLarge(
-                    "checkpoint replay population admission overflowed".into(),
-                )
-            })?;
-        self.validate_population(population)
-    }
-
+    #[cfg(test)]
     fn admit_command(
         self,
         world: &WorldState,
         command: &ControlCommand,
         pending: &mut CanvasReplayPendingInputs,
     ) -> Result<(), ControlError> {
-        let mut pending_arrivals = self.pending_arrivals(world, pending)?;
-        let arrivals = match command {
-            ControlCommand::SpawnAgent { .. } | ControlCommand::SpawnCrossover { .. } => 1,
-            ControlCommand::Intervention(command) => {
-                match &command.intervention {
-                    scriptbots_core::Intervention::InjectCohort { count, .. } => {
-                        let count = usize::from(*count);
-                        self.validate_arrivals(world, pending_arrivals, count)?;
-                        pending.arrivals += count;
-                        pending_arrivals += count;
-                    }
-                    scriptbots_core::Intervention::SpawnFromArchive {
-                        selector, headroom, ..
-                    } => {
-                        let count = Self::archive_spawn_count(world, selector, *headroom)?;
-                        self.validate_arrivals(world, pending_arrivals, count)?;
-                        pending.archive_spawns.push((selector.clone(), *headroom));
-                        pending_arrivals += count;
-                    }
-                    scriptbots_core::Intervention::SetClosedWorld { closed } => {
-                        pending.closed = Some(*closed);
-                    }
-                    _ => {}
-                }
-                0
-            }
-            _ => 0,
-        };
-        self.validate_arrivals(world, pending_arrivals, arrivals)
+        self.shared()
+            .admit_command(world, command, pending)
+            .map_err(Into::into)
     }
 
+    #[cfg(test)]
     fn archive_spawn_count(
         world: &WorldState,
         selector: &scriptbots_core::CellSelector,
         headroom: Option<u32>,
     ) -> Result<usize, ControlError> {
-        let archive = world.archive().ok_or_else(|| {
-            ControlError::BadRequest(
-                "checkpoint replay requires a retained behavioral archive at resurrection".into(),
-            )
-        })?;
-        let headroom = usize::try_from(headroom.unwrap_or(scriptbots_core::MAX_COHORT_INJECTION))
-            .map_err(|error| ControlError::PayloadTooLarge(error.to_string()))?;
-        // Count without materializing or sorting selected cells before admission.
-        // Explicit selectors retain duplicates, matching core resurrection semantics.
-        let stop_after = headroom.saturating_add(1);
-        let count = match selector {
-            scriptbots_core::CellSelector::All => archive.cells.len(),
-            scriptbots_core::CellSelector::TopKByQuality(k) => {
-                archive.cells.len().min(usize::from(*k))
-            }
-            scriptbots_core::CellSelector::AxisRange(ranges) => archive
-                .cells
-                .values()
-                .filter(|entry| {
-                    ranges.iter().all(|&(axis, lo, hi)| {
-                        entry
-                            .descriptor
-                            .0
-                            .get(axis)
-                            .is_some_and(|&value| !(value < lo || value > hi))
-                    })
-                })
-                .take(stop_after)
-                .count(),
-            scriptbots_core::CellSelector::Explicit(ids) => ids
-                .iter()
-                .filter(|id| archive.cells.contains_key(*id))
-                .take(stop_after)
-                .count(),
-        };
-        if count > headroom {
-            return Err(ControlError::PayloadTooLarge(
-                "checkpoint replay exceeds archive resurrection headroom".into(),
-            ));
-        }
-        Ok(count)
+        replay_kernel::ReplayLimits::archive_spawn_count(world, selector, headroom)
+            .map_err(Into::into)
     }
 
-    fn pending_arrivals(
-        self,
-        world: &WorldState,
-        pending: &CanvasReplayPendingInputs,
-    ) -> Result<usize, ControlError> {
-        let mut arrivals = pending.arrivals;
-        // Config edits can disable and then recreate an archive at one boundary.
-        // Its absence is fatal at enqueue or the due step, not between those edits.
-        if world.archive().is_some() {
-            for (selector, headroom) in &pending.archive_spawns {
-                arrivals = arrivals
-                    .checked_add(Self::archive_spawn_count(world, selector, *headroom)?)
-                    .ok_or_else(|| {
-                        ControlError::PayloadTooLarge(
-                            "checkpoint replay population admission overflowed".into(),
-                        )
-                    })?;
-            }
-        }
-        self.validate_arrivals(world, arrivals, 0)?;
-        Ok(arrivals)
-    }
-
+    #[cfg(test)]
     fn validate_step(
         self,
         world: &WorldState,
         pending: &CanvasReplayPendingInputs,
     ) -> Result<(), ControlError> {
-        self.validate_world(world)?;
-        if world.archive().is_none()
-            && let Some((selector, headroom)) = pending.archive_spawns.first()
-        {
-            Self::archive_spawn_count(world, selector, *headroom)?;
-        }
-        let pending_arrivals = self.pending_arrivals(world, pending)?;
-        let config = world.config();
-        if !pending.closed.unwrap_or(config.closed) {
-            let population = world
-                .agent_count()
-                .checked_add(pending_arrivals)
-                .map(|population| population.max(config.population_minimum))
-                .ok_or_else(|| {
-                    ControlError::PayloadTooLarge(
-                        "checkpoint replay population admission overflowed".into(),
-                    )
-                })?;
-            let scheduled = config.population_spawn_interval != 0
-                && world.tick().0.checked_add(1).is_some_and(|tick| {
-                    tick.is_multiple_of(u64::from(config.population_spawn_interval))
-                });
-            let population = population
-                .checked_add(if scheduled {
-                    config.population_spawn_count as usize
-                } else {
-                    0
-                })
-                .ok_or_else(|| {
-                    ControlError::PayloadTooLarge(
-                        "checkpoint replay population admission overflowed".into(),
-                    )
-                })?;
-            self.validate_population(population)?;
-        }
-        Ok(())
+        self.shared().validate_step(world, pending).map_err(Into::into)
     }
 }
 
@@ -7794,19 +7482,7 @@ impl ControlHandle {
         config: &ScriptBotsConfig,
         agent_count: usize,
     ) -> Result<(), ControlError> {
-        let (width, height) = config
-            .food_dimensions()
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-        if agent_count > scriptbots_runtime::remote::REMOTE_MAX_AGENTS
-            || u64::from(width) * u64::from(height) > MAX_CHECKPOINT_PREVIEW_GRID_CELLS
-            || config.history_capacity > MAX_CHECKPOINT_PREVIEW_HISTORY
-            || config.narrative_capacity > MAX_CHECKPOINT_PREVIEW_HISTORY
-        {
-            return Err(ControlError::PayloadTooLarge(
-                "checkpoint preview exceeds its agent, grid or history admission bound".into(),
-            ));
-        }
-        Ok(())
+        replay_kernel::validate_checkpoint_preview_config(config, agent_count).map_err(Into::into)
     }
 
     /// Read the raw science component only when it can stand alone without
@@ -8290,7 +7966,7 @@ impl ControlHandle {
         reason = "replay inputs, original revision axes, full-interval proof and remote admission must share one ordered reconstruction"
     )]
     fn replay_event_canvas_world_restored(
-        mut world: WorldState,
+        world: WorldState,
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         current: &scriptbots_core::WorldDigestV1,
         config_audit: &[ConfigAuditEntry],
@@ -8300,201 +7976,20 @@ impl ControlHandle {
         source_config_revision: scriptbots_runtime::ConfigRevision,
         limits: Option<CanvasReplayLimits>,
     ) -> Result<WorldState, ControlError> {
-        if let Some(limits) = limits {
-            limits.validate_config(checkpoint.config(), checkpoint.agent_count())?;
-        }
-        if let Some(limits) = limits {
-            limits.validate_world(&world)?;
-        }
-        let restored_config_revision = world.config_revision();
-        let mut edits = config_audit.iter().peekable();
-        let mut commands = scientific_commands.iter().peekable();
-        let mut target = None;
-        loop {
-            if world.tick().0 == target_tick {
-                // Capture before this boundary's inputs can enqueue interventions. A
-                // previous tick must have consumed its pending inputs; the unchanged
-                // quiescent capture refuses any deferred work that survived that tick.
-                // Biased terrain changes derived food profiles which a science-only
-                // checkpoint cannot restore. Preserve the existing typed companion for
-                // this in-memory projection, without asserting live owner continuity.
-                let (precursor, continuity) = world
-                    .capture_host_checkpoint_parts_v1()
-                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
-                target = Some((
-                    precursor,
-                    continuity,
-                    Self::event_review_config_revision(
-                        &world,
-                        restored_config_revision,
-                        source_config_revision,
-                    )?,
-                    edits.clone(),
-                    commands.clone(),
-                ));
-            }
-            let pending = Self::apply_event_review_boundary_inputs(
-                &mut world,
-                &mut edits,
-                &mut commands,
-                source_persistence_interval,
-                source_config_revision,
-                restored_config_revision,
-                limits,
-            )?;
-            if world.tick() == current.tick {
-                break;
-            }
-            if let Some(limits) = limits {
-                limits.validate_step(&world, &pending)?;
-            }
-            world
-                .step()
-                .map_err(|error| ControlError::Serialization(error.to_string()))?;
-            if let Some(limits) = limits {
-                limits.validate_world(&world)?;
-            }
-        }
-        if edits.peek().is_some() {
-            return Err(ControlError::InvalidPatch(
-                "event replay left recorded configuration edits unapplied".into(),
-            ));
-        }
-        if commands.peek().is_some() {
-            return Err(ControlError::InvalidPatch(
-                "event replay left recorded scientific commands unapplied".into(),
-            ));
-        }
-        if world
-            .world_digest_v1()
-            .map_err(|error| ControlError::Serialization(error.to_string()))?
-            != *current
-        {
-            return Err(ControlError::InvalidPatch(
-                "event replay differs from the captured current scientific digest; canvas unchanged".into(),
-            ));
-        }
-        let (target, continuity, target_revision, mut target_edits, mut target_commands) =
-            target.ok_or_else(|| {
-                ControlError::InvalidPatch(
-                    "event replay did not capture the requested target tick".into(),
-                )
-            })?;
-        let mut target_world = Self::restore_canvas_world_parts(&target, Some(&continuity))?;
-        if let Some(limits) = limits {
-            limits.validate_world(&target_world)?;
-        }
-        let restored_target_revision = target_world.config_revision();
-        // The current-digest oracle has now checked the entire interval. Reapply only
-        // the target's same-tick inputs, including queued interventions, through the
-        // identical boundary applier; no second science replay or live-owner mutation.
-        Self::apply_event_review_boundary_inputs(
-            &mut target_world,
-            &mut target_edits,
-            &mut target_commands,
+        replay_kernel::reconstruct_interval(
+            world,
+            checkpoint,
+            current,
+            config_audit,
+            scientific_commands,
+            target_tick,
             source_persistence_interval,
-            target_revision,
-            restored_target_revision,
-            limits,
-        )?;
-        if let Some(limits) = limits {
-            limits.validate_world(&target_world)?;
-        }
-        Ok(target_world)
-    }
-
-    fn event_review_config_revision(
-        world: &WorldState,
-        restored_config_revision: u64,
-        source_config_revision: scriptbots_runtime::ConfigRevision,
-    ) -> Result<scriptbots_runtime::ConfigRevision, ControlError> {
-        world
-            .config_revision()
-            .checked_sub(restored_config_revision)
-            .and_then(|delta| source_config_revision.get().checked_add(delta))
-            .map(scriptbots_runtime::ConfigRevision::new)
-            .ok_or_else(|| {
-                ControlError::InvalidPatch(
-                    "recorded scientific command configuration differs".into(),
-                )
-            })
-    }
-
-    fn apply_event_review_boundary_inputs(
-        world: &mut WorldState,
-        edits: &mut std::iter::Peekable<std::slice::Iter<'_, ConfigAuditEntry>>,
-        commands: &mut std::iter::Peekable<std::slice::Iter<'_, ReplayScientificInput>>,
-        source_persistence_interval: u32,
-        source_config_revision: scriptbots_runtime::ConfigRevision,
-        restored_config_revision: u64,
-        limits: Option<CanvasReplayLimits>,
-    ) -> Result<CanvasReplayPendingInputs, ControlError> {
-        let mut pending = CanvasReplayPendingInputs::default();
-        loop {
-            if let Some(entry) = commands
-                .peek()
-                .filter(|entry| entry.boundary().tick == world.tick())
-            {
-                let mismatch = || {
-                    ControlError::InvalidPatch(
-                        "recorded scientific command configuration differs".into(),
-                    )
-                };
-                let replayed_config_revision = Self::event_review_config_revision(
-                    world,
-                    restored_config_revision,
-                    source_config_revision,
-                )?;
-                let command_config_revision = entry.boundary().revisions.config;
-                if replayed_config_revision > command_config_revision {
-                    return Err(mismatch());
-                }
-                if replayed_config_revision == command_config_revision {
-                    let entry = commands.next().expect("peeked scientific command");
-                    if let Some(limits) = limits {
-                        limits.admit_command(world, entry.command(), &mut pending)?;
-                    }
-                    scriptbots_core::apply_control_command(world, entry.command().clone())
-                        .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-                    if let Some(limits) = limits {
-                        limits.validate_world(world)?;
-                    }
-                    continue;
-                }
-                if !edits
-                    .peek()
-                    .is_some_and(|entry| entry.tick == world.tick().0)
-                {
-                    return Err(mismatch());
-                }
-            }
-            if !edits
-                .peek()
-                .is_some_and(|entry| entry.tick == world.tick().0)
-            {
-                return Ok(pending);
-            }
-            // Commands partition the config audit by the revision they observed,
-            // preserving arbitrary input/edit ordering at a shared completed tick.
-            let expected = world.config_revision().checked_add(1).ok_or_else(|| {
-                ControlError::InvalidPatch("replayed configuration revision saturated".into())
-            })?;
-            Self::apply_event_review_config(
-                world,
-                edits.next().expect("peeked audit entry"),
-                source_persistence_interval,
-                limits,
-            )?;
-            if let Some(limits) = limits {
-                limits.validate_world(world)?;
-                limits.pending_arrivals(world, &pending)?;
-            }
-            if world.config_revision() != expected {
-                return Err(ControlError::InvalidPatch(
-                    "recorded config edit did not advance its revision".into(),
-                ));
-            }
-        }
+            source_config_revision,
+            limits.map(CanvasReplayLimits::shared),
+            &portable_replay::replay_registry,
+            &|_, _| Ok(()),
+        )
+        .map_err(Into::into)
     }
 
     fn validate_event_review_boundary(
@@ -8648,108 +8143,16 @@ impl ControlHandle {
         config_audit: &[ConfigAuditEntry],
         commands: &[ReplayScientificInput],
     ) -> Result<(), ControlError> {
-        let missing = || {
-            ControlError::BadRequest(
-                "event review needs complete recorded scientific inputs for intervening \
-                 scientific revisions and their observed configuration revisions"
-                    .into(),
-            )
-        };
-        let config_count = u64::try_from(config_audit.len()).map_err(|_| missing())?;
-        if source_config_revision.checked_next().is_none()
-            || endpoint_config_revision.checked_next().is_none()
-            || endpoint_config_revision
-                .get()
-                .checked_sub(source_config_revision.get())
-                != Some(config_count)
-            || config_audit
-                .first()
-                .is_some_and(|entry| entry.tick < metadata.tick)
-            || config_audit
-                .last()
-                .is_some_and(|entry| entry.tick > endpoint_tick.0)
-            || config_audit
-                .windows(2)
-                .any(|entries| entries[0].tick > entries[1].tick)
-        {
-            return Err(missing());
-        }
-        let span = endpoint_tick
-            .0
-            .checked_sub(metadata.tick)
-            .filter(|span| *span <= MAX_EVENT_REVIEW_TICKS)
-            .ok_or_else(missing)?;
-        let source_revision = source_scientific_revision.get();
-        let current_revision = endpoint_scientific_revision.get();
-        let mut previous_tick = metadata.tick;
-        let mut previous_config_revision = source_config_revision;
-        // A tick advances science once; each recorded scientific command advances it once.
-        // Check every boundary, so an omitted or different scientific input leaves a gap.
-        for (index, entry) in commands.iter().enumerate() {
-            if let ControlCommand::Intervention(command) = entry.command()
-                && matches!(
-                    command.intervention,
-                    scriptbots_core::Intervention::SpawnFromArchive { .. }
-                )
-                && metadata.schema != scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
-            {
-                return Err(ControlError::BadRequest(
-                    "event review requires a complete source checkpoint with its \
-                     retained behavioral archive for archive resurrection"
-                        .into(),
-                ));
-            }
-            let boundary = entry.boundary();
-            let elapsed = boundary.tick.0.checked_sub(metadata.tick);
-            let ordinal = u64::try_from(index)
-                .ok()
-                .and_then(|index| index.checked_add(1));
-            let expected = elapsed
-                .and_then(|ticks| source_revision.checked_add(ticks))
-                .and_then(|revision| ordinal.and_then(|ordinal| revision.checked_add(ordinal)));
-            // The observed revision partitions the complete audit at this command:
-            // applied edits cannot be later, and unapplied edits cannot be earlier.
-            // Equality deliberately allows either side of an edit at the same tick.
-            let config_index = boundary
-                .revisions
-                .config
-                .get()
-                .checked_sub(source_config_revision.get())
-                .and_then(|index| usize::try_from(index).ok())
-                .filter(|index| *index <= config_audit.len())
-                .ok_or_else(missing)?;
-            if expected != Some(boundary.revisions.scientific.get())
-                || boundary.tick.0 < previous_tick
-                || boundary.tick > endpoint_tick
-                || boundary.revisions.config < previous_config_revision
-                || config_audit[..config_index]
-                    .last()
-                    .is_some_and(|entry| entry.tick > boundary.tick.0)
-                || config_audit
-                    .get(config_index)
-                    .is_some_and(|entry| entry.tick < boundary.tick.0)
-                || !matches!(
-                    entry.command(),
-                    ControlCommand::AdjustAgentMutationRates { .. }
-                        | ControlCommand::SpawnAgent { .. }
-                        | ControlCommand::SpawnCrossover { .. }
-                        | ControlCommand::Intervention(_)
-                )
-            {
-                return Err(missing());
-            }
-            previous_tick = boundary.tick.0;
-            previous_config_revision = boundary.revisions.config;
-        }
-        let expected_current = source_revision.checked_add(span).and_then(|revision| {
-            u64::try_from(commands.len())
-                .ok()
-                .and_then(|count| revision.checked_add(count))
-        });
-        if expected_current != Some(current_revision) {
-            return Err(missing());
-        }
-        Ok(())
+        replay_kernel::validate_replay_inputs(
+            metadata.tick,
+            &metadata.schema,
+            (source_scientific_revision, source_config_revision),
+            endpoint_tick,
+            (endpoint_scientific_revision, endpoint_config_revision),
+            config_audit,
+            commands,
+        )
+        .map_err(Into::into)
     }
 
     fn event_review_config_audit(
@@ -8797,53 +8200,6 @@ impl ControlHandle {
             preceding_tick = entry.tick;
         }
         Ok(entries.to_vec())
-    }
-
-    fn apply_event_review_config(
-        world: &mut WorldState,
-        entry: &ConfigAuditEntry,
-        source_persistence_interval: u32,
-        limits: Option<CanvasReplayLimits>,
-    ) -> Result<(), ControlError> {
-        // set_closed records a sparse patch and deliberately does not run the full
-        // config-update cache/food refresh. Preserve that operation's actual semantics.
-        if let Some(patch) = entry.patch.as_object()
-            && patch.len() == 1
-            && let Some(closed) = patch.get("closed").and_then(Value::as_bool)
-        {
-            if let Some(limits) = limits {
-                let mut proposed = world.config().clone();
-                proposed.closed = closed;
-                limits.validate_config(&proposed, world.agent_count())?;
-            }
-            world
-                .set_closed(closed)
-                .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-            return Ok(());
-        }
-        let mut config = world.config().clone();
-        // Checkpoint restore disables persistence. Rehydrate only for patch validation;
-        // replay never enables it or opens the live database.
-        config.persistence_interval = source_persistence_interval;
-        let mut value = serde_json::to_value(config).map_err(ControlError::serialization)?;
-        merge_value(&mut value, &entry.patch, &mut SmallVec::new())?;
-        let mut config: ScriptBotsConfig =
-            serde_json::from_value(value).map_err(ControlError::serialization)?;
-        if config.persistence_interval != source_persistence_interval {
-            return Err(ControlError::BadRequest(
-                "event review does not replay persistence interval changes".into(),
-            ));
-        }
-        config
-            .validate()
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-        if let Some(limits) = limits {
-            limits.validate_config(&config, world.agent_count())?;
-        }
-        config.persistence_interval = 0;
-        world
-            .apply_config_update(config)
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))
     }
 
     /// Produce a PNG snapshot of the world without a live window.
@@ -9463,8 +8819,7 @@ impl ControlHandle {
             return Err(ControlError::InvalidPatch(detail));
         }
 
-        let mut path = SmallVec::<[&str; 8]>::new();
-        merge_value(&mut config_value, &patch, &mut path)?;
+        replay_kernel::merge_config_patch(&mut config_value, &patch)?;
         let json_str = serde_json::to_string(&config_value).map_err(ControlError::serialization)?;
         let mut de = serde_json::Deserializer::from_str(&json_str);
         let new_config: ScriptBotsConfig = serde_path_to_error::deserialize::<_, ScriptBotsConfig>(
@@ -9973,136 +9328,6 @@ fn insert_path(map: &mut Map<String, Value>, path: &str, value: Value) -> Result
 
     cur.insert(seg.to_owned(), value);
     Ok(())
-}
-
-fn path_display(path: &[&str]) -> String {
-    path.join(".")
-}
-
-fn set_f64(target: &mut Value, v: f64, path: &[&str]) -> Result<(), ControlError> {
-    if !v.is_finite() {
-        return Err(ControlError::InvalidPatch(format!(
-            "non-finite float at {}",
-            path_display(path)
-        )));
-    }
-    *target = Value::Number(serde_json::Number::from_f64(v).expect("checked finite above"));
-    Ok(())
-}
-
-fn merge_value<'a>(
-    target: &mut Value,
-    patch: &'a Value,
-    path: &mut SmallVec<[&'a str; 8]>,
-) -> Result<(), ControlError> {
-    match target {
-        Value::Object(target_map) => {
-            let Value::Object(patch_map) = patch else {
-                return Err(ControlError::InvalidPatch(format!(
-                    "type mismatch at {}",
-                    path_display(path),
-                )));
-            };
-
-            for (key, patch_value) in patch_map {
-                path.push(key);
-                let Some(target_value) = target_map.get_mut(key) else {
-                    return Err(ControlError::UnknownPath(path_display(path)));
-                };
-                merge_value(target_value, patch_value, path)?;
-                path.pop();
-            }
-            Ok(())
-        }
-        Value::Array(_) => {
-            if matches!(patch, Value::Array(_)) {
-                *target = patch.clone();
-                Ok(())
-            } else {
-                Err(ControlError::InvalidPatch(format!(
-                    "type mismatch at {}",
-                    path_display(path),
-                )))
-            }
-        }
-        Value::Number(_) => match patch {
-            Value::Number(n) => {
-                *target = Value::Number(n.clone());
-                Ok(())
-            }
-            Value::String(s) => {
-                let s = s.trim();
-                if target.as_i64().is_some() {
-                    let v: i64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    *target = Value::from(v);
-                } else if target.as_u64().is_some() {
-                    let v: u64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    *target = Value::from(v);
-                } else {
-                    let v: f64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    set_f64(target, v, path)?;
-                }
-                Ok(())
-            }
-            Value::Null => {
-                *target = Value::Null;
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::String(_) => match patch {
-            Value::String(_) | Value::Null => {
-                *target = patch.clone();
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::Bool(_) => match patch {
-            Value::Bool(_) | Value::Null => {
-                *target = patch.clone();
-                Ok(())
-            }
-            Value::String(_) => {
-                let parsed = match patch.as_str().map(|s| s.trim().to_ascii_lowercase()) {
-                    Some(s) if matches!(s.as_str(), "true" | "1" | "yes" | "on" | "t" | "y") => {
-                        true
-                    }
-                    Some(s) if matches!(s.as_str(), "false" | "0" | "no" | "off" | "f" | "n") => {
-                        false
-                    }
-                    _ => {
-                        return Err(ControlError::InvalidPatch(format!(
-                            "cannot coerce '{:?}' to bool for {}",
-                            patch,
-                            path_display(path),
-                        )));
-                    }
-                };
-                *target = Value::from(parsed);
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::Null => {
-            *target = patch.clone();
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -24244,3 +23469,4 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("exceeds the limit"), "{err}");
     }
 }
+

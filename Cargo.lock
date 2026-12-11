@@ -11342,6 +11342,7 @@ version = "0.5.0"
 dependencies = [
  "arc-swap",
  "asupersync",
+ "base64 0.22.1",
  "blake3",
  "postcard",
  "rand 0.9.5",
@@ -11384,6 +11385,8 @@ name = "scriptbots-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "blake3",
  "js-sys",
  "postcard",
  "rand 0.9.5",

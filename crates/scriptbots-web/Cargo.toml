@@ -45,6 +45,8 @@ native-parity-fixture = []
 native-parity-fault-injection = ["native-parity-fixture"]
 
 [dev-dependencies]
+base64 = { workspace = true }
+blake3 = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen-test = "0.3.54"
 
